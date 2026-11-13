@@ -90,6 +90,9 @@ const RIG: Rig[] = [
 const UP: Triple = [0, 1, 0];
 const SIDE: Triple = [0, 0, 1];
 
+/** How a Cinderknoll's glow breathes: by how much, how many times a second, and its core light's reach and strength to its glow. */
+const BREATH = { depth: 0.3, rate: 0.28, reach: 9, light: 1.3 };
+
 /**
  * Creates the Cinderknolls' bodies: fourteen blocks for each, posed every frame from what its actor
  * does, and a point light at its core that follows its glow.
@@ -105,7 +108,7 @@ export function create(
   const count = creatures.actors.length;
   const set = instances.create(root, pool, { kind: Part, capacity: count * RIG.length });
   const parts = creatures.actors.map(() => RIG.map((rig) => set.add(cube, { scale: 0, ember: rig.ember, tone: rig.tone })));
-  const cores = creatures.actors.map(() => lamps.add({ color: [1, 0.42, 0.09], intensity: 0, range: 6 }));
+  const cores = creatures.actors.map(() => lamps.add({ color: [1, 0.42, 0.09], intensity: 0, range: BREATH.reach }));
   let clock = 0;
 
   const turn = quat.create();
@@ -176,10 +179,11 @@ export function create(
     update(dt: number) {
       clock += dt;
       creatures.actors.forEach((actor, i) => {
-        const glow = creatures.shown(i) ? creatures.glow(i) : 0;
+        const breath = 1 + BREATH.depth * Math.sin((clock * BREATH.rate + i * 0.37) * Math.PI * 2);
+        const glow = creatures.shown(i) ? creatures.glow(i) * breath : 0;
         pose(actor, i, glow);
         lamps.fields.position.set(cores[i]!, actor.x, actor.y + 0.6 - actor.sunk, actor.z);
-        lamps.fields.intensity.set(cores[i]!, glow > 0.1 ? glow * 0.9 : 0);
+        lamps.fields.intensity.set(cores[i]!, glow > 0.1 ? glow * BREATH.light : 0);
       });
       set.flush();
     },

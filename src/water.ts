@@ -3,7 +3,7 @@ import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuUniform } from 'typegpu';
 import { heightOf } from './land.ts';
 import { LEVELS, octaveOf, SPAN, type Terrain } from './terrain.ts';
-import { SEA, VOLUME } from './cells.ts';
+import { NEAR, SEA, VOLUME } from './cells.ts';
 import { LEVEL, WET, waveOf, type Fluid } from './fluid.ts';
 const DEEP = d.vec3f(0.003, 0.03, 0.055);
 const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
@@ -13,9 +13,19 @@ const FOAM = d.vec3f(0.75, 0.8, 0.78);
  * last's weight, how narrow a cone about the sun they fill, the sun's heights over which they fade
  * out, and how bright they are.
  */
-const SHAFTS = { steps: 16, decay: 0.95, narrow: 4, low: [0.15, 0.45], strength: 0.12 } as const;
-/** Water running this fast, in cells a second, starts to whiten. */
+const SHAFTS = { steps: 16, decay: 0.95, narrow: 4, low: [0.15, 0.5], strength: 0.2 } as const;
+/** Water running this fast, in cells a second, starts to whiten, and its edges foam from this fast. */
 const RUNS = 3;
+const FRONTS = 0.5;
+/**
+ * Running water carries its ripples along in two layers half this many seconds apart, each
+ * fading out as it drifts too far and back in where it started.
+ */
+const CARRIES = 1.2;
+/** A surface this steep falls, white in streaks this many cells across that run down this fast. */
+const FALLS = { from: 0.8, to: 0.5, across: 0.45, runs: 1.6 };
+/** Water churned this hard, by water falling into it, is white with foam. */
+const CHURNING = [0.3, 2.5] as const;
 
 /**
  * The land as it was drawn, its depth and its colour, which say where the sea covers it and what
@@ -53,13 +63,18 @@ const seen = (color: d.v3f) => {
 };
 const Surface = d.struct({ position: d.vec4f });
 /** How far the surface's plane reaches from the eye, past the farthest level. */
-const REACH = 20000;
+const REACH = 36000;
 /** The plane's four quads around the window, as which side of the window each corner takes on x and z: 0 the far side, 1 the window's near edge, 2 its far edge, 3 the far side beyond. */
 const AROUND = tgpu.const(d.arrayOf(d.vec4u, 4), [d.vec4u(0, 3, 0, 1), d.vec4u(0, 3, 2, 3), d.vec4u(0, 1, 1, 2), d.vec4u(2, 3, 1, 2)]);
 /** Steps a reflected ray takes over the land's depth, the first one long, each the next longer. */
 const STEPS = 20;
 const FIRST = 1;
 const GROWTH = 1.25;
+/**
+ * The mirror traces the land only this near, fading over the span: further off a step of the
+ * depth buffer spans cells, so whether a ray finds a shore would change with every small move.
+ */
+const TRACED = [600, 1200] as const;
 /** The height of the view, `2 tan(fov / 2)` at the camera's field of view. */
 const PIXEL = 1.16;
 
@@ -76,6 +91,25 @@ const slopeAt = (xz: d.v2f, time: number, near: number) => {
     slope += d.vec2f(perlin2d.sample(fine), perlin2d.sample(fine + 12.4)) * (0.6 * near);
   }
   return slope;
+};
+
+/**
+ * Ripples running water carries along: noise slid downstream by its drift in two layers half a
+ * period apart, as slopes over x and z and a foam pattern.
+ */
+const carriedAt = (xz: d.v2f, drift: d.v2f, time: number) => {
+  'use gpu';
+  let slope = d.vec2f();
+  let foam = d.f32(0);
+  for (let layer = 0; layer < 2; layer++) {
+    const phase = std.fract(time / CARRIES + d.f32(layer) * 0.5);
+    const weight = 1 - std.abs(phase * 2 - 1);
+    const at = (xz - drift * (phase * CARRIES)) * 0.5 + d.f32(layer) * 17.3;
+    const ripple = d.vec2f(perlin2d.sample(at), perlin2d.sample(at + 31.7));
+    slope += ripple * weight;
+    foam += ripple.x * weight;
+  }
+  return d.vec3f(slope, foam);
 };
 
 /**
@@ -96,11 +130,12 @@ export function create(
 
   /**
    * The land under a point of the surface, from the level that serves it: the height of its
-   * column, how far the point lies from the nearest column that stands out of the water, and the
-   * level's spacing. The sea's depth, tint and foam come from these exact heights, not from the
-   * depth buffer, whose precision far off is coarser than a shore's lip.
+   * column, blended by `smooth` towards the heights around it so a far shore follows the land's
+   * contour rather than its cells, how far the point lies from the nearest column that stands out
+   * of the water, and the level's spacing. The sea's depth, tint and foam come from these exact
+   * heights, not from the depth buffer, whose precision far off is coarser than a shore's lip.
    */
-  const shoreAt = (xz: d.v2f) => {
+  const shoreAt = (xz: d.v2f, smooth: number) => {
     'use gpu';
     const level = std.clamp(d.i32(std.floor(octaveOf(xz))), 0, LEVELS - 1);
     const spacing = d.f32(d.i32(1) << d.u32(level));
@@ -118,7 +153,13 @@ export function create(
         nearest = std.min(nearest, std.length(apart));
       }
     }
-    return d.vec3f(d.f32(height), nearest * spacing, spacing);
+    const corner = d.vec2i(std.floor(local - 0.5));
+    const t = local - 0.5 - d.vec2f(corner);
+    const row = base + corner.y * SPAN + corner.x;
+    const near = std.mix(d.f32(heightOf(map.$[d.u32(row)])), d.f32(heightOf(map.$[d.u32(row + 1)])), t.x);
+    const far = std.mix(d.f32(heightOf(map.$[d.u32(row + SPAN)])), d.f32(heightOf(map.$[d.u32(row + SPAN + 1)])), t.x);
+    const blended = std.mix(near, far, t.y);
+    return d.vec3f(std.mix(d.f32(height), blended, smooth), nearest * spacing, spacing);
   };
 
   const part = scenery.bind(
@@ -180,9 +221,10 @@ export function create(
     let reflection = std.mix(environment.reflection(direction, material.roughness), clouds.xyz, clouds.w);
     // Looking down into the water the mirror is too faint to be worth the trace
     const glancing = std.pow(1 - std.saturate(std.dot(point.normal, point.view)), 5);
-    if (glancing > 0.03) {
+    const near = 1 - std.smoothstep(TRACED[0], TRACED[1], std.distance(point.position, cameras.current.$.position));
+    if (glancing > 0.03 && near > 0) {
       const land = traced(point.position + d.vec3f(0, 0.02, 0), direction);
-      reflection = std.mix(reflection, land.xyz, land.w);
+      reflection = std.mix(reflection, land.xyz, land.w * near);
     }
     return shading.surrounded(material, point, environment.irradiance(point.normal), reflection);
   };
@@ -220,9 +262,15 @@ export function create(
       const murk = std.mix(SHALLOW, DEEP, 0.5) * shading.incoming(view.position) * 0.6;
       return d.vec3f(std.mix(land, murk, hidden));
     }
-    // How far the land's depth may be off along the ray, from one step of the depth buffer there
+    // How far the land's depth may be off along the ray, from one step of the depth buffer there,
+    // and as far as it may be at the nearest near plane, which no move of the eye changes
     const step = std.abs(cameras.distanceOf(view, std.min(held + 1.2e-7, 1)) - cameras.distanceOf(view, held));
-    const blur = 0.03 + step * 1.5;
+    const coarsest = (reach * reach * 1.2e-7) / NEAR;
+    // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
+    // it lies from the levels' exact heights, or its depth and rims would turn with every move or
+    // with the near plane; the depth then only finds land standing well in front of it
+    const exact = std.select(d.f32(0), std.smoothstep(0.5, 2, coarsest), onPlane);
+    const blur = std.mix(0.03 + step * 1.5, coarsest * 5.5, exact);
     if (distance >= reach + blur) {
       return d.vec3f(land);
     }
@@ -232,9 +280,10 @@ export function create(
     let bed = wave.deep;
     let ashore = std.saturate(wave.share * 2 - 1);
     let tilt = d.vec3f(wave.normal);
-    let swift = wave.speed;
+    let drift = d.vec2f(wave.drift);
+    let churn = wave.churn;
     if (onPlane) {
-      const under = shoreAt(at.xz);
+      const under = shoreAt(at.xz, exact);
       // A column out of the water where the ray meets the surface stands in front of it
       if (under.x >= SEA) {
         return d.vec3f(land);
@@ -242,23 +291,45 @@ export function create(
       bed = std.select(LEVEL - under.x, std.max(reach - distance, 0) * down, under.x < 0);
       ashore = under.y;
       tilt = d.vec3f(0, 1, 0);
-      swift = 0;
+      drift = d.vec2f();
+      churn = 0;
     }
-    const covered = std.smoothstep(-blur, blur, reach - distance);
-    const sunk = std.min(std.max(reach - distance, 0), bed / std.max(down, 0.05));
+    const swift = std.length(drift);
+    const through = bed / std.max(down, 0.05);
+    const covered = std.mix(std.smoothstep(-blur, blur, reach - distance), 1, exact);
+    const sunk = std.mix(std.min(std.max(reach - distance, 0), through), through, exact);
     // Ripples flatten with distance before they turn finer than a pixel
     const calm = 1 / (1 + distance * 0.03);
     const fine = std.saturate((70 - distance) / 25);
-    const slope = slopeAt(at.xz, time.$, fine) * (0.16 * calm);
+    // Still water ripples where the wind drifts them, running water where it runs
+    const running = std.smoothstep(0.2, 1, swift);
+    let ripples = slopeAt(at.xz, time.$, fine * (1 - running));
+    let broken = perlin2d.sample(at.xz * 0.9 + time.$ * 0.2) * 0.5 + 0.5;
+    if (running > 0) {
+      const carried = carriedAt(at.xz, drift, time.$);
+      ripples = std.mix(ripples, carried.xy, running);
+      broken = std.mix(broken, std.saturate(carried.z * 0.8 + 0.5), running);
+    }
+    const slope = ripples * (0.16 * calm);
     const normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
-    // Foam: a broken rim where the water meets the land, laps that run up the shallows, and white
-    // water where it runs fast
-    const broken = perlin2d.sample(at.xz * 0.9 + time.$ * 0.2) * 0.5 + 0.5;
+    // Foam: a broken rim where the water meets the land, laps that run up the shallows, white
+    // water where it runs fast and along its moving edges, streaks down a fall and the churn
+    // where a fall lands
     const lap = std.fract(time.$ * 0.22 - ashore * 0.9 + broken * 0.35);
     const rim = 1 - std.smoothstep(0.04, 0.3 + broken * 0.3, ashore);
     const laps = std.smoothstep(0.82, 0.95, lap) * (1 - std.smoothstep(0.3, 1.8, ashore)) * broken;
     const white = std.smoothstep(RUNS, RUNS * 3, swift) * (0.4 + 0.6 * broken);
-    const shore = std.saturate(rim + laps + white) * calm;
+    const fronts = (1 - std.smoothstep(0.2, 1, ashore)) * std.smoothstep(FRONTS, FRONTS * 4, swift) * broken;
+    const steep = std.smoothstep(FALLS.from, FALLS.to, tilt.y);
+    let streaks = d.f32(0);
+    if (steep > 0) {
+      const down = tilt.xz / std.max(std.length(tilt.xz), 1e-4);
+      const streak = perlin2d.sample(d.vec2f(std.dot(at.xz, d.vec2f(-down.y, down.x)) / FALLS.across, at.y * 0.35 + time.$ * FALLS.runs));
+      streaks = steep * (0.3 + 0.7 * std.smoothstep(-0.3, 0.3, streak));
+    }
+    const churned = std.smoothstep(CHURNING[0], CHURNING[1], churn) * (0.45 + 0.55 * broken);
+    // A fall's edges are not a shore's: its streaks alone whiten it
+    const shore = std.max(std.saturate(rim + laps + white + fronts + churned) * (1 - steep), streaks) * calm;
 
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(bed / 5)), FOAM, shore);
     // Ripples smaller than a pixel would glint on one frame and not the next: they roughen instead,
@@ -268,16 +339,18 @@ export function create(
     const smooth = std.mix(0.3, 0.09, calm);
     const rough = std.min(std.sqrt(smooth * smooth + spread * spread), 0.4);
     const material = materials.glossy(body, std.mix(rough, d.f32(0.8), shore));
-    const opacity = std.max(1 - std.exp(-sunk * 0.45), shore * 0.9);
+    // Falling water is thick with air, too pale to see through far
+    const opacity = std.max(1 - std.exp(-sunk * 0.45), std.max(shore * 0.9, steep * 0.6));
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
     const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
     return d.vec3f(std.mix(land, water, covered));
   };
 
   /**
-   * Light shafts: the sun's light scattered towards the eye through the air, where the sky shows
-   * between the land and the sun on the screen. Each pixel steps towards the sun's place there,
-   * from a start TAA's frames shift, and counts the sky it passes, the nearer steps counting most.
+   * Light shafts: the sun's light scattered towards the eye through the air, where clear sky shows
+   * between the land, the clouds and the sun on the screen. Each pixel steps towards the sun's
+   * place there, from a start TAA's frames shift, and counts the clear sky it passes, the nearer
+   * steps counting most.
    */
   const shaftsAt = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
     'use gpu';
@@ -298,7 +371,9 @@ export function create(
       const kept = std.pow(SHAFTS.decay, d.f32(n));
       weight += kept;
       if (std.any(std.lt(along, d.vec2f())) || std.any(std.ge(along, d.vec2f(1)))) continue;
-      sky += kept * std.select(d.f32(0), d.f32(1), std.textureLoad(scenery.$.depth, d.vec2i(along * drawn.$), 0) >= 1);
+      if (std.textureLoad(scenery.$.depth, d.vec2i(along * drawn.$), 0) < 1) continue;
+      const through = cameras.rayOf(view, d.vec2f(along.x * 2 - 1, 1 - along.y * 2)).direction;
+      sky += kept * (1 - cloudsAlong(through).w);
     }
     const air = shading.settings();
     return air.sunColor * (air.sunIntensity * SHAFTS.strength * facing * low * (sky / weight));

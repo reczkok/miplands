@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
 import * as blocksOf from '../src/blocks.ts';
-import { CEILING, Kind, KIND_SHIFT, SEA, VOLUME } from '../src/cells.ts';
+import { Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
 import * as creaturesOf from '../src/creatures.ts';
 import * as playerOf from '../src/player.ts';
 
@@ -248,23 +248,23 @@ describe('the player', () => {
 describe('the blocks', () => {
   it('keep an edit when the land around it is generated again, and flood a pit', () => {
     const land = () => {
-      const voxels = new Uint8Array(VOLUME * VOLUME * CEILING);
+      const voxels = new Uint8Array(VOLUME * VOLUME * STOREYS);
       return voxels.fill(Kind.soil, 0, VOLUME * VOLUME * (SEA + 4));
     };
     const blocks = blocksOf.create();
     expect(blocks.ready).toBe(false);
-    blocks.adopt(land(), 0, 0);
+    blocks.adopt(land(), 0, 0, 0);
     expect(blocks.ground(70, 70)).toBe(SEA + 4);
     for (let y = SEA + 3; y >= SEA - 2; y--) blocks.set(70, y, 70, Kind.air);
     expect(blocks.wet(70.5, SEA - 1.5, 70.5)).toBe(true);
     expect(blocks.wet(70.5, SEA + 1, 70.5)).toBe(false);
 
-    blocks.adopt(land(), 32, -32);
+    blocks.adopt(land(), 32, 0, -32);
     expect(blocks.ground(70, 70)).toBe(SEA - 2);
     expect(blocks.ground(71, 70)).toBe(SEA + 4);
 
     const words = new Uint32Array(64);
-    expect(blocks.voxelEdits([32, -32], VOLUME, words)).toBe(6);
+    expect(blocks.voxelEdits([32, 0, -32], words)).toBe(6);
     const columns = new Uint32Array(64);
     expect(blocks.columnEdits([{ x: 0, y: 0 }], 256, columns)).toBe(1);
     expect([columns[0], columns[1]]).toEqual([70 * 256 + 70, (SEA - 2) | (Kind.soil << KIND_SHIFT)]);
@@ -272,14 +272,17 @@ describe('the blocks', () => {
 });
 
 describe('a blast', () => {
-  const land = () => new Uint8Array(VOLUME * VOLUME * CEILING).fill(Kind.soil, 0, VOLUME * VOLUME * (SEA + 4));
+  const land = () => new Uint8Array(VOLUME * VOLUME * STOREYS).fill(Kind.soil, 0, VOLUME * VOLUME * (SEA + 4));
 
   it('carves a crater lined with scorched rock, which an edit after it builds in and a refill keeps', () => {
     const blocks = blocksOf.create();
-    blocks.adopt(land(), 0, 0);
+    blocks.adopt(land(), 0, 0, 0);
     blocks.set(64, SEA + 3, 64, Kind.stone);
     const at = [64.5, SEA + 4, 64.5];
-    for (const shape of blastsOf.crater(at, 6, 1)) expect(blocks.stamp(shape)).toBe(true);
+    const stamped = vi.fn();
+    blocks.stamp(blastsOf.crater(at, 6, 1), stamped);
+    blocks.work();
+    expect(stamped).toHaveBeenCalledWith(true);
     // The bowl: open at the burst, deeper than a few cells, and far less so out at its rim
     expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.air);
     expect(blocks.ground(64, 64)).toBeLessThan(SEA + 2);
@@ -288,7 +291,7 @@ describe('a blast', () => {
     blocks.set(64, blocks.ground(64, 64), 64, Kind.lamp);
 
     const floor = blocks.ground(64, 64);
-    blocks.adopt(land(), 0, 0);
+    blocks.adopt(land(), 0, 0, 0);
     expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.air);
     expect(blocks.get(64, floor - 1, 64)).toBe(Kind.lamp);
     expect(blocks.get(64, floor - 2, 64)).toBe(Kind.ash);
@@ -296,12 +299,13 @@ describe('a blast', () => {
 
   it('heaps a mound into the air alone, and keeps a later dig through it', () => {
     const blocks = blocksOf.create();
-    blocks.adopt(land(), 0, 0);
-    blocks.stamp(blastsOf.mound([64.5, SEA + 4.5, 64.5], 3, Kind.sand));
+    blocks.adopt(land(), 0, 0, 0);
+    blocks.stamp([blastsOf.mound([64.5, SEA + 4.5, 64.5], 3, Kind.sand)]);
+    blocks.work();
     expect(blocks.ground(64, 64)).toBeGreaterThan(SEA + 5);
     expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.soil);
     blocks.set(64, SEA + 4, 64, Kind.air);
-    blocks.adopt(land(), 0, 0);
+    blocks.adopt(land(), 0, 0, 0);
     expect(blocks.get(64, SEA + 4, 64)).toBe(Kind.air);
     expect(blocks.get(64, SEA + 5, 64)).toBe(Kind.sand);
   });

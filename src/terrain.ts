@@ -1,11 +1,11 @@
 import { cameras, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
-import { type Blocks, Mode, STAMP_WORDS, STAMPS, WHOLE } from './blocks.ts';
-import { CEILING, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, VOLUME } from './cells.ts';
-import { columnAt, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, treeAt, treeOf, trunkOf } from './land.ts';
+import { type Blocks, Mode, SINKS, STAMP_WORDS, STAMPS, WHOLE } from './blocks.ts';
+import { DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, VOLUME } from './cells.ts';
+import { ALPINE, bareSlopeAt, columnAt, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, pondOf, treeAt, treeOf, trunkOf } from './land.ts';
 
 /** Clipmap levels: level `k` holds a column every `2 ** k` cells. */
-export const LEVELS = 7;
+export const LEVELS = 8;
 /** Cells along a level's side. */
 export const SPAN = 256;
 /** Cells of level 0 on each side of the volume. */
@@ -18,25 +18,30 @@ export const STEP = 16;
  * wherever it stands, and a point is read from the same level before and after a level moves.
  */
 export const SERVES = 40;
-const EDITS = 1 << 15;
+/** Words of voxels the edits can patch at once: every edit in the volume goes after it fills. */
+const EDITS = 1 << 17;
 /** Cells of the levels' maps the edited columns patch: a crater's columns fill a few hundred. */
 const PATCHES = 1 << 16;
-/** A drop to a neighbour steeper than this, in cells per column of the level, bares a column to rock. */
-const STEEP = 2.2;
 /** Words of four voxels along the volume's x. */
 const ROW = VOLUME / 4;
 /** The shelter field's texels: one to every second column, and to every fourth cell up. */
 const SHELTER = VOLUME / 2;
 const RISE = 4;
-const LAYERS = CEILING / RISE;
+const LAYERS = STOREYS / RISE;
 /** How far out, in columns, the shelter field looks for what hides the sky, in eight directions. */
 const LOOKS = tgpu.const(d.arrayOf(d.f32, 4), [2, 4, 7, 12]);
 /**
- * Points this near the eye, by the larger of their two ways, read the field, easing to the land's
- * look over the last 8 cells: the volume's centre strays 12 cells from the eye, so the field's
- * texels there look 12 columns out without reaching its side, and read the same however it moves.
+ * Points this near the eye, by the largest of their three ways, read the field, easing to the
+ * land's look over the last 8 cells: the volume's centre strays 12 cells from the eye, so the
+ * field's texels there look 12 columns out without reaching its side, and read the same however
+ * it moves.
  */
 const SHELTERED = VOLUME / 2 - 12 - 12;
+/**
+ * The volume's floor never rises so far that the highest land under it lies lower than this many
+ * cells over its floor, so over the land it stops, holding the land, and flying on fills nothing.
+ */
+const LID = STOREYS / 4;
 /** How much of the sky leaves overhead hide, and rock overhead. */
 const LEAVES = 0.5;
 const ROOFED = 0.15;
@@ -46,11 +51,16 @@ const Where = d.struct({
   levels: d.arrayOf(d.vec4i, LEVELS),
   /** A bit per level whose map fills this frame. */
   moved: d.u32,
+  /** The height of the volume's lowest layer. */
+  floor: d.i32,
   edits: d.u32,
   patches: d.u32,
+  /** The stamps to put into the volume: from `fresh`, those not yet in it, up to `stamps`. */
+  fresh: d.u32,
   stamps: d.u32,
 });
-const Volume = d.struct({ origin: d.vec4i, voxels: d.arrayOf(d.u32, (VOLUME * VOLUME * CEILING) / 4) });
+/** The volume's cells, x fastest, then z, then up from its floor; `origin` holds its corner column and its floor. */
+const Volume = d.struct({ origin: d.vec4i, voxels: d.arrayOf(d.u32, (VOLUME * VOLUME * STOREYS) / 4) });
 /** Bytes of a word of voxels to keep, and the kinds to put in the others. */
 const Edit = d.struct({ word: d.u32, keep: d.u32, kinds: d.u32 });
 const Patch = d.struct({ cell: d.u32, column: d.u32 });
@@ -70,11 +80,14 @@ export const octaveOf = (xz: d.v2f) => {
   return std.log2(std.max(std.max(off.x, off.y), 1) / SERVES);
 };
 
-/** The kind of a ground cell `depth` cells under a surface of `surface`. */
+/**
+ * The kind of a ground cell `depth` cells under a surface of `surface`: snow lies four cells deep,
+ * as a ring's side shows it, so a snowfield's steps are snow to their foot.
+ */
 const groundKind = tgpu.fn([d.u32, d.i32], d.u32)((surface, depth) => {
   'use gpu';
   if (depth === 0) return surface;
-  if (surface === Kind.ash || surface === Kind.clay) return surface;
+  if (surface === Kind.ash || surface === Kind.clay || (surface === Kind.snow && depth <= 4)) return surface;
   if (depth > 3 || surface === Kind.stone || surface === Kind.snow) return d.u32(Kind.stone);
   return std.select(d.u32(Kind.soil), d.u32(Kind.sand), surface === Kind.sand);
 });
@@ -118,8 +131,9 @@ export function create(root: TgpuRoot) {
   });
 
   /**
-   * Bares grass and snow to rock on a column that drops steeply to a neighbour, so cliffs show
-   * stone, and finishes each cell's look from its neighbours.
+   * Lays snow over the heights and bares grass and snow to rock on a column that drops steeply to
+   * a neighbour, so cliffs show stone, and high slopes lie in scree; then finishes each cell's look
+   * from its neighbours.
    */
   const shape = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -146,11 +160,22 @@ export function create(root: TgpuRoot) {
         if (!leafy(kindOf(beside))) drop = std.max(drop, std.abs(heightOf(beside) - top));
       }
       let first = look.$[at].x;
-      if ((kind === Kind.grass || kind === Kind.snow) && d.f32(drop) > STEEP * d.f32(spacing)) {
-        kind = Kind.stone;
-        map.$[at] = (column & (HEIGHT_MASK | (0x1f << DRY_SHIFT))) | (d.u32(Kind.stone) << KIND_SHIFT);
-        const xz = d.vec2f(where.$.levels[id.z].xy + d.vec2i(id.xy) * spacing) + d.f32(spacing) * 0.5;
-        const bare = groundColorOf(Kind.stone, dryOf(column), d.f32(0), xz, d.f32(spacing));
+      const xz = d.vec2f(where.$.levels[id.z].xy + d.vec2i(id.xy) * spacing) + d.f32(spacing) * 0.5;
+      const steep = d.f32(drop) / d.f32(spacing);
+      // How far the slope faces the noon sun, towards +z
+      const sunward = std.clamp(d.f32(around.z - around.w) / d.f32(spacing), -1, 1);
+      const line = snowLineAt(xz, sunward);
+      let laid = kind;
+      if (kind === Kind.grass || kind === Kind.stone || kind === Kind.snow) {
+        laid = std.select(kind, d.u32(Kind.snow), d.f32(top) > line && steep < STEEP * SNOW.holds);
+        const scree = d.f32(top) > ALPINE.bare - 140 && steep > STEEP * SNOW.scree;
+        if (steep > bareSlopeAt(d.f32(top)) || (scree && laid !== Kind.snow)) laid = Kind.stone;
+      }
+      if (laid !== kind) {
+        kind = laid;
+        map.$[at] = (column & (HEIGHT_MASK | (DRY_MASK << DRY_SHIFT))) | (kind << KIND_SHIFT);
+        // A snowfield's look keeps the rock under it: the far land lays snow per pixel
+        const bare = groundColorOf(std.select(kind, d.u32(Kind.stone), kind === Kind.snow), dryOf(column), d.f32(0), d.f32(top), xz, d.f32(spacing));
         first = std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(bare)), std.unpack4x8unorm(first).w));
       }
       look.$[at] = packLook(lookOf(first, kind, top, around, d.f32(spacing)));
@@ -163,10 +188,10 @@ export function create(root: TgpuRoot) {
       in: { id: d.builtin.globalInvocationId },
     })(({ id }) => {
       'use gpu';
-      if (id.x >= ROW || id.y >= VOLUME || id.z >= CEILING) return;
+      if (id.x >= ROW || id.y >= VOLUME || id.z >= STOREYS) return;
       const corner = where.$.levels[0].xy + MARGIN;
       const first = d.vec2i(d.i32(id.x * 4), d.i32(id.y));
-      const y = d.i32(id.z);
+      const y = where.$.floor + d.i32(id.z);
       // A word's four cells share a grove, so one trunk can reach them
       const trunk = trunkOf(corner + first) - corner;
       const under = map.$[d.u32((trunk.y + MARGIN) * SPAN + trunk.x + MARGIN)];
@@ -175,10 +200,12 @@ export function create(root: TgpuRoot) {
       for (let k = 0; k < 4; k++) {
         const at = first + d.vec2i(k, 0);
         const column = map.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
-        const top = heightOf(column);
+        // A pond's ground lies at its bed, sand, and the fluid fills it
+        const pond = pondOf(column);
+        const top = heightOf(column) - pond;
         let kind = d.u32(0);
         if (y < top) {
-          kind = groundKind(kindOf(column), top - 1 - y);
+          kind = groundKind(std.select(kindOf(column), d.u32(Kind.sand), pond > 0), top - 1 - y);
         } else if (tree.tall > 0) {
           const offset = d.vec3i(at.x - trunk.x, y - heightOf(under), at.y - trunk.y);
           kind = treeAt(offset, tree);
@@ -186,7 +213,7 @@ export function create(root: TgpuRoot) {
         word |= kind << d.u32(k * 8);
       }
       cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = word;
-      if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(corner, 0, 0);
+      if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(corner, where.$.floor, 0);
     }),
   });
 
@@ -216,14 +243,15 @@ export function create(root: TgpuRoot) {
       const corner = where.$.levels[0].xy + MARGIN;
       const x = corner.x + d.i32(id.x * 4);
       const z = corner.y + d.i32(id.y);
-      for (let n = d.u32(0); n < where.$.stamps; n++) {
+      for (let n = where.$.fresh; n < where.$.stamps; n++) {
         const stamp = stamped.$[n];
         const reach = stamp.min.xyz + stamp.size.xyz;
         if (z < stamp.min.z || z >= reach.z || x + 3 < stamp.min.x || x >= reach.x) continue;
         const kind = d.u32(stamp.min.w & 0xff);
         const mode = stamp.min.w >> 8;
-        for (let y = std.max(stamp.min.y, 0); y < std.min(reach.y, CEILING); y++) {
-          const word = id.x + ROW * (id.y + VOLUME * d.u32(y));
+        const floor = where.$.floor;
+        for (let y = std.max(stamp.min.y, floor); y < std.min(reach.y, floor + STOREYS); y++) {
+          const word = id.x + ROW * (id.y + VOLUME * d.u32(y - floor));
           let packed = cells.$.voxels[word];
           for (let c = d.u32(0); c < 4; c++) {
             const local = d.vec3i(x + d.i32(c), y, z) - stamp.min.xyz;
@@ -248,26 +276,35 @@ export function create(root: TgpuRoot) {
       'use gpu';
       if (id.x >= where.$.patches) return;
       const change = patch.$[id.x];
-      // Level 0 takes an edited column as it is; a wider cell only rises to what was built in it,
-      // unless every column under it was edited, as a crater's are
-      const cell = change.cell & (WHOLE - 1);
-      const rises = heightOf(change.column) > heightOf(map.$[cell]);
-      if (cell < SPAN * SPAN || change.cell !== cell || rises) map.$[cell] = change.column;
+      // Level 0 takes an edited column as it is; a wider cell takes it whole, sinks to it or
+      // rises to it, as the patch says
+      const cell = change.cell & (SINKS - 1);
+      const mode = change.cell - cell;
+      const height = heightOf(change.column);
+      const sinks = mode === SINKS && height < heightOf(map.$[cell]);
+      const rises = mode === 0 && height > heightOf(map.$[cell]);
+      if (cell < SPAN * SPAN || mode === WHOLE || sinks || rises) map.$[cell] = change.column;
     }),
   });
 
   const voxels = volume.as('readonly');
-  /** The kind of a cell of the volume. */
+  /** The kind of a cell of the volume, from its corner and floor. */
   const voxelAt = (p: d.v3i) => {
     'use gpu';
     const cell = d.u32(p.x + VOLUME * (p.z + VOLUME * p.y));
     return (voxels.$.voxels[cell >>> 2] >>> ((cell & 3) * 8)) & 0xff;
   };
 
-  /** Each volume column's roof, the top of its highest solid cell, and over it its crown of leaves. */
+  /**
+   * Each volume column's roof, the top of its highest solid cell, and over it its crown of leaves;
+   * a column solid to the volume's top takes its roof from level 0's map.
+   */
   const roofs = root.createBuffer(d.arrayOf(d.vec2i, VOLUME * VOLUME)).$usage('storage');
   const roof = roofs.as('mutable');
-  /** Each volume column's ground: the top of its highest solid cell that is not a tree's. */
+  /**
+   * Each volume column's ground: the top of its highest solid cell that is not a tree's, or level
+   * 0's where it lies over or under the volume.
+   */
   const grounds = root.createBuffer(d.arrayOf(d.i32, VOLUME * VOLUME)).$usage('storage');
   const grounded = grounds.as('mutable');
   /** How much of the sky the volume's air sees, from 0 deep under rock to 1 in the open. */
@@ -285,18 +322,26 @@ export function create(root: TgpuRoot) {
     })(({ id }) => {
       'use gpu';
       if (id.x >= VOLUME || id.y >= VOLUME) return;
+      const floor = where.$.floor;
       let top = d.i32(0);
       let crown = d.i32(0);
-      let ground = d.i32(0);
-      for (let y = d.i32(CEILING - 1); y >= 0; y--) {
+      let ground = d.i32(-1);
+      for (let y = d.i32(STOREYS - 1); y >= 0; y--) {
         const kind = voxelAt(d.vec3i(d.i32(id.x), y, d.i32(id.y)));
         if (kind === Kind.air) continue;
-        if (top === 0 && !leafy(kind)) top = y + 1;
-        if (top === 0 && crown === 0) crown = y + 1;
+        if (top === 0 && !leafy(kind)) top = floor + y + 1;
+        if (top === 0 && crown === 0) crown = floor + y + 1;
         if (!treeKind(kind)) {
-          ground = y + 1;
+          ground = floor + y + 1;
           break;
         }
+      }
+      const column = map.$[(id.y + MARGIN) * SPAN + id.x + MARGIN];
+      const bed = heightOf(column) - pondOf(column);
+      if (ground < 0) ground = std.min(bed, floor);
+      if (ground === floor + STOREYS) {
+        ground = std.max(ground, bed);
+        top = std.max(top, heightOf(column));
       }
       roof.$[id.y * VOLUME + id.x] = d.vec2i(top, crown);
       grounded.$[id.y * VOLUME + id.x] = ground;
@@ -317,11 +362,11 @@ export function create(root: TgpuRoot) {
       if (id.x >= SHELTER || id.y >= SHELTER || id.z >= LAYERS) return;
       const column = d.vec2i(id.xy * 2);
       let y = d.i32(id.z * RISE);
-      for (; y < CEILING - 1; y++) {
+      for (; y < STOREYS - 1; y++) {
         const kind = voxelAt(d.vec3i(column.x, y, column.y));
         if (kind === Kind.air || leafy(kind)) break;
       }
-      const eye = d.f32(y) + 0.5;
+      const eye = d.f32(where.$.floor + y) + 0.5;
       let open = d.f32(0);
       for (let way = 0; way < 8; way++) {
         const angle = (d.f32(way) * Math.PI) / 4;
@@ -350,12 +395,12 @@ export function create(root: TgpuRoot) {
   /** How much of the sky a point near the eye sees, from 0 to 1, easing to `outside` further out. */
   const shelterAt = (point: d.v3f, outside: number) => {
     'use gpu';
-    const off = std.abs(point.xz - cameras.current.$.position.xz);
-    const inside = std.saturate((SHELTERED - std.max(off.x, off.y)) / 8);
+    const off = std.abs(point - cameras.current.$.position);
+    const inside = std.saturate((SHELTERED - std.max(std.max(off.x, off.y), off.z)) / 8);
     if (inside <= 0) return outside;
     const local = point.xz - d.vec2f(where.$.levels[0].xy + MARGIN);
     // A texel stands for the cell at its corner, the first of its two columns and four cells up
-    const texel = (d.vec3f(local.x, local.y, point.y) - 0.5) / d.vec3f(2, 2, RISE);
+    const texel = (d.vec3f(local.x, local.y, point.y - d.f32(where.$.floor)) - 0.5) / d.vec3f(2, 2, RISE);
     const uvw = (texel + 0.5) / d.vec3f(SHELTER, SHELTER, LAYERS);
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
@@ -364,7 +409,7 @@ export function create(root: TgpuRoot) {
     bytes: true,
     staging: 2,
     decode: (bytes) => ({
-      corner: new Int32Array(bytes, 0, 2).slice(),
+      corner: new Int32Array(bytes, 0, 3).slice(),
       voxels: new Uint8Array(bytes.slice(16)),
     }),
   });
@@ -381,13 +426,47 @@ export function create(root: TgpuRoot) {
 
   /** The centre of each level, in world columns: it moves when the eye strays from it. */
   const centres = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
+  /** The height of the volume's lowest layer, and the one the eye would put it at. */
+  let floor = Number.NaN;
+  let aimed = Number.NaN;
   const origins = Array.from({ length: LEVELS }, () => d.vec4i());
   const editWords = new Uint32Array(EDITS * 3);
   /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
   let forced = 0;
   const patchWords = new Uint32Array(PATCHES * 2);
-  /** How many of the blocks' stamps the GPU holds. */
+  /** How many of the blocks' stamps the GPU holds, and how many of those are in its volume. */
   let sent = 0;
+  let laid = 0;
+
+  /**
+   * The highest land under the volume's columns, by level 2's map, with a tree and a cell's
+   * rise on it; unbounded until the levels reach the CPU.
+   */
+  function landUnder(cornerX: number, cornerZ: number) {
+    if (!farColumns) return Number.POSITIVE_INFINITY;
+    let highest = 0;
+    for (let z = cornerZ; z < cornerZ + VOLUME; z += 4) {
+      for (let x = cornerX; x < cornerX + VOLUME; x += 4) {
+        const column = packedAt(x, z);
+        if (column === undefined) return Number.POSITIVE_INFINITY;
+        highest = Math.max(highest, column & HEIGHT_MASK);
+      }
+    }
+    return highest + 16;
+  }
+
+  /**
+   * Moves the volume's floor where the eye has strayed three quarters of a step from its middle
+   * height, in the levels' steps, and holds it under the land's top; returns whether it moved.
+   */
+  function rise(y: number, cornerX: number, cornerZ: number) {
+    const step = STEP;
+    if (!(Math.abs(y - (aimed + STOREYS / 2)) <= step * 0.75)) aimed = Math.max(0, Math.round((y - STOREYS / 2) / step) * step);
+    const lid = Math.max(0, Math.floor((landUnder(cornerX, cornerZ) - LID) / step) * step);
+    const was = floor;
+    floor = Math.min(aimed, lid);
+    return floor !== was;
+  }
 
   /** Moves the levels whose centre the eye has left, and returns a bit for each that moved. */
   function follow(x: number, z: number) {
@@ -417,9 +496,9 @@ export function create(root: TgpuRoot) {
    * The packed column at a point as the finest level that holds it read last, from level 2 out, or
    * undefined before the levels reach the CPU or past the farthest.
    */
-  function packedAt(x: number, z: number) {
+  function packedAt(x: number, z: number, finest = 2) {
     if (!farColumns) return undefined;
-    for (let level = 2; level < LEVELS; level++) {
+    for (let level = finest; level < LEVELS; level++) {
       const cx = Math.floor((x - farCorners[level]![0]!) / 2 ** level);
       const cz = Math.floor((z - farCorners[level]![1]!) / 2 ** level);
       if (cx >= 0 && cz >= 0 && cx < SPAN && cz < SPAN) return farColumns[(level * SPAN + cz) * SPAN + cx]!;
@@ -440,12 +519,13 @@ export function create(root: TgpuRoot) {
 
     /**
      * Records what this frame changes: maps and voxels for the levels that followed the eye, then
-     * the edits over them. Returns a bit for the volume and one for each level's ring whose faces
-     * are now stale.
+     * the edits over them, those made since the last frame unless the cells were filled again.
+     * Returns `stale`, a bit for the volume and one for each level's ring whose faces are now
+     * stale, and `moved`, a bit for each level that followed the eye.
      */
-    record(frame: Frame, blocks: Blocks, x: number, z: number) {
+    record(frame: Frame, blocks: Blocks, x: number, y: number, z: number) {
       const taken = mirror.take();
-      if (taken) blocks.adopt(taken.voxels, taken.corner[0]!, taken.corner[1]!);
+      if (taken) blocks.adopt(taken.voxels, taken.corner[0]!, taken.corner[2]!, taken.corner[1]!);
       const columns = far.take();
       if (columns) {
         farColumns = columns;
@@ -453,21 +533,26 @@ export function create(root: TgpuRoot) {
       }
       const moved = follow(x, z) | forced;
       forced = 0;
+      // The volume fills again as level 0 moves or as its floor does
+      const shifted = rise(y, origins[0]!.x + MARGIN, origins[0]!.y + MARGIN) || (moved & 1) !== 0;
       const edited = blocks.changed();
-      if (moved === 0 && !edited) {
+      if (moved === 0 && !shifted && !edited) {
         mirror.capture(frame);
         far.capture(frame);
-        return 0;
+        return { stale: 0, moved };
       }
 
-      const corner = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN] as const;
-      const editCount = blocks.voxelEdits(corner, VOLUME, editWords);
-      const patchCount = blocks.columnEdits(origins, SPAN, patchWords);
+      const corner = [origins[0]!.x + MARGIN, floor, origins[0]!.y + MARGIN] as const;
+      const editCount = blocks.voxelEdits(corner, editWords, shifted);
+      const patchCount = blocks.columnEdits(origins, SPAN, patchWords, moved);
       if (editCount) edits.write(editWords.buffer.slice(0, editCount * 12), { endOffset: editCount * 12 });
       if (patchCount) {
         patches.write(patchWords.buffer.slice(0, patchCount * 8), { endOffset: patchCount * 8 });
       }
       const { stamps: made } = blocks;
+      // A new stamp lowers or raises the land far out too, so every ring takes its patches
+      const stamped = made.length > laid;
+      if (shifted) laid = 0;
       if (made.length > sent) {
         const fresh = made.slice(sent);
         const headers = new Int32Array(fresh.length * 8);
@@ -478,39 +563,45 @@ export function create(root: TgpuRoot) {
         stampBits.write(words.buffer, { startOffset: fresh[0]!.first * 4, endOffset: fresh[0]!.first * 4 + words.byteLength });
         sent = made.length;
       }
-      where.write({ levels: origins, moved, edits: editCount, patches: patchCount, stamps: made.length });
+      where.write({ levels: origins, moved, floor, edits: editCount, patches: patchCount, fresh: laid, stamps: made.length });
 
       let pass = frame.encoder.beginComputePass();
       if (moved) {
         fillMaps.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
         shape.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
       }
-      if (moved & 1) {
-        fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, CEILING / 8);
+      if (shifted) {
+        fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
         pass.end();
         // The mirror copies the land before the edits, which the CPU lays over it itself
         mirror.request();
         mirror.capture(frame);
         pass = frame.encoder.beginComputePass();
       }
-      if (made.length) applyStamps.with(pass).dispatchWorkgroups(ROW / 8, VOLUME / 8);
+      if (made.length > laid) applyStamps.with(pass).dispatchWorkgroups(ROW / 8, VOLUME / 8);
+      laid = made.length;
       if (editCount) applyEdits.with(pass).dispatchWorkgroups(Math.ceil(editCount / 64));
       if (patchCount) applyPatches.with(pass).dispatchWorkgroups(Math.ceil(patchCount / 64));
-      if (moved & 1 || editCount || made.length) {
+      if (shifted || editCount || stamped) {
         raise.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         shelter.with(pass).dispatchWorkgroups(SHELTER / 4, SHELTER / 4, LAYERS / 4);
       }
       pass.end();
       mirror.capture(frame);
-      if (moved >> 2) {
+      if (moved) {
         origins.forEach((origin, level) => farAsked[level]!.splice(0, 2, origin.x, origin.y));
         far.request();
       }
       far.capture(frame);
 
-      // A ring is stale when its level moved or the finer one moved inside it
-      const rings = ((moved | (moved << 1)) & ((1 << LEVELS) - 1)) << 1;
-      return rings | (moved & 1 || edited ? 1 : 0);
+      // A ring is stale when its level moved or the finer one moved inside it, or a stamp landed
+      const rings = stamped ? ((1 << LEVELS) - 1) << 1 : ((moved | (moved << 1)) & ((1 << LEVELS) - 1)) << 1;
+      return { stale: rings | (shifted || edited ? 1 : 0), moved };
+    },
+
+    /** The height of the volume's lowest layer. */
+    get floor() {
+      return floor;
     },
 
     /** Fills the levels `levels` has a bit for again at the next frame, the volume with level 0: for timing. */
@@ -524,7 +615,13 @@ export function create(root: TgpuRoot) {
      */
     surfaceAt(x: number, z: number): Surface | undefined {
       const column = packedAt(x, z);
-      return column === undefined ? undefined : { height: Math.max(column & HEIGHT_MASK, SEA), kind: (column >>> KIND_SHIFT) & 15 };
+      return column === undefined ? undefined : { height: Math.max(column & HEIGHT_MASK, SEA), kind: (column >>> KIND_SHIFT) & KIND_MASK };
+    },
+
+    /** The land's height at a column from the finest level read back, or undefined before any is. */
+    landAt(x: number, z: number) {
+      const column = packedAt(x, z, 0);
+      return column === undefined ? undefined : column & HEIGHT_MASK;
     },
 
     initAsync: () =>

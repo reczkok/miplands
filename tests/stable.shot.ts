@@ -32,25 +32,27 @@ function grainOf(pixels: Uint8Array, marks: Uint8Array) {
 it('measures flicker', async () => {
   const notes: string[] = [];
   const views = [
-    ['ground', -0.15, 1.7, 17],
-    ['height', -0.05, 40, 17],
+    ['ground', -0.15, 1.7, 17, 0],
+    ['height', -0.05, 40, 17, 0],
     // The far shore across the lake, low over the water, and shores seen from high above
-    ['shore', -0.015, 1.7, 17],
-    ['altitude', -0.3, 320, 17],
+    ['shore', -0.015, 1.7, 17, 0],
+    ['altitude', -0.3, 320, 17, 0],
+    // Gentle slopes in shade at middle distance, where steps' risers draw contour lines
+    ['contours', -0.2, 40, 17.6, 0.55],
     // Standing in the grass, looking straight down and half way down, at noon and a low sun
-    ['down-noon', -1.55, 1.7, 12],
-    ['down-golden', -1.55, 1.7, 17.6],
-    ['slant-noon', -0.79, 1.7, 12],
-    ['slant-golden', -0.79, 1.7, 17.6],
+    ['down-noon', -1.55, 1.7, 12, 0],
+    ['down-golden', -1.55, 1.7, 17.6, 0],
+    ['slant-noon', -0.79, 1.7, 12, 0],
+    ['slant-golden', -0.79, 1.7, 17.6, 0],
   ] as const;
-  for (const [name, pitch, lift, hour] of views.filter(([name]) => !process.env.ONLY || process.env.ONLY.split(',').includes(name))) {
+  for (const [name, pitch, lift, hour, turn] of views.filter(([name]) => !process.env.ONLY || process.env.ONLY.split(',').includes(name))) {
     const shot = await stage(WIDTH, HEIGHT);
     const { loam } = shot;
     const { player } = loam;
     loam.day.hour = hour;
     const [x, z] = [Math.floor(player.position[0]), Math.floor(player.position[2])];
     player.toggleFlying();
-    player.face(player.yaw, pitch);
+    player.face(player.yaw + turn, pitch);
     for (let n = 0; n < 40 && !(loam.blocks.ready && loam.blocks.ground(x, z) > 0); n++) await shot.run(1);
     // The scene sets the player on the ground in the frame after the land arrives
     await shot.run(1);

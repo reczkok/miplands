@@ -12,7 +12,7 @@ import type { Surface } from './terrain.ts';
  * canyon's floor, the rock of a landmark; a square with none keeps a wisp high over it now and then.
  */
 const SQUARE = 176;
-const AROUND = 3;
+const AROUND = 5;
 const SHOWN = (AROUND * 2 + 1) ** 2;
 const TRIES = 12;
 /** How far around a spot the land is read to say whether it stands out or sinks in. */

@@ -4,7 +4,7 @@ import { Kind, SEA } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { HOURS } from '../src/sky.ts';
-import { badPixels, hover, knollAhead, marked, pixelsOf, savePng, stage } from './shoot.ts';
+import { badPixels, hover, knollsAhead, marked, pixelsOf, savePng, stage } from './shoot.ts';
 
 /** A fullscreen browser on a 16-inch MacBook Pro at two device pixels to a CSS pixel. */
 const [WIDTH, HEIGHT] = [3456, 2234];
@@ -79,7 +79,7 @@ it('finds no speckles up close', async () => {
     { name: 'down', hour: GOLDEN, pitch: -1.55 },
     { name: 'down-noon', hour: NOON, pitch: -1.55 },
     { name: 'wall', hour: NOON, pitch: -0.1, before: (loam, x, y, z) => wallAhead(loam, x, y, z, 2) },
-    { name: 'knoll', hour: GOLDEN, pitch: -0.3, before: (loam, x, _y, z) => knollAhead(loam, x, z, 2.2) },
+    { name: 'knoll', hour: GOLDEN, pitch: -0.3, before: (loam, x, _y, z) => knollsAhead(loam, x, z, [2.2, 0]) },
     { name: 'pit', hour: NOON, pitch: -0.9, before: (loam, x, y, z) => pitAhead(loam, x, y, z, 1) },
     { name: 'walk-grass', hour: GOLDEN, pitch: -0.5, keys: ['KeyW'], turn: [6, 0] },
     { name: 'strafe-wall', hour: NOON, pitch: -0.2, before: (loam, x, y, z) => wallAhead(loam, x, y, z, 2), keys: ['KeyD'], turn: [-4, 1] },

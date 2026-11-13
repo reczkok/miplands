@@ -154,8 +154,17 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     right: new Float32Array(3),
     up: new Float32Array(3),
   }));
-  /** Where each layer was placed in its aim's light space, its half width, and whether it waits to be drawn. */
-  const placed = Array.from({ length: MOVING + 1 }, () => ({ x: Number.NaN, y: 0, z: 0, half: 0, stale: true }));
+  /**
+   * Where each layer was placed in its aim's light space, its half width, whether it waits to be
+   * drawn, and whether the land changed under it since it was.
+   */
+  const placed = Array.from({ length: MOVING + 1 }, () => ({ x: Number.NaN, y: 0, z: 0, half: 0, stale: true, edited: false }));
+  /**
+   * The order layers are drawn again in after edits, one a frame, each aim's nearest cascade
+   * first, and how far along that order the last one drawn was.
+   */
+  const REDRAWN = Array.from({ length: MOVING }, (_, n) => (n % 2) * CASCADES + Math.floor(n / 2));
+  let redrawn = REDRAWN.length - 1;
   /** The uniform's bytes: each layer's clip space and texel, then the fade and the later set. */
   const words = new Float32Array(d.sizeOf(Sun) / 4);
   const flags = new Uint32Array(words.buffer);
@@ -251,8 +260,9 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     /**
      * Aims and places the cascades for the hour and the eye, and draws the layers that moved, the
      * land into the cascades and the bodies, while `bodiesNear`, into their own layer. `towards` gives the light's
-     * direction at an hour; `refilled` has a bit for each level of the land filled again, and
-     * `rebuilt` says whether the faces that cast changed.
+     * direction at an hour; `refilled` has a bit for each level of the land filled again,
+     * `rebuilt` says whether the levels that cast moved, and `edited` whether the player's edits
+     * changed the volume's faces, which the layers take one a frame.
      */
     record(
       frame: Frame,
@@ -263,6 +273,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       bodiesNear: boolean,
       refilled: number,
       rebuilt: boolean,
+      edited: boolean,
     ) {
       const now = Math.floor(hour / step);
       for (const wanted of [now, now + 1]) {
@@ -276,6 +287,14 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       const later = aims.findIndex((aim) => aim.step === now + 1);
       // The land that casts follows the levels, so every cascade draws it again when it changes
       if (rebuilt) for (let layer = 0; layer < MOVING; layer++) placed[layer]!.stale = true;
+      if (edited) for (let layer = 0; layer < MOVING; layer++) placed[layer]!.edited = true;
+      for (let n = 1; n <= REDRAWN.length; n++) {
+        const layer = REDRAWN[(redrawn + n) % REDRAWN.length]!;
+        if (!placed[layer]!.edited || placed[layer]!.stale) continue;
+        placed[layer]!.stale = true;
+        redrawn = (redrawn + n) % REDRAWN.length;
+        break;
+      }
 
       for (let c = 0; c < CORNERS.length; c++) eye.ray(CORNERS[c]![0], CORNERS[c]![1], rays[c]!);
       if (vec3.lengthSq(axis.direction) > 0) {
@@ -297,6 +316,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         const at = placed[layer]!;
         if (!at.stale || (layer === MOVING && !bodiesNear)) continue;
         at.stale = false;
+        at.edited = false;
         into.record(frame, layer === MOVING ? bodies : still, { layer });
       }
     },

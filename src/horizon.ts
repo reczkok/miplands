@@ -5,7 +5,7 @@ import { heightOf } from './land.ts';
 import { LEVELS, octaveOf, SPAN, type Terrain } from './terrain.ts';
 
 /** How far towards the sun a column looks for land that shades it, in cells. */
-const LOOK = 9000;
+const LOOK = 16000;
 /**
  * Steps grow with distance by this share, past a column of the level they read. A step reads the
  * coarsest level it needs by its distance alone, a level for up to `COLUMNS` of its columns, so
@@ -14,7 +14,7 @@ const LOOK = 9000;
  */
 const STRIDE = 0.025;
 const COLUMNS = 34;
-const STEPS = 420;
+const STEPS = 450;
 /** The sun's disc is this wide, in radians: a shadow's edge softens with its caster's distance. */
 const DISC = 0.0093;
 

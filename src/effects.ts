@@ -1,4 +1,4 @@
-import { cameras, clock, particles, shading, type Frame } from '@typegpu/kit';
+import { cameras, clock, environment, particles, shading, type Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { COLORS } from './land.ts';
@@ -51,6 +51,26 @@ const puff = (particle: particles.Particle, local: d.v2f) => {
   return d.vec4f(disc.xyz * shading.incoming(particle.position) * 0.3, disc.w * 0.8);
 };
 
+/** Vapour swells as it rises, to this many times its size by the end of its life. */
+const SWELLS = 3.5;
+
+/** A corner of a camera-facing puff that swells with age. */
+const billow = (particle: particles.Particle, corner: d.v2f) => {
+  'use gpu';
+  const grown = particles.Particle(particle);
+  grown.size = particle.size * (1 + ((SWELLS - 1) * particle.age) / particle.life);
+  return particles.facing(grown, corner);
+};
+
+/** A puff of vapour, pale and lit by the sun where it hangs and the sky, thinning as it swells. */
+const vapour = (particle: particles.Particle, local: d.v2f) => {
+  'use gpu';
+  const disc = particles.softDisc(particle, local);
+  const thins = 1 - (0.6 * particle.age) / particle.life;
+  const light = shading.incoming(particle.position) * 0.35 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.6;
+  return d.vec4f(disc.xyz * light, disc.w * thins);
+};
+
 /** Glints wander: a slow noise turns each one's course. */
 const wander = (particle: particles.Particle, dt: number, _slot: number) => {
   'use gpu';
@@ -94,6 +114,15 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     blend: 'over',
     shade: puff,
     settings: { gravity: [0, 0.6, 0], drag: 1.4 },
+  });
+  const vapours = particles.create(root, view, {
+    label: 'vapour',
+    capacity: 2048,
+    step: sim.step,
+    blend: 'over',
+    place: billow,
+    shade: vapour,
+    settings: { gravity: [0, 1.2, 0], drag: 0.9 },
   });
   // The rush of air past the eye at speed is an overlay on the finished picture, never hidden
   const winds = particles.create(root, view, {
@@ -152,7 +181,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
   return {
     /** What the world hides: chips, dust, sparks, motes and fireflies. */
-    drawings: [chips.drawing, dust.drawing, glints.drawing],
+    drawings: [chips.drawing, dust.drawing, vapours.drawing, glints.drawing],
     /** The air rushing past the eye, drawn over the finished picture. */
     overlay: winds.drawing,
 
@@ -247,9 +276,19 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       glints.burst({ count: 160, position, scatter: 16, color: [6, 2.4, 0.5, 1], size: 0.25, life: 0.9 });
     },
 
-    /** Steam off water that lava meets at a point: pale puffs that rise and spread. */
+    /** Steam off water that lava meets at a point: pale puffs that boil up and swell into a plume. */
     steam(at: readonly number[]) {
-      dust.burst({ count: 6, position: [at[0]!, at[1]!, at[2]!], area: [0.5, 0.2, 0.5], velocity: [0, 3.5, 0], scatter: 1.2, color: [0.85, 0.87, 0.9, 0.55], size: 1.4, life: 3 });
+      vapours.burst({ count: 5, position: [at[0]!, at[1]!, at[2]!], area: [0.6, 0.2, 0.6], velocity: [0, 4.5, 0], scatter: 1.6, color: [0.9, 0.92, 0.95, 0.55], size: 1.3, life: 4 });
+    },
+
+    /** Spray where a fall lands at a point, as thick as `strength` from 0 to 1: a puff of mist that drifts up and spreads. */
+    spray(at: readonly number[], strength: number) {
+      vapours.burst({ count: 1, position: [at[0]!, at[1]! + 0.3, at[2]!], area: [0.5, 0.2, 0.5], velocity: [0, 1.2, 0], scatter: 2.2, color: [0.85, 0.9, 0.92, 0.18 + 0.22 * strength], size: 0.6 + 0.6 * strength, life: 2.4 });
+    },
+
+    /** An ember breathed out at a point, drifting up as it cools. */
+    ember(at: readonly number[]) {
+      glints.burst({ count: 1, position: [at[0]!, at[1]!, at[2]!], area: [0.35, 0.1, 0.35], velocity: [0, 2.4, 0], scatter: 0.7, color: [4, 1.5, 0.3, 1], size: 0.07, life: 1.6 });
     },
 
     /** A fuse burning at a point: a spark or two a frame. */
@@ -274,7 +313,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       around.splice(0, 3, at[0]!, at[1]! + 1.8, at[2]!);
       flies.rate = night ? SWARM : 0;
       const pass = frame.encoder.beginComputePass();
-      const systems = [chips, dust, glints, winds];
+      const systems = [chips, dust, vapours, glints, winds];
       for (const system of systems) system.spawn(pass);
       for (let steps = sim.advance(frame.dt); steps > 0; steps--) {
         for (const system of systems) system.step(pass);
@@ -283,10 +322,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       pass.end();
     },
 
-    initAsync: () => Promise.all([chips, dust, glints, winds].map((system) => system.initAsync())),
+    initAsync: () => Promise.all([chips, dust, vapours, glints, winds].map((system) => system.initAsync())),
 
     destroy() {
-      for (const system of [chips, dust, glints, winds]) system.destroy();
+      for (const system of [chips, dust, vapours, glints, winds]) system.destroy();
     },
   };
 }

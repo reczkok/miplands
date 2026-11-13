@@ -1,7 +1,5 @@
-import { Mode, type Stamp } from './blocks.ts';
+import { Mode, type Shape } from './blocks.ts';
 import { Kind } from './cells.ts';
-
-type Shape = Omit<Stamp, 'first'>;
 
 /** A charge's pull down, in cells a second squared, and how long one placed burns. */
 const GRAVITY = 22;
@@ -11,7 +9,7 @@ const LANDED = 0.35;
 const THROW = 17;
 
 /** Numbers from 0 to 1 that follow from a seed, the same each time. */
-function sequence(seed: number) {
+export function sequence(seed: number) {
   let state = seed >>> 0;
   return () => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -31,14 +29,15 @@ function cellNoise(x: number, y: number, z: number, seed: number) {
 
 /**
  * Stamps of the cells in a box around `centre`, one to each kind and mode in `stamps`: `which`
- * tells, from a cell's offset from the centre, which stamp marks it, or -1 for none.
+ * tells, from a cell's offset from the centre, which stamp marks it, or -1 for none. Yields after
+ * each layer, so a large one can be shaped over several frames.
  */
-function shapesOf(
+function* shapesOf(
   centre: readonly number[],
   reach: number,
   stamps: readonly (readonly [kind: number, mode: number])[],
   which: (dx: number, dy: number, dz: number) => number,
-): Shape[] {
+): Generator<void, Shape[]> {
   const min = centre.map((along) => Math.floor(along) - reach) as [number, number, number];
   const side = reach * 2 + 1;
   const bits = stamps.map(() => new Uint32Array(Math.ceil(side ** 3 / 32)));
@@ -51,15 +50,17 @@ function shapesOf(
         bits[marked]![bit >> 5]! |= 1 << (bit & 31);
       }
     }
+    yield;
   }
   return stamps.map(([kind, mode], n) => ({ min, size: [side, side, side], kind, mode, bits: bits[n]! }));
 }
 
 /**
  * The crater a charge blasts at a point: a bowl wider than it is deep, pushed out in a few lobes
- * and ragged at its edge, then a rind of scorched rock lining what it leaves.
+ * and ragged at its edge, then a rind of scorched rock lining what it leaves. Shaped a layer a
+ * step, as `blocks.stamp` takes it.
  */
-export function crater(at: readonly number[], radius: number, seed: number): Shape[] {
+export function crater(at: readonly number[], radius: number, seed: number) {
   const next = sequence(seed);
   const lobes = Array.from({ length: 5 }, () => {
     const [a, b] = [next() * Math.PI * 2, Math.acos(next() * 2 - 1)];
@@ -73,6 +74,8 @@ export function crater(at: readonly number[], radius: number, seed: number): Sha
     const squash = dy * (dy < 0 ? 1.45 : 0.85);
     const away = Math.sqrt(dx * dx + squash * squash + dz * dz);
     if (away > farthest) return -1;
+    // Inside the narrowest the bowl can be, however its lobes and edge fall
+    if (away < radius * 0.8 - 0.6) return 0;
     const length = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
     let bowl = 0.8;
     for (const [wx, wy, wz, weight] of lobes) bowl += weight * Math.max(0, (dx * wx + dy * wy + dz * wz) / length) ** 3;
@@ -83,11 +86,19 @@ export function crater(at: readonly number[], radius: number, seed: number): Sha
   });
 }
 
+/** Shapes stamps at once. */
+function shaped(shaping: Generator<void, Shape[]>) {
+  for (;;) {
+    const step = shaping.next();
+    if (step.done) return step.value;
+  }
+}
+
 /** A mound of `kind` raised on the ground at a point, a dome that fills only the air. */
 export function mound(at: readonly number[], radius: number, kind: number): Shape {
-  const [shape] = shapesOf(at, Math.ceil(radius) + 1, [[kind, Mode.fill]], (dx, dy, dz) =>
+  const [shape] = shaped(shapesOf(at, Math.ceil(radius) + 1, [[kind, Mode.fill]], (dx, dy, dz) =>
     dy > -radius * 0.6 && Math.sqrt(dx * dx + dy * dy * 2.56 + dz * dz) < radius ? 0 : -1,
-  );
+  ));
   return shape!;
 }
 

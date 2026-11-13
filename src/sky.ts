@@ -14,7 +14,7 @@ const MOON = 0.045;
 const DUSK = -0.14;
 
 /** The height of the cloud deck, and how far its clouds drift a second. */
-const DECK = 760;
+export const DECK = 760;
 const DRIFT = d.vec2f(7, 3);
 /** The baked deck's side, in texels and in cells, and how far from its centre the eye may stray. */
 const DECK_TEXELS = 1024;
@@ -24,7 +24,7 @@ const DECK_STRAY = 3000;
  * The air's haze: how thick it is at the sea, by colour, per cell, and the height over which it
  * thins by e. Far ranges sink into it layer by layer, bluer and paler with each.
  */
-const HAZE = d.vec3f(0.5, 0.7, 1).mul(5.5e-4);
+const HAZE = d.vec3f(0.5, 0.7, 1).mul(7e-4);
 const THINS = 300;
 /** The mist pooled over the lakes and low valleys at its thickest, per cell at the sea, and the height over which it thins by e. */
 const MIST = 4e-3;
@@ -50,7 +50,7 @@ const SAGE = d.vec3f(0.445, 0.527, 0.485);
 const PEARL = d.vec3f(0.687, 0.546, 0.402);
 const NIGHT_AIR = d.vec3f(0.007, 0.02, 0.036);
 /** Where the farthest level's land is hidden whatever the haze, before its edge, by reach across. */
-const EDGE = [6400, 7900] as const;
+const EDGE = [12800, 15800] as const;
 
 /** The hours `skip` goes through: dawn, noon, golden hour and night. */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
@@ -98,16 +98,18 @@ export function create(
     texel: (uv) => {
       'use gpu';
       const air = overhead.$.centre + (uv - 0.5) * DECK_SPAN;
-      let at = air / 2600;
-      let sum = perlin2d.sample(air / 12000 + 3.3) * 0.2 + 0.5;
-      let weight = d.f32(0.55);
+      // Fields of heaped cloud and open sky between them, wider than any one heap
+      const cover = perlin2d.sample(air / 9000 + 3.3) * 0.45 + perlin2d.sample(air / 21000 + 8.1) * 0.25;
+      let at = air / 3200;
+      let billows = d.f32(0);
+      let weight = d.f32(0.6);
       for (let octave = 0; octave < 5; octave++) {
         // Billows: folded noise rounds the heaps' tops
-        sum += (std.abs(perlin2d.sample(at)) * 2 - 0.55) * weight;
+        billows += (std.abs(perlin2d.sample(at)) * 2 - 0.55) * weight;
         at = at * 2.1 + 13.7;
-        weight *= 0.48;
+        weight *= 0.5;
       }
-      return d.vec4f(sum, 0, 0, 1);
+      return d.vec4f(0.58 + cover + billows, 0, 0, 1);
     },
   });
 
@@ -116,7 +118,7 @@ export function create(
     'use gpu';
     const uv = (xz + DRIFT * time.$ - overhead.$.centre) / DECK_SPAN + 0.5;
     const heap = std.textureSampleLevel(heapsView.$, smooth.$, uv, 0).x;
-    return std.smoothstep(0.4, 0.62, heap) * std.saturate(5 - std.length(uv - 0.5) * 10);
+    return std.smoothstep(0.42, 0.78, heap) * std.saturate(5 - std.length(uv - 0.5) * 10);
   };
 
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
@@ -136,15 +138,16 @@ export function create(
     const at = from.xz + direction.xz * reach;
     const thick = deck(at);
     if (thick <= 0) return d.vec4f();
-    // Thicker cloud between this point and the sun shades it: lit rims, dark bellies
+    // Thicker cloud between this point and the sun shades it: lit rims, dark bellies, and thin
+    // edges towards the sun shine through
     const sun = shading.towardsSun();
-    const shaded = std.saturate((deck(at + std.normalize(sun.xz + 1e-4) * 140) - thick) * 2.2 + thick * 0.45);
+    const shaded = std.saturate((deck(at + std.normalize(sun.xz + 1e-4) * 140) - thick) * 2.2 + thick * 0.6);
     const air = shading.settings();
     const forward = std.pow(std.max(std.dot(direction, sun), 0), 6);
-    const sunlit = air.sunColor * (air.sunIntensity * (0.16 - 0.13 * shaded) * (1 + forward * 3));
+    const sunlit = air.sunColor * (air.sunIntensity * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
     const skylit = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
-    const fade = std.exp(-reach / 7000);
-    return d.vec4f(sunlit + skylit * (1 - thick * 0.35), thick * fade);
+    const fade = std.exp(-reach / 12000);
+    return d.vec4f(sunlit + skylit * (1 - thick * 0.45), std.sqrt(thick) * fade);
   };
 
   /**
@@ -159,7 +162,17 @@ export function create(
     const low = std.saturate(1 - sun.y * 2.5);
     let tint = std.mix(SAGE, PEARL, toward * toward * toward * low);
     tint = std.mix(tint, NIGHT_AIR, overhead.$.night);
-    return std.mix(sky, (tint / tone.luminance(tint)) * tone.luminance(sky), 0.7);
+    return std.mix(sky, (tint / tone.luminance(tint)) * tone.luminance(sky), 0.4);
+  };
+
+  /**
+   * The air under the horizon in a direction: the sharp sky just over the horizon line, where the
+   * sky hands over to it, darkening into the haze some degrees down, so the two meet at every hour.
+   */
+  const airUnder = (direction: d.v3f) => {
+    'use gpu';
+    const line = environment.backdrop(std.normalize(d.vec3f(direction.x, 0.02, direction.z)));
+    return std.mix(hazeAlong(direction), line, std.smoothstep(-0.25, 0, direction.y));
   };
 
   /** The mean thickness, from 1 at the sea, between two heights of air that thins by e over `thins`. */
@@ -172,8 +185,8 @@ export function create(
 
   // Aerial perspective: the haze along the ray, thinning with height, dims the land and lays the
   // horizon's colour over it, so each range further off stands paler than the one before, and
-  // mist lies low over the lakes and valleys. Near the farthest level's edge the
-  // land is gone into the air, from any height
+  // mist lies low over the lakes and valleys. Near the farthest level's edge the land is gone
+  // into the air under the horizon, from any height
   const air = (point: shading.Point) => {
     'use gpu';
     const eye = cameras.current.$.position;
@@ -181,11 +194,12 @@ export function create(
     const haze = HAZE * (reach * thicknessBetween(eye.y, point.position.y, d.f32(THINS)));
     const mist = MIST * overhead.$.mist * reach * thicknessBetween(eye.y, point.position.y, d.f32(POOLS));
     const edge = std.smoothstep(EDGE[0], EDGE[1], std.max(std.abs(point.position.x - eye.x), std.abs(point.position.z - eye.z)));
-    const through = std.exp(std.neg(haze + d.vec3f(mist))) * (1 - edge);
+    const clear = std.exp(std.neg(haze + d.vec3f(mist)));
     const behind = hazeAlong(std.neg(point.view));
     const misted = behind * (mist * MIST_LIGHT);
     const share = (behind * haze + misted) / (haze + d.vec3f(mist + 1e-6));
-    return shading.Air({ added: share * (1 - through), through });
+    // At the edge the land gives way to the air under the horizon that lies beyond it
+    return shading.Air({ added: std.mix(share * (1 - clear), airUnder(std.neg(point.view)), edge), through: clear * (1 - edge) });
   };
 
   // The sky's light, and the sun's off the land around: the bake lights its plain ground under
@@ -221,8 +235,8 @@ export function create(
     const tint = std.mix(d.vec3f(1, 0.8, 0.6), d.vec3f(0.65, 0.8, 1), star.seed.y);
     const stars = tint * (std.pow(star.seed.x, 5) * star.disc * overhead.$.night * 0.6);
     const clouds = cloudsAlong(direction);
-    // Under the horizon the sky is the haze the far land fades into
-    const backdrop = std.mix(environment.backdrop(direction), hazeAlong(direction), std.smoothstep(0.1, -0.03, direction.y));
+    // Under the horizon the sky is the air the far land fades into
+    const backdrop = std.select(environment.backdrop(direction), airUnder(direction), direction.y < 0.02);
     const clear = backdrop + environment.sunDisc(direction, 30) + stars;
     return std.mix(clear, clouds.xyz, clouds.w);
   };

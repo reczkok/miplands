@@ -1,4 +1,5 @@
 import { Kind, SEA } from './cells.ts';
+import { DECK } from './sky.ts';
 import type { Surface } from './terrain.ts';
 
 /** The way the wind blows over the land, along x and z, and how far upwind a slope is read. */
@@ -11,19 +12,21 @@ const UPWIND = 14;
 const RIDGE = { gain: 11, most: 10, above: 45 } as const;
 /**
  * Warm air off sunny ground: one column at most in each square this many cells wide, rising this
- * fast over its kind of ground by day, this wide and this high over the ground.
+ * fast over its kind of ground by day, this wide, and up to the cloud deck or this high over the
+ * ground, whichever is higher.
  */
 const SQUARE = 220;
 const WARMTH: Partial<Record<number, number>> = { [Kind.ash]: 15, [Kind.clay]: 11, [Kind.sand]: 8, [Kind.stone]: 5 };
 const RADIUS = 32;
 const HEIGHT = 300;
 
-/** A column of warm air: where it stands, the ground at its foot and how fast it rises there. */
+/** A column of warm air: where it stands, the highest ground around its foot, how fast it rises there and how high it reaches. */
 export interface Thermal {
   x: number;
   z: number;
   base: number;
   rise: number;
+  top: number;
 }
 
 /** The same small numbers from a square every time, salted. */
@@ -50,9 +53,12 @@ export function create(surfaceAt: (x: number, z: number) => Surface | undefined,
     const at = [x * SQUARE + 50 + roll() * (SQUARE - 100), z * SQUARE + 50 + roll() * (SQUARE - 100)] as const;
     const surface = surfaceAt(at[0], at[1]);
     if (surface === undefined) return undefined;
-    const base = surface.height;
-    const warmth = base > SEA + 6 ? (WARMTH[surface.kind] ?? 0) : 0;
-    const thermal = warmth > 0 && roll() < 0.75 ? { x: at[0], z: at[1], base, rise: warmth * (0.8 + roll() * 0.4) } : null;
+    const warmth = surface.height > SEA + 6 ? (WARMTH[surface.kind] ?? 0) : 0;
+    // Birds circle over the highest ground around, clear of a slope beside the column
+    let base = surface.height;
+    for (let n = 0; n < 8; n++) base = Math.max(base, heightAt(at[0] + Math.cos(n * 0.785) * RADIUS * 1.5, at[1] + Math.sin(n * 0.785) * RADIUS * 1.5) ?? base);
+    const top = Math.max(base + HEIGHT, DECK);
+    const thermal = warmth > 0 && roll() < 0.75 ? { x: at[0], z: at[1], base, rise: warmth * (0.8 + roll() * 0.4), top } : null;
     squares.set(key, thermal);
     return thermal ?? undefined;
   }
@@ -80,9 +86,8 @@ export function create(surfaceAt: (x: number, z: number) => Surface | undefined,
             const thermal = thermalOf(sx, sz);
             if (!thermal) continue;
             const off = Math.hypot(x - thermal.x, z - thermal.z) / RADIUS;
-            const above = y - thermal.base;
-            if (off < 1 && above > 0 && above < HEIGHT) {
-              rise = Math.max(rise, thermal.rise * warm * (1 - off * off) * Math.min(1, (HEIGHT - above) / 60));
+            if (off < 1 && y > thermal.base && y < thermal.top) {
+              rise = Math.max(rise, thermal.rise * warm * (1 - off * off) * Math.min(1, (thermal.top - y) / 60));
             }
           }
         }

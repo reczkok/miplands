@@ -76,6 +76,23 @@ export async function pixelsOf(root: TgpuRoot, texture: GPUTexture) {
   return pixels;
 }
 
+/** Reads a `depth32float` texture back from the GPU. */
+export async function depthsOf(root: TgpuRoot, texture: GPUTexture) {
+  const { device } = root;
+  const { width, height } = texture;
+  const stride = Math.ceil((width * 4) / 256) * 256;
+  const buffer = device.createBuffer({ size: stride * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture, aspect: 'depth-only' }, { buffer, bytesPerRow: stride }, { width, height });
+  device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);
+  const mapped = new Float32Array(buffer.getMappedRange());
+  const depths = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) depths.set(mapped.subarray((y * stride) / 4, (y * stride) / 4 + width), y * width);
+  buffer.destroy();
+  return depths;
+}
+
 /** A half float's value. */
 function half(bits: number) {
   const sign = bits & 0x8000 ? -1 : 1;
@@ -159,12 +176,12 @@ export async function stage(width: number, height: number, options?: Options) {
   };
 }
 
-/** Puts the first Cinderknoll on the ground `ahead` cells along the view and the rest far off. */
-export function knollAhead(loam: Loam, x: number, z: number, ahead: number, side = 0) {
+/** Puts each Cinderknoll on the ground at a spot `ahead` cells along the view and `side` across it, those without one far off. */
+export function knollsAhead(loam: Loam, x: number, z: number, ...spots: [ahead: number, side: number][]) {
   const [dx, , dz] = facing(loam.player.yaw, 0);
-  const [kx, kz] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
   loam.creatures.actors.forEach((knoll, n) => {
-    const [at, bt] = n === 0 ? [kx, kz] : [kx + 400 + n * 3, kz];
+    const [ahead, side] = spots[n] ?? [0, 400 + n * 3];
+    const [at, bt] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
     Object.assign(knoll, { x: at, y: loam.blocks.ground(Math.floor(at), Math.floor(bt)), z: bt, angle: Math.atan2(-dz, -dx), heading: Math.atan2(-dz, -dx) });
   });
 }

@@ -34,7 +34,7 @@ function dig(loam: Loam, x0: number, z0: number, x1: number, z1: number, floor: 
 
 const sum = (columns: { water: number }[]) => columns.reduce((total, { water }) => total + water, 0);
 
-it('keeps the water poured into a pit, level, lets none out and wells no lava there', async () => {
+it('keeps the water poured into a pit, level, lets none out, wells no lava there and keeps it while the player is away', async () => {
   const shot = await landed();
   const { loam } = shot;
   const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
@@ -53,6 +53,14 @@ it('keeps the water poured into a pit, level, lets none out and wells no lava th
   expect(sum(around) - sum(pit)).toBeLessThan(0.1);
   const depths = pit.map(({ water }) => water);
   expect(Math.max(...depths) - Math.min(...depths)).toBeLessThan(0.05);
+
+  // Far enough that the window lets the pit go, and back
+  const home = loam.player.position[0]!;
+  for (const to of [home + 300, home]) {
+    loam.player.position[0] = to;
+    await shot.run(60);
+  }
+  expect(sum(await fluidIn(loam, x, z, x + 4, z + 4))).toBeCloseTo(20, 0);
   shot.destroy();
 }, 120_000);
 
@@ -94,3 +102,24 @@ it('floods a trench dug from the shore and sets lava poured into it to glass', a
   expect(glass).toBeGreaterThan(3);
   shot.destroy();
 }, 120_000);
+
+it('spreads lava poured on a lawn into a sheet that cools and sets into basalt', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
+  loam.fluid.pour(x, z, { lava: 5, reach: 1, seconds: 1 });
+  await shot.run(300, 1 / 30);
+  const spread = (await fluidIn(loam, x - 12, z - 12, x + 13, z + 13)).filter(({ lava }) => lava > 0.02);
+  expect(spread.length).toBeGreaterThan(20);
+  expect(Math.max(...spread.map(({ lava }) => lava))).toBeLessThan(1);
+
+  await shot.run(2700, 1 / 30);
+  const left = (await fluidIn(loam, x - 12, z - 12, x + 13, z + 13)).reduce((sum, { lava }) => sum + lava, 0);
+  let basalt = 0;
+  for (let cz = z - 12; cz <= z + 12; cz++) {
+    for (let cx = x - 12; cx <= x + 12; cx++) if (loam.blocks.get(cx, loam.blocks.ground(cx, cz) - 1, cz) === Kind.basalt) basalt++;
+  }
+  expect(left).toBeLessThan(0.5);
+  expect(basalt).toBeGreaterThan(20);
+  shot.destroy();
+}, 240_000);

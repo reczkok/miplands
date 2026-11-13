@@ -1,8 +1,8 @@
 # Loam
 
 A small voxel sandbox on `@typegpu/kit` 0.0.7: lakes and wooded valleys, mountain ranges, red
-canyons, mesas and volcanoes to a horizon 8 km off, a day that runs, blocks to dig and place, wings
-to glide on, and Cinderknolls that wake at dusk.
+canyons, mesas and volcanoes to a horizon 8 km off, a day that runs, blocks to dig, place and
+blast, water and lava that flow, wings to glide on, and Cinderknolls that wake at dusk.
 
 ## Controls
 
@@ -12,14 +12,25 @@ the screen holds only a crosshair and the hotbar of blocks, which dims while the
 `Space` in a fall opens wings: look down to dive and gain speed, look up to trade it for height,
 and too slow a climb stalls. Landing or another `Space` folds them. Wind rises up the slopes that
 face it, sunny rock and ash send up warm columns that birds circle by day, and a lamp warms a
-column 110 cells high; gliding through any of them lifts you. Where a wall standing in the wind has
-a narrow notch, the wind squeezes through it into a seam that runs on downwind and climbs, shown
-by seed fluff drifting from the notch: cut a notch through a ridge or a wall you built and the
-seam is there to ride, and stop its mouth with a block and it is gone. Wisps hang along the glide routes:
+column 110 cells high, and lava a stronger one; gliding through any of them lifts you. Wisps hang along the glide routes:
 over ridge crests, low enough to reach on foot, down canyons and over volcanoes and mesas. Catching
 one surges you along your view on wings, or lets you sprint and jump higher on foot, for a couple
 of seconds, so a run of them can be chained. A day count shows at each dawn. Left click digs or hits, right click places; `1` to `7` choose
-soil, stone, sand, moss, lamp, wood and leaf. `T` jumps to the next of dawn, noon, golden hour and
+soil, stone, sand, moss, lamp, wood and leaf.
+
+`G` throws a charge that bursts soon after it lands, `B` sets one on the cell you aim at to burst
+after a fuse, and `Q` heaps a mound of the chosen block there. A burst blasts a ragged crater with
+a scorched lining, throws chips and dust, flashes and shakes the view; a Cinderknoll's burst blasts
+a small one. `R` opens a spring where you aim, welling water for twenty seconds. Water runs
+downhill and spreads until it settles: a pit dug by the shore floods once it opens to the water,
+a wall holds a pond, and a blast through the wall lets it run out. Ponds sit in banked bowls above
+the sea too. Running water carries its ripples downstream, falls streak white and throw up spray
+where they land, and what you pour stays when you walk away and come back. A blast into a
+volcano's rock lets lava well up and run down the slope; craters of active volcanoes hold lakes
+of it that light their walls at night. Lava spreads in sheets that crust over, cool from their
+edges and set into basalt. It burns grass to ash and trees away, and where it meets water it sets
+to black glass in billowing steam. By night the Cinderknolls' glow breathes, lights the ground
+about them and sends up embers. You swim in any water deep enough. `T` jumps to the next of dawn, noon, golden hour and
 night. `L` tints each level of the land. `?profile` in the address adds the kit's GPU debug panel
 and fixes the picture at 2560 by 1440.
 
@@ -34,8 +45,9 @@ The GPU makes the world and the CPU runs the game.
   lowland basins, mountain belts on a turned axis with saddles, gradient-damped relief, dry
   country with stepped mesas, wide canyons cut along a warped noise's zero line, and seeded
   volcanoes, mesas and island rings. A canyon's floor carries a dry bed of sand and pebbles
-  winding down its middle, boulders, low shrubs and spires of red rock. Peaks stand up to about
-  260 cells over the sea.
+  winding down its middle, boulders, low shrubs and spires of red rock. Lowland holds ponds
+  above the sea, a bowl in a sand bank in about half of the 512-cell squares, its surface a cell
+  over the land at its middle. Peaks stand up to about 260 cells over the sea.
 - `terrain.ts` fills seven 256 by 256 maps of packed columns, at spacings of 1 to 64 cells (16 km
   across), and a 128 by 320 by 128 volume of cells around the player with trees as real cells.
   Grass and snow on a column that drops steeply to a neighbour become rock. Edits are a list a
@@ -49,11 +61,27 @@ The GPU makes the world and the CPU runs the game.
   walls. Each map cell keeps a look beside its column, the colour its top takes under what grows
   and lies on it, and a level turns to its coarser neighbour's look before it fades, so the two
   trade pixels that look alike. Near faces carry a screen-space bump and a roughness by kind.
-- The volume is read back after each fill, and `blocks.ts` answers `solid` and `wet` from it and
-  the edits. `player.ts` and `creatures.ts` are rules on the CPU with no GPU imports.
-- `water.ts` draws the sea in a second pass that reads the land's colour and depth, and a
-  depth-only pass then writes its surface for TAA. Its shoreline and foam come from the level
-  maps' heights, not from depth differences, so the edge does not fight. It marches
+- The volume is read back after each fill, and `blocks.ts` answers `solid` from it and the edits.
+  A blast or a mound is one stamp, a bit for each cell of a box that the GPU lays over its volume
+  as the CPU does over its own; the levels' maps take the columns it changed.
+- `fluid.ts` holds water and lava over each of the volume's columns, 128 by 128, as depths that
+  flow to the four neighbours by the difference of their surfaces, the water freely and the lava
+  thickly with a yield, at a fixed step of 1/60 s in three kernels. A column keeps its slot as the
+  volume moves; a column that leaves it saves what it held into a store 512 columns square, and
+  one that comes in takes it back, or starts full to the sea's level, or to its pond's surface, if
+  it was never there. The volume's edge holds the sea's level, so the sea beyond stays a plane
+  that meets it. Volcano craters
+  well lava; pours from springs and blasts add to it. Lava and water in one column set rock, and
+  the GPU tells the CPU of each cell of it and of each column lava reaches through a ring it
+  reads back, so the CPU puts the glass and the basalt and burns the grass and trees. The CPU reads
+  the depths ten times a second for the lift over lava and the falls' spray, and those about the
+  player every frame for swimming. `player.ts` and `creatures.ts` are rules on the CPU with no GPU imports.
+- `water.ts` draws the water in a second pass that reads the land's colour and depth. Over the
+  volume the fluid's water is a mesh of a quad per wet column, drawn behind the land into a
+  waterline target that holds its distance, normal, depth and speed for each pixel; beyond it the
+  sea is a plane at sea level. A depth-only pass then writes both surfaces for TAA and for the
+  sparks and dust that fly over them. The sea's shoreline and foam come from the level maps'
+  heights, the window's from the columns around each wet one, and fast water whitens. It marches
   the reflected ray over the depth to mirror the shore and trees, falls back to the sky, clouds
   and sun, and weights both by Fresnel, rippled by the waves. `grass.ts` places curved blades in
   the vertex shader from the level 0 map, dense within 14 cells, in clumps that share a hue, with
@@ -87,25 +115,27 @@ The GPU makes the world and the CPU runs the game.
   layer into blue; from 6,400 to 7,900 cells the land fades into the horizon's haze.
 - `air.ts` gives the lift: wind up windward slopes and warm columns over rock, clay and ash, read
   from the maps on the CPU. `birds.ts` circles a few birds in the nearest warm columns.
-- `seams.ts` looks for throats within 32 cells of the player as the land stands, edits included:
-  a floor no wider than four cells between walls at least four high that face the wind, with open
-  ground before and behind and clear air downwind. Each throat gives a jet of lift along the wind
-  that widens and climbs over 70 cells, which the glider reads with the rest of the lift. The
-  search runs when the player has gone 16 cells or the cells change, in about half a millisecond
-  on the CPU once the columns' tops are known.
+- Lava is drawn among the land as a crust of plates whose seams glow, with a warm light from a
+  texture the sim writes that the lighting's ambient hook reads, and a point light over each of
+  the three largest pools. The water pass also scatters light shafts towards a low sun where
+  the sky shows between the land and the sun.
 - `wisps.ts` places wisps from a readback of the maps; `effects.ts` adds wind streaks at glide
-  speed, motes over lamps, seed fluff from the strongest six seams, and the rush of streaks and cold light when a wisp is caught.
+  speed, motes over lamps, chips, dust and sparks from blasts, steam, and the rush of streaks and
+  cold light when a wisp is caught.
 - `creatures.ts` runs each Cinderknoll on a kit `machines` definition: it sleeps by day, wakes at
   dusk, looks about, notices the player, stalks and fuses, and digs up or burrows away. It
   waddles over the ground wherever it has room, never cell by cell, up a cell at most and down
   two. `bodies.ts` poses its fourteen blocks of weathered stone, moss and a paler head, with legs
   stepping in diagonal pairs, a roll from side to side, squash and a turning head.
 - `scene.ts` records every frame in order into the frame's one encoder: particles, sky, terrain,
-  faces, shadows, the scene, the sea, TAA, bloom, exposure and the final pass.
+  the fluid, faces, shadows, the scene, the waterline, the water, TAA, bloom, exposure and the
+  final pass. The world is drawn at no more pixels than 2560 by 1440 holds, and TAA's picture is
+  scaled up to a larger screen.
 
-Measured in Chrome at 2560 by 1440, frames run back to back with `debug.measure`: 6.0 to 6.1 ms
-of GPU time a frame at the start at any hour, 6.6 ms on the vista, 5.2 ms in a canyon, 5.1 ms on
-the horizon from 350 cells up, and 0.5 to 0.6 ms of scene work on the CPU. The buffers are 34 MB of
+Measured in Chrome at 2560 by 1440, frames run back to back with `debug.measure`: 6.8 to 6.9 ms
+of GPU time a frame at the start at any hour, 7.3 ms on the vista, 5.7 ms in a canyon, 5.6 ms on
+the horizon from 350 cells up, 7.1 ms at 3456 by 2234, and 0.5 to 0.7 ms of scene work on the
+CPU. The buffers are 34 MB of
 faces, 5 MB of cells, 1.8 MB of maps, a 1024² cloud deck, seven 2048² layers of 16-bit shadow depth,
 7.3 MB of horizon and a 1.3 MB sky-access texture.
 
@@ -119,6 +149,24 @@ Both CC0, copied into `public/`, 68 KB together:
 
 KayKit models were considered and left out: a model is neither diggable nor solid to the
 player, and its smooth shapes sit badly among the cells.
+
+## Round 13
+
+Lava that crusts, cools and sets into basalt, with steam where it meets water; running water,
+falls with spray, water and lava kept outside the sim's window, and ponds above the sea. Craters
+stamp over frames and far cells sink under them. Then the look: clouds in heaped fields that cut
+the light shafts, a grade towards mossy shade and warm light, tree crowns in clumps of leaves,
+and Cinderknolls that show at night. `LOG.md` has the measures and `FINDINGS.md` what the kit
+carried.
+
+## Round 12
+
+The speckles first: up close the land's relief took its slope from world positions thousands of
+cells from the origin, which a 32-bit float resolves too coarsely across a pixel; it now takes it
+from positions relative to the eye. The world is drawn at 2560 by 1440's pixels at most. Then
+the land changes: charges and mounds as stamps, water and lava that flow over the volume's
+columns on the GPU, glass, burns and steam where they meet the land, and light shafts. The wind
+seams are gone. `LOG.md` has the measures and `FINDINGS.md` what the kit carried.
 
 ## Round 11
 

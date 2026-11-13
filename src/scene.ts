@@ -14,6 +14,7 @@ import {
   type Frame,
   type Surface,
 } from '@typegpu/kit';
+import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
@@ -26,7 +27,7 @@ import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as highlightOf from './highlight.ts';
-import { Kind } from './cells.ts';
+import { Kind, NEAR } from './cells.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as skyOf from './sky.ts';
@@ -36,7 +37,7 @@ import * as wispsOf from './wisps.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
 
-const FOV = 1.05;
+export const FOV = 1.05;
 /** How much wider the view grows at full gliding speed, and the speeds it widens between. */
 const RUSH = 0.3;
 const RUSHING = [12, 55] as const;
@@ -50,12 +51,13 @@ const THERMAL = { radius: 6, height: 110, rise: 16 } as const;
 /** Lava at least this deep lifts wings this hard. */
 const LAVA_THERMAL = { deep: 0.3, rise: 24 } as const;
 /**
- * The view's near plane on the ground, and how it moves out with the eye's height over the land
- * so the far ranges keep their depth precision; the far plane lies past the farthest level.
+ * How the view's near plane moves out from `NEAR` with the eye's height over the land so the far
+ * ranges keep their depth precision; the far plane lies past the farthest level.
  */
-const NEAR = 0.15;
 const NEAR_PER_HEIGHT = 0.02;
 const NEAR_MOST = 3;
+/** The view's near plane for an eye `clearance` cells over the land. */
+export const nearFor = (clearance: number) => Math.min(NEAR_MOST, Math.max(NEAR, clearance * NEAR_PER_HEIGHT));
 /** A blast's flash: its light at the start, how long it fades, and how many may shine at once. */
 const FLASH = { intensity: 600, fades: 0.5, most: 2 };
 /** How far, in cells, the view shakes at most, and how fast a shake dies. */
@@ -68,11 +70,19 @@ const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0,
 const KNOLL_CRATER = 2.6;
 /** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
 const SPRING = { rate: 6, reach: 1, seconds: 20 };
+/** Spray off the churn where falls land, as puffs a second from water churned this hard, within this far of the eye. */
+const SPRAY = { rate: 5, full: 3, near: 90 };
+/** Embers a Cinderknoll's vents breathe out, a second at its night glow, from this high over its feet. */
+const EMBERS = { rate: 6, height: 1.3 };
 /** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
 const POOL_LIGHT = { count: 3, intensity: 260, full: 120, reach: 14, height: 4, every: 0.25 };
 /** A blast into a volcano's hot rock lets lava well up from its floor, in cells a second, for a while. */
 const BLEEDS = { rate: 2.5, seconds: 10 };
-const FAR = 24000;
+export const FAR = 40000;
+/** The cells of noise the drawn noise repeats over. */
+const GRADIENTS = 256;
+/** The milliseconds a frame gives the stamps waiting to go in, so a large crater takes a few frames, not one long one. */
+const STAMPING = 1.5;
 /** A burning tree's cells reach this far from where the lava touched it, its height counting a third. */
 const FELLED = 5;
 const NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
@@ -83,7 +93,7 @@ const KNOLLS = 5;
  * Where the player starts, on the south shore of a lake, and the way they face: across the water to
  * a range of mountains, the low sun to their left. They stand on the ground there once it is known.
  */
-export const SPAWN = { position: [3850.5, 60, -2735.5], yaw: 0.35, pitch: -0.06 } as const;
+export const SPAWN = { position: [3850.5, 60, -2735.5], yaw: 0.35, pitch: 0.04 } as const;
 
 /**
  * The light that glows: above the threshold, with a single bright texel eased down by its own
@@ -94,19 +104,25 @@ const glowing = (color: d.v3f) => {
   return bloom.threshold(color / (1 + std.max(color.x, std.max(color.y, color.z)) / 256));
 };
 
-/** The hue of open shade, the slate of the sky it is lit by, at a luminance of 1. */
-const SLATE = d.vec3f(0.6, 1.07, 1.46);
+/** The hue of open shade, moss under a pale sky, and of the lights, the sun's warmth, at a luminance of 1. */
+const MOSS = d.vec3f(0.82, 1.08, 1.02);
+const WARM = d.vec3f(1.08, 1, 0.86);
 /**
- * After the tone curve, eases colour off a little, turns the shade towards slate and warms the
- * lights.
+ * After the tone curve: a gentle S-curve for contrast, the shade towards
+ * moss and the lights warmer, and warm lights, copper and lava, kept rich where the curve paled
+ * them.
  */
 const grade = (color: d.v3f, _uv: d.v2f) => {
   'use gpu';
-  const grey = tone.luminance(color);
-  const light = std.saturate(grey * 1.8);
-  const muted = std.mix(d.vec3f(grey), color, 0.86);
-  const shaded = std.mix(muted, SLATE * grey, 0.25 * (1 - light));
-  return shaded * std.mix(d.vec3f(0.97, 0.98, 1.04), d.vec3f(1.04, 1, 0.94), light);
+  const encoded = std.sqrt(std.saturate(color));
+  const curved = std.mix(encoded, encoded * encoded * (3 - 2 * encoded), 0.22);
+  let graded = curved * curved;
+  const grey = tone.luminance(graded);
+  const light = std.smoothstep(0.25, 0.85, grey);
+  const warm = std.saturate((graded.x - graded.z) * 3);
+  graded = std.max(std.mix(d.vec3f(grey), graded, 0.97 + 0.35 * light * warm), d.vec3f());
+  const shade = 1 - std.smoothstep(0.02, 0.3, grey);
+  return graded * std.mix(d.vec3f(1), MOSS, shade * 0.35) * std.mix(d.vec3f(1), WARM, light * 0.6);
 };
 
 export interface Options {
@@ -123,7 +139,8 @@ export interface Options {
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
   const view = cameras.custom(root);
-  const blocks = blocksOf.create();
+  // Past the volume's floor and top, the land's height comes from the levels' maps
+  const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
   /** Every lamp's cell, whose warm air lifts open wings. */
   const warm = new Map<string, readonly [number, number, number]>();
   const updraft = (x: number, y: number, z: number) => {
@@ -135,10 +152,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         rise = Math.max(rise, THERMAL.rise * (1 - off * off) * (1 - above / THERMAL.height));
       }
     }
-    // Lava's heat lifts wings hard high over it
+    // Molten lava's heat lifts wings hard high over it
     const ground = blocks.ground(Math.floor(x), Math.floor(z));
-    if ((fluid.depthsAt(x, z)?.lava ?? 0) > LAVA_THERMAL.deep && y - ground < THERMAL.height) {
-      rise = Math.max(rise, LAVA_THERMAL.rise * (1 - (y - ground) / THERMAL.height));
+    const lava = fluid.depthsAt(x, z);
+    if (lava && lava.lava > LAVA_THERMAL.deep && y - ground < THERMAL.height) {
+      rise = Math.max(rise, LAVA_THERMAL.rise * lava.melt * (1 - (y - ground) / THERMAL.height));
     }
     return Math.max(rise, air.updraft(x, y, z));
   };
@@ -200,9 +218,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   aa.enable(options.smooth !== false);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline });
   const sea = waterOf.create(land(), terrain, time, day.cloudsAlong, fluid);
+  // What the land, lava, sea and vapour draw reads noise's gradients from, not hashes, repeating
+  // every so many cells of noise
+  const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
   const scene = passes
     .create(root, screen, { hdr: passes.color, depth: passes.depth }, { jitter: aa.jitter })
     .pipe(view.inject())
+    .pipe(gradients.inject())
     .beneath(light.inject());
   // The window's water behind the land, for the sea to read
   const lined = passes
@@ -212,6 +234,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const over = passes
     .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: { scenery: sea.part } })
     .pipe(view.inject())
+    .pipe(gradients.inject())
     .pipe(day.sky.inject())
     .beneath(light.inject());
   // The sea's surface into the depth the sea read, for TAA to follow
@@ -223,6 +246,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const aloft = passes
     .create(root, screen, { lit: passes.color, depth: passes.depth }, { jitter: aa.jitter })
     .pipe(view.inject())
+    .pipe(gradients.inject())
+    .pipe(day.sky.inject())
     .beneath(light.inject());
   const drawn = [
     scene.add(faces.drawing),
@@ -304,9 +329,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const kind = blocks.get(Math.floor(at[0]! + dx * radius), Math.floor(at[1]! + dy * radius), Math.floor(at[2]! + dz * radius));
       if (kind !== Kind.air) kinds.add(kind);
     }
-    for (const shape of blastsOf.crater(at, radius, ++blasted)) blocks.stamp(shape);
-    // Lamps the blast took go out
-    for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
+    blocks.stamp(blastsOf.crater(at, radius, ++blasted), () => {
+      // Lamps the blast took go out
+      for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
+    });
     effects.blast(at, radius, [...kinds]);
     // Hot rock bleeds lava into the hole
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
@@ -347,11 +373,38 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
   }
 
-  /** Sets the glass lava leaves where it met water, and burns what grows where lava ran. */
+  /** Throws up spray where falls land near the eye, more where the water churns harder. */
+  function sprayOverFalls(dt: number, eye: readonly number[]) {
+    for (const { x, z, churn } of fluid.churning()) {
+      if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
+      const strength = Math.min(1, churn / SPRAY.full);
+      if (Math.random() > dt * SPRAY.rate * strength) continue;
+      const water = fluid.depthsAt(x, z)?.water ?? 0;
+      effects.spray([x, blocks.ground(Math.floor(x), Math.floor(z)) + water, z], strength);
+    }
+  }
+
+  /** Lets embers rise from the vents of each Cinderknoll that glows, more the brighter it glows. */
+  function smoulder(dt: number) {
+    creatures.actors.forEach((actor, i) => {
+      if (!creatures.shown(i) || Math.random() > dt * EMBERS.rate * creatures.glow(i) * 2) return;
+      effects.ember([actor.x, actor.y + EMBERS.height - actor.sunk, actor.z]);
+    });
+  }
+
+  /**
+   * Sets the glass lava leaves where it met water and the rock it cools into, and burns what grows
+   * where hot lava ran.
+   */
   function told(event: number, x: number, y: number, z: number) {
-    if (event === fluidOf.Event.rock) {
+    if (event === fluidOf.Event.glass) {
       if (blocks.get(x, y, z) === Kind.air) put(x, y, z, Kind.glass);
       effects.steam([x + 0.5, y + 1, z + 0.5]);
+      return;
+    }
+    if (event === fluidOf.Event.cool) {
+      const kind = blocks.get(x, y, z);
+      if (kind !== Kind.basalt && kind !== Kind.glass && kind !== Kind.lamp && !grown(kind)) put(x, y, z, Kind.basalt);
       return;
     }
     if (blocks.get(x, y - 1, z) === Kind.grass) put(x, y - 1, z, Kind.ash);
@@ -464,7 +517,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           shape.bits[bit >> 5]! &= ~(1 << (bit & 31));
         }
       });
-      blocks.stamp(shape);
+      blocks.stamp([shape]);
     },
 
     /** Opens a spring on the cell the player aims at, welling water for a while. */
@@ -527,6 +580,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         }
       }
       bodies.update(frame.dt);
+      smoulder(frame.dt);
       const caught = wisps.update(frame.dt, player.position);
       if (caught) {
         player.boost();
@@ -557,8 +611,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const side = Math.hypot(dx, dz) || 1;
       const up = [(-dz / side) * Math.sin(roll), Math.cos(roll), (dx / side) * Math.sin(roll)];
       const clearance = eye[1] - (terrain.surfaceAt(eye[0], eye[2])?.height ?? eye[1]);
-      const near = Math.min(NEAR_MOST, Math.max(NEAR, clearance * NEAR_PER_HEIGHT));
-      mat4.perspective(fov, surface.width / surface.height, near, FAR, projection);
+      mat4.perspective(fov, surface.width / surface.height, nearFor(clearance), FAR, projection);
       mat4.lookAt(eye, [eye[0] + dx, eye[1] + dy, eye[2] + dz], up, looking);
       view.write(looking, projection);
 
@@ -576,12 +629,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         poolsIn = POOL_LIGHT.every;
         glowOverPools();
       }
+      sprayOverFalls(frame.dt, eye);
       lamps.flush();
-      const regions = terrain.record(frame, blocks, eye[0], eye[2]);
-      fluid.record(frame, told);
-      faces.record(frame, regions);
+      blocks.work(STAMPING);
+      const { stale, moved } = terrain.record(frame, blocks, eye[0], eye[1], eye[2]);
+      fluid.record(frame, told, player.position[0]!, player.position[2]!);
+      faces.record(frame, stale);
       const bodiesNear = creatures.actors.some((actor, i) => creatures.shown(i) && Math.hypot(actor.x - eye[0], actor.z - eye[2]) < shadowOf.AROUND * 1.5);
-      shadow.record(frame, day.hour, skyOf.towards, still, moving, bodiesNear, (regions >> 1) | (regions & 1), (regions & 0b111) !== 0);
+      const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
+      shadow.record(frame, day.hour, skyOf.towards, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0, (stale & 0b111) !== 0);
       scene.record(frame, drawn);
       lined.record(frame, waves, { clear: ['waterline'] });
       over.record(frame, water);
@@ -596,7 +652,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, screen, day, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain]) {
+      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, screen, day, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain, gradients]) {
         made.destroy();
       }
     },

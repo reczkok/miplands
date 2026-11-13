@@ -1,6 +1,6 @@
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
-import { CEILING, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, TREE_SHIFT } from './cells.ts';
+import { CEILING, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, TREE_SHIFT } from './cells.ts';
 
 /** One tree may stand in each square of this many columns, its crown inside the square. */
 export const GROVE = 8;
@@ -17,7 +17,7 @@ export const clumpOf = (cell: d.v2f) => {
 export const COLORS = [
   d.vec3f(),
   d.vec3f(0.2, 0.115, 0.065),
-  d.vec3f(0.25, 0.25, 0.3),
+  d.vec3f(0.17, 0.155, 0.135),
   d.vec3f(0.46, 0.37, 0.23),
   d.vec3f(0.05, 0.14, 0.024),
   d.vec3f(1, 0.55, 0.2),
@@ -31,11 +31,13 @@ export const COLORS = [
   d.vec3f(0.06, 0.055, 0.06),
   d.vec3f(0.34, 0.115, 0.05),
   d.vec3f(0.012, 0.016, 0.02),
+  d.vec3f(0.028, 0.024, 0.022),
+  d.vec3f(0.01, 0.05, 0.06),
 ];
 
 const PALETTE = tgpu.const(d.arrayOf(d.vec3f, COLORS.length), COLORS);
 /** How rough each kind's surface is, by `Kind`: snow and rock catch a low sun, turf and soil scatter it. */
-const ROUGHNESS = tgpu.const(d.arrayOf(d.f32, COLORS.length), [1, 0.9, 0.55, 0.8, 0.9, 0.6, 0.75, 0.7, 0.4, 0.75, 0.7, 0.7, 0.7, 0.65, 0.7, 0.12]);
+const ROUGHNESS = tgpu.const(d.arrayOf(d.f32, COLORS.length), [1, 0.9, 0.55, 0.8, 0.9, 0.6, 0.75, 0.7, 0.4, 0.75, 0.7, 0.7, 0.7, 0.65, 0.7, 0.12, 0.9, 0.05]);
 /** The roughness of a kind's surface. */
 export const roughnessOf = (kind: number) => {
   'use gpu';
@@ -47,6 +49,8 @@ export const colorOf = (kind: number) => {
   return d.vec3f(PALETTE.$[kind]);
 };
 const STRAW = d.vec3f(0.3, 0.25, 0.08);
+/** The muted olive of the meadows high on the ranges. */
+const MEADOW = d.vec3f(0.15, 0.15, 0.065);
 /** The colour of turf, from lush at 0 to dry at 1. */
 export const turfOf = (dry: number) => {
   'use gpu';
@@ -117,7 +121,7 @@ export const lawnOf = (bare: d.v3f, dry: number, xz: d.v2f, away: number) => {
   return std.mix(lawn, bloom.xyz, bloom.w * PETAL_COVER * seen);
 };
 /** The share of a grove's ground its tree's crown covers, about. */
-const CROWN = 0.35;
+const CROWN = 0.6;
 
 /**
  * How a map cell looks from afar, kept beside its column: the colour of its top under the cover it
@@ -168,10 +172,11 @@ export const mixLooks = (look: d.Infer<typeof Look>, other: d.Infer<typeof Look>
 /** Where the world's one seed places the origin in the noise. */
 const SEED = d.vec2f(1830, -2440);
 
-const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32 });
+/** A point's land: its height, surface kind, dryness and woods, and the depth of a pond over it. */
+const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32, pond: d.f32 });
 /** A map cell: its packed column, and the first word of its look. */
 export const Cell = d.struct({ column: d.u32, look: d.u32 });
-const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32 });
+const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32, pick: d.f32 });
 /**
  * A column's tree: `tall` trunk cells, 0 for none, standing `offset` columns into its cell and
  * `rise` cells over its top, on the ground of its trunk's own column, so every level draws a
@@ -180,12 +185,17 @@ const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32 }
 export const Tree = d.struct({ tall: d.i32, leaf: d.u32, offset: d.vec2i, rise: d.i32 });
 
 /** How much of an octave `wavelength` columns long survives sampling every `spacing` columns. */
-const kept = (wavelength: number, spacing: number) => {
+export const kept = (wavelength: number, spacing: number) => {
   'use gpu';
   return std.saturate(wavelength / (2 * spacing) - 0.5);
 };
 
 /** The side of a volcano's cell, and of a mesa's or an island ring's: each holds one at most. */
+/**
+ * Canyon country: how high its tableland stands over the sea, the height of each of its tiers,
+ * how many steps a canyon's walls climb in, and how far out per cell of depth they reach.
+ */
+const CANYONS = { table: 210, tier: 30, steps: 4, spread: 0.3 };
 const VOLCANO_CELL = 2048;
 const FEATURE_CELL = 896;
 /** On a canyon's floor, one boulder may lie in each square this wide, a shrub in each `SHRUB`, a spire in each `SPIRE`. */
@@ -198,9 +208,10 @@ const volcanoOf = (cell: d.v2f) => {
   'use gpu';
   randf.seed3(d.vec3f(cell, 11.3));
   const centre = (cell + 0.25 + d.vec2f(randf.sample(), randf.sample()) * 0.5) * VOLCANO_CELL;
-  const active = randf.sample() < 0.28;
-  const radius = 240 + 110 * randf.sample();
-  const tall = 170 + 70 * randf.sample();
+  // Most stand together in volcanic fields, a few alone
+  const active = randf.sample() < std.mix(0.06, 0.85, countryOf(warped(centre)).w);
+  const radius = 300 + 160 * randf.sample();
+  const tall = 220 + 130 * randf.sample();
   return d.vec4f(centre, radius, std.select(d.f32(0), tall, active));
 };
 
@@ -217,11 +228,358 @@ export const volcanoNear = (xz: d.v2f) => {
   return nearest;
 };
 
+/**
+ * The side of a raised pond's cell, which holds one at most, the share of cells that hold one in
+ * a lake district, the districts' noise scale, and the radii a pond's bank reaches past its shore.
+ */
+const TARN_CELL = 512;
+const TARNS = 0.85;
+const DISTRICTS = 4200;
+const BANK = 1.6;
+/**
+ * A bank raises the land around a pond by this many cells at most, and water lies only where the
+ * pond is at most `DEEPEST` deep: where the land falls away under it, it spills, rather than
+ * standing as a column of water.
+ */
+const BANKED = 6;
+const DEEPEST = 10;
+
+/** A point of the noise warped as every large field bends. */
+const warped = (p: d.v2f) => {
+  'use gpu';
+  return p + d.vec2f(perlin2d.sample(p / 900 + 3.7), perlin2d.sample(p / 900 + 41.9)) * 90;
+};
+
+/**
+ * The lowland at a warped point in a `country`: basins that fill into lakes, swells between them
+ * and hill country inland, as its
+ * height, how far inland it lies, and how far inland its country lies at the scale of the ranges,
+ * which rise from the land and sink towards the great lakes and the inland sea, never from one
+ * shore to the next, and leave the volcanic fields open.
+ */
+const lowlandOf = (q: d.v2f, country: d.v4f) => {
+  'use gpu';
+  const broad = perlin2d.sample(q / 2600);
+  const sea = plateauAndSeaOf(q).y;
+  // Canyon country holds no lakes, forest and volcanic fields few; a lake district holds more
+  const basin = perlin2d.sample(q / 560 + 37.1) + broad * 0.6 - sea * 0.9 + country.x * 0.7 + country.y * 0.45 + country.w * 0.3 - country.z * 0.12;
+  const inland = std.smoothstep(-0.36, -0.14, basin);
+  const upland = std.smoothstep(-0.2, 0.3, basin);
+  const swell = perlin2d.sample(q / 150 + 5.3) * 0.5 + 0.5;
+  // Away from the water, hill country a kilometre or two across, escarpments where a bed of rock
+  // breaks off, and broad river valleys that carry the hills down to the lakes
+  const rolling = std.saturate(perlin2d.sample(q / 1600 + 12.7) + 0.5 * perlin2d.sample(q / 700 + 44.1) + 0.3) * HILLS.tall;
+  const scarp = std.smoothstep(-0.01, 0.02, perlin2d.sample(q / 2600 + 71.9)) * HILLS.scarp;
+  const river = carved(std.abs(perlin2d.sample(q / 2200 + 29.3)), d.f32(HILLS.river[0]), d.f32(HILLS.river[1]));
+  const hilly = upland * inland * (1 - sea) * (1 - 0.6 * country.z) * (1 - country.x);
+  const hills = (rolling + scarp) * (1 - 0.9 * river) * hilly;
+  return d.vec3f(SEA - 10 + inland * (12 + swell * swell * (6 + upland * 16)) + hills, inland, std.smoothstep(-0.5, 0.05, broad) * (1 - sea) * (1 - 0.85 * country.w));
+};
+
+/**
+ * The countries of the lowland, each some kilometres across, from a wet and a warm field: red
+ * canyon country where it is dry and warm, deep forest where it is wet and cool, a lake district
+ * where it is wet and warm, and apart from those a volcanic field, a high plateau on cliffs and an
+ * inland sea, each where its own field rises. Returns the canyon country, forest, lake district
+ * and volcanic field, from 0 to 1.
+ */
+const COUNTRIES = 9000;
+const countryOf = (q: d.v2f) => {
+  'use gpu';
+  const wet = perlin2d.sample(q / COUNTRIES + 5.7);
+  const warm = perlin2d.sample(q / COUNTRIES + 61.2);
+  const canyons = std.smoothstep(0.06, 0.16, warm) * std.smoothstep(0.04, -0.06, wet);
+  const forest = std.smoothstep(0.06, 0.16, wet) * std.smoothstep(0.08, -0.02, warm);
+  const lakes = std.smoothstep(0.02, 0.12, wet) * std.smoothstep(0.0, 0.1, warm);
+  const fire = std.smoothstep(0.24, 0.31, perlin2d.sample(q / 7000 + 33.3));
+  return d.vec4f(canyons, forest, lakes, fire);
+};
+/** How far a warped point lies on the high plateau, and in the inland sea. */
+const plateauAndSeaOf = (q: d.v2f) => {
+  'use gpu';
+  return d.vec2f(std.smoothstep(0.27, 0.31, perlin2d.sample(q / 6000 + 47.1)), std.smoothstep(-0.27, -0.37, perlin2d.sample(q / 11000 + 91.7)));
+};
+
+/**
+ * Hill country in the lowland: how high its hills roll, how high an escarpment stands, and the
+ * floor and wall of its river valleys in their field's value.
+ */
+const HILLS = { tall: 90, scarp: 40, river: [0.015, 0.12] as const };
+
+/**
+ * Mountain ranges: belts whose spine's noise runs this many cells along and across, how high
+ * their massif stands at a saddle and on a crest, how high their ridged peaks rise over it, and
+ * the foothills' swell where a belt rises from the lowland. The belts shift so one rises across
+ * the lake from the start.
+ */
+const RANGES = { shift: d.vec2f(0, 11900), along: 16000, across: 4200, saddle: 420, crest: 1000, peaks: 540, hills: 90, top: 1400 };
+/**
+ * A range's character changes by region over this many cells: jagged spires and big walls, broad
+ * glaciated domes, or tables on sheer walls.
+ */
+const CHARACTER = 7000;
+/**
+ * Gullies and spurs: the longest wavelength the land erodes in, each next half as long, how many,
+ * the relief of each as a share of its wavelength, so a range is rough at every scale, how much
+ * an octave gives way to the slope it lands on, the share of its slope that steers the next, and
+ * how strongly the far land shades them on soft ground.
+ */
+export const GULLIES = { longest: 700, octaves: 4, relief: 0.3, damped: 0.4, branch: 0.15, soft: 0.3 };
+/** The cells across which the fall line is measured. */
+const FALL = 320;
+/**
+ * U-shaped valleys along the zero lines of two fields: how far from its line, in the field's
+ * own value, a main valley's flat floor reaches and its walls rise into the land; a tributary's;
+ * a main valley's floor over the lowland at the belt's edge and at its heart, and how much higher
+ * a tributary's lies, so it hangs over a main valley where it meets one. Measured in the field's
+ * value rather than in cells, a valley widens where its field flattens out instead of leaving
+ * land standing where a distance from the gradient would run off to infinity.
+ */
+const VALLEYS = { main: [0.04, 0.45] as const, tributary: [0.03, 0.33] as const, low: 30, deep: 260, hangs: 140 };
+/**
+ * On the ranges, woods thin out to this treeline, over meadows that give way to bare rock and
+ * scree from this high; under the treeline, roots hold slopes `clings` steeper again.
+ */
+export const ALPINE = { treeline: SEA + 620, bare: SEA + 880, clings: 0.6 };
+/** A drop to a neighbour steeper than this, in cells per cell, bares the land to rock over the treeline. */
+export const STEEP = 2.2;
+
+/** The slope, in cells per cell, that bares the land to rock `height` cells high. */
+export const bareSlopeAt = (height: number) => {
+  'use gpu';
+  return STEEP * (1 + ALPINE.clings * (1 - std.smoothstep(ALPINE.treeline - 200, ALPINE.treeline, height)));
+};
+/**
+ * Snow lies over this height, raised by up to `aspect` on slopes that face the noon sun and
+ * lowered as much on those that face away, ragged by `ragged`, and slides off slopes steeper than
+ * `holds` of `STEEP`; under the bare heights' line, a slope steeper than `scree` of it lies in
+ * loose rock.
+ */
+export const SNOW = { line: SEA + 840, aspect: 120, ragged: 50, holds: 0.7, scree: 0.45 };
+
+/** The snow line at `xz` on a slope facing the noon sun by `sunward`, from -1 away to 1 towards. */
+export const snowLineAt = (xz: d.v2f, sunward: number) => {
+  'use gpu';
+  return SNOW.line + SNOW.aspect * sunward + SNOW.ragged * perlin2d.sample(xz / 170 + 4.7);
+};
+
+/**
+ * Rock lies in strata of this mean thickness in cells, unevenly thick, tilted across the land by
+ * up to `tilt` cells and broken by faults that shift them by up to `faults` of a band.
+ */
+export const STRATA = { band: 30, uneven: 0.4, tilt: 40, faults: 0.5 };
+
+/** How far up through the strata a point of rock lies, in bands: the whole part its stratum, the fraction how far up through it. */
+export const stratumOf = (height: number, xz: d.v2f) => {
+  'use gpu';
+  const p = xz + SEED;
+  const t = (height + perlin2d.sample(p / 900 + 5.5) * STRATA.tilt) / STRATA.band + perlin2d.sample(p / 260 + 3.3) * STRATA.faults;
+  return t + STRATA.uneven * perlin2d.sample(d.vec2f(t * 0.37, 5.1));
+};
+
+/** A point of the noise turned to a mountain belt's axis. */
+const turned = (q: d.v2f) => {
+  'use gpu';
+  return d.vec2f(q.x * 0.8139 - q.y * 0.581, q.x * 0.581 + q.y * 0.8139);
+};
+
+/**
+ * A range at a warped point: how far into its heart the
+ * point lies, from 0 off any to 1, how far into its foothills, the height it rises over the
+ * lowland, and how far onto a valley's floor it lies.
+ */
+const Range = d.struct({ core: d.f32, foot: d.f32, rise: d.f32, floor: d.f32 });
+
+/** How much of a U-shaped valley's depth a point takes, `apart` from its line: all on its floor, then less up walls that steepen off the floor and ease into the shoulder above. */
+const carved = (apart: number, floor: number, wall: number) => {
+  'use gpu';
+  return 1 - std.smoothstep(floor, wall, apart);
+};
+
 /** Steps of `rise` cells with short slopes between them, as rock that weathers in strata. */
 const strata = (height: number, rise: number) => {
   'use gpu';
   const tread = height / rise;
   return (std.floor(tread) + std.smoothstep(0.42, 0.58, std.fract(tread))) * rise;
+};
+
+/** How far a point lies in each character's country, from 0 to 1: spires, domes and tables. */
+const characterOf = (q: d.v2f) => {
+  'use gpu';
+  const temper = perlin2d.sample(q / CHARACTER + 31.7);
+  const tables = std.smoothstep(0.1, 0.2, perlin2d.sample(q / CHARACTER + 71.1));
+  const spires = std.smoothstep(0.06, 0.18, temper) * (1 - tables);
+  const domes = (1 - std.smoothstep(-0.18, -0.06, temper)) * (1 - tables);
+  return d.vec3f(spires, domes, tables);
+};
+
+/**
+ * A range's shape over the lowland before it erodes: a broad massif that sags into saddles, ridged
+ * spines up to pyramidal peaks, a profile that hollows its flanks into wide valleys under sharp
+ * summits, tables in their country, and the U-shaped valleys carved through it all.
+ */
+const shapeOf = (q: d.v2f, country: number, character: d.v3f, spacing: number) => {
+  'use gpu';
+  const r = turned(q);
+  // Belts meander and break off, so ranges end in foothills rather than running on as stripes
+  const bent = r + d.vec2f(0, perlin2d.sample(q / 7000 + 2.2) * RANGES.across * 0.7);
+  const across = std.abs(perlin2d.sample(bent / d.vec2f(RANGES.along, RANGES.across) + 11.7));
+  const runs = std.smoothstep(0, 0.25, perlin2d.sample(q / 7000 + 61.3) + country * 0.15) * (0.35 + 0.65 * country);
+  const core = (1 - std.smoothstep(0.03, 0.45, across)) * runs;
+  const foot = (1 - std.smoothstep(0.03, 0.7, across)) * runs;
+  const crest = std.smoothstep(-0.35, 0.35, perlin2d.sample(r / d.vec2f(5200, 2600) + 5.1));
+  const massif = std.pow(core, 1.4) * std.mix(RANGES.saddle, RANGES.crest, crest);
+  // Ridged spines, the first stretched along the axis, each finer octave sharpest where the one
+  // before it crests, so arêtes run up to pyramidal peaks
+  let ridge = d.f32(0);
+  let weight = d.f32(1);
+  let amplitude = d.f32(0.5);
+  let scale = d.vec2f(3200, 1400);
+  let point = std.copy(r);
+  for (let octave = 0; octave < 3; octave++) {
+    const line = 1 - std.abs(perlin2d.sample(point / scale + d.f32(octave) * 17.3 + 43.2));
+    const sharp = line * line * weight;
+    ridge += sharp * amplitude * kept(scale.y, spacing);
+    weight = std.saturate(sharp * 1.6);
+    amplitude *= 0.5;
+    scale = d.vec2f(scale.y * 1.1, scale.y * 0.5);
+    point = std.copy(q);
+  }
+  const hills = foot * (1 - core) * (perlin2d.sample(q / 700 + 3.9) * 0.5 + 0.5) * RANGES.hills;
+  const peaks = RANGES.peaks * (1 + 0.5 * character.x - 0.7 * character.y);
+  let rise = massif + core * core * ridge * peaks + hills + foot * 30;
+  // Concave under spires, so summits sharpen and valleys open wide; convex under domes
+  const profile = 1.35 + 0.35 * character.x - 0.6 * character.y;
+  rise = RANGES.top * std.pow(std.max(rise, 1e-3) / RANGES.top, profile);
+  // Tables: in their country the heart of a range stands in flat tops on sheer walls, in tiers
+  const block = std.smoothstep(0.04, 0.1, perlin2d.sample(q / 1300 + 77.7) + core - 0.8);
+  const table = strata(core * (560 + 240 * perlin2d.sample(q / 4000 + 9.1)), d.f32(70));
+  rise = std.mix(rise, std.mix(rise * 0.45, std.max(rise * 0.45, table), block), character.z);
+  // Valleys: tributaries first, then the main ones, deeper, so a tributary's floor ends high on a
+  // main valley's wall
+  const main = std.abs(perlin2d.sample(q / d.vec2f(2800, 2000) + 37.9));
+  const tributary = std.abs(perlin2d.sample(q / d.vec2f(1100, 800) + 52.3));
+  const low = std.mix(VALLEYS.low, VALLEYS.deep, core);
+  const mainFloor = d.f32(VALLEYS.main[0]);
+  const tributaryFloor = d.f32(VALLEYS.tributary[0]);
+  rise = std.mix(rise, std.min(rise, low + VALLEYS.hangs * (0.4 + core)), carved(tributary, tributaryFloor, d.f32(VALLEYS.tributary[1])) * core);
+  rise = std.mix(rise, std.min(rise, low), carved(main, mainFloor, d.f32(VALLEYS.main[1])) * foot);
+  const floor = std.max(carved(main, mainFloor, mainFloor * 1.5) * foot, carved(tributary, tributaryFloor, tributaryFloor * 1.5) * core);
+  return Range({ core, foot, rise, floor });
+};
+
+/**
+ * Gullies and spurs a wavelength apart, running down the fall line: kernels on a grid of the
+ * wavelength, each a wave across the slope measured from its own jittered centre, so its phase
+ * never reaches further than a kernel, blended by distance. Returns the height, from -1 to 1, and
+ * its gradient per cell.
+ */
+export const gulliesAt = (q: d.v2f, wavelength: number, across: d.v2f) => {
+  'use gpu';
+  const p = q / wavelength;
+  const home = std.floor(p);
+  let sum = d.vec3f();
+  let weights = d.f32(0);
+  for (let n = 0; n < 9; n++) {
+    const cell = home + d.vec2f(d.f32(n % 3) - 1, d.f32(std.intdiv(n, 3)) - 1);
+    randf.seed3(d.vec3f(cell, wavelength));
+    const to = p - cell - d.vec2f(randf.sample(), randf.sample());
+    const weight = std.exp(-3 * std.dot(to, to));
+    const phase = std.dot(to, across) * 2 * Math.PI;
+    sum += d.vec3f(std.cos(phase), across * (-std.sin(phase) * ((2 * Math.PI) / wavelength))) * weight;
+    weights += weight;
+  }
+  return sum / weights;
+};
+
+/**
+ * A range at a warped point over a lowland `low` high, as `lowlandOf` gives it: how far into its
+ * heart and foothills the point lies, the height it rises over the lowland, and how far onto a
+ * valley's floor. Its flanks erode into gullies and spurs at every scale down the fall line,
+ * branching as each finer octave follows the slopes the ones before it left; bare and steep rock
+ * breaks in cliff bands. Octaves finer than `spacing` fade,
+ * while the fall line is the same at every spacing, so every level agrees on the gullies.
+ */
+const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
+  'use gpu';
+  const q = at + RANGES.shift;
+  const character = characterOf(q);
+  const range = shapeOf(q, low.z, character, spacing);
+  if (range.foot < 1e-3) return range;
+  const base = shapeOf(q, low.z, character, 1).rise;
+  const east = shapeOf(q + d.vec2f(FALL, 0), low.z, character, 1).rise;
+  const north = shapeOf(q + d.vec2f(0, FALL), low.z, character, 1).rise;
+  let slope = d.vec2f(east - base, north - base) / FALL;
+  // Gullies cut slopes, not flats: valley floors, table tops and the lowland stay calm
+  const reach =
+    std.smoothstep(0.02, 0.25, range.foot) * (1 - range.floor) * std.smoothstep(0.03, 0.3, std.length(slope)) *
+    (1 + 0.35 * character.x - 0.6 * character.y);
+  let rugged = d.f32(0);
+  let wavelength = d.f32(GULLIES.longest);
+  let flow = std.copy(slope);
+  for (let octave = 0; octave < GULLIES.octaves; octave++) {
+    // Each finer octave runs down the fall line the ones before it left, but only a share of
+    // theirs steers it, and it fades where the flow stalls, so it never spins round a peak or a pit
+    const fall = flow / std.max(std.length(flow), 1e-4);
+    const gully = gulliesAt(q, wavelength, d.vec2f(-fall.y, fall.x));
+    // Each octave weighs less where the land is already steep, so slopes never stack into walls
+    const relief = (wavelength * GULLIES.relief * reach * std.smoothstep(0.1, 0.5, std.length(flow))) / (1 + GULLIES.damped * std.dot(slope, slope));
+    rugged += gully.x * relief * kept(wavelength, spacing);
+    slope += gully.yz * relief;
+    flow += gully.yz * relief * GULLIES.branch;
+    wavelength *= 0.5;
+  }
+  let rise = range.rise + rugged;
+  // Cliff bands: where the rock is bare or steep, each stratum stands as a cliff over its top
+  // fifth on a ledge below it
+  const height = low.x + rise;
+  const bare = std.smoothstep(ALPINE.treeline - 60, ALPINE.treeline + 80, height);
+  const steep = std.length(slope);
+  const banded = std.max(bare * std.smoothstep(0.3, 0.9, steep) * 0.6, std.smoothstep(0.8, 1.6, steep)) * std.smoothstep(0.05, 0.3, range.foot) * kept(STRATA.band * 2, spacing);
+  const tread = stratumOf(height, q);
+  const stepped = std.floor(tread) + std.smoothstep(0.78, 0.96, std.fract(tread));
+  rise += (stepped - tread) * STRATA.band * banded;
+  return Range({ core: range.core, foot: range.foot, rise, floor: range.floor });
+};
+
+/**
+ * How dry a warped point's country is, and how far it lies on a plateau, given how far into a
+ * range's foothills it lies and its `country`: dry all over canyon country, in patches elsewhere
+ * but forest and lake districts, and red rock country stays off the ranges.
+ */
+const aridOf = (q: d.v2f, inland: number, foot: number, country: d.v4f) => {
+  'use gpu';
+  const patch = std.smoothstep(-0.02, 0.28, perlin2d.sample(q / 1300 + 73.4));
+  const dry = std.max(patch * 0.3 * (1 - country.y - country.z), country.x * (0.7 + 0.3 * patch)) * inland * (1 - foot * 0.6);
+  const lift = std.smoothstep(0.16, 0.22, perlin2d.sample(q / 700 + 8.9) + dry * 0.25);
+  return d.vec2f(dry, dry * lift * (1 - foot));
+};
+
+/**
+ * The raised pond of a cell `TARN_CELL` wide, if one lies there: its centre, radius and surface,
+ * the surface 0 where none does. Ponds lie above the sea in the lowland, off the mountains and
+ * plateaus, or high on a range's valley floor, away from volcanoes, at the land's height at their
+ * centre.
+ */
+const tarnOf = (cell: d.v2f) => {
+  'use gpu';
+  randf.seed3(d.vec3f(cell, 91.3));
+  const centre = (cell + 0.3 + d.vec2f(randf.sample(), randf.sample()) * 0.4) * TARN_CELL;
+  // Most ponds are small and a few wide, and they gather in districts with little water between
+  const size = randf.sample();
+  const radius = 10 + 80 * size * size * size;
+  const q = warped(centre);
+  const country = countryOf(q);
+  const district = std.max(std.smoothstep(0, 0.3, perlin2d.sample(centre / DISTRICTS + 8.1)) * 0.3 * (1 - country.y), country.z);
+  if (randf.sample() > TARNS * district) return d.vec4f(centre, radius, 0);
+  const low = lowlandOf(q, country);
+  const range = rangeOf(q, low, d.f32(1));
+  const arid = aridOf(q, low.y, range.foot, country);
+  const surface = std.floor(low.x + range.rise) + 1;
+  const lowland = range.foot < 0.02 && arid.y < 0.02;
+  const high = range.floor > 0.999 && range.rise > 300;
+  const fits = (lowland || high) && surface >= SEA + 3 && volcanoNear(centre - SEED) > 1.3;
+  return d.vec4f(centre, radius, std.select(d.f32(0), surface, fits));
 };
 
 /**
@@ -247,64 +605,76 @@ const damped = (q: d.v2f, spacing: number) => {
 };
 
 /**
- * The land at a point. A warped field lays out lakes and lowland; long belts of ridged mountains
- * cross it with saddles between their peaks; dry country rises into plateaus that break in strata
- * of red rock; wide dry canyons wind through the belts and plateaus; and a few landmarks stand out
- * on cells of their own: volcanoes with a crater, lone mesas, rings of cliffed islands in the
- * lakes. Every one of these is the same at every level; only the fine relief fades with `spacing`.
+ * The land at a point. A warped field lays out lakes and lowland; long ranges rise from it through
+ * foothills to ridged peaks over a kilometre high, with saddles, U-shaped valleys and tributaries
+ * that hang over them; dry country rises into plateaus that break in strata of red rock; wide dry
+ * canyons wind through it; and a few landmarks stand out on cells of their own: volcanoes with a
+ * crater, lone mesas, cinder cones over the volcanic fields, rings of cliffed islands in the lakes. Every one of these is the same at
+ * every level; only the fine relief fades with `spacing`.
  */
 const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   'use gpu';
   const p = xz + SEED;
   // One warp for every large field, so shores, belts and canyons bend together
-  const q = p + d.vec2f(perlin2d.sample(p / 900 + 3.7), perlin2d.sample(p / 900 + 41.9)) * 90;
+  const q = warped(p);
   const patchy = perlin2d.sample(q / 140 + 21.9);
 
-  // Lowland: basins that fill into lakes, and swells between them
-  const basin = perlin2d.sample(q / 560 + 37.1) + perlin2d.sample(q / 2600) * 0.6;
-  const inland = std.smoothstep(-0.36, -0.14, basin);
-  const upland = std.smoothstep(-0.2, 0.3, basin);
-  const swell = perlin2d.sample(q / 150 + 5.3) * 0.5 + 0.5;
+  // Lowland: basins that fill into lakes, swells between them and knolls on the swells
+  const country = countryOf(q);
+  const low = lowlandOf(q, country);
+  const inland = low.y;
   const knoll = perlin2d.sample(q / 61 + 19.7) * kept(61, spacing);
-  let height = SEA - 10 + inland * (12 + swell * swell * (6 + upland * 16) + knoll * 4);
+  let height = low.x + inland * knoll * 4;
 
-  // Mountain belts: narrow across, long along a turned axis, peaks on ridged spines, saddles
-  // where the crest line sags
-  const r = d.vec2f(q.x * 0.8139 - q.y * 0.581, q.x * 0.581 + q.y * 0.8139);
-  const across = perlin2d.sample(r / d.vec2f(3000, 640) + 11.7);
-  const range = std.smoothstep(-0.08, 0.2, perlin2d.sample(q / 3400 + 61.3) + upland * 0.15);
-  const belt = (1 - std.smoothstep(0.04, 0.24, std.abs(across))) * (0.35 + 0.65 * inland) * range;
-  const crest = 0.35 + 0.65 * std.smoothstep(-0.3, 0.3, perlin2d.sample(r / d.vec2f(760, 2400) + 5.1));
-  const spineLong = 1 - std.abs(perlin2d.sample(r / d.vec2f(420, 170) + 43.2));
-  const spineShort = 1 - std.abs(perlin2d.sample(q / 150 + 9.4));
-  const spine = std.pow(spineLong, 3) * 0.75 + std.pow(spineShort, 3) * 0.25 * kept(150, spacing);
-  const rise = belt * belt * (24 + crest * (30 + 200 * std.pow(spine, 1.6)));
-  height += rise;
+  const range = rangeOf(q, low, spacing);
+  const core = range.core;
+  height += range.rise;
+
+  // The high plateau: grassland raised on cliffs in tiers, off the ranges
+  const table = plateauAndSeaOf(q).x * inland * (1 - range.foot);
+  const tiers = strata(150 + 50 * perlin2d.sample(q / 1400 + 3.3) + 12 * perlin2d.sample(q / 300 + 8.8), d.f32(24));
+  height = std.mix(height, std.max(height, SEA + tiers), table);
 
   // Dry country: plateaus in strata with a narrow edge, so their rims stand as cliffs
-  const dryness = perlin2d.sample(q / 1300 + 73.4);
-  const dry = std.smoothstep(-0.02, 0.28, dryness) * inland;
-  const lift = std.smoothstep(0.16, 0.22, perlin2d.sample(q / 700 + 8.9) + dry * 0.25);
-  const plateau = dry * lift * (1 - belt);
+  const arid = aridOf(q, inland, range.foot, country);
+  const dry = arid.x;
+  const plateau = arid.y;
   const shelf = strata(84 + 26 * perlin2d.sample(q / 600 + 21.9), d.f32(12));
+  const lower = height;
   height = std.mix(height, std.max(height, shelf), plateau);
+  // Canyon country stands on a tableland of red rock tiers a couple of hundred cells up
+  const highland = std.smoothstep(0.35, 0.65, country.x * inland) * (1 - range.foot);
+  const tableland = strata(SEA + CANYONS.table + 70 * perlin2d.sample(q / 2000 + 4.1) + 20 * perlin2d.sample(q / 500 + 1.1), d.f32(CANYONS.tier));
+  height = std.mix(height, std.max(height, tableland), highland);
 
   // Canyons: the zero line of a warped field, its distance in cells from its gradient; floors
   // stay dry above the sea
   const line = perlin2d.sampleWithGradient(q / d.vec2f(1000, 700) + 83.1);
   const gradient = line.yz / d.vec2f(1000, 700);
-  const apart = std.abs(line.x) / std.max(std.length(gradient), 1 / 1500);
+  const main = std.abs(line.x) / std.max(std.length(gradient), 1 / 1500);
+  // On the tableland a finer network of side canyons joins them, leaving mesas and buttes
+  // standing between the cuts
+  const side = perlin2d.sampleWithGradient(q / d.vec2f(900, 650) + 19.9);
+  const sideApart = std.abs(side.x) / std.max(std.length(side.yz / d.vec2f(900, 650)), 1 / 1200);
+  const apart = std.select(main, std.min(main, sideApart * 1.4), highland > 0.5);
+  // Canyons cut low country and the tableland only: one cut into a range would leave it
+  // standing on sheer walls
   const reaches =
-    inland * std.smoothstep(0.08, 0.35, std.max(belt, dry)) * std.smoothstep(0.02, 0.2, perlin2d.sample(q / 2400 + 17.7));
+    inland * std.smoothstep(0.08, 0.35, dry) * (1 - range.foot) * (1 - std.smoothstep(SEA + 80, SEA + 220, lower)) *
+    std.max(std.smoothstep(0.02, 0.2, perlin2d.sample(q / 2400 + 17.7)), country.x);
   const floor = SEA + 6 + 3 * perlin2d.sample(q / 400 + 2.2);
   const shoulder = (1 - std.smoothstep(48, 120, apart)) * reaches;
   const wall = (1 - std.smoothstep(26, 46, apart)) * reaches;
-  height = std.mix(height, std.min(height, floor + (height - floor) * 0.5), shoulder);
-  height = std.mix(height, std.min(height, floor), wall);
+  // Walls climb in steps, a ledge under each cliff, wider the deeper the canyon
+  const deep = std.max(height - floor, 0);
+  const out = std.saturate((apart - 26) / (20 + deep * CANYONS.spread));
+  const climbed = (std.floor(out * CANYONS.steps) + std.smoothstep(0.75, 1, std.fract(out * CANYONS.steps))) / CANYONS.steps;
+  height = std.mix(height, std.min(height, floor + deep * climbed), reaches);
 
-  // Fine relief, rough on mountains, quiet on plateaus and canyon floors
-  const relief = (4 + 30 * belt * belt) * (1 - wall) * (1 - plateau * 0.8);
+  // Fine relief, rough on mountains, quiet on plateaus, canyon floors and valley floors
+  const relief = (4 + 30 * core * core) * (1 - wall) * (1 - plateau * 0.8) * (1 - range.floor * 0.85);
   height += damped(q, spacing) * relief;
+
 
   // A canyon's floor: a dry bed winding down its middle, boulders fallen from the walls, low
   // shrubs and here and there a spire of red rock the walls left standing
@@ -360,7 +730,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     if (tall > 0 && off < 1) {
       const rim = tall * std.pow(0.8, 1.4);
       let cone = tall * std.pow(1 - off, 1.4);
-      if (off < 0.2) cone = std.mix(rim - 58, rim, std.smoothstep(0.09, 0.2, off));
+      if (off < 0.2) cone = std.mix(rim - 75, rim, std.smoothstep(0.09, 0.2, off));
       height = std.max(height, SEA - 6 + cone + perlin2d.sample(q / 30) * 3 * (1 - off));
       ash = std.max(ash, std.smoothstep(0.75, 0.55, off));
     }
@@ -380,6 +750,12 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
       const skirt = std.smoothstep(1.6, 1, off) * 0.3;
       height = std.max(height, strata(std.mix(height, top, std.max(cliff, skirt)), d.f32(6)));
       mesa = std.max(mesa, std.smoothstep(1.2, 0.95, off));
+    } else if (roll < 0.7 && off < 1 && country.w > 0.05) {
+      // In a volcanic field, a cinder cone of dark ash with a crater in its top
+      const tall = radius * 0.5 * country.w;
+      const cone = tall * std.pow(1 - off, 1.3) - std.smoothstep(0.3, 0.12, off) * tall * 0.35;
+      height += cone;
+      ash = std.max(ash, std.smoothstep(0.95, 0.7, off) * std.step(0.5, country.w));
     } else if (roll > 0.7 && off < 2.4 && height < SEA - 1) {
       // A ring of islands in a lake, walled in cliffs
       const isle = perlin2d.sample(q / 58 + cell * 7.1) + 0.3 * (1 - off / 2.4) - 0.12;
@@ -388,10 +764,26 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     }
   }
   height = std.clamp(height, 2, CEILING - 14);
+  // A raised pond, shaped last so nothing raises its bed: a bowl under its surface, and a bank a
+  // cell over it all around that slopes back to the land, so the pond holds wherever it lies
+  const tarn = tarnOf(std.floor(p / TARN_CELL));
+  let pond = d.f32(0);
+  if (tarn.w > 0) {
+    const off = std.distance(p, tarn.xy) / tarn.z;
+    if (off < BANK) {
+      height = std.max(height, std.min(std.mix(tarn.w + 1, height, std.smoothstep(1.05, BANK, off)), height + BANKED));
+      const bed = std.min(height, tarn.w - 0.5 - 4 * (1 - off * off) + perlin2d.sample(q / 9) * 0.6);
+      if (off < 1 && tarn.w - std.floor(bed) <= DEEPEST) {
+        height = bed;
+        pond = tarn.w - std.floor(height);
+      }
+    }
+  }
 
-  // Surfaces: beaches, bare spines, snowy crests, red rock in dry country and dark ash
-  const bare = rise > 64 + patchy * 24 || height > 165 + patchy * 10;
-  const red = (plateau > 0.25 && height > SEA + 14) || (wall + shoulder * 0.6) * (0.4 + dry) > 0.3 || mesa > 0.5;
+  // Surfaces: beaches, bare heights, red rock in dry country and dark ash; snow and scree follow
+  // the slopes in `terrain`
+  const bare = height > ALPINE.bare + patchy * 70;
+  const red = ((plateau > 0.25 || highland > 0.5) && height > SEA + 14) || (wall + shoulder * 0.6) * (0.4 + dry) > 0.3 || mesa > 0.5;
   let kind = d.u32(Kind.grass);
   if (height < SEA + 1.6 + patchy * 1.5) kind = Kind.sand;
   if (height < SEA - 7) kind = Kind.soil;
@@ -402,22 +794,29 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   if (bed > 0.5) kind = std.select(d.u32(Kind.sand), d.u32(Kind.stone), perlin2d.sample(p / 3.1) > 0.35);
   if (boulder > 0.3) kind = Kind.stone;
   if (spire > 0.5) kind = Kind.clay;
-  if (shrub !== 0) {
+  if (shrub !== 0 && pond === 0) {
     height += 1;
     kind = shrub;
   }
   if (ash > 0.5 && height > SEA + 3) kind = Kind.ash;
-  if (height > 212 + patchy * 14) kind = Kind.snow;
+  // A volcanic field's lowland lies on dark flows of old lava
+  if (country.w * inland * (1 - table) > 0.5 && kind === Kind.grass && patchy + perlin2d.sample(q / 420 + 6.6) > 0.1) kind = Kind.basalt;
+  if (pond > 0) kind = Kind.water;
 
-  // Woods fill the wet valleys and thin out up the slopes; dry country holds a tree here and there
-  const woods = std.smoothstep(-0.05, 0.3, perlin2d.sample(q / 260 + 71.3));
+  // Woods fill the wet valleys and thin out up the slopes; on the ranges they cloak the flanks up to
+  // the treeline, over meadows that dry as they climb; dry country holds a tree here and there
+  const mountain = std.smoothstep(0.02, 0.2, range.foot);
+  const woods = std.max(std.max(std.smoothstep(-0.05, 0.3, perlin2d.sample(q / 260 + 71.3)), mountain * 0.85), country.y);
   const clumps = perlin2d.sample(q / 47 + 15.4) * 0.5 + 0.5;
-  const valley = (1 - std.smoothstep(SEA + 20, SEA + 90, height)) * (1 - dry * 0.92);
+  const valley = std.max(std.max(1 - std.smoothstep(SEA + 20, SEA + 90, height), mountain * 0.8), country.y) * (1 - dry * 0.92);
+  const treeline = std.mix(1 - std.smoothstep(130, 170, height), 1 - std.smoothstep(ALPINE.treeline - 200, ALPINE.treeline, height + patchy * 40), mountain);
+  const climbing = std.mix((height - 90) / 80, std.smoothstep(ALPINE.treeline - 100, ALPINE.treeline + 250, height) * 0.75 - 0.25, mountain);
   return Ground({
     height: std.floor(height),
     kind,
-    dry: std.saturate(dry * 0.8 + (height - 90) / 80 + patchy * 0.3),
-    forest: (0.02 + woods * (0.1 + clumps * 0.75) * valley) * (1 - std.smoothstep(130, 170, height)),
+    dry: std.saturate(dry * 0.8 + climbing + patchy * 0.3),
+    forest: (0.02 + woods * (0.65 + clumps * 0.35) * valley) * treeline * std.select(d.f32(1), 0, pond > 0),
+    pond,
   });
 });
 
@@ -428,7 +827,7 @@ const groveOf = tgpu.fn([d.vec2i], Grove)((square) => {
   // A crown reaches three cells from its trunk, so a trunk four from the square's edge keeps it inside
   const trunk = square * GROVE + 3 + d.vec2i(d.vec2f(randf.sample(), randf.sample()) * 1.99);
   const roll = randf.sample();
-  let tall = d.u32(4 + randf.sample() * 3.99);
+  let tall = d.u32(5 + randf.sample() * 3.99);
   const pick = randf.sample();
   let leaf = d.u32(Kind.leaf);
   if (pick > 0.45) leaf = Kind.fir;
@@ -437,8 +836,22 @@ const groveOf = tgpu.fn([d.vec2i], Grove)((square) => {
     tall += 2;
   }
   if (pick > 0.93) leaf = Kind.rust;
-  return Grove({ trunk, roll, tall, leaf });
+  return Grove({ trunk, roll, tall, leaf, pick });
 });
+
+/**
+ * A grove's tree as its zone grows it on ground `height` cells high: up a range's flanks firs take
+ * over from broadleaf and grow taller, then shrink towards the treeline.
+ */
+const zoned = (grove: d.Infer<typeof Grove>, height: number) => {
+  'use gpu';
+  const montane = std.smoothstep(SEA + 120, SEA + 320, height);
+  const high = std.smoothstep(ALPINE.treeline - 250, ALPINE.treeline, height);
+  let leaf = grove.leaf;
+  if ((leaf === Kind.leaf && grove.pick < montane * 0.45) || (leaf === Kind.rust && montane > 0.5)) leaf = Kind.fir;
+  const tall = std.round(d.f32(grove.tall) + montane * (1 - high) * 3 - high * 3);
+  return Grove({ trunk: grove.trunk, roll: grove.roll, tall: d.u32(std.clamp(tall, 3, 10)), leaf, pick: grove.pick });
+};
 
 /** The column a grove's tree stands on, whether or not one grows there. */
 export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
@@ -446,16 +859,24 @@ export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
   return groveOf(std.bitShiftRight(xz, 3)).trunk;
 });
 
+/** How much darker rock `height` cells high lies in the stratum `tread` gives: from the treeline up, in bands, filtered to cells `spacing` wide. */
+export const alpineToneOf = (height: number, tread: number, spacing: number) => {
+  'use gpu';
+  const bands = 0.88 + 0.17 * perlin2d.sample(d.vec2f(tread * 0.5, 1.3)) * kept(STRATA.band * 2, spacing);
+  return std.mix(1, 0.45 * bands, std.smoothstep(ALPINE.treeline - 100, ALPINE.bare, height));
+};
+
 /**
- * The colour of the top of a ground of `kind` around `xz`, under the cover its place grows: moss
- * where it lies wet and sheltered, leaf litter under woods, and the land's slow changes of tone, all
- * fixed in the world and filtered to cells `spacing` wide.
+ * The colour of the top of a ground of `kind` `height` cells high around `xz`, under the cover its
+ * place grows: moss where it lies wet and sheltered, leaf litter under woods, rock that darkens in
+ * bands over the treeline, and the land's slow changes of tone, all fixed in the world and filtered
+ * to cells `spacing` wide.
  */
-export const groundColorOf = (kind: number, dry: number, forest: number, xz: d.v2f, spacing: number) => {
+export const groundColorOf = (kind: number, dry: number, forest: number, height: number, xz: d.v2f, spacing: number) => {
   'use gpu';
   const p = xz + SEED;
   let color = colorOf(kind);
-  if (kind === Kind.grass) color = turfOf(dry);
+  if (kind === Kind.grass) color = std.mix(turfOf(dry), MEADOW, std.smoothstep(SEA + 120, SEA + 450, height) * 0.75);
   const soft = kind === Kind.grass || kind === Kind.soil || kind === Kind.stone;
   const mossy = perlin2d.sample(p / 23 + 7.1) * kept(23, spacing) + perlin2d.sample(p / 96 + 2.9) * 0.7 + (0.55 - dry) * 1.2;
   const strewn = forest * 1.8 + perlin2d.sample(p / 13 + 4.4) * 0.4 * kept(13, spacing) - 0.25;
@@ -463,6 +884,7 @@ export const groundColorOf = (kind: number, dry: number, forest: number, xz: d.v
     color = std.mix(color, MOSS, std.saturate(mossy * 1.5) * 0.65);
     if (kind !== Kind.stone) color = std.mix(color, LITTER, std.saturate(strewn) * 0.7);
   }
+  if (kind === Kind.stone) color = color * alpineToneOf(height, stratumOf(height, xz), spacing);
   return color * (1 + 0.09 * perlin2d.sample(p / 37 + 5.5) * kept(37, spacing) + 0.07 * perlin2d.sample(p / 170 + 8.8));
 };
 
@@ -481,22 +903,28 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
   let kind = ground.kind;
   let tree = d.u32(0);
   const offset = d.vec2u(grove.trunk - cell);
-  if (spacing >= GROVE) {
+  if (ground.pond > 0) {
+    height += d.u32(ground.pond);
+    tree = d.u32(ground.pond) << POND_SHIFT;
+  } else if (spacing >= GROVE) {
     if (kind === Kind.grass && grove.roll < ground.forest * CROWN) {
-      height += grove.tall + 1;
-      kind = grove.leaf;
+      const tree = zoned(grove, ground.height);
+      height += tree.tall + 1;
+      kind = tree.leaf;
     }
   } else if (std.all(std.lt(offset, d.vec2u(d.u32(spacing))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
     if (under.kind === Kind.grass && grove.roll < under.forest) {
+      const grown = zoned(grove, under.height);
       const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
-      tree = (grove.tall - 3) | ((grove.leaf - Kind.leaf) << 3) | (offset.x << 6) | (offset.y << 8) | (rise << 10);
+      const leaf = std.select(grown.leaf - Kind.fir + 1, d.u32(0), grown.leaf === Kind.leaf);
+      tree = (grown.tall - 3) | (leaf << 3) | (offset.x << 5) | (offset.y << 7) | (rise << 9);
     }
   }
   const canopy = std.select(ground.forest * CROWN, d.f32(1), kind !== ground.kind);
-  const color = groundColorOf(kind, ground.dry, ground.forest, centre, d.f32(spacing));
+  const color = groundColorOf(kind, ground.dry, ground.forest, ground.height, centre, d.f32(spacing));
   return Cell({
-    column: height | (kind << KIND_SHIFT) | (d.u32(ground.dry * 31) << DRY_SHIFT) | (tree << TREE_SHIFT),
+    column: height | (kind << KIND_SHIFT) | (d.u32(ground.dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
     look: std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(color)), canopy)),
   });
 });
@@ -533,10 +961,18 @@ export const heightOf = tgpu.fn([d.u32], d.i32)((column) => {
   return d.i32(column & HEIGHT_MASK);
 });
 
+/** A pond's depth past a column's tree bits: no tree stands in a pond. */
+const POND_SHIFT = 3;
+/** How deep the pond is over a packed column, 0 where none lies; its height is the pond's surface. */
+export const pondOf = (column: number) => {
+  'use gpu';
+  return std.select(d.i32(0), d.i32((column >>> (TREE_SHIFT + POND_SHIFT)) & 0x7f), kindOf(column) === Kind.water);
+};
+
 /** The kind of a packed column's top cell. */
 export const kindOf = tgpu.fn([d.u32], d.u32)((column) => {
   'use gpu';
-  return (column >>> KIND_SHIFT) & 0xf;
+  return (column >>> KIND_SHIFT) & KIND_MASK;
 });
 
 /** Whether a kind is leaves, which let some of the sky through. */
@@ -548,7 +984,7 @@ export const leafy = (kind: number) => {
 /** How dry a packed column's grass is, from 0 to 1. */
 export const dryOf = tgpu.fn([d.u32], d.f32)((column) => {
   'use gpu';
-  return d.f32((column >>> DRY_SHIFT) & 0x1f) / 31;
+  return d.f32((column >>> DRY_SHIFT) & DRY_MASK) / DRY_MASK;
 });
 
 /**
@@ -586,8 +1022,8 @@ export const treeOf = tgpu.fn([d.u32], Tree)((column) => {
   const tall = d.i32(bits & 0x7);
   return Tree({
     tall: std.select(d.i32(0), tall + 3, tall > 0),
-    leaf: ((bits >>> 3) & 0x7) + Kind.leaf,
-    offset: d.vec2i(d.i32((bits >>> 6) & 0x3), d.i32((bits >>> 8) & 0x3)),
+    leaf: std.select(((bits >>> 3) & 0x3) + Kind.fir - 1, d.u32(Kind.leaf), ((bits >>> 3) & 0x3) === 0),
+    offset: d.vec2i(d.i32((bits >>> 5) & 0x3), d.i32((bits >>> 7) & 0x3)),
     rise: d.i32(column) >> 28,
   });
 });

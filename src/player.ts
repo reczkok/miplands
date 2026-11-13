@@ -20,6 +20,9 @@ const LOW_EYE = LOW / 2;
 const WALK = 4.5;
 const SWIM = 2;
 const FLY = 45;
+/** Flight climbs and dives up to `CLIMB` times faster the longer it is held, fully after `RAMP` seconds. */
+const CLIMB = 4;
+const RAMP = 2;
 const JUMP = 7;
 const GRAVITY = 20;
 const STEP = 1 / 120;
@@ -80,6 +83,8 @@ export function create(world: World) {
   let rise = 0;
   /** What is left of a wisp's surge, from 1 as it is caught. */
   let surge = 0;
+  /** How long flight has climbed or dived without a pause, as a share of `RAMP`. */
+  let climbing = 0;
 
   const held = (code: string) => Number(keys.has(code));
 
@@ -104,7 +109,9 @@ export function create(world: World) {
     const alongZ = -right * Math.sin(yaw) - forward * Math.cos(yaw);
     if (flying) {
       position[0] += alongX * FLY * dt;
-      position[1] += (held('Space') - Math.max(held('ShiftLeft'), held('ShiftRight'))) * FLY * dt;
+      const vertical = held('Space') - Math.max(held('ShiftLeft'), held('ShiftRight'));
+      climbing = vertical === 0 ? 0 : Math.min(1, climbing + dt / RAMP);
+      position[1] += vertical * FLY * (1 + (CLIMB - 1) * climbing) * dt;
       position[2] += alongZ * FLY * dt;
       rising = 0;
       return;

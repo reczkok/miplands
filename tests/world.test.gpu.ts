@@ -1,9 +1,11 @@
 import { expect, it } from 'vitest';
-import { HEIGHT_MASK, Kind, KIND_SHIFT, SEA, VOLUME } from '../src/cells.ts';
+import { HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
+import { heightOf, pondOf } from '../src/land.ts';
 import { facing } from '../src/player.ts';
+import type { Loam } from '../src/scene.ts';
 import { REGIONS } from '../src/faces.ts';
 import { LEVELS, SPAN } from '../src/terrain.ts';
-import { badPixels, stage } from './shoot.ts';
+import { badPixels, hover, stage } from './shoot.ts';
 
 /** A stage whose land around the player has reached the CPU. */
 async function landed() {
@@ -11,6 +13,31 @@ async function landed() {
   for (let n = 0; n < 40 && !shot.loam.blocks.ready; n++) await shot.run(1);
   await shot.run(2);
   return shot;
+}
+
+/** The middle of a cell of level 5, some kilometres around the player, high on a range's slope: over 300 cells up, falling 60 to 250 across 128, under land 80 higher. */
+async function tallSlope(terrain: Loam['terrain']) {
+  const level = 5;
+  const maps = await terrain.maps.read();
+  const origin = terrain.origins[level]!;
+  const heightAt = (i: number, j: number) => maps[(level * SPAN + j) * SPAN + i]! & HEIGHT_MASK;
+  for (let j = 8; j < SPAN - 8; j++) {
+    for (let i = 8; i < SPAN - 8; i++) {
+      const drop = Math.max(Math.abs(heightAt(i, j - 2) - heightAt(i, j + 2)), Math.abs(heightAt(i - 2, j) - heightAt(i + 2, j)));
+      // Land under the volume stands well over the spot, so its floor climbs past it
+      let over = 0;
+      for (let n = 0; n < 25; n++) over = Math.max(over, heightAt(i + (n % 5) - 2, j + Math.floor(n / 5) - 2) - heightAt(i, j));
+      if (heightAt(i, j) > SEA + 300 && drop > 60 && drop < 250 && over > 80) return [origin.x + i * 32 + 16, origin.y + j * 32 + 16] as const;
+    }
+  }
+  throw new Error('no tall slope around the player');
+}
+
+/** The kind of a cell of the volume as read back, from its corner and floor. */
+function voxelOf(volume: { origin: { x: number; y: number; z: number }; voxels: ArrayLike<number> }, x: number, y: number, z: number) {
+  const { origin, voxels } = volume;
+  const cell = x - origin.x + VOLUME * (z - origin.y + VOLUME * (y - origin.z));
+  return (voxels[cell >> 2]! >>> ((cell & 3) * 8)) & 0xff;
 }
 
 it('draws a day and a night, a walk over a level border and edits without a WebGPU error', async () => {
@@ -100,8 +127,8 @@ it('mirrors on the CPU the land the level map describes', async () => {
   let differing = 0;
   for (let z = 64; z < 64 + VOLUME; z++) {
     for (let x = 64; x < 64 + VOLUME; x++) {
-      const top = map[z * SPAN + x]! & HEIGHT_MASK;
-      if (blocks.ground(origin.x + x, origin.y + z) !== top) differing++;
+      // A pond's surface stands on its bed, where the volume's ground lies
+      if (blocks.ground(origin.x + x, origin.y + z) !== heightOf(map[z * SPAN + x]!) - pondOf(map[z * SPAN + x]!)) differing++;
     }
   }
   expect(differing).toBe(0);
@@ -123,11 +150,7 @@ it('keeps a tower on the GPU, near and in the far levels, when the player leaves
     const origin = terrain.origins[level]!;
     return map[(level * SPAN + ((z - origin.y) >> level)) * SPAN + ((x - origin.x) >> level)]!;
   };
-  const voxelAt = async (y: number) => {
-    const { origin, voxels } = await terrain.volume.read();
-    const cell = x - origin.x + VOLUME * (z - origin.y + VOLUME * y);
-    return (voxels[cell >> 2]! >>> ((cell & 3) * 8)) & 0xff;
-  };
+  const voxelAt = async (y: number) => voxelOf(await terrain.volume.read(), x, y, z);
 
   await shot.run(2);
   expect(await columnAt(0)).toBe((ground + 6) | (Kind.stone << KIND_SHIFT));
@@ -177,7 +200,7 @@ it('shows sparks over the water', async () => {
 });
 
 // A crater is one stamp the GPU puts into its volume as the CPU does into its own, and the far
-// levels sink under it, where a coarse cell's columns were all blasted
+// levels sink under it where it blasted most of a cell, while no wider cell rises over its rim
 it('blasts the same crater on the GPU as on the CPU, near and in the far levels', async () => {
   const shot = await landed();
   const { loam } = shot;
@@ -185,22 +208,26 @@ it('blasts the same crater on the GPU as on the CPU, near and in the far levels'
   const [x, z] = [Math.floor(player.position[0]) + 4, Math.floor(player.position[2]) + 18];
   const ground = blocks.ground(x, z);
   expect(ground).toBeGreaterThan(SEA + 2);
-  const level2 = async () => {
-    const origin = terrain.origins[2]!;
-    return (await terrain.maps.read())[(2 * SPAN + ((z - origin.y) >> 2)) * SPAN + ((x - origin.x) >> 2)]! & HEIGHT_MASK;
+  const levels = async () => {
+    const maps = await terrain.maps.read();
+    return [2, 6].map((level) => {
+      const origin = terrain.origins[level]!;
+      return maps[(level * SPAN + ((z - origin.y) >> level)) * SPAN + ((x - origin.x) >> level)]! & HEIGHT_MASK;
+    });
   };
-  const before = await level2();
+  const before = await levels();
   loam.blast([x + 0.5, ground, z + 0.5], 8);
+  // The crater goes in over a few frames, a layer at a time
+  for (let n = 0; n < 60 && loam.blocks.working; n++) await shot.run(1);
   await shot.run(3);
 
-  const { origin, voxels } = await terrain.volume.read();
+  const volume = await terrain.volume.read();
   let differ = 0;
   let carved = 0;
   for (let y = ground - 12; y < ground + 8; y++) {
     for (let cz = z - 14; cz <= z + 14; cz++) {
       for (let cx = x - 14; cx <= x + 14; cx++) {
-        const cell = cx - origin.x + VOLUME * (cz - origin.y + VOLUME * y);
-        const gpu = (voxels[cell >> 2]! >>> ((cell & 3) * 8)) & 0xff;
+        const gpu = voxelOf(volume, cx, y, cz);
         if (gpu !== blocks.get(cx, y, cz)) differ++;
         if (y < ground && gpu === Kind.air) carved++;
       }
@@ -208,6 +235,89 @@ it('blasts the same crater on the GPU as on the CPU, near and in the far levels'
   }
   expect(differ).toBe(0);
   expect(carved).toBeGreaterThan(400);
-  expect(await level2()).toBeLessThan(before);
+  const after = await levels();
+  expect(after[0]).toBeLessThan(before[0]!);
+  expect(after[1]).toBeLessThanOrEqual(before[1]!);
+  shot.destroy();
+});
+
+it('keeps a tower and a crater on a tall slope, laid once, as the volume climbs past them and back', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { blocks, player, terrain } = loam;
+  const [x, z] = await tallSlope(terrain);
+  player.toggleFlying();
+  player.position.splice(0, 3, x + 0.5, 100, z + 0.5);
+  for (let n = 0; n < 150 && !(blocks.ground(x, z) > SEA); n++) await shot.run(1);
+  hover(player, blocks.ground(x, z), 2);
+  const settle = async () => {
+    for (let n = 0; n < 60 && (blocks.working || !blocks.ready); n++) await shot.run(1);
+    await shot.run(4);
+  };
+  await settle();
+  const ground = blocks.ground(x, z);
+  const start = terrain.floor;
+  expect(ground).toBeGreaterThan(SEA + 300);
+  expect(Math.max(Math.abs(blocks.ground(x, z - 24) - blocks.ground(x, z + 24)), Math.abs(blocks.ground(x - 24, z) - blocks.ground(x + 24, z)))).toBeGreaterThan(20);
+  expect(ground - start).toBeGreaterThan(0);
+  expect(ground - start).toBeLessThan(STOREYS);
+
+  const tower = [x + 3, z] as const;
+  const base = blocks.ground(...tower);
+  for (let up = 0; up < 4; up++) loam.put(tower[0], base + up, tower[1], Kind.stone);
+  const crater = [x - 6, z - 6] as const;
+  loam.blast([crater[0] + 0.5, blocks.ground(...crater), crater[1] + 0.5], 5);
+  await settle();
+  const profile = () => {
+    const heights: number[] = [];
+    for (let dz = -7; dz <= 7; dz++) for (let dx = -7; dx <= 7; dx++) heights.push(blocks.ground(crater[0] + dx, crater[1] + dz));
+    return heights;
+  };
+  const dug = profile();
+  expect(blocks.ground(...tower)).toBe(base + 4);
+
+  // Count the volumes the CPU takes in, and the floors and corners that call for one
+  let adopted = 0;
+  const adopt = blocks.adopt;
+  blocks.adopt = (...args) => {
+    adopted++;
+    adopt(...args);
+  };
+  const floors = new Set<number>([start]);
+  let moves = 0;
+  const travel = async (rise: number) => {
+    for (let step = 0; step < 12; step++) {
+      const [floor, corner] = [terrain.floor, terrain.origins[0]!.x];
+      player.position[1] += rise;
+      await shot.run(3);
+      if (terrain.floor !== floor || terrain.origins[0]!.x !== corner) moves++;
+      floors.add(terrain.floor);
+    }
+  };
+  await travel(40);
+  // Up here the tower and the crater lie under the volume, read from level 0's patched map
+  expect(terrain.floor).toBeGreaterThan(base + 4);
+  expect(blocks.ground(...tower)).toBe(base + 4);
+  expect(profile()).toEqual(dug);
+  await travel(-40);
+  hover(player, ground, 2);
+  await settle();
+
+  expect(floors.size).toBeGreaterThan(2);
+  expect(terrain.floor).toBe(start);
+  expect(adopted).toBeGreaterThan(0);
+  expect(adopted).toBeLessThanOrEqual(moves + 1);
+  expect(blocks.ground(...tower)).toBe(base + 4);
+  expect(profile()).toEqual(dug);
+  const volume = await terrain.volume.read();
+  expect(voxelOf(volume, tower[0], base + 3, tower[1])).toBe(Kind.stone);
+  expect(voxelOf(volume, tower[0], base + 4, tower[1])).toBe(Kind.air);
+  let differ = 0;
+  for (let y = ground - 20; y < ground + 20; y++) {
+    for (let cz = crater[1] - 8; cz <= crater[1] + 8; cz++) {
+      for (let cx = crater[0] - 8; cx <= crater[0] + 8; cx++) if (voxelOf(volume, cx, y, cz) !== blocks.get(cx, y, cz)) differ++;
+    }
+  }
+  expect(differ).toBe(0);
   shot.destroy();
 });
