@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Loam</title>
+    <style>
+      @font-face {
+        font-family: Future;
+        src: url('/future-narrow.ttf');
+      }
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: #10141c;
+        color: #f4efe4;
+        font: 12px/1.6 Future, ui-sans-serif, sans-serif;
+        text-shadow: 0 1px 2px #0008;
+        user-select: none;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      #readout {
+        position: fixed;
+        top: 10px;
+        left: 12px;
+        margin: 0;
+        font: 12px/1.4 ui-monospace, monospace;
+        opacity: 0.75;
+        pointer-events: none;
+      }
+      #crosshair {
+        position: fixed;
+        top: 50%;
+        left: 50%;
+        width: 14px;
+        height: 14px;
+        translate: -50% -50%;
+        background:
+          linear-gradient(#fffc, #fffc) center / 2px 100% no-repeat,
+          linear-gradient(#fffc, #fffc) center / 100% 2px no-repeat;
+        mix-blend-mode: difference;
+        pointer-events: none;
+      }
+      #hotbar {
+        position: fixed;
+        bottom: 18px;
+        left: 50%;
+        translate: -50%;
+        display: flex;
+        gap: 6px;
+        padding: 6px;
+        border-radius: 8px;
+        background: #0b0e1466;
+        backdrop-filter: blur(6px);
+        pointer-events: none;
+        transition: opacity 0.8s;
+      }
+      #hotbar.idle {
+        opacity: 0.45;
+      }
+      #hotbar figure {
+        position: relative;
+        width: 40px;
+        height: 40px;
+        margin: 0;
+        border-radius: 4px;
+        background-size: cover;
+        box-shadow: inset 0 0 0 1px #0006;
+        opacity: 0.7;
+        transition: opacity 0.15s, translate 0.15s;
+      }
+      #hotbar figure.chosen {
+        opacity: 1;
+        translate: 0 -4px;
+        box-shadow: inset 0 0 0 1px #0006, 0 0 0 2px #f4efe4;
+      }
+      #hint {
+        position: fixed;
+        bottom: 84px;
+        left: 50%;
+        translate: -50%;
+        margin: 0;
+        white-space: nowrap;
+        text-align: center;
+        opacity: 0.85;
+        transition: opacity 1.5s;
+        pointer-events: none;
+      }
+      #hint.gone {
+        opacity: 0;
+      }
+      #told {
+        position: fixed;
+        top: 28%;
+        left: 50%;
+        translate: -50%;
+        margin: 0;
+        font-size: 22px;
+        letter-spacing: 0.06em;
+        opacity: 0;
+        transition: opacity 1.2s;
+        pointer-events: none;
+      }
+      #told.shown {
+        opacity: 0.9;
+        transition: opacity 0.3s;
+      }
+      #hint b {
+        font-weight: normal;
+        padding: 0 5px;
+        border: 1px solid #f4efe488;
+        border-radius: 3px;
+      }
+      #hint .start {
+        display: none;
+        font-size: 18px;
+      }
+      #hint.waiting .start {
+        display: block;
+      }
+      #hint.told .keys {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas aria-label="Loam, a voxel world"></canvas>
+    <p id="readout" hidden></p>
+    <div id="crosshair" aria-hidden="true"></div>
+    <p id="hint" class="waiting">
+      <span class="start">Click to play</span>
+      <span class="keys">
+        <b>W</b><b>A</b><b>S</b><b>D</b> walk · <b>Space</b> jump, in a fall wings · <b>F</b> fly ·
+        left click dig · right click place · <b>1</b>–<b>7</b> block · <b>T</b> hour
+      </span>
+    </p>
+    <p id="told" aria-live="polite"></p>
+    <div id="hotbar"></div>
+    <script type="module" src="/src/index.ts"></script>
+  </body>
+</html>
