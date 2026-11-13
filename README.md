@@ -47,17 +47,26 @@ The GPU makes the world and the CPU runs the game.
   volcanoes, mesas and island rings. A canyon's floor carries a dry bed of sand and pebbles
   winding down its middle, boulders, low shrubs and spires of red rock. Lowland holds ponds
   above the sea, a bowl in a sand bank in about half of the 512-cell squares, its surface a cell
-  over the land at its middle. Peaks stand up to about 260 cells over the sea.
-- `terrain.ts` fills seven 256 by 256 maps of packed columns, at spacings of 1 to 64 cells (16 km
-  across), and a 128 by 320 by 128 volume of cells around the player with trees as real cells.
+  over the land at its middle. The lowland lies in countries: hill country cut by broad rivers,
+  a sea, a plateau, and canyon country raised on a tableland cut into mesas. Ranges rise over
+  1,500 cells, eroded along a smooth fall line into valleys with tarns, with woods on their flanks
+  and snow on their tops.
+- `terrain.ts` fills eight 256 by 256 maps of packed columns, at spacings of 1 to 128 cells
+  (16 km each way), with heights in 11 bits up to 2,040 cells, and a volume of cells around the
+  player, 128 by 128 columns and 128 cells tall, with trees as real cells. The volume's floor
+  follows the eye up and down in steps of 16 cells and holds under the land's top.
   Grass and snow on a column that drops steeply to a neighbour become rock. Edits are a list a
   kernel lays over the volume, and their columns are patched into the maps.
 - `faces.ts` lists the exposed faces of the volume and of each level's ring into one buffer through
   atomic counters, 16 bytes a face with its corners' occlusion, and draws them by vertex pulling
-  with one indirect draw per region. At the start that is 930,000 faces. Where a cell shrinks to
+  with one indirect draw per region: the volume and a ring for each level. Each frame a kit
+  `liveLists` keeps the rings' faces the camera sees and sorts them into those clear of the fade
+  bands, drawn as strips, and those in one, which lay their dithered depth in a pass first and
+  shade where it matches. Shadow casters draw from the whole list. Where a cell shrinks to
   a few pixels, a face shades with the slope of the land under it, read from its level's map,
-  so far mountains show their form instead of stripes of lit tops and dark steps. From the third
-  ring out the land is drawn as one surface whose gentle slopes join while cliffs keep their
+  so far mountains show their form instead of stripes of lit tops and dark steps, and far land
+  shades per pixel with world-fixed patterns of rock, snow and woods, ribs, strata and gullies.
+  From the fifth ring out the land is drawn as one surface whose gentle slopes join while cliffs keep their
   walls. Each map cell keeps a look beside its column, the colour its top takes under what grows
   and lies on it, and a level turns to its coarser neighbour's look before it fades, so the two
   trade pixels that look alike. Near faces carry a screen-space bump and a roughness by kind.
@@ -103,7 +112,8 @@ The GPU makes the world and the CPU runs the game.
   is drawn again only when the view crosses a line of the grid or the land under it changes, and
   turning back finds it where it was. Cascades blend into one another across their outer fifth. A
   seventh layer around the eye holds the moving bodies. Past the cascades `horizon.ts` takes over:
-  a kernel steps from each column of each level towards the sun, one level a frame, and keeps the
+  a kernel steps from each column of each level towards the sun, one level in turn every fourth
+  frame or as the sun moves on, and every level after a jump, and keeps the
   height and distance of what shades it most, so the shadow follows the sun's height between
   traces; read by the eye's distance and blended between levels, it casts a mountain's shadow
   across a valley to the horizon with no line where the cascades end.
@@ -112,7 +122,8 @@ The GPU makes the world and the CPU runs the game.
   patterns.
 - The levels overlap by a band and cross-fade by distance through a dither, so a level that
   moves never pops. The air thins with height, and its blue haze thickens with distance, so ranges
-  layer into blue; from 6,400 to 7,900 cells the land fades into the horizon's haze.
+  layer into blue; from 12,800 to 15,800 cells the land fades into the horizon's haze. A fading
+  level morphs into the next across its last cells.
 - `air.ts` gives the lift: wind up windward slopes and warm columns over rock, clay and ash, read
   from the maps on the CPU. `birds.ts` circles a few birds in the nearest warm columns.
 - Lava is drawn among the land as a crust of plates whose seams glow, with a warm light from a
@@ -132,12 +143,10 @@ The GPU makes the world and the CPU runs the game.
   final pass. The world is drawn at no more pixels than 2560 by 1440 holds, and TAA's picture is
   scaled up to a larger screen.
 
-Measured in Chrome at 2560 by 1440, frames run back to back with `debug.measure`: 6.8 to 6.9 ms
-of GPU time a frame at the start at any hour, 7.3 ms on the vista, 5.7 ms in a canyon, 5.6 ms on
-the horizon from 350 cells up, 7.1 ms at 3456 by 2234, and 0.5 to 0.7 ms of scene work on the
-CPU. The buffers are 34 MB of
-faces, 5 MB of cells, 1.8 MB of maps, a 1024² cloud deck, seven 2048² layers of 16-bit shadow depth,
-7.3 MB of horizon and a 1.3 MB sky-access texture.
+Measured in Chrome at 2560 by 1440, frames run back to back with `debug.measure`: 6.0 to 6.5 ms
+of GPU time a frame at the start at any hour, 6.3 ms on the summit, 7.0 to 7.1 ms over the ridges,
+canyon country and forest, 6.4 to 7.5 ms at 3456 by 2234, and 0.6 to 0.7 ms of scene work on the
+CPU. The faces take 38 MB, nine regions of 262,144 faces at 16 bytes, and the volume's cells 2 MB.
 
 ## Assets
 
@@ -149,6 +158,14 @@ Both CC0, copied into `public/`, 68 KB together:
 
 KayKit models were considered and left out: a model is neither diggable nor solid to the
 player, and its smooth shapes sit badly among the cells.
+
+## Round 14
+
+The tall world: heights to 2,040 cells, an eighth level reaching 16 km each way, a volume whose
+floor follows the eye, ranges over a kilometre above lowland laid out in countries, and far land
+shaded per pixel. Then the cost: the rings draw only the faces in view, and the horizon traces a
+level in turn as the sun moves. Every measured view draws under 8 ms at 2560 by 1440 and 3456 by
+2234. `LOG.md` has the measures and `FINDINGS.md` what the kit carried.
 
 ## Round 13
 

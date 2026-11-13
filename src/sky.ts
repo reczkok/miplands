@@ -1,7 +1,8 @@
-import { baker, cameras, clock, environment, lighting, shading, tone, type Frame } from '@typegpu/kit';
-import { perlin2d } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { SEA } from './cells.ts';
+import { cameras, clock, environment, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
+import { d, std, tgpu, type TgpuRoot } from 'typegpu';
+import { Kind, SEA } from './cells.ts';
+import type { Clouds } from './clouds.ts';
+import { COLORS, SNOW } from './land.ts';
 
 /** Seconds a whole day takes. */
 export const DAY = 720;
@@ -9,17 +10,12 @@ const LATITUDE = 0.75;
 const DECLINATION = 0.25;
 /** The sun's light above the air, and the full moon's. */
 const SUN = 6;
-const MOON = 0.045;
+const MOON = 0.08;
+/** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
+const MOON_DISC = 6;
 /** The sine of the sun's height under the horizon where the moon takes over as the light. */
 const DUSK = -0.14;
 
-/** The height of the cloud deck, and how far its clouds drift a second. */
-export const DECK = 760;
-const DRIFT = d.vec2f(7, 3);
-/** The baked deck's side, in texels and in cells, and how far from its centre the eye may stray. */
-const DECK_TEXELS = 1024;
-const DECK_SPAN = 24000;
-const DECK_STRAY = 3000;
 /**
  * The air's haze: how thick it is at the sea, by colour, per cell, and the height over which it
  * thins by e. Far ranges sink into it layer by layer, bluer and paler with each.
@@ -32,25 +28,36 @@ const POOLS = 14;
 /** Mist is lighter than the clear air's haze: its droplets scatter more of the sky's light. */
 const MIST_LIGHT = 1.3;
 /**
- * The ground the sky's bake lights below the horizon, and how much of the sun on the land comes
- * back up off it onto what faces down or aside.
+ * The ground the sky's bake lights below the horizon, a snowfield's, and how much of the sun on
+ * the land comes back up off the ground onto what faces down or aside.
  */
 const BAKED_GROUND = d.vec3f(0.1, 0.09, 0.08);
+const SNOWFIELD = COLORS[Kind.snow]!;
 const BOUNCE = 0.6;
-const Overhead = d.struct({
-  /** The baked deck's centre in the drifting air. */
-  centre: d.vec2f,
-  /** How far the night has come, from 0 by day to 1. */
-  night: d.f32,
-  /** How thick the low mist lies, from 0 to 1: most at dawn, least at noon. */
-  mist: d.f32,
-});
 /** The haze's colour away from the sun, towards a low one, and at night. */
 const SAGE = d.vec3f(0.445, 0.527, 0.485);
 const PEARL = d.vec3f(0.687, 0.546, 0.402);
 const NIGHT_AIR = d.vec3f(0.007, 0.02, 0.036);
 /** Where the farthest level's land is hidden whatever the haze, before its edge, by reach across. */
 const EDGE = [12800, 15800] as const;
+/**
+ * The air before the eye as a volume over the view: columns across and down the screen, and
+ * slices along each ray whose far ends lie from `SLICES[0]` to `SLICES[1]` cells out, each a fixed
+ * share farther than the one before, so the valley's haze near the eye and the air 16 km away
+ * both hold several. Past the last slice the same haze goes on analytically.
+ */
+const FROXELS = [160, 90, 64] as const;
+const SLICES = [4, 16000] as const;
+const RATIO = Math.log(SLICES[1] / SLICES[0]);
+/**
+ * Air in shadow keeps this share of the haze's light, the sky's; the rest is the sun's. Looking
+ * towards the sun, sunlit air glows by `GLOW` of the sunlight, narrowing by `NARROW`.
+ */
+const SHADED = 0.4;
+const GLOW = 0.12;
+const NARROW = 8;
+/** How much of the air's glow the open sky shows, where the air the volume holds lies before it. */
+const SKY_GLOW = 0.6;
 
 /** The hours `skip` goes through: dawn, noon, golden hour and night. */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
@@ -77,77 +84,26 @@ export const towards = (hour: number) => (sunAt(hour).y > DUSK ? sunAt(hour) : m
 export function create(
   root: TgpuRoot,
   lamps: lighting.LightTable,
-  time: TgpuUniform<d.F32>,
-  sunlit: shading.SunShadowHook,
-  /** The warm light hot ground casts on a point near it, as a white matte surface takes it. */
-  warmthAt: (point: d.v3f) => d.v3f,
+  eye: Injectable,
+  clouds: Clouds,
+  shade: {
+    /** The share of sunlight that reaches a point of the land past the land itself. */
+    readonly sunlit: shading.SunShadowHook;
+    /** The same for a point of the air, more cheaply. */
+    readonly sunAt: (position: d.v3f) => number;
+    /** The warm light hot ground casts on a point near it, as a white matte surface takes it. */
+    readonly warmthAt: (point: d.v3f) => d.v3f;
+  },
 ) {
+  const { sunlit, sunAt: reaches, warmthAt } = shade;
   const sky = environment.create(root, { size: 64, samples: 16 });
 
-  /**
-   * The cloud deck, baked around a point of the drifting air: noise is too dear for every pixel
-   * that reads it, and the clouds only drift, so one bake serves until the eye nears its edge.
-   */
-  const heaps = root.createTexture({ size: [DECK_TEXELS, DECK_TEXELS], format: 'rgba8unorm' }).$usage('storage', 'sampled');
-  const heapsView = heaps.createView(d.texture2d(d.f32));
-  const smooth = root.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
-  /** The deck's centre in the drifting air and how far the night has come, and the centre on the CPU. */
-  const overhead = root.createUniform(Overhead);
-  const placed = [Number.NaN, Number.NaN];
-  const baking = baker.create(root, heaps, {
-    texel: (uv) => {
-      'use gpu';
-      const air = overhead.$.centre + (uv - 0.5) * DECK_SPAN;
-      // Fields of heaped cloud and open sky between them, wider than any one heap
-      const cover = perlin2d.sample(air / 9000 + 3.3) * 0.45 + perlin2d.sample(air / 21000 + 8.1) * 0.25;
-      let at = air / 3200;
-      let billows = d.f32(0);
-      let weight = d.f32(0.6);
-      for (let octave = 0; octave < 5; octave++) {
-        // Billows: folded noise rounds the heaps' tops
-        billows += (std.abs(perlin2d.sample(at)) * 2 - 0.55) * weight;
-        at = at * 2.1 + 13.7;
-        weight *= 0.5;
-      }
-      return d.vec4f(0.58 + cover + billows, 0, 0, 1);
-    },
-  });
-
-  /** How thick the cloud deck is over a column, from 0 to 1: drifting heaps, with gaps of sky. */
-  const deck = (xz: d.v2f) => {
-    'use gpu';
-    const uv = (xz + DRIFT * time.$ - overhead.$.centre) / DECK_SPAN + 0.5;
-    const heap = std.textureSampleLevel(heapsView.$, smooth.$, uv, 0).x;
-    return std.smoothstep(0.42, 0.78, heap) * std.saturate(5 - std.length(uv - 0.5) * 10);
-  };
+  const { weather } = clouds;
 
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
   const clouded = (point: shading.Point) => {
     'use gpu';
-    const sun = shading.towardsSun();
-    const rise = (DECK - point.position.y) / std.max(sun.y, 0.06);
-    return sunlit(point) * (1 - deck(point.position.xz + sun.xz * rise) * 0.72);
-  };
-
-  /** The clouds along a ray from the eye: their light, and how much of the sky they hide. */
-  const cloudsAlong = (direction: d.v3f) => {
-    'use gpu';
-    if (direction.y < 0.012) return d.vec4f();
-    const from = cameras.current.$.position;
-    const reach = (DECK - from.y) / direction.y;
-    const at = from.xz + direction.xz * reach;
-    const thick = deck(at);
-    if (thick <= 0) return d.vec4f();
-    // Thicker cloud between this point and the sun shades it: lit rims, dark bellies, and thin
-    // edges towards the sun shine through
-    const sun = shading.towardsSun();
-    const shaded = std.saturate((deck(at + std.normalize(sun.xz + 1e-4) * 140) - thick) * 2.2 + thick * 0.6);
-    const air = shading.settings();
-    const forward = std.pow(std.max(std.dot(direction, sun), 0), 6);
-    const sunlit = air.sunColor * (air.sunIntensity * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
-    const skylit = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
-    const fade = std.exp(-reach / 12000);
-    return d.vec4f(sunlit + skylit * (1 - thick * 0.45), std.sqrt(thick) * fade);
+    return sunlit(point) * clouds.shadowAt(point.position);
   };
 
   /**
@@ -161,7 +117,7 @@ export function create(
     const toward = std.saturate(std.dot(std.normalize(direction.xz + 1e-4), std.normalize(sun.xz + 1e-4)) * 0.5 + 0.5);
     const low = std.saturate(1 - sun.y * 2.5);
     let tint = std.mix(SAGE, PEARL, toward * toward * toward * low);
-    tint = std.mix(tint, NIGHT_AIR, overhead.$.night);
+    tint = std.mix(tint, NIGHT_AIR, weather.$.night);
     return std.mix(sky, (tint / tone.luminance(tint)) * tone.luminance(sky), 0.4);
   };
 
@@ -175,43 +131,122 @@ export function create(
     return std.mix(hazeAlong(direction), line, std.smoothstep(-0.25, 0, direction.y));
   };
 
-  /** The mean thickness, from 1 at the sea, between two heights of air that thins by e over `thins`. */
+  /**
+   * The mean thickness, from 1 at the sea, between two heights of air that thins by e over
+   * `thins`: the exact mean of the exponential, or its series where the two heights nearly meet.
+   */
   const thicknessBetween = (from: number, to: number, thins: number) => {
     'use gpu';
     const low = std.exp(-(from - SEA) / thins);
     const high = std.exp(-(to - SEA) / thins);
-    return std.select((thins * (low - high)) / (to - from), low, std.abs(to - from) < 0.5);
+    const x = (to - from) / thins;
+    return std.select((low - high) / x, low * (1 - x / 2 + (x * x) / 6), std.abs(x) < 1e-3);
   };
 
-  // Aerial perspective: the haze along the ray, thinning with height, dims the land and lays the
-  // horizon's colour over it, so each range further off stands paler than the one before, and
-  // mist lies low over the lakes and valleys. Near the farthest level's edge the land is gone
-  // into the air under the horizon, from any height
+  // The air's volume: for each slice of a column, the light the air the eye has looked through so
+  // far adds under the land's and the clouds' shadows, and the sun's glow from it
+  const volumeTexture = root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
+  const gathered = volumeTexture.createView(d.texture3d(d.f32));
+  const gathering = volumeTexture.createView(d.textureStorage3d('rgba16float', 'write-only'));
+  const clamped = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+  /** How thick the air is at a height, per cell: the haze by colour, and the mist. */
+  const thickness = (height: number) => {
+    'use gpu';
+    const haze = HAZE * std.exp(-(height - SEA) / THINS);
+    const mist = MIST * weather.$.mist * std.exp(-(height - SEA) / POOLS);
+    return d.vec4f(haze, mist);
+  };
+
+  /** The light haze and mist of an optical depth scatter, by the haze's light behind the ray. */
+  const tintOf = (behind: d.v3f, depth: d.v4f) => {
+    'use gpu';
+    return behind * ((depth.xyz + d.vec3f(depth.w * MIST_LIGHT)) / (depth.xyz + d.vec3f(depth.w + 1e-12)));
+  };
+
+  /** The optical depth by colour of the haze and the mist together. */
+  const opticalDepth = (depth: d.v4f) => {
+    'use gpu';
+    return depth.xyz + d.vec3f(depth.w);
+  };
+
+  /** The place a point takes on the screen, from 0 to 1 from its top-left corner. */
+  const screenOf = (position: d.v3f) => {
+    'use gpu';
+    const clip = cameras.current.$.viewProjection * d.vec4f(position, 1);
+    return d.vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+  };
+
+  /** The haze's and the mist's optical depth along a ray from a height, rising by `rise` a cell, over a distance. */
+  const depthAlong = (height: number, rise: number, distance: number) => {
+    'use gpu';
+    const to = height + rise * distance;
+    return d.vec4f(
+      HAZE * (distance * thicknessBetween(height, to, d.f32(THINS))),
+      MIST * weather.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS)),
+    );
+  };
+
+  /** The sun's glow in sunlit air along a direction, by the haze's light. */
+  const glowingAlong = (direction: d.v3f) => {
+    'use gpu';
+    const settings = shading.settings();
+    const forward = std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
+    return settings.sunColor * (settings.sunIntensity * GLOW * forward);
+  };
+
+  /**
+   * The air between the eye and a distance along the ray through a place on the screen: the light
+   * it adds from the volume, and past its last slice from the same haze analytically, and the
+   * light it lets through integrated exactly over the haze's and the mist's heights.
+   */
+  const airAlong = (uv: d.v2f, length: number) => {
+    'use gpu';
+    const distance = std.max(length, 0);
+    const view = cameras.current.$;
+    const direction = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2)).direction;
+    const through = std.exp(std.neg(opticalDepth(depthAlong(view.position.y, direction.y, distance))));
+    const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
+    const coordinate = d.vec3f(uv, (std.min(index, FROXELS[2] - 1) + 0.5) / FROXELS[2]);
+    let added = std.textureSampleLevel(gathered.$, clamped.$, coordinate, 0).xyz * std.min(distance / SLICES[0], 1);
+    if (distance > SLICES[1]) {
+      const from = view.position.y + direction.y * SLICES[1];
+      const depth = depthAlong(from, direction.y, distance - SLICES[1]);
+      const kept = std.exp(std.neg(opticalDepth(depth)));
+      added += (through / kept) * tintOf(hazeAlong(direction), depth) * (1 - kept);
+    }
+    return shading.Air({ added, through });
+  };
+
+  /** The sun's glow in the air the volume holds along a direction, as a share of the sunlight. */
+  const glowAlong = (direction: d.v3f) => {
+    'use gpu';
+    const uv = screenOf(cameras.current.$.position + direction * 1000);
+    return std.textureSampleLevel(gathered.$, clamped.$, d.vec3f(uv, (FROXELS[2] - 0.5) / FROXELS[2]), 0).w;
+  };
+
+  // The air in front of a point, and near the farthest level's edge the air under the horizon
+  // that lies beyond it, from any height
   const air = (point: shading.Point) => {
     'use gpu';
     const eye = cameras.current.$.position;
-    const reach = std.distance(point.position, eye);
-    const haze = HAZE * (reach * thicknessBetween(eye.y, point.position.y, d.f32(THINS)));
-    const mist = MIST * overhead.$.mist * reach * thicknessBetween(eye.y, point.position.y, d.f32(POOLS));
+    const along = airAlong(screenOf(point.position), std.distance(point.position, eye));
     const edge = std.smoothstep(EDGE[0], EDGE[1], std.max(std.abs(point.position.x - eye.x), std.abs(point.position.z - eye.z)));
-    const clear = std.exp(std.neg(haze + d.vec3f(mist)));
-    const behind = hazeAlong(std.neg(point.view));
-    const misted = behind * (mist * MIST_LIGHT);
-    const share = (behind * haze + misted) / (haze + d.vec3f(mist + 1e-6));
-    // At the edge the land gives way to the air under the horizon that lies beyond it
-    return shading.Air({ added: std.mix(share * (1 - clear), airUnder(std.neg(point.view)), edge), through: clear * (1 - edge) });
+    return shading.Air({ added: std.mix(along.added, airUnder(std.neg(point.view)), edge), through: along.through * (1 - edge) });
   };
 
   // The sky's light, and the sun's off the land around: the bake lights its plain ground under
   // the horizon, so the land adds its own colour over that, a surface's own standing in for the
-  // ground's. Sheltered air gets less of it, as it gets less of the sky. Lava warms what stands
-  // near it
+  // ground's, or snow's over the snow line, where snowfields light the rock between them.
+  // Sheltered air gets less of it, as it gets less of the sky. Lava warms what stands near it
   const ambient = (material: shading.Material, point: shading.Point) => {
     'use gpu';
     const air = shading.settings();
     const sunlit = air.sunColor * (air.sunIntensity * std.max(shading.towardsSun().y, 0));
     const below = 0.5 - 0.5 * point.normal.y;
-    const bounce = sunlit * (material.color - BAKED_GROUND) * (BOUNCE * below * material.occlusion);
+    const snowfield = std.smoothstep(SNOW.line - 80, SNOW.line + 40, point.position.y);
+    const ground = std.mix(material.color, SNOWFIELD, snowfield);
+    const bounce = sunlit * (ground - BAKED_GROUND) * (std.mix(BOUNCE, 1, snowfield) * below * material.occlusion);
     const warmth = warmthAt(point.position + point.normal * 0.5) * material.occlusion;
     return environment.ambient(material, point) + material.color * (bounce + warmth);
   };
@@ -228,17 +263,59 @@ export function create(
   });
   const daylight = sky.add(tgpu.fn(environment.daylight).pipe(light.inject()));
 
+  /**
+   * Fills the air's volume, a column of slices for each place on the screen, from the eye
+   * outwards: each slice's haze and mist, lit by the haze's light where the sun is hidden from it
+   * by the land or the clouds and more where it reaches, glowing towards the sun, from the
+   * slice's middle: a sample that moved from frame to frame would shimmer, since the volume keeps
+   * no history.
+   */
+  const fillAir = root
+    .pipe(eye.inject())
+    .pipe(sky.inject())
+    .pipe(light.inject())
+    .createComputePipeline({
+      compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+        'use gpu';
+        if (id.x >= FROXELS[0] || id.y >= FROXELS[1]) return;
+        const uv = (d.vec2f(id.xy) + 0.5) / d.vec2f(FROXELS[0], FROXELS[1]);
+        const ray = cameras.rayOf(cameras.current.$, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
+        const behind = hazeAlong(ray.direction);
+        const sun = shading.towardsSun();
+        const forward = std.pow(std.saturate(std.dot(ray.direction, sun)), NARROW);
+        const glowing = glowingAlong(ray.direction);
+        let added = d.vec3f();
+        let through = d.vec3f(1);
+        let glow = d.f32(0);
+        let from = d.f32(0);
+        for (let slice = 0; slice < FROXELS[2]; slice++) {
+          const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
+          const point = ray.origin + ray.direction * ((from + to) * 0.5);
+          const thick = thickness(point.y);
+          const seen = reaches(point) * clouds.shadowAt(point);
+          const lightIn = tintOf(behind, thick) * (SHADED + (1 - SHADED) * seen) + glowing * seen;
+          const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from));
+          added += through * lightIn * (1 - kept);
+          glow += tone.luminance(through * (1 - kept)) * seen * forward * GLOW;
+          through *= kept;
+          std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), d.vec4f(added, glow));
+          from = to;
+        }
+      }),
+    });
+
+
   const starAt = environment.stars({ cells: 120, chance: 0.3 });
   const behind = (direction: d.v3f) => {
     'use gpu';
     const star = starAt(direction);
     const tint = std.mix(d.vec3f(1, 0.8, 0.6), d.vec3f(0.65, 0.8, 1), star.seed.y);
-    const stars = tint * (std.pow(star.seed.x, 5) * star.disc * overhead.$.night * 0.6);
-    const clouds = cloudsAlong(direction);
+    const stars = tint * (std.pow(star.seed.x, 5) * star.disc * weather.$.night * 0.6);
     // Under the horizon the sky is the air the far land fades into
     const backdrop = std.select(environment.backdrop(direction), airUnder(direction), direction.y < 0.02);
-    const clear = backdrop + environment.sunDisc(direction, 30) + stars;
-    return std.mix(clear, clouds.xyz, clouds.w);
+    const settings = shading.settings();
+    const glow = settings.sunColor * (settings.sunIntensity * SKY_GLOW * glowAlong(direction));
+    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_DISC - 1) * weather.$.night)) + stars + glow;
   };
 
   let hour: number = HOURS[2];
@@ -248,7 +325,7 @@ export function create(
   return {
     light,
     sky,
-    cloudsAlong,
+    airAlong,
     /** How far the night has come, from 0 by day to 1. */
     get night() {
       return std.saturate((-0.03 - sunAt(hour).y) * 8);
@@ -276,16 +353,7 @@ export function create(
     },
 
     /** Moves the day on by the frame's time, and bakes the sky again when its light has moved. */
-    update(frame: Frame, eye: readonly number[]) {
-      // The deck bakes again once the eye, in the drifting air, strays far from its centre
-      const x = eye[0]! + DRIFT.x * frame.time;
-      const z = eye[2]! + DRIFT.y * frame.time;
-      if (!(Math.hypot(x - placed[0]!, z - placed[1]!) < DECK_STRAY)) {
-        placed.splice(0, 2, x, z);
-        overhead.patch({ centre: d.vec2f(x, z) });
-        baking.record(frame.encoder);
-      }
-
+    update(frame: Frame) {
       hour = (hour + (frame.dt * 24) / DAY) % 24;
       const sun = sunAt(hour);
       const moon = moonAt(hour);
@@ -303,7 +371,7 @@ export function create(
           sunIntensity: MOON * risen,
         });
       }
-      overhead.patch({ night: this.night, mist: mistAt(hour) });
+      weather.patch({ night: this.night, mist: mistAt(hour) });
 
       const due = rebake.due(frame.dt);
       if (hour !== baked && (due || Number.isNaN(baked))) {
@@ -312,12 +380,19 @@ export function create(
       }
     },
 
-    initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), baking.initAsync()]),
+    /** Fills the air's volume for the frame, after the shadow's layers and before what the air lies over. */
+    record(frame: Frame) {
+      const pass = frame.encoder.beginComputePass();
+      fillAir.with(pass).dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
+      pass.end();
+    },
+
+    initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync()]),
 
     destroy() {
       light.destroy();
       sky.destroy();
-      heaps.destroy();
+      volumeTexture.destroy();
     },
   };
 }

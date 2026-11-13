@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { changedShare, hover, marked, savePng, stage } from './shoot.ts';
+import { changeOf, hover, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 
@@ -66,7 +66,7 @@ it('measures flicker', async () => {
     for (let frame = 0; frame < 8; frame++) {
       await shot.run(1, 0);
       const now = await shot.pixels();
-      shares.push(changedShare(last, now, 6, changed));
+      shares.push(changeOf(last, now, changed).share);
       last = now;
     }
     const mean = shares.reduce((a, b) => a + b) / shares.length;
@@ -84,7 +84,7 @@ it('measures flicker', async () => {
       await shot.run(40, 0);
       const both = await shot.pixels();
       const band = new Uint8Array(finer.length);
-      changedShare(finer, coarser, 6, band);
+      changeOf(finer, coarser, band);
       const grain = [both, finer, coarser].map((pixels) => grainOf(pixels, band).toFixed(2));
       note += `; band grain ${grain[0]} (finer ${grain[1]}, coarser ${grain[2]})`;
     }

@@ -17,36 +17,47 @@ export function savePng(name: string, width: number, height: number, pixels: Uin
 }
 
 /**
- * The share of pixels whose colour differs by more than `threshold` in a channel between two
- * pictures. Marks each in the red channel of `marked`, if given.
+ * Between two pictures, over the pixels `mask` has set or over all: the share whose colour differs
+ * by more than 6 in a channel, each marked in the red channel of `marks` if given, and the mean
+ * change of a pixel's mean channel.
  */
-export function changedShare(before: Uint8Array, after: Uint8Array, threshold = 6, marked?: Uint8Array) {
-  let changed = 0;
+export function changeOf(before: Uint8Array, after: Uint8Array, marks?: Uint8Array, mask?: Uint8Array) {
+  let [changed, sum, count] = [0, 0, 0];
   for (let at = 0; at < before.length; at += 4) {
-    if (Math.max(...[0, 1, 2].map((c) => Math.abs(before[at + c]! - after[at + c]!))) > threshold) {
+    if (mask && !mask[at / 4]) continue;
+    const deltas = [0, 1, 2].map((c) => Math.abs(before[at + c]! - after[at + c]!));
+    if (Math.max(...deltas) > 6) {
       changed++;
-      if (marked) marked[at] = 255;
+      if (marks) marks[at] = 255;
     }
+    sum += (deltas[0]! + deltas[1]! + deltas[2]!) / 3;
+    count++;
   }
-  return changed / (before.length / 4);
+  return { share: changed / Math.max(count, 1), mean: sum / Math.max(count, 1) };
 }
 
-/** A picture darkened, with the pixels `marks` has red in red, as `changedShare` marks them. */
+/** A picture darkened, with the pixels `marks` has red in red, as `changeOf` marks them. */
 export const marked = (pixels: Uint8Array, marks: Uint8Array) =>
   pixels.map((v, at) => (at % 4 === 3 ? 255 : Math.max(marks[at]!, v >> 2)));
 
 /**
- * The share of pixels that flicker over three pictures: brighter then darker, or darker then
- * brighter, by more than `threshold` in their summed channels each time. An edge that moves on
- * changes a pixel once; one that crawls changes it back.
+ * The share of pixels, of those `mask` has set or of all, that flicker over three pictures:
+ * brighter then darker, or darker then brighter, by more than `threshold` in their summed channels
+ * each time, each marked in the green channel of `marks` if given. An edge that moves on changes a
+ * pixel once; one that crawls changes it back.
  */
-export function flickerShare(first: Uint8Array, second: Uint8Array, third: Uint8Array, threshold = 6) {
-  let flickered = 0;
+export function flickerShare(first: Uint8Array, second: Uint8Array, third: Uint8Array, threshold = 6, mask?: Uint8Array, marks?: Uint8Array) {
+  let [flickered, count] = [0, 0];
   for (let at = 0; at < first.length; at += 4) {
+    if (mask && !mask[at / 4]) continue;
     const [a, b, c] = [first, second, third].map((p) => p[at]! + p[at + 1]! + p[at + 2]!) as [number, number, number];
-    if ((b - a > threshold && b - c > threshold) || (a - b > threshold && c - b > threshold)) flickered++;
+    if ((b - a > threshold && b - c > threshold) || (a - b > threshold && c - b > threshold)) {
+      flickered++;
+      if (marks) marks[at + 1] = 255;
+    }
+    count++;
   }
-  return flickered / (first.length / 4);
+  return flickered / Math.max(count, 1);
 }
 
 /** Puts the eye where a standing player's would be `lift` over ground at `ground`, whatever the body's height. */
@@ -102,11 +113,8 @@ function half(bits: number) {
   return sign * 2 ** (exponent ? exponent - 15 : -14) * ((exponent ? 1 : 0) + fraction / 1024);
 }
 
-/**
- * Reads an `rgba16float` texture for colour no surface should make: how many pixels are not
- * finite or are negative, how many are brighter in a channel than `hot`, and the brightest.
- */
-export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000, marks?: Uint8Array) {
+/** Reads an `rgba16float` texture back from the GPU, four values a pixel. */
+export async function halvesOf(root: TgpuRoot, texture: GPUTexture) {
   const { device } = root;
   const { width, height } = texture;
   const stride = Math.ceil((width * 8) / 256) * 256;
@@ -116,19 +124,33 @@ export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000,
   device.queue.submit([encoder.finish()]);
   await buffer.mapAsync(GPUMapMode.READ);
   const words = new Uint16Array(buffer.getMappedRange());
+  const values = new Float32Array(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width * 4; x++) values[y * width * 4 + x] = half(words[y * (stride / 2) + x]!);
+  }
+  buffer.destroy();
+  return values;
+}
+
+/**
+ * Reads an `rgba16float` texture for colour no surface should make: how many pixels are not
+ * finite or are negative, how many are brighter in a channel than `hot`, and the brightest.
+ */
+export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000, marks?: Uint8Array) {
+  const { width, height } = texture;
+  const values = await halvesOf(root, texture);
   const found = { broken: 0, hot: 0, brightest: 0, where: [0, 0] };
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
-      const at = y * (stride / 2) + x * 4;
-      const most = Math.max(half(words[at]!), half(words[at + 1]!), half(words[at + 2]!));
-      const least = Math.min(half(words[at]!), half(words[at + 1]!), half(words[at + 2]!));
+      const at = (y * width + x) * 4;
+      const most = Math.max(values[at]!, values[at + 1]!, values[at + 2]!);
+      const least = Math.min(values[at]!, values[at + 1]!, values[at + 2]!);
       if (!(least >= 0) || most === Infinity) found.broken++;
       else if (most > hot) found.hot++;
-      if (marks && !(most <= hot)) marks[(y * width + x) * 4 + 1] = 255;
+      if (marks && !(most <= hot)) marks[at + 1] = 255;
       if (most > found.brightest && most < Infinity) Object.assign(found, { brightest: most, where: [x, y] });
     }
   }
-  buffer.destroy();
   return found;
 }
 

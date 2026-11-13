@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { changedShare, flickerShare, marked, savePng, stage } from './shoot.ts';
+import { changeOf, flickerShare, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 /** Frames each measure steps through. */
@@ -45,7 +45,7 @@ it('measures shadow pop and shimmer', async () => {
       step(n);
       await shot.run(1, 0);
       const now = await shot.pixels();
-      shares.push(changedShare(last, now, 6, changes));
+      shares.push(changeOf(last, now, changes).share);
       if (n > 1) flickers.push(flickerShare(before, last, now));
       before = last;
       last = now;
@@ -101,7 +101,7 @@ it('measures shadow pop and shimmer', async () => {
     await shot.run(2, 0);
     const after = await shot.pixels();
     const changes = new Uint8Array(after.length);
-    notes.push(`level ${level}: ${(changedShare(before, after, 6, changes) * 100).toFixed(3)}% of pixels change`);
+    notes.push(`level ${level}: ${(changeOf(before, after, changes).share * 100).toFixed(3)}% of pixels change`);
     if (process.env.DIFF) savePng(`shadow-level${level}`, WIDTH, HEIGHT, marked(after, changes));
   }
   shot.destroy();

@@ -64,6 +64,25 @@ function towersOf(maps: ArrayLike<number>, level: number) {
   return towers;
 }
 
+/**
+ * How many columns of a level's map stand as needles: falling more than `STEEPER` cells a cell to
+ * the column `REACH` cells off on six of the eight sides, where even a horn's tip joins its ridge
+ * on more than two.
+ */
+function needlesOf(maps: ArrayLike<number>, level: number) {
+  const [REACH, STEEPER] = [3, 3];
+  const height = (x: number, z: number) => maps[(level * SPAN + z) * SPAN + x]! & HEIGHT_MASK;
+  const ways = [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] as const;
+  let needles = 0;
+  for (let z = REACH; z < SPAN - REACH; z++) {
+    for (let x = REACH; x < SPAN - REACH; x++) {
+      const falls = ways.filter(([dx, dz]) => height(x, z) - height(x + dx * REACH, z + dz * REACH) > REACH * STEEPER * (1 << level));
+      if (falls.length >= 6) needles++;
+    }
+  }
+  return needles;
+}
+
 /** A map of the land from above, one level a picture, north up: for choosing where to stand. `HILL=1` shades it grey in raking light. */
 it('maps the land', async () => {
   const shot = await stage(64, 64);
@@ -78,6 +97,7 @@ it('maps the land', async () => {
   }
   console.log(`relief over ${SEA + 250}: ${[700, 350, 175, 90].map((wavelength, at) => `±${Math.round(reliefOf(maps, 3 - at, wavelength))} at ${wavelength}`).join(', ')}`);
   console.log(`towers on levels 0 to 5: ${[0, 1, 2, 3, 4, 5].map((level) => towersOf(maps, level)).join(' / ')}`);
+  console.log(`needles on levels 0 to 5: ${[0, 1, 2, 3, 4, 5].map((level) => needlesOf(maps, level)).join(' / ')}`);
   for (const level of (process.env.LEVELS ?? '6,4,2').split(',').map(Number)) {
     const scale = 3;
     const pixels = new Uint8Array(SPAN * SPAN * scale * scale * 4);

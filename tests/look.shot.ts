@@ -113,4 +113,4 @@ it('takes the stills', async () => {
   });
   savePng(only || spots.length ? 'sheet-some' : 'sheet', columns * FRAME[0], rows * FRAME[1], sheet);
   writeFileSync('shots/look.txt', notes.join('\n'));
-}, 600_000);
+}, 1_800_000);

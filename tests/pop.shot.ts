@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { changedShare, marked, savePng, stage } from './shoot.ts';
+import { changeOf, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 
@@ -42,7 +42,7 @@ it('measures pop as levels move', async () => {
     await shot.run(3, 0);
     const after = await shot.pixels();
     const marks = new Uint8Array(after.length);
-    const changed = changedShare(before, after, 6, marks);
+    const changed = changeOf(before, after, marks).share;
     if (process.env.DIFF) savePng(`pop-${tag(name)}`, WIDTH, HEIGHT, marked(after, marks));
     return changed;
   }
@@ -107,7 +107,7 @@ it('measures pop as levels move', async () => {
     const coarser = await shot.pixels();
     loam.showBands();
     const marks = new Uint8Array(finer.length);
-    const seam = changedShare(finer, coarser, 6, marks);
+    const seam = changeOf(finer, coarser, marks).share;
     // How far the two differ where they do, and how far the finer is brighter on average there:
     // a bias shows as a ring, a difference without one as texture
     let sum = 0;

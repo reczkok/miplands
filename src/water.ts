@@ -1,5 +1,5 @@
 import { bindings, cameras, environment, materials, passes, shading } from '@typegpu/kit';
-import { perlin2d, randf } from '@typegpu/noise';
+import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuUniform } from 'typegpu';
 import { heightOf } from './land.ts';
 import { LEVELS, octaveOf, SPAN, type Terrain } from './terrain.ts';
@@ -8,12 +8,6 @@ import { LEVEL, WET, waveOf, type Fluid } from './fluid.ts';
 const DEEP = d.vec3f(0.003, 0.03, 0.055);
 const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
 const FOAM = d.vec3f(0.75, 0.8, 0.78);
-/**
- * Light shafts: the steps each pixel takes towards the sun, the share each step keeps of the
- * last's weight, how narrow a cone about the sun they fill, the sun's heights over which they fade
- * out, and how bright they are.
- */
-const SHAFTS = { steps: 16, decay: 0.95, narrow: 4, low: [0.15, 0.5], strength: 0.2 } as const;
 /** Water running this fast, in cells a second, starts to whiten, and its edges foam from this fast. */
 const RUNS = 3;
 const FRONTS = 0.5;
@@ -121,8 +115,12 @@ export function create(
   land: Land,
   terrain: Terrain,
   time: TgpuUniform<d.F32>,
-  /** The clouds along a ray from the eye, as light and cover, for the sea to mirror. */
-  cloudsAlong: (direction: d.v3f) => d.v4f,
+  clouds: {
+    /** The clouds a ray from a point meets, as light and cover, for the sea to mirror. */
+    readonly mirrored: (from: d.v3f, direction: d.v3f) => d.v4f;
+    /** The clouds before a pixel's land, by its place and depth, as light and what they let through. */
+    readonly over: (pixel: d.v2f, uv: d.v2f, depth: number) => d.v4f;
+  },
   fluid: Fluid,
 ) {
   const map = terrain.maps.as('readonly');
@@ -217,8 +215,8 @@ export function create(
     'use gpu';
     const direction = shading.reflectionOf(point, material.roughness);
     const soft = std.reflect(std.neg(point.view), std.normalize(std.mix(d.vec3f(0, 1, 0), point.normal, 0.3)));
-    const clouds = cloudsAlong(soft);
-    let reflection = std.mix(environment.reflection(direction, material.roughness), clouds.xyz, clouds.w);
+    const mirrored = clouds.mirrored(point.position, soft);
+    let reflection = std.mix(environment.reflection(direction, material.roughness), mirrored.xyz, mirrored.w);
     // Looking down into the water the mirror is too faint to be worth the trace
     const glancing = std.pow(1 - std.saturate(std.dot(point.normal, point.view)), 5);
     const near = 1 - std.smoothstep(TRACED[0], TRACED[1], std.distance(point.position, cameras.current.$.position));
@@ -346,43 +344,13 @@ export function create(
     return d.vec3f(std.mix(land, water, covered));
   };
 
-  /**
-   * Light shafts: the sun's light scattered towards the eye through the air, where clear sky shows
-   * between the land, the clouds and the sun on the screen. Each pixel steps towards the sun's
-   * place there, from a start TAA's frames shift, and counts the clear sky it passes, the nearer
-   * steps counting most.
-   */
-  const shaftsAt = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
-    'use gpu';
-    const view = cameras.current.$;
-    const sun = shading.towardsSun();
-    const ray = cameras.rayOf(view, d.vec2f(corner.uv.x * 2 - 1, 1 - corner.uv.y * 2));
-    const facing = std.pow(std.saturate(std.dot(ray.direction, sun)), SHAFTS.narrow);
-    const low = 1 - std.smoothstep(SHAFTS.low[0], SHAFTS.low[1], sun.y);
-    if (facing * low <= 0.002 || sun.y < 0) return d.vec3f();
-    const clip = view.viewProjection * d.vec4f(view.position + sun * 100, 1);
-    const toward = (d.vec2f(clip.x, -clip.y) / clip.w) * 0.5 + 0.5 - corner.uv;
-    randf.seed3(d.vec3f(corner.position.xy, time.$ * 60));
-    const start = randf.sample();
-    let sky = d.f32(0);
-    let weight = d.f32(0);
-    for (let n = 0; n < SHAFTS.steps; n++) {
-      const along = corner.uv + toward * ((d.f32(n) + start) / SHAFTS.steps);
-      const kept = std.pow(SHAFTS.decay, d.f32(n));
-      weight += kept;
-      if (std.any(std.lt(along, d.vec2f())) || std.any(std.ge(along, d.vec2f(1)))) continue;
-      if (std.textureLoad(scenery.$.depth, d.vec2i(along * drawn.$), 0) < 1) continue;
-      const through = cameras.rayOf(view, d.vec2f(along.x * 2 - 1, 1 - along.y * 2)).direction;
-      sky += kept * (1 - cloudsAlong(through).w);
-    }
-    const air = shading.settings();
-    return air.sunColor * (air.sunIntensity * SHAFTS.strength * facing * low * (sky / weight));
-  };
-
+  // The clouds lie over the land and the sea alike, from the land's depth: under the sea's
+  // surface no cloud lies
   const pixelOf = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
     'use gpu';
     const color = watered(corner);
-    return seen(color + shaftsAt(corner));
+    const cloud = clouds.over(corner.position.xy, corner.uv, std.textureLoad(scenery.$.depth, d.vec2i(corner.position.xy), 0));
+    return seen(color * cloud.w + cloud.xyz);
   };
 
   /**

@@ -1,5 +1,5 @@
 import { Kind, SEA } from './cells.ts';
-import { DECK } from './sky.ts';
+import { BASE } from './clouds.ts';
 import type { Surface } from './terrain.ts';
 
 /** The way the wind blows over the land, along x and z, and how far upwind a slope is read. */
@@ -57,7 +57,7 @@ export function create(surfaceAt: (x: number, z: number) => Surface | undefined,
     // Birds circle over the highest ground around, clear of a slope beside the column
     let base = surface.height;
     for (let n = 0; n < 8; n++) base = Math.max(base, heightAt(at[0] + Math.cos(n * 0.785) * RADIUS * 1.5, at[1] + Math.sin(n * 0.785) * RADIUS * 1.5) ?? base);
-    const top = Math.max(base + HEIGHT, DECK);
+    const top = Math.max(base + HEIGHT, BASE);
     const thermal = warmth > 0 && roll() < 0.75 ? { x: at[0], z: at[1], base, rise: warmth * (0.8 + roll() * 0.4), top } : null;
     squares.set(key, thermal);
     return thermal ?? undefined;

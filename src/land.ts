@@ -17,9 +17,9 @@ export const clumpOf = (cell: d.v2f) => {
 export const COLORS = [
   d.vec3f(),
   d.vec3f(0.2, 0.115, 0.065),
-  d.vec3f(0.17, 0.155, 0.135),
+  d.vec3f(0.22, 0.2, 0.175),
   d.vec3f(0.46, 0.37, 0.23),
-  d.vec3f(0.05, 0.14, 0.024),
+  d.vec3f(0.06, 0.135, 0.03),
   d.vec3f(1, 0.55, 0.2),
   d.vec3f(0.07, 0.045, 0.03),
   d.vec3f(0.035, 0.115, 0.025),
@@ -49,7 +49,7 @@ export const colorOf = (kind: number) => {
   return d.vec3f(PALETTE.$[kind]);
 };
 const STRAW = d.vec3f(0.3, 0.25, 0.08);
-/** The muted olive of the meadows high on the ranges. */
+/** The muted olive of the meadows high on the ranges and of the lowland's drier turf. */
 const MEADOW = d.vec3f(0.15, 0.15, 0.065);
 /** The colour of turf, from lush at 0 to dry at 1. */
 export const turfOf = (dry: number) => {
@@ -321,10 +321,10 @@ const CHARACTER = 7000;
 /**
  * Gullies and spurs: the longest wavelength the land erodes in, each next half as long, how many,
  * the relief of each as a share of its wavelength, so a range is rough at every scale, how much
- * an octave gives way to the slope it lands on, the share of its slope that steers the next, and
+ * an octave gives way to the slope it lands on, and the finest two on walls, the share of its slope that steers the next, and
  * how strongly the far land shades them on soft ground.
  */
-export const GULLIES = { longest: 700, octaves: 4, relief: 0.3, damped: 0.4, branch: 0.15, soft: 0.3 };
+export const GULLIES = { longest: 700, octaves: 4, relief: 0.3, damped: 0.4, walls: 1.5, branch: 0.15, soft: 0.3 };
 /** The cells across which the fall line is measured. */
 const FALL = 320;
 /**
@@ -522,8 +522,10 @@ const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
     // theirs steers it, and it fades where the flow stalls, so it never spins round a peak or a pit
     const fall = flow / std.max(std.length(flow), 1e-4);
     const gully = gulliesAt(q, wavelength, d.vec2f(-fall.y, fall.x));
-    // Each octave weighs less where the land is already steep, so slopes never stack into walls
-    const relief = (wavelength * GULLIES.relief * reach * std.smoothstep(0.1, 0.5, std.length(flow))) / (1 + GULLIES.damped * std.dot(slope, slope));
+    // Each octave weighs less where the land is already steep, so slopes never stack into walls;
+    // the finest weigh much less, so steep walls stay solid and spurs end in broad horns
+    const damped = std.select(d.f32(GULLIES.damped), d.f32(GULLIES.walls), octave >= 2);
+    const relief = (wavelength * GULLIES.relief * reach * std.smoothstep(0.1, 0.5, std.length(flow))) / (1 + damped * std.dot(slope, slope));
     rugged += gully.x * relief * kept(wavelength, spacing);
     slope += gully.yz * relief;
     flow += gully.yz * relief * GULLIES.branch;
@@ -800,7 +802,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   }
   if (ash > 0.5 && height > SEA + 3) kind = Kind.ash;
   // A volcanic field's lowland lies on dark flows of old lava
-  if (country.w * inland * (1 - table) > 0.5 && kind === Kind.grass && patchy + perlin2d.sample(q / 420 + 6.6) > 0.1) kind = Kind.basalt;
+  if (country.w * inland * (1 - table) * (1 - range.foot) > 0.5 && kind === Kind.grass && patchy + perlin2d.sample(q / 420 + 6.6) > 0.1) kind = Kind.basalt;
   if (pond > 0) kind = Kind.water;
 
   // Woods fill the wet valleys and thin out up the slopes; on the ranges they cloak the flanks up to
@@ -863,12 +865,13 @@ export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
 export const alpineToneOf = (height: number, tread: number, spacing: number) => {
   'use gpu';
   const bands = 0.88 + 0.17 * perlin2d.sample(d.vec2f(tread * 0.5, 1.3)) * kept(STRATA.band * 2, spacing);
-  return std.mix(1, 0.45 * bands, std.smoothstep(ALPINE.treeline - 100, ALPINE.bare, height));
+  return std.mix(1, 0.8 * bands, std.smoothstep(ALPINE.treeline - 100, ALPINE.bare, height));
 };
 
 /**
  * The colour of the top of a ground of `kind` `height` cells high around `xz`, under the cover its
- * place grows: moss where it lies wet and sheltered, leaf litter under woods, rock that darkens in
+ * place grows: moss where it lies wet and sheltered and under the treeline on rock, leaf litter
+ * under woods, rock that darkens in
  * bands over the treeline, and the land's slow changes of tone, all fixed in the world and filtered
  * to cells `spacing` wide.
  */
@@ -876,12 +879,20 @@ export const groundColorOf = (kind: number, dry: number, forest: number, height:
   'use gpu';
   const p = xz + SEED;
   let color = colorOf(kind);
-  if (kind === Kind.grass) color = std.mix(turfOf(dry), MEADOW, std.smoothstep(SEA + 120, SEA + 450, height) * 0.75);
+  if (kind === Kind.grass) {
+    color = std.mix(turfOf(dry), MEADOW, std.smoothstep(SEA + 120, SEA + 450, height) * 0.75);
+    // Across the lowland turf turns from moss to olive over a few kilometres, and in patches
+    const tint = perlin2d.sample(p / 2400 + 21.7) + 0.5 * perlin2d.sample(p / 600 + 9.9) * kept(600, spacing);
+    color = std.mix(color, MEADOW, std.saturate(tint * 1.6) * 0.55);
+    color = std.mix(color, MOSS, std.saturate(-tint * 1.6) * 0.45);
+  }
   const soft = kind === Kind.grass || kind === Kind.soil || kind === Kind.stone;
   const mossy = perlin2d.sample(p / 23 + 7.1) * kept(23, spacing) + perlin2d.sample(p / 96 + 2.9) * 0.7 + (0.55 - dry) * 1.2;
+  // Moss keeps to rock under the treeline
+  const mossGrows = std.select(d.f32(1), 1 - std.smoothstep(ALPINE.treeline - 200, ALPINE.treeline, height), kind === Kind.stone);
   const strewn = forest * 1.8 + perlin2d.sample(p / 13 + 4.4) * 0.4 * kept(13, spacing) - 0.25;
   if (soft) {
-    color = std.mix(color, MOSS, std.saturate(mossy * 1.5) * 0.65);
+    color = std.mix(color, MOSS, std.saturate(mossy * 1.5) * 0.65 * mossGrows);
     if (kind !== Kind.stone) color = std.mix(color, LITTER, std.saturate(strewn) * 0.7);
   }
   if (kind === Kind.stone) color = color * alpineToneOf(height, stratumOf(height, xz), spacing);

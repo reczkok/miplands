@@ -15,6 +15,15 @@ const LOOK = 16000;
 const STRIDE = 0.025;
 const COLUMNS = 34;
 const STEPS = 450;
+/**
+ * The next level in turn traces again after this many frames, or for each time the sun moves
+ * this far as a unit direction, as far as it moves over those frames at the day's own pace and
+ * 60 frames a second: however fast the day runs, a level's shadows lag the sun by no more.
+ */
+const EVERY = 4;
+const TRAVEL = 5.6e-4;
+/** The sun moving this far in a frame has jumped, as a skip of the hour does: every level traces again. */
+const JUMP = 0.01;
 /** The sun's disc is this wide, in radians: a shadow's edge softens with its caster's distance. */
 const DISC = 0.0093;
 
@@ -140,34 +149,44 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
 
   const levels = (1 << LEVELS) - 1;
   let next = 0;
+  let frames = 0;
+  let travel = 0;
   let pending = levels;
+  const sun = [0, 0, 0];
 
   return {
     sunlit,
 
     /**
-     * Traces the levels the land filled again this frame, and one more in turn, towards the sun.
-     * `refilled` has a bit per level; `towards` is the direction to the sun.
+     * Traces the levels the land filled again this frame, and the next in turn as `EVERY` and
+     * `TRAVEL` say, towards the sun, or all of them once the sun jumps. `refilled` has a bit per level;
+     * `towards` is the direction to the sun.
      */
     record(frame: Frame, towards: ArrayLike<number>, refilled: number) {
+      const moved = Math.hypot(towards[0]! - sun[0]!, towards[1]! - sun[1]!, towards[2]! - sun[2]!);
+      if (moved > JUMP) pending = levels;
+      sun.splice(0, 3, towards[0]!, towards[1]!, towards[2]!);
+      travel = Math.min(travel + moved, TRAVEL * LEVELS);
+      let traced = (refilled | pending) & levels;
+      const turns = Math.max(Math.floor(travel / TRAVEL), ++frames >= EVERY ? 1 : 0);
+      if (turns > 0) {
+        for (let turn = 0; turn < turns; turn++) traced |= 1 << ((next + turn) % LEVELS);
+        next = (next + turns) % LEVELS;
+        travel = Math.max(travel - turns * TRAVEL, 0);
+        frames = 0;
+      }
+      pending = 0;
+      if (traced === 0) return;
       const across = Math.hypot(towards[0]!, towards[2]!) || 1;
-      const turn = 1 << next;
-      next = (next + 1) % LEVELS;
       aim.write({
         way: d.vec2f(towards[0]! / across, towards[2]! / across),
         climb: towards[1]! / across,
         near,
-        levels: (refilled | turn | pending) & levels,
+        levels: traced,
       });
-      pending = 0;
       const pass = frame.encoder.beginComputePass();
       trace.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
       pass.end();
-    },
-
-    /** Traces every level at the next `record`, after a jump of the sun or of the eye. */
-    retrace() {
-      pending = levels;
     },
 
     initAsync: () => trace.initAsync(),

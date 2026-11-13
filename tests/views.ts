@@ -11,6 +11,8 @@ export interface View {
   /** Where to stand, `lift` above the ground, and where to look. Default the start. */
   at?: readonly [x: number, z: number];
   lift?: number;
+  /** The eye's height above the sea's floor in place of `lift`, never under the ground. */
+  height?: number;
   yaw?: number;
   pitch?: number;
   /** Changes the world before the picture: `x`, `y`, `z` is the cell under the player. */
@@ -35,7 +37,13 @@ const LOOKOUT = [3900, -3300] as const;
 /** The summit of the range across the lake, some 1,560 cells up, and the way back down to the start. */
 const SUMMIT = [3983, -8405] as const;
 const HOMEWARD = Math.atan2(-(HOME_X - SUMMIT[0]), -(HOME_Z - SUMMIT[1]));
+/** On the way up the summit from the start, some 560 and 1,400 cells from its top. */
+const FLANK = [SUMMIT[0] + (HOME_X - SUMMIT[0]) * 0.09, SUMMIT[1] + (HOME_Z - SUMMIT[1]) * 0.09] as const;
+const FOOT = [SUMMIT[0] + (HOME_X - SUMMIT[0]) * 0.12, SUMMIT[1] + (HOME_Z - SUMMIT[1]) * 0.12] as const;
 
+/** Towards the moon at night. */
+const MOON = towards(NIGHT);
+const MOONWARD = Math.atan2(-MOON.x, -MOON.z);
 /** Towards the low sun at golden hour, through the trees behind the start. */
 const SUN = towards(17.6);
 const SUNWARD = Math.atan2(-SUN.x, -SUN.z);
@@ -250,6 +258,17 @@ export const VIEWS: View[] = [
   // High over the range's flanks towards its summit, its slopes reaching off to the horizon
   { name: 'ridges', hour: 17.3, at: [2600, -6200], lift: 600, yaw: -0.6, pitch: -0.22 },
   { name: 'summit', hour: 16, at: SUMMIT, lift: 6, yaw: HOMEWARD, pitch: -0.25 },
+  // Over the night's cloud from the summit, towards the moon
+  { name: 'moonlit', hour: NIGHT, at: SUMMIT, lift: 4, yaw: MOONWARD, pitch: Math.min(Math.asin(MOON.y) - 0.3, 0.6) },
+  // Over the cloud from the summit, in it on the way up, and under its base on a lower slope
+  ...[NOON, GOLDEN].flatMap((hour) => {
+    const suffix = hour === NOON ? '' : '-golden';
+    return [
+      { name: `above-clouds${suffix}`, hour, at: SUMMIT, lift: 4, yaw: HOMEWARD, pitch: -0.1 },
+      { name: `in-cloud${suffix}`, hour, at: FLANK, height: 1100, yaw: HOMEWARD + Math.PI, pitch: 0.12 },
+      { name: `under-cloud${suffix}`, hour, at: FOOT, lift: 16, yaw: HOMEWARD, pitch: 0.2 },
+    ];
+  }),
   {
     name: 'glide',
     hour: 16.5,
@@ -330,9 +349,14 @@ export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View)
   // The scene sets the player on the ground in the frame after the land arrives
   await shot.run(1);
   const ground = blocks.ground(x, z);
-  hover(player, ground, view.lift ?? 0);
+  hover(player, ground, view.height === undefined ? (view.lift ?? 0) : Math.max(2, view.height - ground));
   view.before?.(loam, x, ground - 1, z);
   await shot.run(Math.round((view.wait ?? 0.2) * 30), 1 / 30);
   loam.settle();
   await shot.run(40, 1 / 60);
+  // Particles near the eye, such as the rush of a wisp caught on arrival, die out before the
+  // picture, the eye held where it stands
+  const placed = [...player.position];
+  await shot.run(120, 1 / 60);
+  player.position.splice(0, 3, ...placed);
 }

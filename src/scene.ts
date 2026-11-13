@@ -19,6 +19,7 @@ import { d, std, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
+import * as cloudsOf from './clouds.ts';
 import * as bodiesOf from './bodies.ts';
 import * as creaturesOf from './creatures.ts';
 import * as effectsOf from './effects.ts';
@@ -172,14 +173,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
-  const faces = facesOf.create(root, terrain, shown, options.blocks);
+  const faces = facesOf.create(root, terrain, shown, view, options.blocks);
   const aimed = highlightOf.create(root);
   const lamps = table.create(root, lighting.PointLight, {
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
   });
   const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY });
-  const day = skyOf.create(root, lamps, time, shadow.sunlit, fluid.warmthAt);
+  const clouds = cloudsOf.create(root, time);
+  const day = skyOf.create(root, lamps, view, clouds, { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt });
   const { light } = day;
   const air = airOf.create(terrain.surfaceAt, () => 1 - day.night);
   const grass = grassOf.create(terrain, time, shown);
@@ -203,6 +205,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       lit: { format: 'rgba16float', sampled: true },
       // The window's water, which the sea reads where it covers the land
       waterline: { format: 'rgba32uint', sampled: true },
+      // The clouds marched at a quarter of each side: their light and what they let through, and
+      // the distance of the land each low pixel marched to
+      cloud: { format: 'rgba16float', scale: 1 / cloudsOf.SHRINK, sampled: true, storage: true },
+      cloudLand: { format: 'r32float', scale: 1 / cloudsOf.SHRINK, sampled: true, storage: true },
+      cloudKept: { format: 'rgba16float', scale: 1 / cloudsOf.SHRINK, sampled: true, storage: true },
+      cloudKeeping: { format: 'rgba16float', scale: 1 / cloudsOf.SHRINK, sampled: true, storage: true },
+      cloudDepthKept: { format: 'rg32float', scale: 1 / cloudsOf.SHRINK, sampled: true, storage: true },
+      cloudDepthKeeping: { format: 'rg32float', scale: 1 / cloudsOf.SHRINK, sampled: true, storage: true },
     },
     { resolution: () => Math.min(1, Math.sqrt(pixels / (surface.width * surface.height))) },
   );
@@ -217,10 +227,25 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
   aa.enable(options.smooth !== false);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline });
-  const sea = waterOf.create(land(), terrain, time, day.cloudsAlong, fluid);
+  const overhead = cloudsOf.layer(root, clouds, {
+    targets: () => ({
+      depth: screen.textures.depth,
+      light: screen.textures.cloud,
+      far: screen.textures.cloudLand,
+      kept: [screen.textures.cloudKept, screen.textures.cloudKeeping],
+      keptDepth: [screen.textures.cloudDepthKept, screen.textures.cloudDepthKeeping],
+    }),
+    regions: { low: screen.regions.cloud, drawn: screen.regions.lit },
+    fills: (cfg) => cfg.pipe(view.inject()).pipe(day.sky.inject()).pipe(light.inject()),
+    airAlong: day.airAlong,
+  });
+  const sea = waterOf.create(land(), terrain, time, { mirrored: clouds.mirrored, over: overhead.over }, fluid);
   // What the land, lava, sea and vapour draw reads noise's gradients from, not hashes, repeating
   // every so many cells of noise
   const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
+  // The depth of the rings where their levels fade, laid first, so the scene shades only what
+  // stays in front
+  const fades = passes.create(root, screen, { depth: passes.depth }, { jitter: aa.jitter }).pipe(view.inject());
   const scene = passes
     .create(root, screen, { hdr: passes.color, depth: passes.depth }, { jitter: aa.jitter })
     .pipe(view.inject())
@@ -232,7 +257,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .pipe(view.inject());
   // The sea draws over the finished land, whose depth and colour it reads
   const over = passes
-    .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: { scenery: sea.part } })
+    .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: { scenery: sea.part, clouds: overhead.part } })
     .pipe(view.inject())
     .pipe(gradients.inject())
     .pipe(day.sky.inject())
@@ -253,6 +278,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     scene.add(faces.drawing),
     scene.add(faces.handover),
     scene.add(faces.rings),
+    scene.add(faces.fading),
     scene.add(fluid.lava),
     scene.add(grass.drawing),
     scene.add(pebbles.drawing),
@@ -262,6 +288,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     scene.add(day.background),
     scene.add(aimed.drawing),
   ];
+  const fading = [fades.add(faces.fadingDepth)];
   const waves = [lined.add(fluid.water)];
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth)];
@@ -287,7 +314,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = performance.now();
-  await pipelines.compile([terrain, fluid, faces, shadow, day, effects, scene, lined, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, faces, shadow, clouds, day, overhead, effects, fades, scene, lined, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
   player.position.splice(0, 3, ...SPAWN.position);
@@ -619,7 +646,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       effects.trail(eye, gliding ? velocity : [0, 0, 0], player.surge);
       birds.update(frame.dt, eye[0], eye[2]);
       effects.record(frame, player.position, day.dark);
-      day.update(frame, eye);
+      day.update(frame);
+      const towards = skyOf.towards(day.hour);
+      clouds.update(frame, eye, [towards.x, towards.y, towards.z]);
       if (Math.abs(day.night - keyed) > 0.01) {
         keyed = day.night;
         adapted.settings.patch({ key: 0.18 - 0.15 * keyed, highest: 24 - 21 * keyed });
@@ -638,8 +667,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const bodiesNear = creatures.actors.some((actor, i) => creatures.shown(i) && Math.hypot(actor.x - eye[0], actor.z - eye[2]) < shadowOf.AROUND * 1.5);
       const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
       shadow.record(frame, day.hour, skyOf.towards, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0, (stale & 0b111) !== 0);
-      scene.record(frame, drawn);
+      day.record(frame);
+      fades.record(frame, fading);
+      scene.record(frame, drawn, { clear: ['hdr'] });
       lined.record(frame, waves, { clear: ['waterline'] });
+      overhead.record(frame, eye, [towards.x, towards.y, towards.z]);
       over.record(frame, water);
       level.record(frame, surfaced, kept);
       aloft.record(frame, airborne, kept);
@@ -652,7 +684,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, screen, day, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain, gradients]) {
+      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, screen, day, clouds, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain, gradients]) {
         made.destroy();
       }
     },

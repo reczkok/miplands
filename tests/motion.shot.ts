@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { facing } from '../src/player.ts';
 import { FAR, FOV, nearFor } from '../src/scene.ts';
-import { depthsOf, savePng, stage } from './shoot.ts';
+import { changeOf, depthsOf, flickerShare, marked, savePng, stage } from './shoot.ts';
 import { place, VIEWS } from './views.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
@@ -23,6 +23,8 @@ const MOVES = [
   ['turn 0.01°', 0, 0.01],
   ['turn 0.05°', 0, 0.05],
 ] as const;
+/** With `MOVING=1` the world's time runs, the hour held, so the clouds and their shadows drift. */
+const MOVING = Boolean(process.env.MOVING);
 /** The slow glide: cells a frame along the view, and frames. */
 const GLIDE = [0.25, 36] as const;
 
@@ -37,37 +39,6 @@ function farMask(depths: Float32Array, size: readonly [number, number], near: nu
     }
   }
   return mask;
-}
-
-/** Over the masked pixels: the share whose brightest channel changes by more than 6, and the mean change of their mean channel. */
-function change(before: Uint8Array, after: Uint8Array, mask: Uint8Array, marks?: Uint8Array) {
-  let [changed, sum, count] = [0, 0, 0];
-  for (let at = 0; at < mask.length; at++) {
-    if (!mask[at]) continue;
-    const deltas = [0, 1, 2].map((c) => Math.abs(before[at * 4 + c]! - after[at * 4 + c]!));
-    if (Math.max(...deltas) > 6) {
-      changed++;
-      if (marks) marks[at * 4] = 255;
-    }
-    sum += (deltas[0]! + deltas[1]! + deltas[2]!) / 3;
-    count++;
-  }
-  return { share: changed / Math.max(count, 1), mean: sum / Math.max(count, 1) };
-}
-
-/** Over the masked pixels, the share that turn brighter then darker, or darker then brighter, by more than 6 each time. */
-function reversals(first: Uint8Array, second: Uint8Array, third: Uint8Array, mask: Uint8Array, marks?: Uint8Array) {
-  let [flickered, count] = [0, 0];
-  for (let at = 0; at < mask.length; at++) {
-    if (!mask[at]) continue;
-    const [a, b, c] = [first, second, third].map((p) => (p[at * 4]! + p[at * 4 + 1]! + p[at * 4 + 2]!) / 3) as [number, number, number];
-    if ((b - a > 6 && b - c > 6) || (a - b > 6 && c - b > 6)) {
-      flickered++;
-      if (marks) marks[at * 4 + 1] = 255;
-    }
-    count++;
-  }
-  return flickered / Math.max(count, 1);
 }
 
 /**
@@ -120,7 +91,8 @@ const percent = (share: number) => `${(share * 100).toFixed(2)}%`;
  * crawls back and forth on a slow glide. A turn also compares against the reference reprojected
  * by the turn, which leaves only what moved on screen, beside the change resampling there and
  * back alone leaves. A steady far land barely changes under a
- * centimetre and never crawls. `ONLY=range` takes some, `DIFF=1` saves the changes marked over each view.
+ * centimetre and never crawls. `ONLY=range` takes some, `DIFF=1` saves the changes marked over each view,
+ * and `MOVING=1` lets the clouds drift.
  */
 it('measures the far land in motion', async () => {
   const only = process.env.ONLY?.split(',');
@@ -130,18 +102,20 @@ it('measures the far land in motion', async () => {
     const { loam } = shot;
     const { player } = loam;
     await place(shot, view);
-    // Particles near the eye, such as the rush of a wisp caught on arrival, die out first: they
-    // are not the land, and frozen they swing across the picture under the smallest move
-    const placed = [...player.position];
-    await shot.run(SETTLE * 3, 1 / 60);
-    player.position.splice(0, 3, ...placed);
+    const hour = loam.day.hour;
+    const step = async (count: number) => {
+      for (let frame = 0; frame < count; frame++) {
+        loam.day.hour = hour;
+        await shot.run(1, MOVING ? 1 / 60 : 0);
+      }
+    };
     // A nudge there and back, so what redraws only once the eye moves, such as the shadow's
     // cascades, is drawn over the land as it now stands before the reference
     const home = [...player.position];
     player.position[1] = home[1]! + 1;
-    await shot.run(1, 0);
+    await step(1);
     player.position.splice(0, 3, ...home);
-    await shot.run(SETTLE, 0);
+    await step(SETTLE);
     const eye = player.eye;
     const near = nearFor(eye[1] - (loam.terrain.surfaceAt(eye[0], eye[2])?.height ?? eye[1]));
     const depth = shot.root.unwrap(loam.screen.textures.depth);
@@ -150,14 +124,23 @@ it('measures the far land in motion', async () => {
     const reference = await shot.pixels();
     const marks = new Uint8Array(reference.length);
 
-    let still = 0;
-    let last = reference;
-    for (let frame = 0; frame < 8; frame++) {
-      await shot.run(1, 0);
-      const now = await shot.pixels();
-      still += change(last, now, mask).share / 8;
-      last = now;
-    }
+    /** The share of the far land that changes a frame over eight frames, with time running or held. */
+    const stillShare = async (dt: number) => {
+      let share = 0;
+      let last = await shot.pixels();
+      for (let frame = 0; frame < 8; frame++) {
+        loam.day.hour = hour;
+        await shot.run(1, dt);
+        const now = await shot.pixels();
+        share += changeOf(last, now, undefined, mask).share / 8;
+        last = now;
+      }
+      return share;
+    };
+    const still = await stillShare(MOVING ? 1 / 60 : 0);
+    // With the clouds drifting, the same frames with the drift held: what changes then is not the
+    // clouds' motion but what shimmers
+    const held = MOVING ? ` (${percent(await stillShare(0))} with the drift held)` : '';
 
     const [yaw, pitch] = [player.yaw, player.pitch];
     const [ax, , az] = facing(yaw, 0);
@@ -165,22 +148,22 @@ it('measures the far land in motion', async () => {
     for (const [name, along, turn] of MOVES) {
       player.position.splice(0, 3, home[0]! - az * along, home[1]!, home[2]! + ax * along);
       player.face(yaw + (turn * Math.PI) / 180, pitch);
-      await shot.run(SETTLE, 0);
+      await step(SETTLE);
       const now = await shot.pixels();
-      const { share, mean } = change(reference, now, mask, name === '1 cm' ? marks : undefined);
+      const { share, mean } = changeOf(reference, now, name === '1 cm' ? marks : undefined, mask);
       let note = `${name} ${percent(share)} by ${mean.toFixed(2)}`;
       if (turn) {
         // Sampling between pixels blurs; there and back again bounds what that alone changes
         const radians = (turn * Math.PI) / 180;
         const { image, inside } = turned(reference, mask, yaw, pitch, radians);
         const back = turned(image, inside, yaw + radians, pitch, -radians);
-        const kept = change(image, now, inside);
-        note += ` (${percent(kept.share)} by ${kept.mean.toFixed(2)} reprojected, sampling ${percent(change(back.image, reference, back.inside).share)})`;
+        const kept = changeOf(image, now, undefined, inside);
+        note += ` (${percent(kept.share)} by ${kept.mean.toFixed(2)} reprojected, sampling ${percent(changeOf(back.image, reference, undefined, back.inside).share)})`;
       }
       moved.push(note);
       player.position.splice(0, 3, ...home);
       player.face(yaw, pitch);
-      await shot.run(SETTLE, 0);
+      await step(SETTLE);
     }
 
     const [dx, dy, dz] = facing(yaw, pitch);
@@ -189,24 +172,25 @@ it('measures the far land in motion', async () => {
     let steps = 0;
     for (let frame = 0; frame < GLIDE[1]; frame++) {
       player.position.splice(0, 3, player.position[0]! + dx * GLIDE[0], player.position[1]! + dy * GLIDE[0], player.position[2]! + dz * GLIDE[0]);
-      await shot.run(1, 0);
+      await step(1);
       pictures.push(await shot.pixels());
       if (pictures.length < 3) continue;
       const [first, second, third] = pictures.slice(-3) as [Uint8Array, Uint8Array, Uint8Array];
-      flicker += reversals(first, second, third, mask, marks);
+      // More than 6 in the mean channel each way
+      flicker += flickerShare(first, second, third, 18, mask, marks);
       steps++;
       pictures.shift();
     }
 
     notes.push(
-      `${view.name}: far land ${percent(far)} of the frame; still ${percent(still)} change a frame; ` +
+      `${view.name}: far land ${percent(far)} of the frame; still ${percent(still)} change a frame${held}; ` +
         `${moved.join(', ')}; glide crawls ${percent(flicker / steps)} a frame`,
     );
     if (process.env.DIFF) {
       savePng(`motion-${view.name}`, WIDTH, HEIGHT, reference);
-      savePng(`motion-${view.name}-marks`, WIDTH, HEIGHT, reference.map((v, at) => (at % 4 === 3 ? 255 : Math.max(marks[at]!, v >> 2))));
+      savePng(`motion-${view.name}-marks`, WIDTH, HEIGHT, marked(reference, marks));
     }
     shot.destroy();
   }
-  writeFileSync('shots/motion.txt', `${notes.join('\n')}\n`);
+  writeFileSync(MOVING ? 'shots/motion-moving.txt' : 'shots/motion.txt', `${notes.join('\n')}\n`);
 });

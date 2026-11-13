@@ -148,6 +148,26 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     return std.min(std.min(held, land.y), bodies);
   };
 
+  /**
+   * The share of sunlight that reaches a point of the air, from one comparison in the first of the
+   * later aim's cascades that holds it, else from the land's horizon: cheap enough for every
+   * sample of a volume.
+   */
+  const sunAt = (position: d.v3f) => {
+    'use gpu';
+    const land = horizon.sunlit(position).x;
+    const off = std.abs(position.xz - cameras.current.$.position.xz);
+    if (std.max(off.x, off.y) > RECEIVE) return land;
+    const set = d.i32(sun.$.later) * CASCADES;
+    for (const k of tgpu.unroll([0, 1, 2])) {
+      const clip = (sun.$.layers[set + k].clip * d.vec4f(position, 1)).xyz;
+      if (holds(clip)) {
+        return std.min(land, std.textureSampleCompareLevel(depth.$, comparison.$, clip.xy * d.vec2f(0.5, -0.5) + 0.5, set + k, clip.z));
+      }
+    }
+    return land;
+  };
+
   const aims: Aim[] = [0, 1].map(() => ({
     step: Number.NaN,
     sun: new Float32Array(3),
@@ -252,6 +272,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
 
   return {
     sunlit,
+    sunAt,
     horizon,
 
     /** Adds a drawing to what casts, for `record`'s lists. */
