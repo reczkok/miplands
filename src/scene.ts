@@ -16,12 +16,15 @@ import {
 } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
+import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
 import * as bodiesOf from './bodies.ts';
 import * as creaturesOf from './creatures.ts';
 import * as effectsOf from './effects.ts';
+import * as fluidOf from './fluid.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
+import * as pebblesOf from './pebbles.ts';
 import * as highlightOf from './highlight.ts';
 import { Kind } from './cells.ts';
 import * as playerOf from './player.ts';
@@ -44,6 +47,8 @@ const BANK = 0.14;
 const BANKED = 0.4;
 /** Warm air over a lamp: how wide its column, how high it reaches and how fast it rises at its foot. */
 const THERMAL = { radius: 6, height: 110, rise: 16 } as const;
+/** Lava at least this deep lifts wings this hard. */
+const LAVA_THERMAL = { deep: 0.3, rise: 24 } as const;
 /**
  * The view's near plane on the ground, and how it moves out with the eye's height over the land
  * so the far ranges keep their depth precision; the far plane lies past the farthest level.
@@ -51,7 +56,28 @@ const THERMAL = { radius: 6, height: 110, rise: 16 } as const;
 const NEAR = 0.15;
 const NEAR_PER_HEIGHT = 0.02;
 const NEAR_MOST = 3;
+/** A blast's flash: its light at the start, how long it fades, and how many may shine at once. */
+const FLASH = { intensity: 600, fades: 0.5, most: 2 };
+/** How far, in cells, the view shakes at most, and how fast a shake dies. */
+const SHAKE = { reach: 0.35, dies: 5 };
+/** How wide a mound the raise tool heaps. */
+const MOUND = 2.6;
+/** Where, in radii from a burst, the cells lie whose kinds its chips show. */
+const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0, -0.2, 0.4], [0, -0.2, -0.4]] as const;
+/** The crater a Cinderknoll's burst leaves. */
+const KNOLL_CRATER = 2.6;
+/** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
+const SPRING = { rate: 6, reach: 1, seconds: 20 };
+/** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
+const POOL_LIGHT = { count: 3, intensity: 260, full: 120, reach: 14, height: 4, every: 0.25 };
+/** A blast into a volcano's hot rock lets lava well up from its floor, in cells a second, for a while. */
+const BLEEDS = { rate: 2.5, seconds: 10 };
 const FAR = 24000;
+/** A burning tree's cells reach this far from where the lava touched it, its height counting a third. */
+const FELLED = 5;
+const NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+/** Whether a kind is a tree's: its wood, leaves or a kind of tree's crown or bark. */
+const grown = (kind: number) => kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
 const KNOLLS = 5;
 /**
  * Where the player starts, on the south shore of a lake, and the way they face: across the water to
@@ -59,11 +85,28 @@ const KNOLLS = 5;
  */
 export const SPAWN = { position: [3850.5, 60, -2735.5], yaw: 0.35, pitch: -0.06 } as const;
 
-/** Warms the lights and cools the shadows, after the tone curve. */
+/**
+ * The light that glows: above the threshold, with a single bright texel eased down by its own
+ * brightness, as Karis weights bloom's first taps, so one hot pixel never blooms into a blot.
+ */
+const glowing = (color: d.v3f) => {
+  'use gpu';
+  return bloom.threshold(color / (1 + std.max(color.x, std.max(color.y, color.z)) / 256));
+};
+
+/** The hue of open shade, the slate of the sky it is lit by, at a luminance of 1. */
+const SLATE = d.vec3f(0.6, 1.07, 1.46);
+/**
+ * After the tone curve, eases colour off a little, turns the shade towards slate and warms the
+ * lights.
+ */
 const grade = (color: d.v3f, _uv: d.v2f) => {
   'use gpu';
-  const light = std.saturate(tone.luminance(color) * 1.8);
-  return color * std.mix(d.vec3f(0.9, 0.95, 1.12), d.vec3f(1.04, 1, 0.94), light);
+  const grey = tone.luminance(color);
+  const light = std.saturate(grey * 1.8);
+  const muted = std.mix(d.vec3f(grey), color, 0.86);
+  const shaded = std.mix(muted, SLATE * grey, 0.25 * (1 - light));
+  return shaded * std.mix(d.vec3f(0.97, 0.98, 1.04), d.vec3f(1.04, 1, 0.94), light);
 };
 
 export interface Options {
@@ -71,6 +114,11 @@ export interface Options {
   readonly smooth?: boolean;
   /** The blocks' patterns, the layers of `public/blocks.png`. Default plain faces. */
   readonly blocks?: readonly images.Picture[];
+  /**
+   * The most pixels the world is drawn at; a larger surface, such as a high-density display
+   * filled, takes the world at that many and TAA's picture scaled up. Default 2560 by 1440's.
+   */
+  readonly pixels?: number;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -87,39 +135,62 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         rise = Math.max(rise, THERMAL.rise * (1 - off * off) * (1 - above / THERMAL.height));
       }
     }
+    // Lava's heat lifts wings hard high over it
+    const ground = blocks.ground(Math.floor(x), Math.floor(z));
+    if ((fluid.depthsAt(x, z)?.lava ?? 0) > LAVA_THERMAL.deep && y - ground < THERMAL.height) {
+      rise = Math.max(rise, LAVA_THERMAL.rise * (1 - (y - ground) / THERMAL.height));
+    }
     return Math.max(rise, air.updraft(x, y, z));
   };
-  const player = playerOf.create({ solid: blocks.solid, wet: blocks.wet, updraft });
+  /** Whether a point is in water: in the window, under the water a column holds; out of it, in the sea. */
+  const wet = (x: number, y: number, z: number) => {
+    const depths = fluid.depthsAt(x, z);
+    if (!depths) return blocks.wet(x, y, z);
+    const [cx, cz] = [Math.floor(x), Math.floor(z)];
+    return depths.water > fluidOf.WET && y < blocks.ground(cx, cz) + depths.lava + depths.water && !blocks.solid(cx, Math.floor(y), cz);
+  };
+  const player = playerOf.create({ solid: blocks.solid, wet, updraft });
   const terrain = terrainOf.create(root);
-  const showLevels = root.createUniform(d.u32);
+  const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
-  const faces = facesOf.create(root, terrain, showLevels, options.blocks);
+  const fluid = fluidOf.create(root, terrain, time);
+  const faces = facesOf.create(root, terrain, shown, options.blocks);
   const aimed = highlightOf.create(root);
   const lamps = table.create(root, lighting.PointLight, {
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
   });
   const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY });
-  const day = skyOf.create(root, lamps, time, shadow.sunlit);
+  const day = skyOf.create(root, lamps, time, shadow.sunlit, fluid.warmthAt);
   const { light } = day;
   const air = airOf.create(terrain.surfaceAt, () => 1 - day.night);
-  const grass = grassOf.create(terrain, time, showLevels);
+  const grass = grassOf.create(terrain, time, shown);
+  const pebbles = pebblesOf.create(terrain);
   const effects = effectsOf.create(root, view);
-  const creatures = creaturesOf.create(blocks, player, KNOLLS, effects.spark, Math.random, (x, y, z) =>
+  const creatures = creaturesOf.create(blocks, player, KNOLLS, flare, Math.random, (x, y, z) =>
     effects.chip(Math.floor(x), Math.floor(y) - 1, Math.floor(z), blocks.get(Math.floor(x), Math.floor(y) - 1, Math.floor(z))),
   );
   const bodies = bodiesOf.create(root, creatures, lamps);
   const wisps = wispsOf.create(root, terrain.surfaceAt);
   const birds = birdsOf.create(root, air);
 
-  const screen = targets.create(root, surface, {
-    hdr: { format: 'rgba16float', sampled: true },
-    depth: { format: 'depth32float', sampled: true },
-    // The land with the sea laid over it, which the sea draws while it reads the land
-    lit: { format: 'rgba16float', sampled: true },
-  });
+  const pixels = options.pixels ?? 2560 * 1440;
+  const screen = targets.create(
+    root,
+    surface,
+    {
+      hdr: { format: 'rgba16float', sampled: true },
+      depth: { format: 'depth32float', sampled: true },
+      // The land with the sea laid over it, which the sea draws while it reads the land
+      lit: { format: 'rgba16float', sampled: true },
+      // The window's water, which the sea reads where it covers the land
+      waterline: { format: 'rgba32uint', sampled: true },
+    },
+    { resolution: () => Math.min(1, Math.sqrt(pixels / (surface.width * surface.height))) },
+  );
   const aa = taa.create(root, {
     source: () => screen.textures.lit,
+    region: screen.regions.lit,
     depth: () => screen.textures.depth,
     camera: view,
     // A gentler blend and a wider clamp than the defaults settle jittered edges of grass and
@@ -127,12 +198,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     settings: { blend: 0.07, spread: 1.4 },
   });
   aa.enable(options.smooth !== false);
-  const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr });
-  const sea = waterOf.create(land(), terrain, time, day.cloudsAlong);
+  const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline });
+  const sea = waterOf.create(land(), terrain, time, day.cloudsAlong, fluid);
   const scene = passes
     .create(root, screen, { hdr: passes.color, depth: passes.depth }, { jitter: aa.jitter })
     .pipe(view.inject())
     .beneath(light.inject());
+  // The window's water behind the land, for the sea to read
+  const lined = passes
+    .create(root, screen, { waterline: fluidOf.waterline, depth: passes.depth }, { jitter: aa.jitter })
+    .pipe(view.inject());
   // The sea draws over the finished land, whose depth and colour it reads
   const over = passes
     .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: { scenery: sea.part } })
@@ -143,20 +218,29 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const level = passes
     .create(root, screen, { depth: passes.depth }, { jitter: aa.jitter })
     .pipe(view.inject());
+  // What moves through the air, over the sea and hidden only by what stands in front of it,
+  // the sea's surface included
+  const aloft = passes
+    .create(root, screen, { lit: passes.color, depth: passes.depth }, { jitter: aa.jitter })
+    .pipe(view.inject())
+    .beneath(light.inject());
   const drawn = [
     scene.add(faces.drawing),
     scene.add(faces.handover),
     scene.add(faces.rings),
+    scene.add(fluid.lava),
     scene.add(grass.drawing),
+    scene.add(pebbles.drawing),
     scene.add(bodies.renderer),
     scene.add(wisps.renderer),
     scene.add(birds.renderer),
     scene.add(day.background),
     scene.add(aimed.drawing),
-    ...effects.drawings.map((drawing) => scene.add(drawing)),
   ];
+  const waves = [lined.add(fluid.water)];
   const water = over.add(sea.drawing);
-  const surfaced = [level.add(sea.surface)];
+  const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth)];
+  const airborne = effects.drawings.map((drawing) => aloft.add(drawing));
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
   const overlay = passes.create(root, surface).pipe(view.inject());
   const rushing = [overlay.add(effects.overlay)];
@@ -164,7 +248,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const still = [shadow.add(faces.caster)];
   const moving = [shadow.add(bodies.renderer)];
 
-  const glow = bloom.create(root, { source: aa });
+  const glow = bloom.create(root, { source: aa, bright: glowing });
   const adapted = exposure.create(root, { source: aa, settings: { lowest: 0.05, highest: 24 } });
   /** The night the exposure was last set for: a dark scene keeps a low key and a capped exposure. */
   let keyed = -1;
@@ -178,13 +262,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = performance.now();
-  await pipelines.compile([terrain, faces, shadow, day, effects, scene, over, level, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, faces, shadow, day, effects, scene, lined, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
   player.position.splice(0, 3, ...SPAWN.position);
   player.face(SPAWN.yaw, SPAWN.pitch);
   let selected: number = Kind.soil;
   let levels = false;
+  /** The frames TAA has blended, as the levels' dither counts them. */
+  let blended = 0;
   let started = false;
   /** Lamps' lights, by their cell. */
   const lit = new Map<string, table.RowId<typeof lighting.PointLight>>();
@@ -192,9 +278,116 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const looking = mat4.create();
   let fov = FOV;
   let roll = 0;
+  /** The blasts' flashes still fading, and how hard the view shakes. */
+  const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number }[] = [];
+  let shake = 0;
+  let blasted = 0;
+  /** The lights over lava's pools, and the time till they move again. */
+  const poolLights: table.RowId<typeof lighting.PointLight>[] = [];
+  let poolsIn = 0;
+  const blasts = blastsOf.create(blocks, explode);
+
+  /** A Cinderknoll flaring where it stands: a burst carves a crater of its own. */
+  function flare(x: number, y: number, z: number, burst: boolean) {
+    effects.spark(x, y, z, burst);
+    if (burst) explode([x, y - 0.6, z], KNOLL_CRATER);
+  }
+
+  /**
+   * A blast at a point: the crater it carves and the rock it scorches, the chips, dust and
+   * sparks it throws, a flash, a shake of the view and a shove for a player near it.
+   */
+  function explode(at: readonly number[], radius: number) {
+    // The chips show what the blast takes: the cells around and under the burst
+    const kinds = new Set<number>();
+    for (const [dx, dy, dz] of BITTEN) {
+      const kind = blocks.get(Math.floor(at[0]! + dx * radius), Math.floor(at[1]! + dy * radius), Math.floor(at[2]! + dz * radius));
+      if (kind !== Kind.air) kinds.add(kind);
+    }
+    for (const shape of blastsOf.crater(at, radius, ++blasted)) blocks.stamp(shape);
+    // Lamps the blast took go out
+    for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
+    effects.blast(at, radius, [...kinds]);
+    // Hot rock bleeds lava into the hole
+    fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
+    if (flashes.length < FLASH.most) {
+      const row = lamps.add({ position: [at[0]!, at[1]! + 1, at[2]!], color: [1, 0.62, 0.3], intensity: FLASH.intensity, range: radius * 6 });
+      flashes.push({ row, left: FLASH.fades });
+    }
+    const away = Math.hypot(player.position[0]! - at[0]!, player.eye[1] - at[1]!, player.position[2]! - at[2]!);
+    shake = Math.min(1, Math.max(shake, (radius * 2) / (away + 4)));
+    if (away < radius * 2) {
+      const [dx, dz] = [player.position[0]! - at[0]!, player.position[2]! - at[2]!];
+      const length = Math.max(0.5, Math.hypot(dx, dz));
+      const push = 14 * (1 - away / (radius * 2));
+      player.shove((dx / length) * push, (dz / length) * push);
+    }
+  }
   let cpu = 0;
 
+  /** Hangs a warm light over each of the largest pools of lava, as bright as the pool is wide. */
+  function glowOverPools() {
+    const pools = fluid.pools(POOL_LIGHT.count);
+    for (let n = 0; n < POOL_LIGHT.count; n++) {
+      const pool = pools[n];
+      if (!pool) {
+        if (poolLights[n] !== undefined) lamps.write(poolLights[n]!, { intensity: 0 });
+        continue;
+      }
+      const share = Math.min(1, pool.columns / POOL_LIGHT.full);
+      const [x, z] = [Math.floor(pool.x), Math.floor(pool.z)];
+      const light = {
+        position: [pool.x, blocks.ground(x, z) + (fluid.depthsAt(x, z)?.lava ?? 0) + POOL_LIGHT.height, pool.z] as [number, number, number],
+        color: [1, 0.36, 0.06] as [number, number, number],
+        intensity: POOL_LIGHT.intensity * share,
+        range: POOL_LIGHT.reach * (1 + 2 * Math.sqrt(share)),
+      };
+      if (poolLights[n] === undefined) poolLights[n] = lamps.add(light);
+      else lamps.write(poolLights[n]!, light);
+    }
+  }
+
+  /** Sets the glass lava leaves where it met water, and burns what grows where lava ran. */
+  function told(event: number, x: number, y: number, z: number) {
+    if (event === fluidOf.Event.rock) {
+      if (blocks.get(x, y, z) === Kind.air) put(x, y, z, Kind.glass);
+      effects.steam([x + 0.5, y + 1, z + 0.5]);
+      return;
+    }
+    if (blocks.get(x, y - 1, z) === Kind.grass) put(x, y - 1, z, Kind.ash);
+    // A tree whose trunk stands in the column burns whole
+    for (let up = y; up < y + 3; up++) {
+      if (grown(blocks.get(x, up, z))) {
+        fell(x, up, z);
+        break;
+      }
+    }
+  }
+
+  /** Takes away the tree a cell belongs to, as far as `FELLED` cells from it. */
+  function fell(x: number, y: number, z: number) {
+    const reached = new Set<string>([`${x},${y},${z}`]);
+    const open = [[x, y, z]];
+    for (let cell = open.pop(); cell; cell = open.pop()) {
+      const [cx, cy, cz] = cell as [number, number, number];
+      put(cx, cy, cz, Kind.air);
+      for (const [dx, dy, dz] of NEIGHBOURS) {
+        const [nx, ny, nz] = [cx + dx, cy + dy, cz + dz];
+        const key = `${nx},${ny},${nz}`;
+        if (reached.has(key) || !grown(blocks.get(nx, ny, nz)) || Math.max(Math.abs(nx - x), Math.abs(nz - z), Math.abs(ny - y) / 3) > FELLED) continue;
+        reached.add(key);
+        open.push([nx, ny, nz]);
+      }
+    }
+  }
+
   function put(x: number, y: number, z: number, kind: number) {
+    shine(x, y, z, kind);
+    blocks.set(x, y, z, kind);
+  }
+
+  /** Lights a lamp's cell, or puts out the lamp that was in it. */
+  function shine(x: number, y: number, z: number, kind: number) {
     const cell = `${x},${y},${z}`;
     warm.delete(cell);
     if (kind === Kind.lamp) warm.set(cell, [x, y, z]);
@@ -207,7 +400,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (kind === Kind.lamp && lit.size < 16) {
       lit.set(cell, lamps.add({ position: [x + 0.5, y + 0.5, z + 0.5] }));
     }
-    blocks.set(x, y, z, kind);
   }
 
   return {
@@ -219,10 +411,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     screen,
     creatures,
     terrain,
+    fluid,
     faces,
+    effects,
     day,
     wisps,
     put,
+    /** Blasts a crater at a point at once, as a charge bursting there does. */
+    blast: explode,
 
     get selected() {
       return selected;
@@ -243,6 +439,40 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       put(aim.x, aim.y, aim.z, Kind.air);
     },
 
+    /** Throws a charge along the view, to burst soon after it lands. */
+    throwCharge() {
+      blasts.throw(player.eye, playerOf.facing(player.yaw, player.pitch));
+    },
+
+    /** Sets a charge down on the cell the player aims at, to burst after its fuse. */
+    setCharge() {
+      const { aim } = player;
+      if (aim.found) blasts.place(aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz);
+    },
+
+    /** Heaps a mound of the selected kind where the player aims, filling only the air. */
+    raise() {
+      const { aim } = player;
+      if (!aim.found) return;
+      const at = [aim.x + aim.nx + 0.5, aim.y + aim.ny + 0.5, aim.z + aim.nz + 0.5];
+      const shape = blastsOf.mound(at, MOUND, selected);
+      // The heap leaves the player standing where they are, not inside it
+      blocksOf.eachMarked(shape, (x, y, z) => {
+        if (player.overlaps(x, y, z)) {
+          const [sx, , sz] = shape.size;
+          const bit = x - shape.min[0] + sx * (z - shape.min[2] + sz * (y - shape.min[1]));
+          shape.bits[bit >> 5]! &= ~(1 << (bit & 31));
+        }
+      });
+      blocks.stamp(shape);
+    },
+
+    /** Opens a spring on the cell the player aims at, welling water for a while. */
+    spring() {
+      const { aim } = player;
+      if (aim.found) fluid.pour(aim.x + aim.nx, aim.z + aim.nz, { water: SPRING.rate, reach: SPRING.reach, seconds: SPRING.seconds });
+    },
+
     /** Puts the selected kind against the side the player aims at. */
     place() {
       const { aim } = player;
@@ -253,7 +483,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Shows each level in a colour of its own, or the land again. */
     toggleLevels() {
       levels = !levels;
-      showLevels.write(levels ? 1 : 0);
+      shown.patch({ levels: levels ? 1 : 0 });
+    },
+
+    /** Lets the finer or the coarser level alone fill each band where two levels trade pixels, or both again. */
+    showBands(side?: 'finer' | 'coarser') {
+      levels = false;
+      shown.patch({ levels: side === 'finer' ? 2 : side === 'coarser' ? 3 : 0 });
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
@@ -278,6 +514,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         player.update(frame.dt);
         creatures.daylight(day.dark);
         creatures.update(frame.dt);
+        blasts.update(frame.dt);
+        for (const charge of blasts.burning) effects.fizz(charge.position);
+      }
+      for (let n = flashes.length - 1; n >= 0; n--) {
+        const flash = flashes[n]!;
+        flash.left -= frame.dt;
+        if (flash.left > 0) lamps.write(flash.row, { intensity: FLASH.intensity * (flash.left / FLASH.fades) ** 3 });
+        else {
+          lamps.remove(flash.row);
+          flashes.splice(n, 1);
+        }
       }
       bodies.update(frame.dt);
       const caught = wisps.update(frame.dt, player.position);
@@ -288,9 +535,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
       aimed.aim(player.aim);
       time.write(frame.time);
+      // The levels' shared dither moves on with each frame TAA blends, and holds still without it
+      if (aa.enabled) shown.patch({ frame: (blended = (blended + 1) % 64) });
 
       // On open wings the view widens with speed and banks into turns
-      const { eye, gliding, velocity } = player;
+      const { gliding, velocity } = player;
+      // A blast shakes the view, hard at first and dying fast
+      shake *= Math.exp(-SHAKE.dies * frame.dt);
+      const jolt = shake * shake * SHAKE.reach;
+      const t = frame.time;
+      const eye = player.eye.map((along, n) => along + jolt * Math.sin(t * (47 + n * 13) + n * 2.1)) as [number, number, number];
       const speed = gliding ? Math.hypot(...velocity) : 0;
       const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
       const ease = (rate: number) => 1 - Math.exp(-rate * frame.dt);
@@ -318,14 +572,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         adapted.settings.patch({ key: 0.18 - 0.15 * keyed, highest: 24 - 21 * keyed });
         glow.settings.patch({ threshold: 1 - 0.75 * keyed });
       }
+      if ((poolsIn -= frame.dt) <= 0) {
+        poolsIn = POOL_LIGHT.every;
+        glowOverPools();
+      }
       lamps.flush();
       const regions = terrain.record(frame, blocks, eye[0], eye[2]);
+      fluid.record(frame, told);
       faces.record(frame, regions);
       const bodiesNear = creatures.actors.some((actor, i) => creatures.shown(i) && Math.hypot(actor.x - eye[0], actor.z - eye[2]) < shadowOf.AROUND * 1.5);
       shadow.record(frame, day.hour, skyOf.towards, still, moving, bodiesNear, (regions >> 1) | (regions & 1), (regions & 0b111) !== 0);
       scene.record(frame, drawn);
+      lined.record(frame, waves, { clear: ['waterline'] });
       over.record(frame, water);
       level.record(frame, surfaced, kept);
+      aloft.record(frame, airborne, kept);
       aa.record(frame);
       glow.record(frame);
       adapted.record(frame);
@@ -335,7 +596,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, overlay, scene, screen, day, shadow, bodies, wisps, birds, effects, lamps, faces, terrain]) {
+      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, screen, day, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain]) {
         made.destroy();
       }
     },

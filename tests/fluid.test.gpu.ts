@@ -1,0 +1,96 @@
+import { expect, it } from 'vitest';
+import { Kind, SEA, VOLUME } from '../src/cells.ts';
+import { LEVEL } from '../src/fluid.ts';
+import { facing } from '../src/player.ts';
+import type { Loam } from '../src/scene.ts';
+import { stage } from './shoot.ts';
+
+/** A stage whose land around the player has reached the CPU. */
+async function landed() {
+  const shot = await stage(160, 90);
+  for (let n = 0; n < 40 && !shot.loam.blocks.ready; n++) await shot.run(1);
+  await shot.run(2);
+  return shot;
+}
+
+/** The water and lava of each world column in a box, read from the GPU. */
+async function fluidIn(loam: Loam, x0: number, z0: number, x1: number, z1: number) {
+  const cells = await loam.fluid.cells.read();
+  const columns: { x: number; z: number; water: number; lava: number }[] = [];
+  for (let z = z0; z < z1; z++) {
+    for (let x = x0; x < x1; x++) {
+      const cell = cells[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!;
+      expect([cell.owner.x, cell.owner.y]).toEqual([x, z]);
+      columns.push({ x, z, water: cell.water, lava: cell.lava });
+    }
+  }
+  return columns;
+}
+
+/** Digs out the cells from `x0, z0` to `x1, z1` down to `floor`, from as high as `top`. */
+function dig(loam: Loam, x0: number, z0: number, x1: number, z1: number, floor: number, top: number) {
+  for (let y = floor; y < top; y++) for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) loam.put(x, y, z, Kind.air);
+}
+
+const sum = (columns: { water: number }[]) => columns.reduce((total, { water }) => total + water, 0);
+
+it('keeps the water poured into a pit, level, lets none out and wells no lava there', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
+  const ground = loam.blocks.ground(x, z);
+  expect(ground).toBeGreaterThan(SEA + 2);
+  dig(loam, x, z, x + 4, z + 4, ground - 2, ground + 4);
+  await shot.run(4);
+  // Lava wells from hot rock only, a volcano's, which a lawn by the sea is not
+  loam.fluid.pour(x + 1, z + 2, { water: 20, lava: 20, hot: true, seconds: 1 });
+  await shot.run(300);
+
+  const pit = await fluidIn(loam, x, z, x + 4, z + 4);
+  const around = await fluidIn(loam, x - 6, z - 6, x + 10, z + 10);
+  expect(sum(pit)).toBeCloseTo(20, 0);
+  expect(around.reduce((total, { lava }) => total + lava, 0)).toBe(0);
+  expect(sum(around) - sum(pit)).toBeLessThan(0.1);
+  const depths = pit.map(({ water }) => water);
+  expect(Math.max(...depths) - Math.min(...depths)).toBeLessThan(0.05);
+  shot.destroy();
+}, 120_000);
+
+/** The first column along the view from the player whose ground lies under the sea, and the view's way. */
+function shoreAhead(loam: Loam) {
+  const [dx, , dz] = facing(loam.player.yaw, 0);
+  const [x, , z] = loam.player.position;
+  for (let ahead = 4; ahead < 60; ahead++) {
+    const [cx, cz] = [Math.floor(x! + dx * ahead), Math.floor(z! + dz * ahead)];
+    if (loam.blocks.ground(cx, cz) < SEA - 1) return { ahead, dx, dz };
+  }
+  throw new Error('no water ahead');
+}
+
+it('floods a trench dug from the shore and sets lava poured into it to glass', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { ahead, dx, dz } = shoreAhead(loam);
+  const [x, , z] = loam.player.position;
+  // A trench three wide from the water back towards the player, under the sea's level
+  const trench: [number, number][] = [];
+  for (let along = ahead - 9; along < ahead + 1; along++) {
+    for (let side = -1; side <= 1; side++) {
+      const [cx, cz] = [Math.floor(x! + dx * along - dz * side), Math.floor(z! + dz * along + dx * side)];
+      trench.push([cx, cz]);
+      dig(loam, cx, cz, cx + 1, cz + 1, SEA - 3, SEA + 12);
+    }
+  }
+  const [endX, endZ] = trench[1]!;
+  await shot.run(600);
+  const [end] = await fluidIn(loam, endX, endZ, endX + 1, endZ + 1);
+  expect(loam.blocks.ground(endX, endZ)).toBe(SEA - 3);
+  expect(end!.water).toBeCloseTo(LEVEL - (SEA - 3), 1);
+
+  loam.fluid.pour(endX, endZ, { lava: 12, seconds: 2 });
+  await shot.run(300);
+  let glass = 0;
+  for (const [cx, cz] of trench) for (let y = SEA - 3; y < SEA + 2; y++) if (loam.blocks.get(cx, y, cz) === Kind.glass) glass++;
+  expect(glass).toBeGreaterThan(3);
+  shot.destroy();
+}, 120_000);

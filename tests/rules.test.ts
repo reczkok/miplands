@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as blastsOf from '../src/blasts.ts';
 import * as blocksOf from '../src/blocks.ts';
 import { CEILING, Kind, KIND_SHIFT, SEA, VOLUME } from '../src/cells.ts';
 import * as creaturesOf from '../src/creatures.ts';
@@ -270,6 +271,42 @@ describe('the blocks', () => {
   });
 });
 
+describe('a blast', () => {
+  const land = () => new Uint8Array(VOLUME * VOLUME * CEILING).fill(Kind.soil, 0, VOLUME * VOLUME * (SEA + 4));
+
+  it('carves a crater lined with scorched rock, which an edit after it builds in and a refill keeps', () => {
+    const blocks = blocksOf.create();
+    blocks.adopt(land(), 0, 0);
+    blocks.set(64, SEA + 3, 64, Kind.stone);
+    const at = [64.5, SEA + 4, 64.5];
+    for (const shape of blastsOf.crater(at, 6, 1)) expect(blocks.stamp(shape)).toBe(true);
+    // The bowl: open at the burst, deeper than a few cells, and far less so out at its rim
+    expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.air);
+    expect(blocks.ground(64, 64)).toBeLessThan(SEA + 2);
+    expect(blocks.ground(64 + 12, 64)).toBe(SEA + 4);
+    expect(blocks.get(64, blocks.ground(64, 64) - 1, 64)).toBe(Kind.ash);
+    blocks.set(64, blocks.ground(64, 64), 64, Kind.lamp);
+
+    const floor = blocks.ground(64, 64);
+    blocks.adopt(land(), 0, 0);
+    expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.air);
+    expect(blocks.get(64, floor - 1, 64)).toBe(Kind.lamp);
+    expect(blocks.get(64, floor - 2, 64)).toBe(Kind.ash);
+  });
+
+  it('heaps a mound into the air alone, and keeps a later dig through it', () => {
+    const blocks = blocksOf.create();
+    blocks.adopt(land(), 0, 0);
+    blocks.stamp(blastsOf.mound([64.5, SEA + 4.5, 64.5], 3, Kind.sand));
+    expect(blocks.ground(64, 64)).toBeGreaterThan(SEA + 5);
+    expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.soil);
+    blocks.set(64, SEA + 4, 64, Kind.air);
+    blocks.adopt(land(), 0, 0);
+    expect(blocks.get(64, SEA + 4, 64)).toBe(Kind.air);
+    expect(blocks.get(64, SEA + 5, 64)).toBe(Kind.sand);
+  });
+});
+
 describe('a Cinderknoll', () => {
   function night(far = 6.5) {
     const world = field();
@@ -309,7 +346,7 @@ describe('a Cinderknoll', () => {
   });
 
   it('rests by day, stalks the player at dusk and bursts beside them', () => {
-    const { world, prey, flare, knolls, Knoll, runner, until } = night();
+    const { prey, flare, knolls, Knoll, runner, until } = night();
     for (let n = 0; n < 120; n++) knolls.update(1 / 60);
     expect(runner.state(0)).toBe(Knoll.rest);
 
@@ -320,12 +357,7 @@ describe('a Cinderknoll', () => {
     expect(knolls.bursts).toBe(1);
     expect(flare).toHaveBeenCalledWith(expect.any(Number), 10.4, expect.closeTo(0.5), true);
 
-    const { x } = knolls.actors[0]!;
-    expect(Math.abs(x - 0.5)).toBeLessThan(2.5);
-    expect(world.get(Math.floor(x), 9, 0)).toBe(x >= 3 && x < 4 ? Kind.stone : Kind.air);
-    expect(world.get(2, 9, 0)).toBe(Kind.air);
-    expect(world.get(3, 9, 0)).toBe(Kind.stone);
-    expect(world.get(9, 9, 0)).toBe(Kind.soil);
+    expect(Math.abs(knolls.actors[0]!.x - 0.5)).toBeLessThan(2.5);
     expect(prey.shove.mock.calls[0]![0]).toBeCloseTo(-9);
     expect(knolls.shown(0)).toBe(false);
   });

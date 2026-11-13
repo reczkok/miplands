@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { HEIGHT_MASK, Kind, KIND_SHIFT, SEA, VOLUME } from '../src/cells.ts';
+import { facing } from '../src/player.ts';
 import { REGIONS } from '../src/faces.ts';
 import { LEVELS, SPAN } from '../src/terrain.ts';
 import { badPixels, stage } from './shoot.ts';
@@ -63,14 +64,14 @@ it('keeps every pixel of the picture finite and not negative', async () => {
     for (let turn = 0; turn < 24; turn++) {
       player.face(turn * 0.27, -0.6 + (turn % 5) * 0.3);
       await shot.run(1);
-      expect(await badPixels(root, hdr)).toBe(0);
+      expect((await badPixels(root, hdr)).broken).toBe(0);
     }
     for (let n = 0; n < 8; n++) {
       player.position[0] += 37;
       player.position[1] = 40 + n * 6;
       player.face(1.2, -0.3);
       await shot.run(1);
-      expect(await badPixels(root, hdr)).toBe(0);
+      expect((await badPixels(root, hdr)).broken).toBe(0);
     }
   }
   shot.destroy();
@@ -142,5 +143,71 @@ it('keeps a tower on the GPU, near and in the far levels, when the player leaves
   expect(await voxelAt(ground + 5)).toBe(Kind.stone);
   expect(await voxelAt(ground + 6)).toBe(Kind.air);
   expect(blocks.ground(x, z)).toBe(ground + 6);
+  shot.destroy();
+});
+
+// Sparks over the lake fly in front of the sea, which once covered them as if they were under it
+it('shows sparks over the water', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { player } = loam;
+  loam.day.hour = 12;
+  const [dx, , dz] = facing(player.yaw, 0);
+  const [x, , z] = player.position;
+  const lake = [x! + dx * 30, z! + dz * 30] as const;
+  expect(loam.blocks.ground(Math.floor(lake[0]), Math.floor(lake[1]))).toBeLessThan(SEA);
+  player.face(player.yaw, -0.25);
+  loam.settle();
+  await shot.run(20);
+  const sparked = async (on: boolean) => {
+    for (let n = 0; n < 6; n++) {
+      if (on) loam.effects.spark(lake[0], SEA + 2, lake[1], true);
+      await shot.run(1);
+    }
+    return shot.pixels();
+  };
+  const before = await sparked(false);
+  const after = await sparked(true);
+  let orange = 0;
+  for (let at = 0; at < after.length; at += 4) {
+    if (after[at]! - after[at + 2]! > before[at]! - before[at + 2]! + 60) orange++;
+  }
+  expect(orange).toBeGreaterThan(8);
+  shot.destroy();
+});
+
+// A crater is one stamp the GPU puts into its volume as the CPU does into its own, and the far
+// levels sink under it, where a coarse cell's columns were all blasted
+it('blasts the same crater on the GPU as on the CPU, near and in the far levels', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { blocks, player, terrain } = loam;
+  const [x, z] = [Math.floor(player.position[0]) + 4, Math.floor(player.position[2]) + 18];
+  const ground = blocks.ground(x, z);
+  expect(ground).toBeGreaterThan(SEA + 2);
+  const level2 = async () => {
+    const origin = terrain.origins[2]!;
+    return (await terrain.maps.read())[(2 * SPAN + ((z - origin.y) >> 2)) * SPAN + ((x - origin.x) >> 2)]! & HEIGHT_MASK;
+  };
+  const before = await level2();
+  loam.blast([x + 0.5, ground, z + 0.5], 8);
+  await shot.run(3);
+
+  const { origin, voxels } = await terrain.volume.read();
+  let differ = 0;
+  let carved = 0;
+  for (let y = ground - 12; y < ground + 8; y++) {
+    for (let cz = z - 14; cz <= z + 14; cz++) {
+      for (let cx = x - 14; cx <= x + 14; cx++) {
+        const cell = cx - origin.x + VOLUME * (cz - origin.y + VOLUME * y);
+        const gpu = (voxels[cell >> 2]! >>> ((cell & 3) * 8)) & 0xff;
+        if (gpu !== blocks.get(cx, y, cz)) differ++;
+        if (y < ground && gpu === Kind.air) carved++;
+      }
+    }
+  }
+  expect(differ).toBe(0);
+  expect(carved).toBeGreaterThan(400);
+  expect(await level2()).toBeLessThan(before);
   shot.destroy();
 });

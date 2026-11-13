@@ -1,27 +1,61 @@
 import { bindings, cameras, environment, materials, passes, shading } from '@typegpu/kit';
-import { perlin2d } from '@typegpu/noise';
-import { d, std, type TgpuUniform } from 'typegpu';
+import { perlin2d, randf } from '@typegpu/noise';
+import { d, std, tgpu, type TgpuUniform } from 'typegpu';
 import { heightOf } from './land.ts';
 import { LEVELS, octaveOf, SPAN, type Terrain } from './terrain.ts';
-import { DRAFT } from './blocks.ts';
-import { SEA } from './cells.ts';
-
-/** The height of the sea's surface. */
-const LEVEL = SEA - DRAFT;
+import { SEA, VOLUME } from './cells.ts';
+import { LEVEL, WET, waveOf, type Fluid } from './fluid.ts';
 const DEEP = d.vec3f(0.003, 0.03, 0.055);
 const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
 const FOAM = d.vec3f(0.75, 0.8, 0.78);
+/**
+ * Light shafts: the steps each pixel takes towards the sun, the share each step keeps of the
+ * last's weight, how narrow a cone about the sun they fill, the sun's heights over which they fade
+ * out, and how bright they are.
+ */
+const SHAFTS = { steps: 16, decay: 0.95, narrow: 4, low: [0.15, 0.45], strength: 0.12 } as const;
+/** Water running this fast, in cells a second, starts to whiten. */
+const RUNS = 3;
 
-/** The land as it was drawn, its depth and its colour, which say where the sea covers it and what it mirrors. */
+/**
+ * The land as it was drawn, its depth and its colour, which say where the sea covers it and what
+ * it mirrors, and the water of the window over it.
+ */
 const scenery = bindings.layout({
   depth: { texture: d.textureDepth2d() },
   land: { texture: d.texture2d(d.f32) },
+  waterline: { texture: d.texture2d(d.u32) },
 });
 type Land = Parameters<typeof scenery.bind>[0];
 const Seen = d.struct({ color: d.vec4f });
+/** The pixels of the picture drawn, which may fill only part of its targets. */
+const drawn = tgpu.privateVar(d.vec2f);
+/**
+ * The brightest a channel of the picture TAA and bloom read may be: a value past what a half
+ * float holds would spread through them as a blot.
+ */
+const BRIGHTEST = 4096;
+
+/** Whether a float is a number, read from its bits, which fast maths cannot fold away. */
+const finite = (value: number) => {
+  'use gpu';
+  return (std.bitcastF32toU32(value) & 0x7f800000) !== 0x7f800000;
+};
+
+/**
+ * The colour the picture holds for a pixel: one that is not finite, which no surface should
+ * make, turns black, and a brighter one stops at `BRIGHTEST`.
+ */
+const seen = (color: d.v3f) => {
+  'use gpu';
+  const kept = finite(color.x) && finite(color.y) && finite(color.z);
+  return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), 1) });
+};
 const Surface = d.struct({ position: d.vec4f });
 /** How far the surface's plane reaches from the eye, past the farthest level. */
 const REACH = 20000;
+/** The plane's four quads around the window, as which side of the window each corner takes on x and z: 0 the far side, 1 the window's near edge, 2 its far edge, 3 the far side beyond. */
+const AROUND = tgpu.const(d.arrayOf(d.vec4u, 4), [d.vec4u(0, 3, 0, 1), d.vec4u(0, 3, 2, 3), d.vec4u(0, 1, 1, 2), d.vec4u(2, 3, 1, 2)]);
 /** Steps a reflected ray takes over the land's depth, the first one long, each the next longer. */
 const STEPS = 20;
 const FIRST = 1;
@@ -45,9 +79,9 @@ const slopeAt = (xz: d.v2f, time: number, near: number) => {
 };
 
 /**
- * Creates the sea: one surface at sea level, drawn over the finished land wherever the land's
- * depth lies under it, so a pit dug below the shore fills as it opens. Seen from under the
- * surface, the water tints and dims everything.
+ * Creates the water: over the window, the surface the fluid's columns hold, drawn into the
+ * waterline; beyond it, one plane at sea level. Either is laid over the finished land wherever the
+ * land's depth lies under it. Seen from under the surface, the water tints and dims everything.
  */
 export function create(
   land: Land,
@@ -55,6 +89,7 @@ export function create(
   time: TgpuUniform<d.F32>,
   /** The clouds along a ray from the eye, as light and cover, for the sea to mirror. */
   cloudsAlong: (direction: d.v3f) => d.v4f,
+  fluid: Fluid,
 ) {
   const map = terrain.maps.as('readonly');
   const { where } = terrain;
@@ -99,7 +134,7 @@ export function create(
     'use gpu';
     const view = cameras.current.$;
     const forward = cameras.forwardOf(view);
-    const size = d.vec2f(std.textureDimensions(scenery.$.depth));
+    const size = drawn.$;
     let near = d.f32(0);
     let far = d.f32(FIRST);
     let step = d.f32(FIRST);
@@ -152,57 +187,83 @@ export function create(
     return shading.surrounded(material, point, environment.irradiance(point.normal), reflection);
   };
 
-  const pixelOf = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
+  /** The surface over the eye's column: the water the window's column holds, else the sea's. */
+  const surfaceOver = (eye: d.v3f) => {
+    'use gpu';
+    const column = d.vec2i(std.floor(eye.xz));
+    if (!fluid.inside(column)) return LEVEL;
+    const held = fluid.columnAt(column);
+    return std.select(d.f32(-1e9), held.x + held.z + held.y, held.y > WET);
+  };
+
+  /** The land at a pixel with the water over it, if any. */
+  const watered = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
     'use gpu';
     const view = cameras.current.$;
     const ray = cameras.rayOf(view, d.vec2f(corner.uv.x * 2 - 1, 1 - corner.uv.y * 2));
     const pixel = d.vec2i(corner.position.xy);
+    drawn.$ = corner.position.xy / corner.uv;
     const held = std.textureLoad(scenery.$.depth, pixel, 0);
     const land = std.textureLoad(scenery.$.land, pixel, 0).xyz;
     const reach = cameras.distanceOf(view, held) / std.dot(ray.direction, cameras.forwardOf(view));
     const down = -ray.direction.y;
-    // Where the ray meets the surface, if it does
+    // Where the ray meets the sea's plane, which holds beyond the window, and the window's water
     const meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
+    const plane = meets > 0 && !fluid.inside(d.vec2i(std.floor(ray.origin.xz + ray.direction.xz * meets)));
+    const wave = waveOf(std.textureLoad(scenery.$.waterline, pixel, 0));
+    const onPlane = plane && meets < wave.distance;
+    const distance = std.select(wave.distance, meets, onPlane);
 
-    if (view.position.y < LEVEL) {
-      const through = std.select(reach, std.min(reach, meets), meets > 0);
+    if (view.position.y < surfaceOver(view.position)) {
+      const through = std.min(reach, distance);
       const hidden = std.max(1 - std.exp(-through * 0.13), 0.3);
       const murk = std.mix(SHALLOW, DEEP, 0.5) * shading.incoming(view.position) * 0.6;
-      return Seen({ color: d.vec4f(std.mix(land, murk, hidden), 1) });
+      return d.vec3f(std.mix(land, murk, hidden));
     }
     // How far the land's depth may be off along the ray, from one step of the depth buffer there
     const step = std.abs(cameras.distanceOf(view, std.min(held + 1.2e-7, 1)) - cameras.distanceOf(view, held));
     const blur = 0.03 + step * 1.5;
-    if (meets <= 0 || meets >= reach + blur) {
-      return Seen({ color: d.vec4f(land, 1) });
+    if (distance >= reach + blur) {
+      return d.vec3f(land);
     }
 
-    const at = ray.origin + ray.direction * meets;
-    const under = shoreAt(at.xz);
-    // A column out of the water where the ray meets the surface stands in front of it
-    if (under.x >= SEA) {
-      return Seen({ color: d.vec4f(land, 1) });
+    const at = ray.origin + ray.direction * distance;
+    // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
+    let bed = wave.deep;
+    let ashore = std.saturate(wave.share * 2 - 1);
+    let tilt = d.vec3f(wave.normal);
+    let swift = wave.speed;
+    if (onPlane) {
+      const under = shoreAt(at.xz);
+      // A column out of the water where the ray meets the surface stands in front of it
+      if (under.x >= SEA) {
+        return d.vec3f(land);
+      }
+      bed = std.select(LEVEL - under.x, std.max(reach - distance, 0) * down, under.x < 0);
+      ashore = under.y;
+      tilt = d.vec3f(0, 1, 0);
+      swift = 0;
     }
-    const covered = std.smoothstep(-blur, blur, reach - meets);
-    const bed = std.select(LEVEL - under.x, std.max(reach - meets, 0) * down, under.x < 0);
-    const sunk = std.min(std.max(reach - meets, 0), bed / std.max(down, 0.05));
+    const covered = std.smoothstep(-blur, blur, reach - distance);
+    const sunk = std.min(std.max(reach - distance, 0), bed / std.max(down, 0.05));
     // Ripples flatten with distance before they turn finer than a pixel
-    const calm = 1 / (1 + meets * 0.03);
-    const fine = std.saturate((70 - meets) / 25);
+    const calm = 1 / (1 + distance * 0.03);
+    const fine = std.saturate((70 - distance) / 25);
     const slope = slopeAt(at.xz, time.$, fine) * (0.16 * calm);
-    const normal = std.normalize(d.vec3f(-slope.x, 1, -slope.y));
-    // Foam: a broken rim where the water meets the land, and laps that run up the shallows
+    const normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
+    // Foam: a broken rim where the water meets the land, laps that run up the shallows, and white
+    // water where it runs fast
     const broken = perlin2d.sample(at.xz * 0.9 + time.$ * 0.2) * 0.5 + 0.5;
-    const ashore = under.y;
     const lap = std.fract(time.$ * 0.22 - ashore * 0.9 + broken * 0.35);
     const rim = 1 - std.smoothstep(0.04, 0.3 + broken * 0.3, ashore);
     const laps = std.smoothstep(0.82, 0.95, lap) * (1 - std.smoothstep(0.3, 1.8, ashore)) * broken;
-    const shore = std.saturate(rim + laps) * calm;
+    const white = std.smoothstep(RUNS, RUNS * 3, swift) * (0.4 + 0.6 * broken);
+    const shore = std.saturate(rim + laps + white) * calm;
 
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(bed / 5)), FOAM, shore);
     // Ripples smaller than a pixel would glint on one frame and not the next: they roughen instead,
     // by how much their slope turns across the patch of sea a pixel covers
-    const patch = (meets * PIXEL) / (d.f32(std.textureDimensions(scenery.$.depth).y) * std.max(down, 0.03));
+    const patch = (distance * PIXEL) / (drawn.$.y * std.max(down, 0.03));
     const spread = 0.16 * calm * patch * (0.55 + 1.7 * 0.6 * fine) * 2;
     const smooth = std.mix(0.3, 0.09, calm);
     const rough = std.min(std.sqrt(smooth * smooth + spread * spread), 0.4);
@@ -210,16 +271,58 @@ export function create(
     const opacity = std.max(1 - std.exp(-sunk * 0.45), shore * 0.9);
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
     const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
-    return Seen({ color: d.vec4f(std.mix(land, water, covered), 1) });
+    return d.vec3f(std.mix(land, water, covered));
   };
 
-  /** The surface as a plane around the eye, in depth alone: two triangles reaching past the far land. */
+  /**
+   * Light shafts: the sun's light scattered towards the eye through the air, where the sky shows
+   * between the land and the sun on the screen. Each pixel steps towards the sun's place there,
+   * from a start TAA's frames shift, and counts the sky it passes, the nearer steps counting most.
+   */
+  const shaftsAt = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
+    'use gpu';
+    const view = cameras.current.$;
+    const sun = shading.towardsSun();
+    const ray = cameras.rayOf(view, d.vec2f(corner.uv.x * 2 - 1, 1 - corner.uv.y * 2));
+    const facing = std.pow(std.saturate(std.dot(ray.direction, sun)), SHAFTS.narrow);
+    const low = 1 - std.smoothstep(SHAFTS.low[0], SHAFTS.low[1], sun.y);
+    if (facing * low <= 0.002 || sun.y < 0) return d.vec3f();
+    const clip = view.viewProjection * d.vec4f(view.position + sun * 100, 1);
+    const toward = (d.vec2f(clip.x, -clip.y) / clip.w) * 0.5 + 0.5 - corner.uv;
+    randf.seed3(d.vec3f(corner.position.xy, time.$ * 60));
+    const start = randf.sample();
+    let sky = d.f32(0);
+    let weight = d.f32(0);
+    for (let n = 0; n < SHAFTS.steps; n++) {
+      const along = corner.uv + toward * ((d.f32(n) + start) / SHAFTS.steps);
+      const kept = std.pow(SHAFTS.decay, d.f32(n));
+      weight += kept;
+      if (std.any(std.lt(along, d.vec2f())) || std.any(std.ge(along, d.vec2f(1)))) continue;
+      sky += kept * std.select(d.f32(0), d.f32(1), std.textureLoad(scenery.$.depth, d.vec2i(along * drawn.$), 0) >= 1);
+    }
+    const air = shading.settings();
+    return air.sunColor * (air.sunIntensity * SHAFTS.strength * facing * low * (sky / weight));
+  };
+
+  const pixelOf = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
+    'use gpu';
+    const color = watered(corner);
+    return seen(color + shaftsAt(corner));
+  };
+
+  /**
+   * The sea's plane around the window, in depth alone: four quads reaching past the far land,
+   * framing the window, where the fluid's water stands instead.
+   */
   const surfaceAt = (vertexIndex: number) => {
     'use gpu';
-    const corner = d.vec2f(d.f32((d.u32(0x32) >>> (vertexIndex % 6)) & 1), d.f32((d.u32(0x2c) >>> (vertexIndex % 6)) & 1));
-    const eye = cameras.current.$.position;
-    const at = d.vec3f(eye.x + (corner.x * 2 - 1) * REACH, LEVEL, eye.z + (corner.y * 2 - 1) * REACH);
-    return Surface({ position: cameras.current.$.viewProjection * d.vec4f(at, 1) });
+    const corner = d.vec2u((d.u32(0x32) >>> (vertexIndex % 6)) & 1, (d.u32(0x2c) >>> (vertexIndex % 6)) & 1);
+    const sides = AROUND.$[std.intdiv(vertexIndex, 6)];
+    const eye = cameras.current.$.position.xz;
+    const window = d.vec2f(fluid.cornerOf());
+    const edges = d.arrayOf(d.vec2f, 4)([eye - REACH, window, window + VOLUME, eye + REACH]);
+    const xz = d.vec2f(edges[sides[corner.x]].x, edges[sides[2 + corner.y]].y);
+    return Surface({ position: cameras.current.$.viewProjection * d.vec4f(xz.x, LEVEL, xz.y, 1) });
   };
 
   return {
@@ -233,7 +336,7 @@ export function create(
       label: 'sea depth',
       Vertex: Surface,
       at: surfaceAt,
-      draw: (pass) => pass.draw(6),
+      draw: (pass) => pass.draw(24),
     }),
     drawing: passes.drawing({
       ...passes.fullScreen,

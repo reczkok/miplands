@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import type { TgpuRoot } from 'typegpu';
 import { PATTERNS } from '../src/faces.ts';
-import { EYE, type Player } from '../src/player.ts';
+import { EYE, facing, type Player } from '../src/player.ts';
 import { createScene, type Loam, type Options } from '../src/scene.ts';
 
 /** Writes RGBA bytes as a PNG under `shots/`. */
@@ -85,8 +85,11 @@ function half(bits: number) {
   return sign * 2 ** (exponent ? exponent - 15 : -14) * ((exponent ? 1 : 0) + fraction / 1024);
 }
 
-/** Counts the pixels of an `rgba16float` texture whose colour is not finite, or is negative. */
-export async function badPixels(root: TgpuRoot, texture: GPUTexture) {
+/**
+ * Reads an `rgba16float` texture for colour no surface should make: how many pixels are not
+ * finite or are negative, how many are brighter in a channel than `hot`, and the brightest.
+ */
+export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000, marks?: Uint8Array) {
   const { device } = root;
   const { width, height } = texture;
   const stride = Math.ceil((width * 8) / 256) * 256;
@@ -96,21 +99,20 @@ export async function badPixels(root: TgpuRoot, texture: GPUTexture) {
   device.queue.submit([encoder.finish()]);
   await buffer.mapAsync(GPUMapMode.READ);
   const words = new Uint16Array(buffer.getMappedRange());
-  let bad = 0;
+  const found = { broken: 0, hot: 0, brightest: 0, where: [0, 0] };
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const at = y * (stride / 2) + x * 4;
-      for (let channel = 0; channel < 3; channel++) {
-        const value = half(words[at + channel]!);
-        if (!(value >= 0) || value === Infinity) {
-          bad++;
-          break;
-        }
-      }
+      const most = Math.max(half(words[at]!), half(words[at + 1]!), half(words[at + 2]!));
+      const least = Math.min(half(words[at]!), half(words[at + 1]!), half(words[at + 2]!));
+      if (!(least >= 0) || most === Infinity) found.broken++;
+      else if (most > hot) found.hot++;
+      if (marks && !(most <= hot)) marks[(y * width + x) * 4 + 1] = 255;
+      if (most > found.brightest && most < Infinity) Object.assign(found, { brightest: most, where: [x, y] });
     }
   }
   buffer.destroy();
-  return bad;
+  return found;
 }
 
 /** The blocks' patterns, cut from the strip in `public/`. */
@@ -155,4 +157,14 @@ export async function stage(width: number, height: number, options?: Options) {
       root.destroy();
     },
   };
+}
+
+/** Puts the first Cinderknoll on the ground `ahead` cells along the view and the rest far off. */
+export function knollAhead(loam: Loam, x: number, z: number, ahead: number, side = 0) {
+  const [dx, , dz] = facing(loam.player.yaw, 0);
+  const [kx, kz] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
+  loam.creatures.actors.forEach((knoll, n) => {
+    const [at, bt] = n === 0 ? [kx, kz] : [kx + 400 + n * 3, kz];
+    Object.assign(knoll, { x: at, y: loam.blocks.ground(Math.floor(at), Math.floor(bt)), z: bt, angle: Math.atan2(-dz, -dx), heading: Math.atan2(-dz, -dx) });
+  });
 }

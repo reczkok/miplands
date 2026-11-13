@@ -44,6 +44,13 @@ const glint = (particle: particles.Particle, local: d.v2f) => {
   return particles.glowingDisc(particle, local) * (life * pulse);
 };
 
+/** A puff of dust, lit by the light where it hangs. */
+const puff = (particle: particles.Particle, local: d.v2f) => {
+  'use gpu';
+  const disc = particles.softDisc(particle, local);
+  return d.vec4f(disc.xyz * shading.incoming(particle.position) * 0.3, disc.w * 0.8);
+};
+
 /** Glints wander: a slow noise turns each one's course. */
 const wander = (particle: particles.Particle, dt: number, _slot: number) => {
   'use gpu';
@@ -79,6 +86,14 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     update: wander,
     shade: glint,
     settings: { gravity: [0, 0, 0], drag: 1.6 },
+  });
+  const dust = particles.create(root, view, {
+    label: 'dust',
+    capacity: 1024,
+    step: sim.step,
+    blend: 'over',
+    shade: puff,
+    settings: { gravity: [0, 0.6, 0], drag: 1.4 },
   });
   // The rush of air past the eye at speed is an overlay on the finished picture, never hidden
   const winds = particles.create(root, view, {
@@ -136,8 +151,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   });
 
   return {
-    /** What the world hides: chips, sparks, motes and fireflies. */
-    drawings: [chips.drawing, glints.drawing],
+    /** What the world hides: chips, dust, sparks, motes and fireflies. */
+    drawings: [chips.drawing, dust.drawing, glints.drawing],
     /** The air rushing past the eye, drawn over the finished picture. */
     overlay: winds.drawing,
 
@@ -218,6 +233,30 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       });
     },
 
+    /**
+     * A blast at a point: chips of the cells it took flung out in their colours, a cloud of dust
+     * as wide as it, and a burst of sparks.
+     */
+    blast(at: readonly number[], radius: number, kinds: readonly number[]) {
+      const position: [number, number, number] = [at[0]!, at[1]!, at[2]!];
+      for (const kind of kinds) {
+        const color = COLORS[kind]!;
+        chips.burst({ count: 24, position, area: [radius * 0.4, radius * 0.3, radius * 0.4], velocity: [0, 9, 0], scatter: 13, color: [color.x, color.y, color.z, 1], size: 0.2, life: 2.2 });
+      }
+      dust.burst({ count: 90, position, area: [radius * 0.7, radius * 0.4, radius * 0.7], velocity: [0, 2.5, 0], scatter: 5, color: [0.55, 0.5, 0.44, 1], size: radius * 0.55, life: 4.5 });
+      glints.burst({ count: 160, position, scatter: 16, color: [6, 2.4, 0.5, 1], size: 0.25, life: 0.9 });
+    },
+
+    /** Steam off water that lava meets at a point: pale puffs that rise and spread. */
+    steam(at: readonly number[]) {
+      dust.burst({ count: 6, position: [at[0]!, at[1]!, at[2]!], area: [0.5, 0.2, 0.5], velocity: [0, 3.5, 0], scatter: 1.2, color: [0.85, 0.87, 0.9, 0.55], size: 1.4, life: 3 });
+    },
+
+    /** A fuse burning at a point: a spark or two a frame. */
+    fizz(at: readonly number[]) {
+      glints.burst({ count: 2, position: [at[0]!, at[1]! + 0.15, at[2]!], scatter: 2.5, color: [5, 2.2, 0.5, 1], size: 0.09, life: 0.3 });
+    },
+
     /** Scatters sparks from a point: many for a burst, a few for a pop. */
     spark(x: number, y: number, z: number, burst: boolean) {
       glints.burst({
@@ -235,7 +274,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       around.splice(0, 3, at[0]!, at[1]! + 1.8, at[2]!);
       flies.rate = night ? SWARM : 0;
       const pass = frame.encoder.beginComputePass();
-      const systems = [chips, glints, winds];
+      const systems = [chips, dust, glints, winds];
       for (const system of systems) system.spawn(pass);
       for (let steps = sim.advance(frame.dt); steps > 0; steps--) {
         for (const system of systems) system.step(pass);
@@ -244,12 +283,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       pass.end();
     },
 
-    initAsync: () => Promise.all([chips.initAsync(), glints.initAsync(), winds.initAsync()]),
+    initAsync: () => Promise.all([chips, dust, glints, winds].map((system) => system.initAsync())),
 
     destroy() {
-      chips.destroy();
-      glints.destroy();
-      winds.destroy();
+      for (const system of [chips, dust, glints, winds]) system.destroy();
     },
   };
 }

@@ -8,8 +8,12 @@ const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
-/** With `?profile`: the GPU debug panel, a 2560 by 1440 picture and the stage on `window.loam`. */
+/**
+ * With `?profile`: the GPU debug panel, a 2560 by 1440 picture, or as `?profile=3456x2234` gives,
+ * and the stage on `window.loam`.
+ */
 const profiling = query.has('profile');
+const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
 readout.hidden = !profiling && !query.has('stats');
 /** When each part of the load ended, in milliseconds since the navigation. */
 const load = { script: performance.now(), scene: 0, world: 0, mirror: 0 };
@@ -47,7 +51,7 @@ web.host(
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
-    size: profiling ? { width: 2560, height: 1440 } : undefined,
+    size: profiling ? { width: profiledWidth, height: profiledHeight } : undefined,
 
     attach(stage) {
       const { scene } = stage;
@@ -86,6 +90,10 @@ web.host(
           if (event.code === 'KeyF') scene.player.toggleFlying();
           if (event.code === 'KeyT') scene.day.skip();
           if (event.code === 'KeyL') scene.toggleLevels();
+          if (event.code === 'KeyG') scene.throwCharge();
+          if (event.code === 'KeyB') scene.setCharge();
+          if (event.code === 'KeyQ') scene.raise();
+          if (event.code === 'KeyR') scene.spring();
           const kind = Number(event.key);
           if (kind >= 1 && kind <= 7) {
             scene.select(kind);

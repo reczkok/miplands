@@ -4,25 +4,50 @@ import { changedShare, hover, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 
+/** The mean distance of a pixel's brightness from its eight neighbours' mean, over the pixels `marks` has red in. */
+function grainOf(pixels: Uint8Array, marks: Uint8Array) {
+  const bright = (x: number, y: number) => {
+    const at = (y * WIDTH + x) * 4;
+    return (pixels[at]! + pixels[at + 1]! + pixels[at + 2]!) / 3;
+  };
+  let sum = 0;
+  let count = 0;
+  for (let y = 1; y < HEIGHT - 1; y++) {
+    for (let x = 1; x < WIDTH - 1; x++) {
+      if (!marks[(y * WIDTH + x) * 4]) continue;
+      let around = 0;
+      for (const [dx, dy] of [[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]] as const) around += bright(x + dx, y + dy);
+      sum += Math.abs(bright(x, y) - around / 8);
+      count++;
+    }
+  }
+  return sum / Math.max(count, 1);
+}
+
 /**
  * The stability measure: with the camera and time held still, the share of pixels that change
- * between frames, on the ground, from a height, at the far shore and from high above. `DIFF=1`
- * saves where they change, `ONLY=shore` takes some.
+ * between frames, on the ground, from a height, at the far shore and from high above; and the
+ * grain where two levels trade pixels. `DIFF=1` saves where they change, `ONLY=shore` takes some.
  */
 it('measures flicker', async () => {
   const notes: string[] = [];
   const views = [
-    ['ground', -0.15, 1.7],
-    ['height', -0.05, 40],
+    ['ground', -0.15, 1.7, 17],
+    ['height', -0.05, 40, 17],
     // The far shore across the lake, low over the water, and shores seen from high above
-    ['shore', -0.015, 1.7],
-    ['altitude', -0.3, 320],
+    ['shore', -0.015, 1.7, 17],
+    ['altitude', -0.3, 320, 17],
+    // Standing in the grass, looking straight down and half way down, at noon and a low sun
+    ['down-noon', -1.55, 1.7, 12],
+    ['down-golden', -1.55, 1.7, 17.6],
+    ['slant-noon', -0.79, 1.7, 12],
+    ['slant-golden', -0.79, 1.7, 17.6],
   ] as const;
-  for (const [name, pitch, lift] of views.filter(([name]) => !process.env.ONLY || process.env.ONLY.split(',').includes(name))) {
+  for (const [name, pitch, lift, hour] of views.filter(([name]) => !process.env.ONLY || process.env.ONLY.split(',').includes(name))) {
     const shot = await stage(WIDTH, HEIGHT);
     const { loam } = shot;
     const { player } = loam;
-    loam.day.hour = 17;
+    loam.day.hour = hour;
     const [x, z] = [Math.floor(player.position[0]), Math.floor(player.position[2])];
     player.toggleFlying();
     player.face(player.yaw, pitch);
@@ -43,7 +68,25 @@ it('measures flicker', async () => {
       last = now;
     }
     const mean = shares.reduce((a, b) => a + b) / shares.length;
-    notes.push(`${name}: ${(mean * 100).toFixed(3)}% of pixels change a frame (worst ${(Math.max(...shares) * 100).toFixed(3)}%)`);
+    let note = `${name}: ${(mean * 100).toFixed(3)}% of pixels change a frame (worst ${(Math.max(...shares) * 100).toFixed(3)}%)`;
+    // The grain where levels trade pixels, in the views that reach them: how far a pixel there
+    // stands from its neighbours' mean, against the same with either level alone
+    if (pitch > -0.5) {
+      loam.showBands('finer');
+      await shot.run(40, 0);
+      const finer = await shot.pixels();
+      loam.showBands('coarser');
+      await shot.run(40, 0);
+      const coarser = await shot.pixels();
+      loam.showBands();
+      await shot.run(40, 0);
+      const both = await shot.pixels();
+      const band = new Uint8Array(finer.length);
+      changedShare(finer, coarser, 6, band);
+      const grain = [both, finer, coarser].map((pixels) => grainOf(pixels, band).toFixed(2));
+      note += `; band grain ${grain[0]} (finer ${grain[1]}, coarser ${grain[2]})`;
+    }
+    notes.push(note);
     if (process.env.DIFF) {
       savePng(`flicker-${name}`, WIDTH, HEIGHT, marked(last, changed));
     }

@@ -2,14 +2,22 @@ import { cameras, passes, targets, type Frame, type shading } from '@typegpu/kit
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
+import { CASTS } from './faces.ts';
 import type { Terrain } from './terrain.ts';
 
 /** Cascades in each aim, the view distance they cover and where they split it. */
 const CASCADES = 3;
 const FAR = 230;
 const SPLITS = [0, 1 / 9, 4 / 9, 1] as const;
-/** How far towards the sun past a cascade's cube the land still casts into it, in cells. */
-const REACH = 260;
+/**
+ * The cascades shade points up to `RECEIVE` cells from the eye, by the larger of the two ways
+ * across, fading to the horizon's shade over the last `FADING`. Land within `REACH` of such a
+ * point casts into them, and every such caster is one the faces cast; the horizon takes the
+ * casters farther than that, so near and far points agree on the land's broad shadow.
+ */
+const RECEIVE = 240;
+const FADING = 48;
+const REACH = CASTS - RECEIVE;
 const SIZE = 2048;
 /**
  * A cascade's square is this much wider than the part of the view it covers, so it can stand on a
@@ -125,8 +133,13 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   const sunlit = (point: shading.Point) => {
     'use gpu';
     const land = horizon.sunlit(point.position);
-    const later = d.i32(sun.$.later);
-    const held = std.mix(litFrom(1 - later, point, land.x), litFrom(later, point, land.x), sun.$.fade);
+    const off = std.abs(point.position.xz - cameras.current.$.position.xz);
+    const outside = std.saturate((std.max(off.x, off.y) - RECEIVE) / FADING + 1);
+    let held = land.x;
+    if (outside < 1) {
+      const later = d.i32(sun.$.later);
+      held = std.mix(std.mix(litFrom(1 - later, point, land.x), litFrom(later, point, land.x), sun.$.fade), land.x, outside);
+    }
     let bodies = d.f32(1);
     const clip = clipOf(MOVING, point);
     if (sun.$.bodies !== 0 && holds(clip)) {

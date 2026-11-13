@@ -24,11 +24,13 @@ export const Kind = {
   ash: 13,
   /** The banded red rock of mesas and canyon walls. */
   clay: 14,
+  /** The black glass lava sets to where water quenches it. */
+  glass: 15,
 } as const;
 
 /**
  * A column packs its top's height in 9 bits, its surface kind in 4, its grass's dryness in 5 and
- * the tree standing in it in 10.
+ * the tree standing in it in 14.
  */
 export const HEIGHT_MASK = 0x1ff;
 export const KIND_SHIFT = 9;

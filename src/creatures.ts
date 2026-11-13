@@ -1,12 +1,5 @@
 import * as machines from '@typegpu/kit/machines';
-import { Kind } from './cells.ts';
 import type { World } from './player.ts';
-
-/** What the Cinderknolls need of the world: its cells, to read and to blast. */
-export interface Land extends World {
-  get(x: number, y: number, z: number): number;
-  set(x: number, y: number, z: number, kind: number): void;
-}
 
 /** Whom they stalk and shove. */
 export interface Prey {
@@ -21,7 +14,6 @@ const STEPS = 1.7;
 const GIRTH = 0.38;
 const FUSE = 1.8;
 const SIGHT = 8;
-const BLAST = 2;
 /** Seconds to dig up out of the ground and to dig back in. */
 const EMERGE = 1.6;
 const BURROW = 1.3;
@@ -73,11 +65,11 @@ const ease = (t: number) => t * t * (3 - 2 * t);
  * Creates the Cinderknolls, each a state machine. By day they sleep where they stand; at dusk they
  * wake, look around and waddle about. One that sees the player startles, then stalks them, and
  * beside them crouches and swells as a fuse burns in it: it bursts unless the player backs away.
- * A burst takes the soft cells around it and shoves the player. Two hits crumble one. They dig up
+ * A burst blasts a crater, which `flare` carves, and shoves the player. Two hits crumble one. They dig up
  * out of the ground to appear and dig back in to leave, so none comes or goes from nowhere.
  */
 export function create(
-  world: Land,
+  world: World,
   prey: Prey,
   count: number,
   /** Called where an actor bursts, or crumbles under a second hit. */
@@ -176,15 +168,6 @@ export function create(
     const actor = actors[i]!;
     bursts++;
     flare(actor.x, actor.to[1]! + 0.4, actor.z, true);
-    for (let x = Math.floor(actor.x - BLAST); x <= actor.x + BLAST; x++) {
-      for (let y = Math.floor(actor.y - BLAST); y <= actor.y + BLAST; y++) {
-        for (let z = Math.floor(actor.z - BLAST); z <= actor.z + BLAST; z++) {
-          const near = Math.hypot(x + 0.5 - actor.x, y + 0.5 - actor.y, z + 0.5 - actor.z) <= BLAST;
-          const kind = world.get(x, y, z);
-          if (near && kind !== Kind.air && kind !== Kind.stone) world.set(x, y, z, Kind.air);
-        }
-      }
-    }
     if (away(i) < 5) {
       const dx = prey.position[0]! - actor.x;
       const dz = prey.position[2]! - actor.z;

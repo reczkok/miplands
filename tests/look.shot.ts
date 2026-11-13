@@ -3,8 +3,8 @@ import { it } from 'vitest';
 import { Kind, SEA } from '../src/cells.ts';
 import * as playerOf from '../src/player.ts';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
-import { hover, savePng, stage } from './shoot.ts';
+import { HOURS, towards } from '../src/sky.ts';
+import { hover, knollAhead, savePng, stage } from './shoot.ts';
 
 const [DAWN, NOON, GOLDEN, NIGHT] = HOURS;
 const WIDTH = Number(process.env.WIDTH ?? 2560);
@@ -28,16 +28,6 @@ interface View {
   crop?: readonly [x: number, y: number];
 }
 
-/** Puts the first Cinderknoll on the ground `ahead` cells along the view and the rest far off. */
-function knollAhead(loam: Loam, x: number, z: number, ahead: number, side = 0) {
-  const [dx, , dz] = playerOf.facing(loam.player.yaw, 0);
-  const [kx, kz] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
-  loam.creatures.actors.forEach((knoll, n) => {
-    const [at, bt] = n === 0 ? [kx, kz] : [kx + 400 + n * 3, kz];
-    Object.assign(knoll, { x: at, y: loam.blocks.ground(Math.floor(at), Math.floor(bt)), z: bt, angle: Math.atan2(-dz, -dx), heading: Math.atan2(-dz, -dx) });
-  });
-}
-
 const [HOME_X, , HOME_Z] = SPAWN.position;
 const [AHEAD_X, , AHEAD_Z] = playerOf.facing(SPAWN.yaw, 0);
 /** A place by the water ahead of the start, and a bank a little above the sea. */
@@ -45,8 +35,14 @@ const SHORE = [HOME_X + AHEAD_X * 16, HOME_Z + AHEAD_Z * 16] as const;
 const BANK = [HOME_X + AHEAD_X * 10, HOME_Z + AHEAD_Z * 10] as const;
 /** A dry canyon south-west of the start, running north-east between walls a hundred cells high. */
 const CANYON = [1793, -3427] as const;
+/** The floor of the crater of the volcano west of the start. */
+const CRATER = [3198, -2780] as const;
 /** High over the lakes, looking out across the ranges. */
 const LOOKOUT = [3900, -3300] as const;
+
+/** Towards the low sun at golden hour, through the trees behind the start. */
+const SUN = towards(17.6);
+const SUNWARD = Math.atan2(-SUN.x, -SUN.z);
 
 const VIEWS: View[] = [
   { name: 'hero-dawn', hour: DAWN },
@@ -70,6 +66,94 @@ const VIEWS: View[] = [
         }
       }
     },
+  },
+  {
+    name: 'crater',
+    hour: GOLDEN,
+    yaw: SPAWN.yaw + Math.PI,
+    lift: 4,
+    pitch: -0.45,
+    before(loam, x, _y, z) {
+      // A charge's crater a dozen cells inland, and a smaller one beside it
+      const [ax, az] = [x + 2, z + 14];
+      loam.blast([ax + 0.5, loam.blocks.ground(ax, az), az + 0.5], 9);
+      loam.blast([ax + 9.5, loam.blocks.ground(ax + 9, az - 3), az - 2.5], 4);
+    },
+  },
+  {
+    name: 'flood',
+    hour: 16,
+    at: BANK,
+    yaw: SPAWN.yaw,
+    lift: 3,
+    pitch: -0.55,
+    before(loam, x, y, z) {
+      // A trench three wide dug from the water back past the player, under the sea's level
+      for (let along = -4; along < 40; along++) {
+        const [ax, az] = [Math.floor(x + 0.5 + AHEAD_X * along), Math.floor(z + 0.5 + AHEAD_Z * along)];
+        if (loam.blocks.ground(ax, az) < SEA - 3) break;
+        for (let side = -1; side <= 1; side++) {
+          const [cx, cz] = [Math.floor(x + 0.5 + AHEAD_X * along - AHEAD_Z * side), Math.floor(z + 0.5 + AHEAD_Z * along + AHEAD_X * side)];
+          for (let dy = SEA - 3; dy <= y + 4; dy++) loam.put(cx, dy, cz, Kind.air);
+        }
+      }
+    },
+    wait: 12,
+  },
+  {
+    name: 'lava-shore',
+    hour: GOLDEN,
+    at: BANK,
+    yaw: SPAWN.yaw + 0.3,
+    lift: 8,
+    pitch: -0.45,
+    before(loam, x, _y, z) {
+      // Lava welling on the bank a few cells from the water, running down into it
+      loam.fluid.pour(x + AHEAD_X * 9, z + AHEAD_Z * 9, { lava: 6, reach: 1.5, seconds: 6 });
+    },
+    wait: 6,
+  },
+  {
+    name: 'lava-night',
+    hour: NIGHT,
+    at: BANK,
+    yaw: SPAWN.yaw + 0.3,
+    lift: 8,
+    pitch: -0.45,
+    before(loam, x, _y, z) {
+      loam.fluid.pour(x + AHEAD_X * 9, z + AHEAD_Z * 9, { lava: 6, reach: 1.5, seconds: 6 });
+    },
+    wait: 8,
+  },
+  // Into the volcano's crater from its wall, the vent's lava spread over the floor
+  { name: 'vent', hour: GOLDEN, at: [CRATER[0] + 45, CRATER[1]], lift: 6, yaw: Math.PI / 2, pitch: -0.35, wait: 12 },
+  { name: 'vent-night', hour: NIGHT, at: [CRATER[0] + 45, CRATER[1]], lift: 6, yaw: Math.PI / 2, pitch: -0.35, wait: 12 },
+  {
+    // A charge blasted into the volcano's flank, lava welling out of the hole and down the slope
+    name: 'flank',
+    hour: 17,
+    at: [CRATER[0] + 150, CRATER[1]],
+    lift: 14,
+    yaw: Math.PI / 2,
+    pitch: -0.2,
+    before(loam, x, _y, z) {
+      const [bx, bz] = [x - 26, z];
+      loam.blast([bx + 0.5, loam.blocks.ground(bx, bz), bz + 0.5], 6);
+    },
+    wait: 8,
+  },
+  {
+    // Water poured on the flank above, falling down its terraces
+    name: 'falls',
+    hour: 16,
+    at: [CRATER[0] + 150, CRATER[1]],
+    lift: 14,
+    yaw: Math.PI / 2,
+    pitch: -0.2,
+    before(loam, x, _y, z) {
+      loam.fluid.pour(x - 30, z, { water: 12, reach: 1.5, seconds: 20 });
+    },
+    wait: 10,
   },
   {
     name: 'lamps',
@@ -154,6 +238,11 @@ const VIEWS: View[] = [
     },
     wait: 2.3,
   },
+  // Light shafts through the trees towards the setting sun
+  { name: 'shafts', hour: 17.6, lift: 1, yaw: SUNWARD, pitch: Math.asin(SUN.y) * 0.7, wait: 0.5 },
+  // Standing in the grass, looking straight down and half way down
+  { name: 'look-down', hour: GOLDEN, pitch: -1.55 },
+  { name: 'look-slant', hour: NOON, pitch: -0.79 },
   { name: 'levels', hour: NOON, lift: 30, pitch: -0.3, before: (loam) => loam.toggleLevels() },
 ];
 

@@ -30,15 +30,154 @@ export const COLORS = [
   d.vec3f(0.52, 0.5, 0.45),
   d.vec3f(0.06, 0.055, 0.06),
   d.vec3f(0.34, 0.115, 0.05),
+  d.vec3f(0.012, 0.016, 0.02),
 ];
+
+const PALETTE = tgpu.const(d.arrayOf(d.vec3f, COLORS.length), COLORS);
+/** How rough each kind's surface is, by `Kind`: snow and rock catch a low sun, turf and soil scatter it. */
+const ROUGHNESS = tgpu.const(d.arrayOf(d.f32, COLORS.length), [1, 0.9, 0.55, 0.8, 0.9, 0.6, 0.75, 0.7, 0.4, 0.75, 0.7, 0.7, 0.7, 0.65, 0.7, 0.12]);
+/** The roughness of a kind's surface. */
+export const roughnessOf = (kind: number) => {
+  'use gpu';
+  return ROUGHNESS.$[kind];
+};
+/** The colour of a kind's surface. */
+export const colorOf = (kind: number) => {
+  'use gpu';
+  return d.vec3f(PALETTE.$[kind]);
+};
+const STRAW = d.vec3f(0.3, 0.25, 0.08);
+/** The colour of turf, from lush at 0 to dry at 1. */
+export const turfOf = (dry: number) => {
+  'use gpu';
+  return std.mix(PALETTE.$[Kind.grass], STRAW, dry);
+};
+/** What grows and lies on the ground: moss in the wet and shade, leaf litter under woods, gravel under cliffs. */
+const MOSS = d.vec3f(0.1, 0.147, 0.056);
+const LITTER = d.vec3f(0.15, 0.08, 0.035);
+const GRAVEL = d.vec3f(0.29, 0.27, 0.24);
+/**
+ * How thickly pebbles strew a column's top, from 0 to 1: beaches at the water's edge, fans under
+ * cliffs where the land's look bares rock, and bare stony floors.
+ */
+export const strewnOf = (kind: number, height: number, rock: number) => {
+  'use gpu';
+  const sandy = kind === Kind.sand;
+  const beach = std.select(d.f32(0), std.saturate(1 - std.abs(height - SEA - 1) / 3), sandy);
+  const scree = std.select(d.f32(0), rock, sandy || kind === Kind.soil || kind === Kind.grass);
+  const stony = std.select(d.f32(0), 0.35 + 0.5 * rock, kind === Kind.stone || kind === Kind.clay || kind === Kind.ash);
+  return std.max(std.max(beach * 0.6, scree), stony);
+};
+/**
+ * The mean colour of pebbles over ground of a kind and colour: its own rock's on red rock and ash,
+ * else gravel, taking a little of the ground's.
+ */
+export const pebbleOf = (kind: number, ground: d.v3f) => {
+  'use gpu';
+  const stone = std.select(GRAVEL, colorOf(kind) * 0.8, kind === Kind.clay || kind === Kind.ash);
+  return std.mix(stone, ground, 0.35) * 0.75;
+};
+/** Blades vary between these, and towards the turf's colour where the land is dry. */
+export const LUSH = d.vec3f(0.04, 0.125, 0.02);
+export const YOUNG = d.vec3f(0.12, 0.19, 0.028);
+/** The colour of a blade over turf of colour `bare`: `shade` picks between lush and young. */
+export const bladeOf = (bare: d.v3f, dry: number, shade: number) => {
+  'use gpu';
+  return std.mix(std.mix(LUSH, YOUNG, shade), bare, 0.3 + dry * 0.7);
+};
+/** Flowers' petals: cream, yellow and violet. */
+const PETALS = tgpu.const(d.arrayOf(d.vec3f, 3), [d.vec3f(0.85, 0.82, 0.7), d.vec3f(0.9, 0.6, 0.08), d.vec3f(0.45, 0.25, 0.75)]);
+/** The share of a lawn's blades that flower in the thick of a colony, and of its face their heads cover from afar. */
+export const BLOOMING = 0.05;
+const PETAL_COVER = 0.12;
+/** How far, in cells, colonies tint a meadow seen from afar. */
+const BLOOMS_SEEN = 600;
+/**
+ * Flowers grow in colonies over the meadows, each of one colour: how thickly at a point, from 0
+ * to 1, in w, and the colony's petal colour.
+ */
+export const bloomOf = (xz: d.v2f) => {
+  'use gpu';
+  const colony = std.saturate((perlin2d.sample(xz * 0.045 + 11.3) - 0.2) * 3);
+  const hue = perlin2d.sample(xz * 0.02 + 3.7);
+  const petal = PETALS.$[std.select(std.select(d.u32(2), d.u32(1), hue < 0.2), d.u32(0), hue < -0.2)];
+  return d.vec4f(petal, colony);
+};
+/**
+ * The colour of a lawn `away` cells from the eye, its blades over turf of colour `bare`, shaded at
+ * their feet, with the heads of its flowers.
+ */
+export const lawnOf = (bare: d.v3f, dry: number, xz: d.v2f, away: number) => {
+  'use gpu';
+  const lawn = std.mix(bladeOf(bare, dry, 0.5) * 0.8, bare, 0.2);
+  // Past where a colony shrinks to a few pixels, the meadow keeps its plain colour
+  const seen = std.saturate((BLOOMS_SEEN - away) / (BLOOMS_SEEN * 0.5)) * (1 - dry);
+  if (seen <= 0) return lawn;
+  const bloom = bloomOf(xz);
+  return std.mix(lawn, bloom.xyz, bloom.w * PETAL_COVER * seen);
+};
+/** The share of a grove's ground its tree's crown covers, about. */
+const CROWN = 0.35;
+
+/**
+ * How a map cell looks from afar, kept beside its column: the colour of its top under the cover it
+ * grows, the share of it under crowns, the land's slope over a few cells, how open it lies to the
+ * sky and the share of it that is bare rock face. Every level holds the same world's fields filtered
+ * to its cells, so a coarse cell looks as the fine cells under it do on average.
+ */
+export const Look = d.struct({
+  color: d.vec3f,
+  canopy: d.f32,
+  normal: d.vec3f,
+  open: d.f32,
+  rock: d.f32,
+});
+/** A look's two words: its colour, in square roots, and canopy; then its slope, openness and rock. */
+export const packLook = (look: d.Infer<typeof Look>) => {
+  'use gpu';
+  return d.vec2u(
+    std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(look.color)), look.canopy)),
+    std.pack4x8unorm(d.vec4f(look.normal.xz * 0.5 + 0.5, look.open, look.rock)),
+  );
+};
+export const unpackLook = (words: d.v2u) => {
+  'use gpu';
+  const first = std.unpack4x8unorm(words.x);
+  const second = std.unpack4x8unorm(words.y);
+  const across = second.xy * 2 - 1;
+  return Look({
+    color: first.xyz * first.xyz,
+    canopy: first.w,
+    normal: d.vec3f(across.x, std.sqrt(std.max(1 - std.dot(across, across), 0)), across.y),
+    open: second.z,
+    rock: second.w,
+  });
+};
+/** A look `t` of the way to `other`. */
+export const mixLooks = (look: d.Infer<typeof Look>, other: d.Infer<typeof Look>, t: number) => {
+  'use gpu';
+  return Look({
+    color: std.mix(look.color, other.color, t),
+    canopy: std.mix(look.canopy, other.canopy, t),
+    normal: std.normalize(std.mix(look.normal, other.normal, t)),
+    open: std.mix(look.open, other.open, t),
+    rock: std.mix(look.rock, other.rock, t),
+  });
+};
 
 /** Where the world's one seed places the origin in the noise. */
 const SEED = d.vec2f(1830, -2440);
 
 const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32 });
+/** A map cell: its packed column, and the first word of its look. */
+export const Cell = d.struct({ column: d.u32, look: d.u32 });
 const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32 });
-/** A column's tree: `tall` trunk cells, 0 for none, standing `offset` columns into its cell. */
-export const Tree = d.struct({ tall: d.i32, leaf: d.u32, offset: d.vec2i });
+/**
+ * A column's tree: `tall` trunk cells, 0 for none, standing `offset` columns into its cell and
+ * `rise` cells over its top, on the ground of its trunk's own column, so every level draws a
+ * grove's tree as the same tree.
+ */
+export const Tree = d.struct({ tall: d.i32, leaf: d.u32, offset: d.vec2i, rise: d.i32 });
 
 /** How much of an octave `wavelength` columns long survives sampling every `spacing` columns. */
 const kept = (wavelength: number, spacing: number) => {
@@ -53,6 +192,30 @@ const FEATURE_CELL = 896;
 const BOULDER = 12;
 const SHRUB = 5;
 const SPIRE = 150;
+
+/** The volcano of a cell `VOLCANO_CELL` wide: its centre, radius and height, the height 0 where none stands. */
+const volcanoOf = (cell: d.v2f) => {
+  'use gpu';
+  randf.seed3(d.vec3f(cell, 11.3));
+  const centre = (cell + 0.25 + d.vec2f(randf.sample(), randf.sample()) * 0.5) * VOLCANO_CELL;
+  const active = randf.sample() < 0.28;
+  const radius = 240 + 110 * randf.sample();
+  const tall = 170 + 70 * randf.sample();
+  return d.vec4f(centre, radius, std.select(d.f32(0), tall, active));
+};
+
+/** How far a column lies from the nearest volcano's centre, in that volcano's radii: past 1 off its cone. */
+export const volcanoNear = (xz: d.v2f) => {
+  'use gpu';
+  const p = xz + SEED;
+  const home = std.floor(p / VOLCANO_CELL);
+  let nearest = d.f32(2);
+  for (let n = 0; n < 9; n++) {
+    const volcano = volcanoOf(home + d.vec2f(d.f32(n % 3) - 1, d.f32(std.intdiv(n, 3)) - 1));
+    if (volcano.w > 0) nearest = std.min(nearest, std.distance(p, volcano.xy) / volcano.z);
+  }
+  return nearest;
+};
 
 /** Steps of `rise` cells with short slopes between them, as rock that weathers in strata. */
 const strata = (height: number, rise: number) => {
@@ -191,14 +354,10 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   let mesa = d.f32(0);
   const volcanoCell = std.floor(p / VOLCANO_CELL);
   for (let n = 0; n < 9; n++) {
-    const cell = volcanoCell + d.vec2f(d.f32(n % 3) - 1, d.f32(std.intdiv(n, 3)) - 1);
-    randf.seed3(d.vec3f(cell, 11.3));
-    const centre = (cell + 0.25 + d.vec2f(randf.sample(), randf.sample()) * 0.5) * VOLCANO_CELL;
-    const active = randf.sample() < 0.28;
-    const radius = 240 + 110 * randf.sample();
-    const tall = 170 + 70 * randf.sample();
-    const off = std.distance(p, centre) / radius;
-    if (active && off < 1) {
+    const volcano = volcanoOf(volcanoCell + d.vec2f(d.f32(n % 3) - 1, d.f32(std.intdiv(n, 3)) - 1));
+    const tall = volcano.w;
+    const off = std.distance(p, volcano.xy) / volcano.z;
+    if (tall > 0 && off < 1) {
       const rim = tall * std.pow(0.8, 1.4);
       let cone = tall * std.pow(1 - off, 1.4);
       if (off < 0.2) cone = std.mix(rim - 58, rim, std.smoothstep(0.09, 0.2, off));
@@ -288,31 +447,85 @@ export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
 });
 
 /**
- * Packs the column of a level's cell, `spacing` columns wide from `cell`: its height, surface
- * kind, dryness and tree. Up to a spacing of 4 a cell holds the tree whose trunk stands in it; a
- * wider cell under trees rises to their crowns and takes their colour.
+ * The colour of the top of a ground of `kind` around `xz`, under the cover its place grows: moss
+ * where it lies wet and sheltered, leaf litter under woods, and the land's slow changes of tone, all
+ * fixed in the world and filtered to cells `spacing` wide.
  */
-export const columnAt = tgpu.fn([d.vec2i, d.i32], d.u32)((cell, spacing) => {
+export const groundColorOf = (kind: number, dry: number, forest: number, xz: d.v2f, spacing: number) => {
   'use gpu';
-  const ground = groundAt(d.vec2f(cell) + d.f32(spacing) * 0.5, d.f32(spacing));
+  const p = xz + SEED;
+  let color = colorOf(kind);
+  if (kind === Kind.grass) color = turfOf(dry);
+  const soft = kind === Kind.grass || kind === Kind.soil || kind === Kind.stone;
+  const mossy = perlin2d.sample(p / 23 + 7.1) * kept(23, spacing) + perlin2d.sample(p / 96 + 2.9) * 0.7 + (0.55 - dry) * 1.2;
+  const strewn = forest * 1.8 + perlin2d.sample(p / 13 + 4.4) * 0.4 * kept(13, spacing) - 0.25;
+  if (soft) {
+    color = std.mix(color, MOSS, std.saturate(mossy * 1.5) * 0.65);
+    if (kind !== Kind.stone) color = std.mix(color, LITTER, std.saturate(strewn) * 0.7);
+  }
+  return color * (1 + 0.09 * perlin2d.sample(p / 37 + 5.5) * kept(37, spacing) + 0.07 * perlin2d.sample(p / 170 + 8.8));
+};
+
+/**
+ * The column of a level's cell, `spacing` columns wide from `cell`, packed: its height, surface
+ * kind, dryness and tree; and its look's colour. Up to a spacing of 4 a cell holds the tree whose
+ * trunk stands in it; a wider cell rises to the crowns as often as crowns cover the ground under
+ * it, and takes their colour.
+ */
+export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
+  'use gpu';
+  const centre = d.vec2f(cell) + d.f32(spacing) * 0.5;
+  const ground = groundAt(centre, d.f32(spacing));
   const grove = groveOf(std.bitShiftRight(cell + std.intdiv(spacing, 2), 3));
   let height = d.u32(ground.height);
   let kind = ground.kind;
   let tree = d.u32(0);
   const offset = d.vec2u(grove.trunk - cell);
   if (spacing >= GROVE) {
-    if (kind === Kind.grass && grove.roll < ground.forest) {
+    if (kind === Kind.grass && grove.roll < ground.forest * CROWN) {
       height += grove.tall + 1;
       kind = grove.leaf;
     }
   } else if (std.all(std.lt(offset, d.vec2u(d.u32(spacing))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
     if (under.kind === Kind.grass && grove.roll < under.forest) {
-      tree = (grove.tall - 3) | ((grove.leaf - Kind.leaf) << 3) | (offset.x << 6) | (offset.y << 8);
+      const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
+      tree = (grove.tall - 3) | ((grove.leaf - Kind.leaf) << 3) | (offset.x << 6) | (offset.y << 8) | (rise << 10);
     }
   }
-  return height | (kind << KIND_SHIFT) | (d.u32(ground.dry * 31) << DRY_SHIFT) | (tree << TREE_SHIFT);
+  const canopy = std.select(ground.forest * CROWN, d.f32(1), kind !== ground.kind);
+  const color = groundColorOf(kind, ground.dry, ground.forest, centre, d.f32(spacing));
+  return Cell({
+    column: height | (kind << KIND_SHIFT) | (d.u32(ground.dry * 31) << DRY_SHIFT) | (tree << TREE_SHIFT),
+    look: std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(color)), canopy)),
+  });
 });
+
+/**
+ * The look of a cell from its column and its neighbours' heights, by x then z, at `spacing`: its
+ * colour from `first` with gravel strewn under the cliffs over it, its slope, how open it lies and
+ * how much rock face it bares.
+ */
+export const lookOf = (first: number, kind: number, top: number, around: d.v4i, spacing: number) => {
+  'use gpu';
+  const colored = std.unpack4x8unorm(first);
+  let color = colored.xyz * colored.xyz;
+  const heights = d.vec4f(around - top) / spacing;
+  const over = std.max(std.max(heights.x, heights.y), std.max(heights.z, heights.w));
+  const under = -std.min(std.min(heights.x, heights.y), std.min(heights.z, heights.w));
+  if (kind === Kind.grass || kind === Kind.sand || kind === Kind.soil) {
+    color = std.mix(color, GRAVEL, std.smoothstep(1.5, 4, over) * 0.6);
+  }
+  const normal = std.normalize(d.vec3f(heights.x - heights.y, 2, heights.z - heights.w));
+  const hollow = std.saturate((heights.x + heights.y + heights.z + heights.w) * 0.25 / 3);
+  return Look({
+    color,
+    canopy: colored.w,
+    normal,
+    open: (1 - 0.45 * hollow) * (1 - 0.35 * colored.w),
+    rock: std.saturate(std.max(over, under) / 3 - 0.2),
+  });
+};
 
 /** The height of a packed column's top surface. */
 export const heightOf = tgpu.fn([d.u32], d.i32)((column) => {
@@ -325,6 +538,12 @@ export const kindOf = tgpu.fn([d.u32], d.u32)((column) => {
   'use gpu';
   return (column >>> KIND_SHIFT) & 0xf;
 });
+
+/** Whether a kind is leaves, which let some of the sky through. */
+export const leafy = (kind: number) => {
+  'use gpu';
+  return kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.rust);
+};
 
 /** How dry a packed column's grass is, from 0 to 1. */
 export const dryOf = tgpu.fn([d.u32], d.f32)((column) => {
@@ -369,5 +588,6 @@ export const treeOf = tgpu.fn([d.u32], Tree)((column) => {
     tall: std.select(d.i32(0), tall + 3, tall > 0),
     leaf: ((bits >>> 3) & 0x7) + Kind.leaf,
     offset: d.vec2i(d.i32((bits >>> 6) & 0x3), d.i32((bits >>> 8) & 0x3)),
+    rise: d.i32(column) >> 28,
   });
 });
