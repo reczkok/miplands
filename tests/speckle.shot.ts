@@ -62,7 +62,7 @@ async function skyPixels(shot: Awaited<ReturnType<typeof stage>>) {
   const depths = new Float32Array((await pixelsOf(shot.root, shot.root.unwrap(screen.textures.depth))).buffer);
   const { width, height } = screen.regions.depth;
   let sky = 0;
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (depths[y * screen.width + x]! >= 1) sky++;
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (depths[y * screen.width + x]! <= 0) sky++;
   return sky;
 }
 

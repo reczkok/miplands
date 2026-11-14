@@ -1,4 +1,4 @@
-import { CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from './cells.ts';
+import { CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME, woody } from './cells.ts';
 
 /** How far under a sea-level block's top the water lies, so a shore keeps a lip. */
 export const DRAFT = 0.15;
@@ -117,6 +117,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   const freshColumns = new Map<number, Uint8Array>();
   /** The shapes stamped, in order, laid under the edits. */
   const stamps: Stamp[] = [];
+  /** The top of the highest cell set in each chunk, for `raisedWithin`. */
+  const raised = new Map<number, number>();
   let stampWords = 0;
   /** The stamps waiting to go in, each a step at a time. */
   const jobs: Generator<void, void>[] = [];
@@ -181,7 +183,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       (x, y, z) => {
         if (y < 0 || y >= CEILING) return;
         const was = get(x, y, z);
-        if ((stamp.mode === Mode.coat && was === Kind.air) || (stamp.mode === Mode.fill && was !== Kind.air)) return;
+        // A coat lies on the ground it bares, not on the trees beside it
+        if ((stamp.mode === Mode.coat && (was === Kind.air || woody(was))) || (stamp.mode === Mode.fill && was !== Kind.air)) return;
         put(x, y, z, stamp.kind);
         changed?.(x, y, z);
       },
@@ -190,8 +193,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   }
 
   /** Whether a cell is a tree the land grew, which a column's top lies under. */
-  const grownAt = (kind: number, x: number, y: number, z: number) =>
-    (kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark)) && !editAt(x, y, z);
+  const grownAt = (kind: number, x: number, y: number, z: number) => woody(kind) && !editAt(x, y, z);
 
   const columnAt = (x: number, z: number) => (z - Math.floor(z / CHUNK) * CHUNK) * CHUNK + x - Math.floor(x / CHUNK) * CHUNK;
 
@@ -342,7 +344,21 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       edit(x, y, z, kind);
       put(x, y, z, kind);
       noteColumns(x, z, x + 1, z + 1, y + 1);
+      if (kind !== Kind.air) raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, y + 1));
       stale = true;
+    },
+
+    /** The top of the highest cell set or stamped from `x0, z0` up to `x1, z1`, or 0. */
+    raisedWithin(x0: number, z0: number, x1: number, z1: number) {
+      let top = 0;
+      for (const { min, size } of stamps) {
+        if (min[0] < x1 && min[2] < z1 && min[0] + size[0] > x0 && min[2] + size[2] > z0) top = Math.max(top, min[1] + size[1]);
+      }
+      for (const [chunk, high] of raised) {
+        const [x, z] = [(Math.floor(chunk / (2 * REACH)) - REACH) * CHUNK, ((chunk % (2 * REACH)) - REACH) * CHUNK];
+        if (x < x1 && z < z1 && x + CHUNK > x0 && z + CHUNK > z0) top = Math.max(top, high);
+      }
+      return top;
     },
 
     /** The shapes stamped so far, in order. */

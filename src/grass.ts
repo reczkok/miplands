@@ -28,6 +28,8 @@ const SHAPE = tgpu.const(d.arrayOf(d.vec2f, 7), [
 ]);
 /** The eye of a flower's head. */
 const EYE = d.vec3f(0.22, 0.14, 0.03);
+/** The share of a lawn under crowns over which its flowers thin out and are gone: a wood's floor has none. */
+const SHADY = [0.1, 0.3] as const;
 /** How far a blade's normal turns across it, so it reads as folded along its middle rather than flat. */
 const FOLD = 0.45;
 /** The way the wind blows, and how far it leans a blade of unit height. */
@@ -119,10 +121,12 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
       return Blade({ position: NOWHERE, world: foot, color: d.vec3f(), up: 0, side: 0, petal: d.vec3f(), deep: 0, sunlit: 0, sky: 0, normal: d.vec3f() });
     }
 
-    // Only the few blades that might flower look for their colony
+    // Only the few blades that might flower look for their colony, out from under the crowns
+    const look = unpackLook(looked.$[local.y * SPAN + local.x]);
     let bloom = d.vec4f();
     if (blooms < BLOOMING) bloom = bloomOf(foot.xz);
-    const flower = blooms < bloom.w * BLOOMING * (1 - dryOf(column));
+    const shady = std.smoothstep(SHADY[0], SHADY[1], look.canopy);
+    const flower = blooms < bloom.w * BLOOMING * (1 - dryOf(column)) * (1 - shady);
     const shape = SHAPE.$[vertexIndex];
     const gust = perlin2d.sample(foot.xz * 0.05 + time.$ * 0.3 * WIND) * 0.5 + 0.35;
     const flutter = perlin2d.sample(foot.xz * 0.8 + time.$ * 1.9) * 0.07;
@@ -142,7 +146,7 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     return Blade({
       position: view.viewProjection * d.vec4f(world, 1),
       world,
-      color: bladeOf(unpackLook(looked.$[local.y * SPAN + local.x]).color, dryOf(column), shade),
+      color: bladeOf(look.color, dryOf(column), shade),
       up,
       side: shape.x,
       normal: std.normalize(std.normalize(std.cross(along, across)) + across * (shape.x * FOLD)),
@@ -161,11 +165,12 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     const open = std.pow(std.saturate(blade.up), 0.7);
     // A light midrib and darker edges, so a blade seen from above reads as a leaf, not a shard
     const rib = 1 - 0.3 * blade.side * blade.side + 0.12 * std.saturate(1 - std.abs(blade.side) * 5);
-    let color = blade.color * std.mix(std.mix(0.4, 0.16, blade.deep), 1.05, open) * rib;
+    const darkened = std.mix(std.mix(0.4, 0.16, blade.deep), 1.05, open);
+    let color = blade.color * darkened * rib;
     if (blade.petal.x > 0 && blade.up > 0.7) {
-      // A flower's head: a dark eye ringed by petals, deeper towards their tips
+      // A flower's head: a dark eye ringed by petals, deeper towards their tips, shaded as its blade
       const ring = std.length(d.vec2f(blade.side * 1.4, (blade.up - 0.83) * 7));
-      color = std.mix(EYE, blade.petal * (1.1 - 0.35 * std.saturate(ring - 0.5)), std.smoothstep(0.25, 0.4, ring));
+      color = std.mix(EYE, blade.petal * (1.1 - 0.35 * std.saturate(ring - 0.5)), std.smoothstep(0.25, 0.4, ring)) * darkened;
     }
     const sun = shading.towardsSun();
     // A blade is thin enough that the sun lights both its sides: it shades as its side towards the

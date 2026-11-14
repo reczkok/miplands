@@ -44,7 +44,7 @@ export function create(root: TgpuRoot) {
       },
       color: passes.shaded,
       translucent: true,
-      depthStencil: { depthWriteEnabled: false, depthCompare: 'less-equal' },
+      depthStencil: { depthWriteEnabled: false, depthCompare: 'greater-equal' },
       primitive: { cullMode: 'back' },
       draw: (pass) => pass.draw(36),
     }),

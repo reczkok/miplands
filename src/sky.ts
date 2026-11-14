@@ -1,5 +1,5 @@
 import { cameras, clock, environment, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
-import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { d, std, tgpu, type StorageFlag, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
 import { Kind, SEA } from './cells.ts';
 import { COLORS, SNOW } from './land.ts';
 import type { Weather } from './sheet.ts';
@@ -13,6 +13,9 @@ const SUN = 6;
 const MOON = 0.08;
 /** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
 const MOON_DISC = 6;
+/** Hours between the sunlight's colours found exactly, and the sine of the sun's height under which each frame finds its own. */
+const TINT = 1 / 60;
+const SHARP = 0.02;
 /** The sine of the sun's height under the horizon where the moon takes over as the light. */
 const DUSK = -0.14;
 
@@ -27,6 +30,10 @@ const MIST = 4e-3;
 const POOLS = 14;
 /** Mist is lighter than the clear air's haze: its droplets scatter more of the sky's light. */
 const MIST_LIGHT = 1.3;
+/** The least share of a pixel's light the low mist adds before it is drawn. */
+const MIST_SEEN = 0.004;
+/** The share of sunlight the surface a pixel shades has, for its mist to reuse; below 0 until the surface's sun shadow sets it. */
+const surfaceSun = tgpu.privateVar(d.f32, -1);
 /**
  * The ground the sky's bake lights below the horizon, a snowfield's, and how much of the sun on
  * the land comes back up off the ground onto what faces down or aside.
@@ -79,6 +86,9 @@ const mistAt = (hour: number) => {
 const sunAt = (hour: number) => environment.sunAt(hour, LATITUDE, DECLINATION);
 const moonAt = (hour: number) => environment.sunAt((hour + 12) % 24, LATITUDE, -DECLINATION);
 
+/** How far the night has come with the sun at `sun`, from 0 by day to 1. */
+const nightOf = (sun: d.v3f) => std.saturate((-0.03 - sun.y) * 8);
+
 /** The direction towards the light at an hour: the sun, or the moon once the sun is well down. */
 export const towards = (hour: number) => (sunAt(hour).y > DUSK ? sunAt(hour) : moonAt(hour));
 
@@ -91,7 +101,7 @@ export function create(
   root: TgpuRoot,
   lamps: lighting.LightTable,
   eye: Injectable,
-  weather: TgpuUniform<typeof Weather>,
+  weather: TgpuBuffer<typeof Weather> & UniformFlag & StorageFlag,
   shade: {
     /** The share of sunlight that reaches a point of the land past the land itself. */
     readonly sunlit: shading.SunShadowHook;
@@ -110,6 +120,7 @@ export function create(
   const { sunlit, sunAt: reaches, warmthAt, cloudAt } = shade;
   const reference = options.referenceAir ?? false;
   const sky = environment.create(root, { size: 64, samples: 16 });
+  const held = weather.as('uniform');
 
   /** The sun's glow in sunlit air along a direction, by the haze's light. */
   const glowingAlong = (direction: d.v3f) => {
@@ -122,7 +133,9 @@ export function create(
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
   const clouded = (point: shading.Point) => {
     'use gpu';
-    return sunlit(point) * cloudAt(point.position);
+    const share = sunlit(point) * cloudAt(point.position);
+    surfaceSun.$ = share;
+    return share;
   };
 
   /**
@@ -136,7 +149,7 @@ export function create(
     const toward = std.saturate(std.dot(std.normalize(direction.xz + 1e-4), std.normalize(sun.xz + 1e-4)) * 0.5 + 0.5);
     const low = std.saturate(1 - sun.y * 2.5);
     let tint = std.mix(SAGE, PEARL, toward * toward * toward * low);
-    tint = std.mix(tint, NIGHT_AIR, weather.$.night);
+    tint = std.mix(tint, NIGHT_AIR, held.$.night);
     return std.mix(sky, (tint / tone.luminance(tint)) * tone.luminance(sky), 0.4);
   };
 
@@ -173,7 +186,7 @@ export function create(
   const thickness = (height: number) => {
     'use gpu';
     const haze = HAZE * std.exp(-(height - SEA) / THINS);
-    const mist = MIST * weather.$.mist * std.exp(-(height - SEA) / POOLS);
+    const mist = MIST * held.$.mist * std.exp(-(height - SEA) / POOLS);
     return d.vec4f(haze, mist);
   };
 
@@ -202,7 +215,7 @@ export function create(
     const to = height + rise * distance;
     return d.vec4f(
       HAZE * (distance * thicknessBetween(height, to, d.f32(THINS))),
-      MIST * weather.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS)),
+      MIST * held.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS)),
     );
   };
 
@@ -227,13 +240,30 @@ export function create(
     const distance = std.max(length, 0);
     const view = cameras.current.$;
     const direction = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2)).direction;
-    const through = std.exp(std.neg(opticalDepth(depthAlong(view.position.y, direction.y, distance))));
+    const depth = depthAlong(view.position.y, direction.y, distance);
+    const through = std.exp(std.neg(opticalDepth(depth)));
     const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
     const coordinate = d.vec3f(uv, (std.min(index, FROXELS[2] - 1) + 0.5) / FROXELS[2]);
     if (reference) {
       return shading.Air({ added: hazeBeyond(direction, d.f32(0), distance), through });
     }
     let added = std.textureSampleLevel(gathered.$, clamped.$, coordinate, 0).xyz * std.min(distance / SLICES[0], 1);
+    // The mist pools within a few cells of the low ground, too thin for the volume's slices, so
+    // its light adds here over the ray's exact mist, lit as the sun reaches where the ray ends;
+    // a ray through less than a pixel can show of it skips it, and a little more fades it in
+    const misted = 1 - std.exp(-depth.w);
+    if (misted > MIST_SEEN) {
+      // As the sun reaches the surface the ray ends on, which shaded it just before
+      let lit = surfaceSun.$;
+      if (lit < 0) {
+        const end = view.position + direction * distance;
+        lit = reaches(end) * cloudAt(end);
+      }
+      added +=
+        std.exp(std.neg(depth.xyz)) *
+        (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowingAlong(direction) * lit) *
+        (misted * std.saturate(misted / MIST_SEEN - 1));
+    }
     if (distance > SLICES[1]) added += hazeBeyond(direction, d.f32(SLICES[1]), distance);
     return shading.Air({ added, through });
   };
@@ -282,10 +312,20 @@ export function create(
     points: { table: lamps },
   });
   const daylight = sky.add(tgpu.fn(environment.daylight).pipe(light.inject()));
+  // The sky's light on the high sheet is the same along every ray, so it is worked out once
+  // each time the sky is baked rather than at every pixel that shows the sheet
+  const written = weather.as('mutable');
+  const lightSheet = root.pipe(sky.inject()).createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x > 0) return;
+      written.$.skyLight = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
+    }),
+  });
 
   /**
    * Fills the air's volume, a column of slices for each place on the screen, from the eye
-   * outwards: each slice's haze and mist, lit by the haze's light where the sun is hidden from it
+   * outwards: each slice's haze, lit by the haze's light where the sun is hidden from it
    * by the land or the clouds and more where it reaches, glowing towards the sun, from the
    * slice's middle: a sample that moved from frame to frame would shimmer, since the volume keeps
    * no history.
@@ -306,6 +346,7 @@ export function create(
         const glowing = glowingAlong(ray.direction);
         let added = d.vec3f();
         let through = d.vec3f(1);
+        let hazed = d.vec3f(1);
         let glow = d.f32(0);
         let from = d.f32(0);
         for (let slice = 0; slice < FROXELS[2]; slice++) {
@@ -313,10 +354,13 @@ export function create(
           const point = ray.origin + ray.direction * ((from + to) * 0.5);
           const thick = thickness(point.y);
           const seen = reaches(point) * cloudAt(point);
-          const lightIn = tintOf(behind, thick) * (SHADED + (1 - SHADED) * seen) + glowing * seen;
+          // The haze's light only: the mist's adds per pixel, but it still dims the sun's glow
+          const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * seen;
+          const hazy = std.exp(std.neg(thick.xyz) * (to - from));
           const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from));
-          added += through * lightIn * (1 - kept);
+          added += hazed * lightIn * (1 - hazy);
           glow += tone.luminance(through * (1 - kept)) * seen * forward * GLOW;
+          hazed *= hazy;
           through *= kept;
           std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), d.vec4f(added, glow));
           from = to;
@@ -330,24 +374,59 @@ export function create(
     'use gpu';
     const star = starAt(direction);
     const tint = std.mix(d.vec3f(1, 0.8, 0.6), d.vec3f(0.65, 0.8, 1), star.seed.y);
-    const stars = tint * (std.pow(star.seed.x, 5) * star.disc * weather.$.night * 0.6);
+    const stars = tint * (std.pow(star.seed.x, 5) * star.disc * held.$.night * 0.6);
     // Under the horizon the sky is the air the far land fades into
     const backdrop = std.select(environment.backdrop(direction), airUnder(direction), direction.y < 0.02);
     const settings = shading.settings();
     const glow = settings.sunColor * (settings.sunIntensity * SKY_GLOW * glowAlong(direction));
-    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_DISC - 1) * weather.$.night)) + stars + glow;
+    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_DISC - 1) * held.$.night)) + stars + glow;
   };
 
   let hour: number = HOURS[2];
   let baked = Number.NaN;
   const rebake = clock.cadence({ hz: 5 });
 
+  /**
+   * The sunlight's colour costs tens of microseconds on the CPU, so the light blends between its
+   * colours a `TINT` of an hour apart: the colour at the start of the hour's step, at its end, and
+   * at the next step's end, found on a frame half way through. Under `SHARP`, where it turns fast
+   * to black at the horizon, it is found every frame.
+   */
+  const tints = { step: Number.NaN, from: d.vec3f(), to: d.vec3f(), next: undefined as d.v3f | undefined, tint: d.vec3f() };
+  const sunlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(), sunIntensity: SUN };
+  const moonlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(0.5, 0.68, 1), sunIntensity: 0 };
+  const weathered = { night: 0, mist: 0 };
+  /** The direction towards the light as the last update placed it. */
+  let lightTowards = d.vec3f(0, 1, 0);
+
+  function sunlightOf(sun: d.v3f) {
+    if (sun.y < SHARP) return environment.sunColor(sun);
+    const along = hour / TINT;
+    const step = Math.floor(along);
+    if (step !== tints.step) {
+      if (step === tints.step + 1 && tints.next) [tints.from, tints.to] = [tints.to, tints.next];
+      else [tints.from, tints.to] = [environment.sunColor(sunAt(step * TINT)), environment.sunColor(sunAt((step + 1) * TINT))];
+      tints.step = step;
+      tints.next = undefined;
+    } else if (!tints.next && along - step > 0.5) tints.next = environment.sunColor(sunAt((step + 2) * TINT));
+    const t = along - step;
+    const { from, to, tint } = tints;
+    tint.x = from.x + (to.x - from.x) * t;
+    tint.y = from.y + (to.y - from.y) * t;
+    tint.z = from.z + (to.z - from.z) * t;
+    return tint;
+  }
+
   return {
     light,
     sky,
     /** How far the night has come, from 0 by day to 1. */
     get night() {
-      return std.saturate((-0.03 - sunAt(hour).y) * 8);
+      return nightOf(sunAt(hour));
+    },
+    /** The direction towards the light at the hour of the last update, as `towards` gives it. */
+    get towards() {
+      return lightTowards;
     },
     /** The sky with its sun or moon and its stars, for the pixels nothing else covers. */
     background: environment.background(tgpu.fn(behind).pipe(sky.inject()).pipe(light.inject()), {
@@ -375,26 +454,28 @@ export function create(
     update(frame: Frame) {
       hour = (hour + (frame.dt * 24) / DAY) % 24;
       const sun = sunAt(hour);
-      const moon = moonAt(hour);
       if (sun.y > DUSK) {
-        light.settings.patch({
-          sunDirection: sun,
-          sunColor: environment.sunColor(sun),
-          sunIntensity: SUN,
-        });
+        sunlight.sunDirection = sun;
+        sunlight.sunColor = sunlightOf(sun);
+        light.settings.patch(sunlight);
+        lightTowards = sun;
       } else {
-        const risen = std.saturate((DUSK - sun.y) * 12) * std.saturate(moon.y * 10);
-        light.settings.patch({
-          sunDirection: moon,
-          sunColor: [0.5, 0.68, 1],
-          sunIntensity: MOON * risen,
-        });
+        const moon = moonAt(hour);
+        moonlight.sunDirection = moon;
+        moonlight.sunIntensity = MOON * (std.saturate((DUSK - sun.y) * 12) * std.saturate(moon.y * 10));
+        light.settings.patch(moonlight);
+        lightTowards = moon;
       }
-      weather.patch({ night: this.night, mist: mistAt(hour) });
+      weathered.night = nightOf(sun);
+      weathered.mist = mistAt(hour);
+      weather.patch(weathered);
 
       const due = rebake.due(frame.dt);
       if (hour !== baked && (due || Number.isNaN(baked))) {
         sky.bake(frame, daylight);
+        const pass = frame.encoder.beginComputePass();
+        lightSheet.with(pass).dispatchWorkgroups(1);
+        pass.end();
         baked = hour;
       }
     },
@@ -406,7 +487,7 @@ export function create(
       pass.end();
     },
 
-    initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync()]),
+    initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync(), lightSheet.initAsync()]),
 
     destroy() {
       light.destroy();

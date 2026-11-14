@@ -78,20 +78,92 @@
         translate: 0 -4px;
         box-shadow: inset 0 0 0 1px #0006, 0 0 0 2px #f4efe4;
       }
-      #hint {
+      :root {
+        interpolate-size: allow-keywords;
+      }
+      #start {
         position: fixed;
         bottom: 84px;
         left: 50%;
         translate: -50%;
         margin: 0;
-        white-space: nowrap;
-        text-align: center;
+        font-size: 18px;
         opacity: 0.85;
-        transition: opacity 1.5s;
+        transition: opacity 0.4s;
         pointer-events: none;
       }
-      #hint.gone {
+      #start.gone {
         opacity: 0;
+      }
+      #keys {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        display: flex;
+        flex-direction: column;
+        border-radius: 8px;
+        background: #0b0e1466;
+        backdrop-filter: blur(6px);
+        opacity: 0.45;
+        transition: opacity 0.8s;
+      }
+      #keys.open,
+      #keys:hover {
+        opacity: 1;
+        transition: opacity 0.15s;
+      }
+      /* The sheet grows out of its tab's corner; folded, it is out of the reading order too */
+      #keys .rows {
+        block-size: 0;
+        inline-size: 0;
+        overflow: hidden;
+        visibility: hidden;
+        transition: block-size 0.25s ease-out, inline-size 0.25s ease-out, visibility 0s 0.25s;
+      }
+      #keys.open .rows {
+        block-size: auto;
+        inline-size: auto;
+        visibility: visible;
+        transition: block-size 0.25s ease-out, inline-size 0.25s ease-out, visibility 0s;
+      }
+      #keys dl {
+        display: grid;
+        grid-template-columns: auto auto;
+        gap: 2px 12px;
+        margin: 0;
+        padding: 10px 14px 0;
+        white-space: nowrap;
+      }
+      #keys dt {
+        text-align: right;
+      }
+      #keys dd {
+        margin: 0;
+        opacity: 0.8;
+      }
+      #keys button {
+        all: unset;
+        align-self: flex-end;
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+      #keys button:focus-visible {
+        outline: 2px solid #f4efe4;
+        outline-offset: -4px;
+        border-radius: 8px;
+      }
+      #keys b {
+        font-weight: normal;
+        padding: 0 5px;
+        margin-left: 2px;
+        border: 1px solid #f4efe488;
+        border-radius: 3px;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #keys .rows,
+        #keys.open .rows {
+          transition: none;
+        }
       }
       #told {
         position: fixed;
@@ -109,36 +181,60 @@
         opacity: 0.9;
         transition: opacity 0.3s;
       }
-      #hint b {
-        font-weight: normal;
-        padding: 0 5px;
-        border: 1px solid #f4efe488;
-        border-radius: 3px;
-      }
-      #hint .start {
-        display: none;
-        font-size: 18px;
-      }
-      #hint.waiting .start {
-        display: block;
-      }
-      #hint.told .keys {
-        display: none;
-      }
     </style>
   </head>
   <body>
     <canvas aria-label="Loam, a voxel world"></canvas>
     <p id="readout" hidden></p>
     <div id="crosshair" aria-hidden="true"></div>
-    <p id="hint" class="waiting">
-      <span class="start">Click to play</span>
-      <span class="keys">
-        <b>W</b><b>A</b><b>S</b><b>D</b> walk · <b>Space</b> jump, in a fall wings · <b>F</b> fly ·
-        left click dig · right click place · <b>1</b>–<b>7</b> block · <b>G</b> throw a charge ·
-        <b>B</b> set one · <b>Q</b> heap · <b>R</b> spring · <b>T</b> hour
-      </span>
-    </p>
+    <p id="start">Click to play</p>
+    <aside id="keys" class="open" aria-label="Controls">
+      <div class="rows" id="keys-rows">
+        <dl>
+          <dt><b>W</b><b>A</b><b>S</b><b>D</b></dt>
+          <dd>walk</dd>
+          <dt><b>Space</b></dt>
+          <dd>jump, wings in a fall</dd>
+          <dt><b>F</b></dt>
+          <dd>fly</dd>
+        </dl>
+        <dl>
+          <dt>left click</dt>
+          <dd>dig</dd>
+          <dt>right click</dt>
+          <dd>place</dd>
+          <dt><b>1</b>–<b>7</b></dt>
+          <dd>block</dd>
+        </dl>
+        <dl>
+          <dt><b>G</b></dt>
+          <dd>throw a charge</dd>
+          <dt><b>B</b></dt>
+          <dd>set a charge</dd>
+          <dt><b>Q</b></dt>
+          <dd>heap</dd>
+          <dt><b>R</b></dt>
+          <dd>spring</dd>
+          <dt><b>T</b></dt>
+          <dd>hour</dd>
+        </dl>
+        <dl>
+          <dt><b>C</b></dt>
+          <dd>free flight</dd>
+          <dt>wheel</dt>
+          <dd>its speed</dd>
+          <dt><b>Shift</b></dt>
+          <dd>faster</dd>
+          <dt><b>U</b></dt>
+          <dd>full size</dd>
+        </dl>
+        <dl>
+          <dt><b>K</b></dt>
+          <dd>leaves, for now</dd>
+        </dl>
+      </div>
+      <button type="button" aria-expanded="true" aria-controls="keys-rows"><b>H</b> keys</button>
+    </aside>
     <p id="told" aria-live="polite"></p>
     <div id="hotbar"></div>
     <script type="module" src="/src/index.ts"></script>

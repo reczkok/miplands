@@ -64,8 +64,8 @@ async function bandOf(referenceAir: boolean) {
         const light = 0.2126 * colors[at * 4]! + 0.7152 * colors[at * 4 + 1]! + 0.0722 * colors[at * 4 + 2]!;
         const across = (((x + 0.5) / WIDTH) * 2 - 1) * wide;
         const down = (1 - ((y + 0.5) / HEIGHT) * 2) * tall;
-        const distance = ((FAR * near) / (FAR - depth * (FAR - near))) * Math.hypot(1, across, down);
-        if (depth >= 0.99999 || distance < 50 || distance > SLICES[1] || light <= 0) continue;
+        const distance = ((FAR * near) / ((FAR - near) * depth + near)) * Math.hypot(1, across, down);
+        if (depth <= 1e-5 || distance < 50 || distance > SLICES[1] || light <= 0) continue;
         xs.push(Math.log(distance));
         ys.push(Math.log(light));
         const slice = (Math.log(Math.max(distance, SLICES[0]) / SLICES[0]) / Math.log(SLICES[1] / SLICES[0])) * (FROXELS[2] - 1);

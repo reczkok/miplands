@@ -280,6 +280,9 @@ export const VIEWS: View[] = [
   { name: 'volcanic-field', hour: 14, at: [2000, -500], lift: 1800, yaw: Math.PI, pitch: -0.35 },
   { name: 'canyon-country', hour: 16, at: [6168, 1000], lift: 1500, yaw: Math.PI, pitch: -0.35 },
   { name: 'forest', hour: 14, at: [0, -4000], lift: 1500, yaw: 0, pitch: -0.3 },
+  /** Standing in the wood, looking 30° down, and standing on open ground looking at one's feet. */
+  { name: 'wood-floor', hour: 14, at: [-20, -4004], lift: 0, yaw: 0, pitch: -Math.PI / 6 },
+  { name: 'feet', hour: NOON, lift: 0, pitch: -1.4 },
   // A ridge's shadow across the valley as the sun sets, the far land still lit
   { name: 'valley-shadow', hour: 18.05, lift: 120, yaw: 2.6, pitch: -0.3 },
   // Long shadows of trees over the meadow, where the first cascade gives way to the second

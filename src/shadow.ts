@@ -1,4 +1,4 @@
-import { cameras, passes, targets, type Frame, type shading } from '@typegpu/kit';
+import { cameras, lighting, passes, targets, type Frame, type shading } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
@@ -27,6 +27,8 @@ const SIZE = 2048;
 const HOLD = 1.3;
 /** The layer of moving bodies, drawn each frame around the eye, and its half width. */
 const MOVING = 2 * CASCADES;
+/** How far the eye moves from where a layer was drawn before the layer is outdated. */
+const SLID = 8;
 export const AROUND = 40;
 /** How far a shaded point moves out along its normal before its comparison, in texels. */
 const LIFT = 1.6;
@@ -43,22 +45,15 @@ const Sun = d.struct({
   bodies: d.u32,
 });
 
-const CORNERS = [
-  [-1, -1],
-  [1, -1],
-  [-1, 1],
-  [1, 1],
-  [0, 0],
-] as const;
 const Y = [0, 1, 0];
 const Z = [0, 0, 1];
 
 /** An aim of the sun: the step of the day it was taken at, and the light's axes then. */
 interface Aim {
   step: number;
-  sun: Float32Array;
-  right: Float32Array;
-  up: Float32Array;
+  sun: [number, number, number];
+  right: [number, number, number];
+  up: [number, number, number];
 }
 
 /**
@@ -170,18 +165,18 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
 
   const aims: Aim[] = [0, 1].map(() => ({
     step: Number.NaN,
-    sun: new Float32Array(3),
-    right: new Float32Array(3),
-    up: new Float32Array(3),
+    sun: [0, 0, 0],
+    right: [0, 0, 0],
+    up: [0, 0, 0],
   }));
   /**
    * Where each layer was placed in its aim's light space, its half width, whether it waits to be
-   * drawn, and whether the land changed under it since it was.
+   * drawn, and whether the land that casts changed since it was.
    */
-  const placed = Array.from({ length: MOVING + 1 }, () => ({ x: Number.NaN, y: 0, z: 0, half: 0, stale: true, edited: false }));
+  const placed = Array.from({ length: MOVING + 1 }, () => ({ x: Number.NaN, y: 0, z: 0, half: 0, stale: true, outdated: false, eye: [Number.NaN, 0, 0] }));
   /**
-   * The order layers are drawn again in after edits, one a frame, each aim's nearest cascade
-   * first, and how far along that order the last one drawn was.
+   * The order outdated layers are drawn again in, one a frame, each aim's nearest cascade first,
+   * and how far along that order the last one drawn was.
    */
   const REDRAWN = Array.from({ length: MOVING }, (_, n) => (n % 2) * CASCADES + Math.floor(n / 2));
   let redrawn = REDRAWN.length - 1;
@@ -191,8 +186,11 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   const LAYER = d.sizeOf(Layer) / 4;
   const view = new Float32Array(16);
   const projection = new Float32Array(16);
-  const rays = CORNERS.map(() => ({ origin: [0, 0, 0], direction: [0, 0, 0] }));
-  const axis = rays[4]!;
+  /** Each cascade's slice of the view, as `lighting.fitSlices` places it, and the eye's ray through the middle of the view. */
+  const slices = Array.from({ length: CASCADES }, () => ({ x: 0, y: 0, z: 0, radius: 1 }));
+  const middle = { origin: [0, 0, 0], direction: [0, 0, 0] };
+  /** What `lighting.fitSlices` fits each aim's cascades from, made once. */
+  const fitting = aims.map((aim) => ({ eye, right: aim.right, up: aim.up, sun: aim.sun, far: FAR, splits: SPLITS, size: SIZE }));
 
   /** Turns an aim's axes towards a direction. */
   function aimAt(aim: Aim, towards: ArrayLike<number>) {
@@ -232,42 +230,25 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     words[layer * LAYER + 16] = texel;
   }
 
-  /** How far the view's corners lie from its axis at `depth` from the eye, squared. */
-  function across(depth: number) {
-    let widest = 0;
-    for (let c = 0; c < 4; c++) {
-      const { origin, direction } = rays[c]!;
-      const along = depth / vec3.dot(direction, axis.direction);
-      let squared = 0;
-      for (let i = 0; i < 3; i++) {
-        const offset = origin[i]! + direction[i]! * along - (axis.origin[i]! + axis.direction[i]! * depth);
-        squared += offset * offset;
-      }
-      widest = Math.max(widest, squared);
-    }
-    return widest;
-  }
-
   /** Places each cascade of an aim on its grid around the slice of the view it covers. */
   function fit(set: number) {
     const aim = aims[set]!;
+    if (!lighting.fitSlices(fitting[set]!, slices)) return false;
     for (let k = 0; k < CASCADES; k++) {
-      const near = FAR * SPLITS[k]!;
-      const farther = FAR * SPLITS[k + 1]!;
-      const nearWidth = across(near);
-      const farWidth = across(farther);
-      const middle = Math.min(Math.max((near + farther) / 2 + (farWidth - nearWidth) / (2 * (farther - near)), near), farther);
-      const radius = Math.sqrt(Math.max((middle - near) ** 2 + nearWidth, (farther - middle) ** 2 + farWidth));
-      const centre = vec3.addScaled(axis.origin, axis.direction, middle);
+      const slice = slices[k]!;
+      const radius = slice.radius;
       // Half widths come in eighths of an octave, so a view that widens a little keeps its texels;
       // the grid's step leaves the slice inside the square wherever its centre rounds to
       const half = 2 ** (Math.ceil(Math.log2(radius * HOLD) * 8) / 8);
       const texel = (2 * half) / SIZE;
       const grid = Math.max(texel, Math.floor((2 * (half - radius)) / texel) * texel);
-      const [x, y, z] = [aim.right, aim.up, aim.sun].map((way) => Math.round(vec3.dot(way, centre) / grid) * grid) as [number, number, number];
+      const x = Math.round(slice.x / grid) * grid;
+      const y = Math.round(slice.y / grid) * grid;
+      const z = Math.round(slice.z / grid) * grid;
       const at = placed[set * CASCADES + k]!;
       if (at.half !== half || at.x !== x || at.y !== y || at.z !== z) place(set * CASCADES + k, aim, x, y, z, half);
     }
+    return true;
   }
 
   return {
@@ -283,7 +264,8 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
      * land into the cascades and the bodies, while `bodiesNear`, into their own layer. `towards` gives the light's
      * direction at an hour; `refilled` has a bit for each level of the land filled again,
      * `rebuilt` says whether the levels that cast moved, and `edited` whether the player's edits
-     * changed the volume's faces, which the layers take one a frame.
+     * changed the volume's faces. Either outdates every layer, as does the eye moving `SLID` from
+     * where a layer was drawn, and outdated layers draw again one a frame.
      */
     record(
       frame: Frame,
@@ -297,34 +279,44 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       edited: boolean,
     ) {
       const now = Math.floor(hour / step);
-      for (const wanted of [now, now + 1]) {
-        if (aims.some((aim) => aim.step === wanted)) continue;
-        const set = aims.findIndex((aim) => aim.step !== now && aim.step !== now + 1);
+      for (let wanted = now; wanted <= now + 1; wanted++) {
+        if (aims[0]!.step === wanted || aims[1]!.step === wanted) continue;
+        const set = aims[0]!.step !== now && aims[0]!.step !== now + 1 ? 0 : 1;
         const aim = aims[set]!;
         aim.step = wanted;
         aimAt(aim, towards(wanted * step));
         for (let k = 0; k < CASCADES; k++) placed[set * CASCADES + k]!.x = Number.NaN;
       }
-      const later = aims.findIndex((aim) => aim.step === now + 1);
-      // The land that casts follows the levels, so every cascade draws it again when it changes
-      if (rebuilt) for (let layer = 0; layer < MOVING; layer++) placed[layer]!.stale = true;
-      if (edited) for (let layer = 0; layer < MOVING; layer++) placed[layer]!.edited = true;
+      const later = aims[0]!.step === now + 1 ? 0 : 1;
+      // The land that casts follows the levels and the edits; each layer it outdates draws again in
+      // turn, from the nearest cascades when a cycle has finished, so an edit's shadow comes at once
+      // and no layer waits behind restarts in fast flight
+      eye.ray(0, 0, middle);
+      const from = middle.origin;
+      let settled = true;
+      for (let layer = 0; layer < MOVING; layer++) {
+        const at = placed[layer]!;
+        if (at.outdated) settled = false;
+        // Casters slide by the eye's reach, so a layer drawn from elsewhere is outdated too
+        const slid = Math.hypot(from[0]! - at.eye[0]!, from[1]! - at.eye[1]!, from[2]! - at.eye[2]!) > SLID;
+        if (rebuilt || edited || slid) at.outdated = true;
+      }
+      if (settled && (rebuilt || edited)) redrawn = REDRAWN.length - 1;
       for (let n = 1; n <= REDRAWN.length; n++) {
         const layer = REDRAWN[(redrawn + n) % REDRAWN.length]!;
-        if (!placed[layer]!.edited || placed[layer]!.stale) continue;
+        if (!placed[layer]!.outdated || placed[layer]!.stale) continue;
         placed[layer]!.stale = true;
         redrawn = (redrawn + n) % REDRAWN.length;
         break;
       }
 
-      for (let c = 0; c < CORNERS.length; c++) eye.ray(CORNERS[c]![0], CORNERS[c]![1], rays[c]!);
-      if (vec3.lengthSq(axis.direction) > 0) {
-        fit(0);
-        fit(1);
+      if (fit(0) && fit(1)) {
         // The bodies cast along the later aim, so their shadows turn with the land's
         const aim = aims[later]!;
         const texel = (2 * AROUND) / SIZE;
-        const [x, y, z] = [aim.right, aim.up, aim.sun].map((way) => Math.round(vec3.dot(way, axis.origin) / texel) * texel) as [number, number, number];
+        const x = Math.round(vec3.dot(aim.right, middle.origin) / texel) * texel;
+        const y = Math.round(vec3.dot(aim.up, middle.origin) / texel) * texel;
+        const z = Math.round(vec3.dot(aim.sun, middle.origin) / texel) * texel;
         place(MOVING, aim, x, y, z, AROUND);
         horizon.record(frame, towards(hour), refilled);
       }
@@ -337,7 +329,10 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         const at = placed[layer]!;
         if (!at.stale || (layer === MOVING && !bodiesNear)) continue;
         at.stale = false;
-        at.edited = false;
+        at.outdated = false;
+        at.eye[0] = from[0]!;
+        at.eye[1] = from[1]!;
+        at.eye[2] = from[2]!;
         into.record(frame, layer === MOVING ? bodies : still, { layer });
       }
     },

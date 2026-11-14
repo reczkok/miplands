@@ -62,10 +62,14 @@ const Surface = d.struct({ position: d.vec4f });
 const REACH = 36000;
 /** The plane's four quads around the window, as which side of the window each corner takes on x and z: 0 the far side, 1 the window's near edge, 2 its far edge, 3 the far side beyond. */
 const AROUND = tgpu.const(d.arrayOf(d.vec4u, 4), [d.vec4u(0, 3, 0, 1), d.vec4u(0, 3, 2, 3), d.vec4u(0, 1, 1, 2), d.vec4u(2, 3, 1, 2)]);
-/** Steps a reflected ray takes over the land's depth, the first one long, each the next longer. */
-const STEPS = 20;
+/**
+ * Steps a reflected ray takes over the land's depth, the first one long, each the next longer:
+ * about 348 cells in all, as far as 20 growing 1.25 reached. Growing 1.6 reaches 467 and mirrors
+ * more land, which flickers more as the eye turns.
+ */
+const STEPS = 12;
 const FIRST = 1;
-const GROWTH = 1.25;
+const GROWTH = 1.55;
 /**
  * The mirror traces the land only this near, fading over the span: further off a step of the
  * depth buffer spans cells, so whether a ray finds a shore would change with every small move.
@@ -197,7 +201,7 @@ export function create(
       const pixel = d.vec2i((d.vec2f(screen.x, -screen.y) * 0.5 + 0.5) * size);
       const held = std.textureLoad(scenery.$.depth, pixel, 0);
       const behind = std.dot(from + direction * far - view.position, forward) - cameras.distanceOf(view, held);
-      if (held < 1 && behind > 0 && behind < step * 2 + 0.5) {
+      if (held !== cameras.farDepth() && behind > 0 && behind < step * 2 + 0.5) {
         for (let half = 0; half < 4; half++) {
           const middle = (near + far) * 0.5;
           const at = view.viewProjection * d.vec4f(from + direction * middle, 1);
@@ -300,7 +304,7 @@ export function create(
     }
     // How far the land's depth may be off along the ray, from one step of the depth buffer there,
     // and as far as it may be at the nearest near plane, which no move of the eye changes
-    const step = std.abs(cameras.distanceOf(view, std.min(held + 1.2e-7, 1)) - cameras.distanceOf(view, held));
+    const step = std.abs(cameras.distanceOf(view, held * (1 - 1.2e-7)) - cameras.distanceOf(view, held));
     const coarsest = (reach * reach * 1.2e-7) / NEAR;
     // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
     // it lies from the levels' exact heights, or its depth and rims would turn with every move or
@@ -314,12 +318,12 @@ export function create(
     const at = ray.origin + ray.direction * distance;
     // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
     let bed = wave.deep;
-    let ashore = shoreAt(at, d.f32(0)).y;
+    const under = shoreAt(at, exact);
+    let ashore = under.y;
     let tilt = d.vec3f(wave.normal);
     let drift = d.vec2f(wave.drift);
     let churn = wave.churn;
     if (onPlane) {
-      const under = shoreAt(at, exact);
       // A column out of the water where the ray meets the surface stands in front of it
       if (under.x >= SEA) {
         return d.vec3f(land);
@@ -369,8 +373,8 @@ export function create(
 
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(bed / 5)), FOAM, shore);
     // Ripples smaller than a pixel would glint on one frame and not the next: they roughen instead,
-    // by how much their slope turns across the patch of sea a pixel covers
-    const patch = (distance * PIXEL) / (drawn.$.y * std.max(down, 0.03));
+    // by how much their slope turns across the patch of sea a shown pixel covers
+    const patch = (distance * PIXEL * shown.$.resolved) / (drawn.$.y * std.max(down, 0.03));
     const spread = 0.16 * calm * patch * (0.55 + 1.7 * 0.6 * fine) * 2;
     const smooth = std.mix(0.3, 0.09, calm);
     const rough = std.min(std.sqrt(smooth * smooth + spread * spread), 0.4);

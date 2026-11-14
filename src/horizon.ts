@@ -34,6 +34,8 @@ const Aim = d.struct({
   /** Casters nearer than this the cascades hold; the second answer leaves them out. */
   near: d.f32,
   levels: d.u32,
+  /** Each level's column (0, 0) when it was last traced, which its casters keep. */
+  origins: d.arrayOf(d.vec4i, LEVELS),
 });
 
 /** A column's casters: the height and distance of the one that shades it most, all and far. */
@@ -53,7 +55,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   const written = casters.as('mutable');
   const read = casters.as('readonly');
 
-  /** The column a point lies over in a level, which may lie outside it. */
+  /** The column a point lies over in a level's map, which may lie outside it. */
   const cellOf = (level: number, xz: d.v2f) => {
     'use gpu';
     return d.vec2i(std.floor((xz - d.vec2f(terrain.where.$.levels[level].xy)) / d.f32(d.i32(1) << d.u32(level))));
@@ -77,7 +79,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
       if (((aim.$.levels >>> id.z) & 1) === 0) return;
       const level = d.i32(id.z);
       const spacing = d.f32(d.i32(1) << id.z);
-      const from = d.vec2f(terrain.where.$.levels[level].xy) + (d.vec2f(id.xy) + 0.5) * spacing;
+      const from = d.vec2f(aim.$.origins[level].xy) + (d.vec2f(id.xy) + 0.5) * spacing;
       const climb = std.max(aim.$.climb, 0.004);
       let all = d.vec2f(-1e4, 0);
       let far = d.vec2f(-1e4, 0);
@@ -111,7 +113,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   const litIn = (level: number, position: d.v3f) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
-    const corner = (position.xz - d.vec2f(terrain.where.$.levels[level].xy)) / spacing - 0.5;
+    const corner = (position.xz - d.vec2f(aim.$.origins[level].xy)) / spacing - 0.5;
     const base = d.vec2i(std.floor(corner));
     const blend = std.fract(corner);
     const climb = std.max(aim.$.climb, 0.004);
@@ -152,22 +154,27 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   let frames = 0;
   let travel = 0;
   let pending = levels;
+  /** The levels refilled since they were last traced. */
+  let waiting = 0;
   const sun = [0, 0, 0];
+  const origins = Array.from({ length: LEVELS }, () => d.vec4i());
 
   return {
     sunlit,
 
     /**
-     * Traces the levels the land filled again this frame, and the next in turn as `EVERY` and
-     * `TRAVEL` say, towards the sun, or all of them once the sun jumps. `refilled` has a bit per level;
-     * `towards` is the direction to the sun.
+     * Traces the levels the land filled again, on the next frame that fills none or when one fills
+     * again, and the next in turn as `EVERY` and `TRAVEL` say, towards the sun, or all of them once
+     * the sun jumps. A level keeps its casters where it stood when traced, which still hold every
+     * column it serves. `refilled` has a bit per level; `towards` is the direction to the sun.
      */
     record(frame: Frame, towards: ArrayLike<number>, refilled: number) {
       const moved = Math.hypot(towards[0]! - sun[0]!, towards[1]! - sun[1]!, towards[2]! - sun[2]!);
       if (moved > JUMP) pending = levels;
-      sun.splice(0, 3, towards[0]!, towards[1]!, towards[2]!);
+      for (let axis = 0; axis < 3; axis++) sun[axis] = towards[axis]!;
       travel = Math.min(travel + moved, TRAVEL * LEVELS);
-      let traced = (refilled | pending) & levels;
+      const due = refilled === 0 || (waiting & refilled) !== 0 ? waiting : 0;
+      let traced = (due | pending) & levels;
       const turns = Math.max(Math.floor(travel / TRAVEL), ++frames >= EVERY ? 1 : 0);
       if (turns > 0) {
         for (let turn = 0; turn < turns; turn++) traced |= 1 << ((next + turn) % LEVELS);
@@ -176,13 +183,20 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         frames = 0;
       }
       pending = 0;
+      waiting = (waiting | refilled) & ~traced;
       if (traced === 0) return;
+      for (let level = 0; level < LEVELS; level++) {
+        if (((traced >> level) & 1) === 0) continue;
+        origins[level]!.x = terrain.origins[level]!.x;
+        origins[level]!.y = terrain.origins[level]!.y;
+      }
       const across = Math.hypot(towards[0]!, towards[2]!) || 1;
       aim.write({
         way: d.vec2f(towards[0]! / across, towards[2]! / across),
         climb: towards[1]! / across,
         near,
         levels: traced,
+        origins,
       });
       const pass = frame.encoder.beginComputePass();
       trace.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);

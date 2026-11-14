@@ -11,7 +11,7 @@
     "shots": "vitest run --project shots"
   },
   "dependencies": {
-    "@typegpu/kit": "^0.0.7",
+    "@typegpu/kit": "^0.0.8",
     "@typegpu/noise": "0.12.1",
     "typegpu": "0.12.10",
     "wgpu-matrix": "^3.4.2"

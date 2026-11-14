@@ -26,7 +26,8 @@ const LOW_SUN = [0.08, 0.25] as const;
 /**
  * Where the sheet's bake is centred in its drifting air, and the sky's state beside it: one
  * uniform, written by both, since the land's pipelines bind as many uniform buffers as WebGPU
- * guarantees.
+ * guarantees. The CPU patches its fields one at a time and the sky's bake writes `skyLight` on
+ * the GPU, so a whole-struct `write` from the CPU would zero that field.
  */
 export const Weather = d.struct({
   /** How far the night has come, from 0 by day to 1. */
@@ -35,6 +36,8 @@ export const Weather = d.struct({
   mist: d.f32,
   /** Where the bake is centred in its drifting air. */
   heaped: d.vec2f,
+  /** The sky's light on the sheet from under it and over it, the same along every ray: set where the sky is baked. */
+  skyLight: d.vec3f,
 });
 
 /**
@@ -42,7 +45,8 @@ export const Weather = d.struct({
  * drifting with the air.
  */
 export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
-  const weather = root.createUniform(Weather);
+  const weather = root.createBuffer(Weather).$usage('uniform', 'storage');
+  const held = weather.as('uniform');
   const heaps = root.createTexture({ size: [HEAPS.texels, HEAPS.texels], format: 'rgba8unorm' }).$usage('storage', 'sampled');
   const heapsView = heaps.createView(d.texture2d(d.f32));
   const smooth = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
@@ -50,7 +54,7 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
   const baking = baker.create(root, heaps, {
     texel: (uv) => {
       'use gpu';
-      const air = weather.$.heaped + (uv - 0.5) * HEAPS.span;
+      const air = held.$.heaped + (uv - 0.5) * HEAPS.span;
       // Fields of heaped cloud and open sky between them, wider than any one heap
       const cover = perlin2d.sample(air / HEAPS.cover[0] + 3.3) * 0.45 + perlin2d.sample(air / HEAPS.cover[1] + 8.1) * 0.25;
       let at = air / HEAPS.billows;
@@ -69,7 +73,7 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
   /** How thick the sheet is over a place of the land, from 0 to 1: drifting heaps, with gaps of sky, gone past its bake. */
   const sheetAt = (xz: d.v2f) => {
     'use gpu';
-    const uv = (xz + DRIFT * time.$ - weather.$.heaped) / HEAPS.span + 0.5;
+    const uv = (xz + DRIFT * time.$ - held.$.heaped) / HEAPS.span + 0.5;
     const heap = std.textureSampleLevel(heapsView.$, smooth.$, uv, 0).x;
     return std.smoothstep(0.42, 0.78, heap) * std.saturate(5 - std.length(uv - 0.5) * 10);
   };
@@ -96,7 +100,7 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
     const forward = std.pow(std.max(std.dot(direction, sun), 0), 6);
     const high = std.mix(1, NOON_LIT, std.smoothstep(HIGH_SUN[0], HIGH_SUN[1], sun.y));
     const sunlit = air.sunColor * (air.sunIntensity * high * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
-    const skylit = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
+    const skylit = held.$.skyLight;
     return d.vec4f(sunlit + skylit * (1 - thick * 0.45), std.sqrt(thick) * std.exp(-reach / HEAPS.thins));
   };
 
@@ -153,7 +157,7 @@ export type Sheet = ReturnType<typeof create>;
 export function layer(sheet: Sheet) {
   const over = (pixel: d.v2f, uv: d.v2f, depth: number) => {
     'use gpu';
-    if (depth < 1) return d.vec4f(0, 0, 0, 1);
+    if (depth !== cameras.farDepth()) return d.vec4f(0, 0, 0, 1);
     const view = cameras.current.$;
     const ray = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
     const reach = sheet.reachOf(ray.origin, ray.direction);

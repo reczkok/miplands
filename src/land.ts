@@ -176,7 +176,7 @@ const SEED = d.vec2f(1830, -2440);
 const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32, pond: d.f32 });
 /** A map cell: its packed column, and the first word of its look. */
 export const Cell = d.struct({ column: d.u32, look: d.u32 });
-const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32, pick: d.f32 });
+const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32, pick: d.f32, age: d.f32, grain: d.f32 });
 /**
  * A column's tree: `tall` trunk cells, 0 for none, standing `offset` columns into its cell and
  * `rise` cells over its top, on the ground of its trunk's own column, so every level draws a
@@ -822,37 +822,79 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   });
 });
 
-/** The tree that may stand in a grove: its trunk's column and what it rolls for size and leaf. */
+/**
+ * The leaf a grove's tree takes, rolled by `pick` from the mix of the stand it
+ * grows in. A stand has a dominant kind, a companion and a rare accent, 70, 25 and 5 in a hundred:
+ * firs lead on high ground and with broadleaf on their flanks, broadleaf leads in the lowland with
+ * birch low down and fir higher up, and birch leads in loose stands low by the water. Fields 130 to
+ * 160 cells across pick the stand, so a hillside holds two or three, shading into each other.
+ */
+const standOf = (xz: d.v2f, height: number, pick: number) => {
+  'use gpu';
+  const p = xz + SEED;
+  const montane = std.smoothstep(SEA + 120, SEA + 320, height);
+  const low = 1 - std.smoothstep(SEA + 10, SEA + 40, height);
+  const firLed = std.smoothstep(-0.3, 0.3, perlin2d.sample(p / 160 + 3.7) + montane * 1.2 - 0.2);
+  const birchLed = (1 - firLed) * low * std.smoothstep(-0.2, 0.3, perlin2d.sample(p / 130 + 9.1));
+  const broadLed = 1 - firLed - birchLed;
+  const fir = firLed * 0.7 + broadLed * std.mix(0.25, 0.05, low) + birchLed * 0.05;
+  const birch = firLed * 0.05 + broadLed * std.mix(0.05, 0.25, low) + birchLed * 0.7;
+  let leaf = d.u32(Kind.leaf);
+  if (pick < fir) leaf = Kind.fir;
+  else if (pick < fir + birch) leaf = Kind.birch;
+  return leaf;
+};
+
+/**
+ * How thick woods stand: the forest's own share, so edges thin to lone trees as it falls, with
+ * gaps from 60 to 100 trees in a hundred that clump over a field 30 cells across.
+ */
+export const densityOf = (forest: number, xz: d.v2f) => {
+  'use gpu';
+  const gaps = std.mix(0.6, 1, std.smoothstep(-0.25, 0.15, perlin2d.sample((xz + SEED) / 30 + 5.3)));
+  return std.saturate(forest * 1.5) * gaps;
+};
+
+/**
+ * The tree that may stand in a grove: its trunk's column, anywhere in its square (the volume reads
+ * the neighbours' crowns), and what it rolls for its place, leaf, age and height. `zoned` grows it.
+ */
 const groveOf = tgpu.fn([d.vec2i], Grove)((square) => {
   'use gpu';
   randf.seed2(d.vec2f(square));
-  // A crown reaches three cells from its trunk, so a trunk four from the square's edge keeps it inside
-  const trunk = square * GROVE + 3 + d.vec2i(d.vec2f(randf.sample(), randf.sample()) * 1.99);
+  // The first two draws and the sixth are spent, so each grove keeps the tree it grows
+  randf.sample();
+  randf.sample();
+  const trunk = square * GROVE + 1 + d.vec2i(d.vec2f(randf.sample(), randf.sample()) * 5.99);
   const roll = randf.sample();
-  let tall = d.u32(5 + randf.sample() * 3.99);
+  randf.sample();
   const pick = randf.sample();
-  let leaf = d.u32(Kind.leaf);
-  if (pick > 0.45) leaf = Kind.fir;
-  if (pick > 0.78) {
-    leaf = Kind.birch;
-    tall += 2;
-  }
-  if (pick > 0.93) leaf = Kind.rust;
-  return Grove({ trunk, roll, tall, leaf, pick });
+  const age = randf.sample();
+  const grain = randf.sample();
+  return Grove({ trunk, roll, tall: 0, leaf: Kind.leaf, pick, age, grain });
 });
 
 /**
- * A grove's tree as its zone grows it on ground `height` cells high: up a range's flanks firs take
- * over from broadleaf and grow taller, then shrink towards the treeline.
+ * A grove's tree as it grows on ground `height` cells high, where woods stand `forest` thick: the
+ * stand picks the leaf, and the height runs smoothly, tall inside a stand, shorter at its thin
+ * edge and with altitude, up a range's flanks taller, then shrinking towards the treeline.
  */
-const zoned = (grove: d.Infer<typeof Grove>, height: number) => {
+const zoned = (grove: d.Infer<typeof Grove>, height: number, forest: number) => {
   'use gpu';
   const montane = std.smoothstep(SEA + 120, SEA + 320, height);
   const high = std.smoothstep(ALPINE.treeline - 250, ALPINE.treeline, height);
-  let leaf = grove.leaf;
-  if ((leaf === Kind.leaf && grove.pick < montane * 0.45) || (leaf === Kind.rust && montane > 0.5)) leaf = Kind.fir;
-  const tall = std.round(d.f32(grove.tall) + montane * (1 - high) * 3 - high * 3);
-  return Grove({ trunk: grove.trunk, roll: grove.roll, tall: d.u32(std.clamp(tall, 3, 10)), leaf, pick: grove.pick });
+  const p = d.vec2f(grove.trunk) + SEED;
+  let leaf = standOf(d.vec2f(grove.trunk), height, grove.pick);
+  // Amber comes in groups of a few broadleaves, away from a wood's heart, in some stands only
+  const edge = 1 - std.smoothstep(0.25, 0.5, forest);
+  const clump = perlin2d.sample(p / 20 + 21.3) > 0.25 && perlin2d.sample(p / 400 + 5.1) > -0.1;
+  if (forest < 0.75 && clump && montane < 0.5 && leaf === Kind.leaf) leaf = Kind.rust;
+  // The stand's height, then a cell or two either way; saplings at edges, one old tree in thirty
+  const grown = 5 + 3.5 * std.smoothstep(0.15, 0.8, forest) + montane * (1 - high) - high * 2.5;
+  let tall = std.clamp(std.round(grown + std.select(d.f32(0), 1, leaf === Kind.fir) + (grove.grain - 0.5) * 3.5), 5, 9);
+  if (grove.age < edge * 0.45) tall = 4;
+  if (grove.age > 0.967 && high < 0.5) tall = 10;
+  return Grove({ trunk: grove.trunk, roll: grove.roll, tall: d.u32(tall), leaf, pick: grove.pick, age: grove.age, grain: grove.grain });
 };
 
 /** The column a grove's tree stands on, whether or not one grows there. */
@@ -860,6 +902,31 @@ export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
   'use gpu';
   return groveOf(std.bitShiftRight(xz, 3)).trunk;
 });
+
+/** The trees' colours, by `Kind` from leaf, then bark. */
+const LEAVES = tgpu.const(d.arrayOf(d.vec3f, 5), [
+  d.vec3f(0.042, 0.112, 0.024),
+  d.vec3f(0.024, 0.082, 0.042),
+  d.vec3f(0.095, 0.165, 0.035),
+  d.vec3f(0.19, 0.11, 0.03),
+  d.vec3f(0.055, 0.036, 0.022),
+]);
+/** The forest floor under and between crowns: dark moss that sits with the canopy. */
+export const FLOOR = d.vec3f(0.03, 0.05, 0.02);
+/**
+ * A tree part's colour: leaves take the stands' palette and every trunk but a birch's dark bark;
+ * the tree in grove `square` moves its value up to 12% either way, and its stand carries a slight
+ * tone of its own.
+ */
+export const treeColorOf = (kind: number, square: d.v2f) => {
+  'use gpu';
+  if (!(leafy(kind) || kind === Kind.wood)) return colorOf(kind);
+  randf.seed2(square + 0.5);
+  const value = 1 + (randf.sample() - 0.5) * 0.24;
+  const tone = perlin2d.sample((square * GROVE + SEED) / 160 + 7.7) * 0.12;
+  const color = LEAVES.$[std.select(std.select(kind - Kind.fir + 1, d.u32(0), kind === Kind.leaf), d.u32(4), kind === Kind.wood)];
+  return color * value * d.vec3f(1 + tone, 1, 1 - tone);
+};
 
 /** How much darker rock `height` cells high lies in the stratum `tread` gives: from the treeline up, in bands, filtered to cells `spacing` wide. */
 export const alpineToneOf = (height: number, tread: number, spacing: number) => {
@@ -922,27 +989,32 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
   let height = d.u32(ground.height);
   let kind = ground.kind;
   let tree = d.u32(0);
-  const offset = d.vec2u(grove.trunk - cell - trunkBase(spacing));
+  let offset = d.vec2u(grove.trunk - cell - trunkBase(spacing));
+  // A grove's cell holds a trunk anywhere in it in steps of two, so two bits still hold it
+  if (spacing === GROVE) offset = d.vec2u(std.bitShiftRight(grove.trunk - cell - 1, d.vec2u(1)));
   if (ground.pond > 0) {
     height += d.u32(ground.pond);
     tree = d.u32(ground.pond) << POND_SHIFT;
   } else if (spacing > GROVE) {
-    if (kind === Kind.grass && grove.roll < ground.forest * CROWN) {
-      const tree = zoned(grove, ground.height);
+    if (kind === Kind.grass && grove.roll < densityOf(ground.forest, centre) * CROWN) {
+      const tree = zoned(grove, ground.height, ground.forest);
       height += tree.tall + 1;
       kind = tree.leaf;
     }
   } else if (std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
-    if (under.kind === Kind.grass && grove.roll < under.forest) {
-      const grown = zoned(grove, under.height);
+    if (under.kind === Kind.grass && grove.roll < densityOf(under.forest, d.vec2f(grove.trunk))) {
+      const grown = zoned(grove, under.height, under.forest);
       const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
       const leaf = std.select(grown.leaf - Kind.fir + 1, d.u32(0), grown.leaf === Kind.leaf);
       tree = (grown.tall - 3) | (leaf << 3) | (offset.x << 5) | (offset.y << 7) | (rise << 9);
     }
   }
-  const canopy = std.select(ground.forest * CROWN, d.f32(1), kind !== ground.kind);
-  const color = groundColorOf(kind, ground.dry, ground.forest, ground.height, centre, d.f32(spacing));
+  const canopy = std.select(densityOf(ground.forest, centre) * CROWN, d.f32(1), kind !== ground.kind);
+  let color = groundColorOf(kind, ground.dry, ground.forest, ground.height, centre, d.f32(spacing));
+  // A far wood keeps its stand's colour, toned as its trees are, over a floor dark as their shade
+  if (leafy(kind)) color = treeColorOf(kind, d.vec2f(std.bitShiftRight(grove.trunk, d.vec2u(3))));
+  if (kind === Kind.grass || kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
   return Cell({
     column: height | (kind << KIND_SHIFT) | (d.u32(ground.dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
     look: std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(color)), canopy)),
@@ -1007,34 +1079,128 @@ export const dryOf = tgpu.fn([d.u32], d.f32)((column) => {
   return d.f32((column >>> DRY_SHIFT) & DRY_MASK) / DRY_MASK;
 });
 
-/**
- * The kind of the cell `offset` cells from the foot of a tree: bark, leaf or air. Firs carry tiers
- * that narrow to a tip, broadleaves a crown bulging out in a cross, and birches a pale trunk under
- * a tall crown. The crowns are the boxes `faces` draws a far tree with, so a tree keeps its shape
- * when the volume takes it over from a ring.
- */
-export const treeAt = tgpu.fn([d.vec3i, Tree], d.u32)((offset, tree) => {
+/** A box of a tree's shape, from its foot. */
+export const Part = d.struct({ low: d.vec3i, size: d.vec3i });
+/** How many boxes a tree's shape is made of, the trunk first. */
+export const SHAPE_BOXES = 6;
+/** Which way a tree's second lobe leans, rolled for its grove from its trunk's column: one of four. */
+export const turnOf = (trunk: d.v2i) => {
   'use gpu';
-  const x = std.abs(offset.x);
-  const z = std.abs(offset.z);
-  const y = offset.y;
-  const tall = tree.tall;
-  const reach = std.max(x, z);
+  randf.seed2(d.vec2f(std.bitShiftRight(trunk, d.vec2u(3))) + 0.25);
+  return d.u32(randf.sample() * 3.99);
+};
+
+/** How high a fir's lowest plate stands over its foot. */
+const PLATE_BASE = 2;
+/** The radius of a fir's lowest plate: 2 on a sapling, 3 to 5 as it grows. */
+const firRadius = (tall: number) => {
+  'use gpu';
+  return std.clamp(d.i32(std.round(d.f32(tall) * 0.6)), 2, 5);
+};
+/** The radius of plate `k` of a fir whose lowest plate has `radius`: R, R−1, R−1, R−2 … 1. */
+const plateRadius = (radius: number, k: number) => {
+  'use gpu';
+  return std.select(radius - 1 - std.max(k - 2, 0), radius, k === 0);
+};
+/** A broadleaf's or birch's crown: an ellipsoid over its trunk, from the trunk's foot. */
+export const Crown = d.struct({ centre: d.vec3f, wide: d.f32, high: d.f32 });
+/**
+ * The crown of a broadleaf or birch: as high as 0.7 of its width on a broadleaf, narrow and tall
+ * on a birch, over a bare trunk 45% of the tree's height, pushed the way `turn` leans.
+ */
+export const crownOf = (leaf: number, tall: number, turn: number) => {
+  'use gpu';
+  const birch = leaf === Kind.birch;
+  const lean = d.vec2f(d.f32(turn & 1) * 2 - 1, d.f32((turn >>> 1) & 1) * 2 - 1);
+  const grown = std.clamp(d.f32(tall) * std.select(d.f32(0.36), d.f32(0.2), birch), std.select(d.f32(1.5), d.f32(1.2), birch), std.select(d.f32(3.8), d.f32(2.2), birch));
+  const wide = std.min(grown * 1.5, 3.6);
+  const high = wide * std.select(d.f32(0.7), d.f32(1.6), birch);
+  const bottom = high * 2 * (0.45 / 0.55);
+  const pushed = lean * (wide * std.select(d.f32(0.25), d.f32(0.12), birch));
+  return Crown({ centre: d.vec3f(0.5 + pushed.x, bottom + high, 0.5 + pushed.y), wide, high });
+};
+/** The first cell and the count of cells whose middles lie within `half` of `centre`. */
+const spanOf = (centre: number, half: number) => {
+  'use gpu';
+  const low = d.i32(std.ceil(centre - half - 0.5));
+  return d.vec2i(low, std.max(d.i32(std.floor(centre + half - 0.5)) - low + 1, 1));
+};
+
+/**
+ * The kind of a tree's cell `offset` from its foot, standing on `trunk`: bark, leaf or air. A fir
+ * is a trunk through one-cell plates, each a diamond, a cell of trunk and sky between them,
+ * narrowing to a two-cell spike; a broadleaf or birch is the cells of its crown's ellipsoid, a fifth
+ * of those on its surface rolled out (a third on a birch) and a few just outside rolled in, per
+ * tree and cell. Its boxes, `shapeBox`, are what `faces` draws a far tree with, so a tree keeps its
+ * shape when the volume takes it over from a ring.
+ */
+export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, trunk) => {
+  'use gpu';
+  const centred = offset.x === 0 && offset.z === 0;
   if (tree.leaf === Kind.fir) {
-    if (reach === 0 && y >= 0 && y < tall) return d.u32(Kind.wood);
-    const tiers = (y >= 2 && y <= 3 && reach <= 2) || (y >= 4 && y <= tall && reach <= 1) || (y === tall + 1 && reach === 0);
-    return std.select(d.u32(0), tree.leaf, tiers);
+    const radius = firRadius(tree.tall);
+    const top = PLATE_BASE + 2 * radius;
+    if (centred && offset.y >= 0) return std.select(std.select(d.u32(0), tree.leaf, offset.y <= top + 2), d.u32(Kind.wood), offset.y <= top);
+    const k = offset.y - PLATE_BASE;
+    if (k < 0 || k > top - PLATE_BASE || (k & 1) === 1) return d.u32(0);
+    const r = plateRadius(radius, k >> 1);
+    const x = std.abs(offset.x);
+    const z = std.abs(offset.z);
+    return std.select(d.u32(0), tree.leaf, std.max(x, z) <= r && x + z <= r + (r >> 1));
   }
   const birch = tree.leaf === Kind.birch;
-  if (reach === 0 && y >= 0 && y < tall - 2) return std.select(d.u32(Kind.wood), d.u32(Kind.bark), birch);
-  let crown = y >= tall - 2 && y <= tall + 1 && reach <= 1;
-  if (!birch) {
-    const bulge = y === tall - 1 && ((x <= 3 && z <= 1) || (x <= 1 && z <= 3));
-    crown = (y >= tall - 2 && y <= tall && reach <= 2) || bulge || (y === tall + 1 && reach <= 1);
-  }
-  return std.select(d.u32(0), tree.leaf, crown);
+  const crown = crownOf(tree.leaf, tree.tall, turnOf(trunk));
+  if (centred && offset.y >= 0 && d.f32(offset.y) < crown.centre.y) return std.select(d.u32(Kind.wood), d.u32(Kind.bark), birch);
+  const off = (d.vec3f(offset) + 0.5 - crown.centre) / d.vec3f(crown.wide, crown.high, crown.wide);
+  const q = std.dot(off, off);
+  if (q > 1.35) return d.u32(0);
+  randf.seed4(d.vec4f(d.vec2f(trunk), d.f32(offset.y), d.f32(offset.x * 16 + offset.z)));
+  const roll = randf.sample();
+  const inner = 1 - 1 / std.min(crown.wide, crown.high);
+  if (q <= 1) return std.select(tree.leaf, d.u32(0), q > inner * inner && roll < std.select(d.f32(0.2), d.f32(0.33), birch));
+  return std.select(d.u32(0), tree.leaf, roll < 0.15);
 });
 
+/**
+ * Box `n` of a tree of `leaf`, `tall` and `turn`, an empty one past its last: a fir's trunk, then
+ * a box a plate, the last holding what plates remain and the spike; a broadleaf's or birch's
+ * trunk, then its crown's hull: a narrow box, a cross of two at its widest, and a narrow box over
+ * them.
+ */
+export const shapeBox = (leaf: number, tall: number, turn: number, n: number) => {
+  'use gpu';
+  let part = Part({ low: d.vec3i(), size: d.vec3i() });
+  if (leaf === Kind.fir) {
+    const radius = firRadius(tall);
+    const plates = radius + 1;
+    const top = PLATE_BASE + 2 * radius;
+    const k = d.i32(n) - 1;
+    const merged = n === SHAPE_BOXES - 1 && plates + 1 > SHAPE_BOXES - 1;
+    if (n === 0) part = Part({ low: d.vec3i(0, 0, 0), size: d.vec3i(1, top + 1, 1) });
+    if (n >= 1 && k < plates) {
+      // What merges tapers: half the lowest merged plate's radius
+      const r = std.select(plateRadius(radius, k), plateRadius(radius, k) >> 1, merged);
+      const y = PLATE_BASE + 2 * k;
+      part = Part({ low: d.vec3i(-r, y, -r), size: d.vec3i(2 * r + 1, std.select(1, top + 3 - y, merged), 2 * r + 1) });
+    }
+    if (k === plates) part = Part({ low: d.vec3i(0, top + 1, 0), size: d.vec3i(1, 2, 1) });
+    return part;
+  }
+  const crown = crownOf(leaf, tall, turn);
+  const across = spanOf(crown.centre.x, crown.wide);
+  const along = spanOf(crown.centre.z, crown.wide);
+  const narrowX = spanOf(crown.centre.x, crown.wide * 0.7);
+  const narrowZ = spanOf(crown.centre.z, crown.wide * 0.7);
+  const up = spanOf(crown.centre.y, crown.high);
+  const low = up.x + d.i32(std.round(d.f32(up.y) * 0.25));
+  const high = up.x + d.i32(std.round(d.f32(up.y) * 0.75));
+  if (n === 0) part = Part({ low: d.vec3i(0, 0, 0), size: d.vec3i(1, d.i32(std.ceil(crown.centre.y)), 1) });
+  if (n === 1) part = Part({ low: d.vec3i(narrowX.x, up.x, narrowZ.x), size: d.vec3i(narrowX.y, low - up.x, narrowZ.y) });
+  if (n === 2) part = Part({ low: d.vec3i(across.x, low, narrowZ.x), size: d.vec3i(across.y, high - low, narrowZ.y) });
+  if (n === 3) part = Part({ low: d.vec3i(narrowX.x, low, along.x), size: d.vec3i(narrowX.y, high - low, along.y) });
+  if (n === 4) part = Part({ low: d.vec3i(narrowX.x, high, narrowZ.x), size: d.vec3i(narrowX.y, up.x + up.y - high, narrowZ.y) });
+  return part;
+};
 /** The tree of a packed column. */
 export const treeOf = tgpu.fn([d.u32], Tree)((column) => {
   'use gpu';

@@ -285,6 +285,10 @@ export function create(world: World) {
     get eye(): [number, number, number] {
       return [position[0], position[1] + eyeHeight(), position[2]];
     },
+    /** The eye's height over the point between the feet. */
+    get eyeHeight() {
+      return eyeHeight();
+    },
     get yaw() {
       return yaw;
     },

@@ -681,7 +681,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       at: waveAt,
       pixelOf: lineOf,
       color: waterline,
-      depthStencil: { depthWriteEnabled: false, depthCompare: 'less' },
+      depthStencil: { depthWriteEnabled: false, depthCompare: 'greater' },
       primitive: { cullMode: 'none' },
       draw: (pass) => pass.draw(6 * VOLUME * VOLUME),
     }),

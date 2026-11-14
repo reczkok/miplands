@@ -16,11 +16,13 @@ function css(kind: number, light: number) {
 
 /**
  * Creates the game's few words and marks over the picture: the hotbar of blocks to place, drawn
- * from the faces' own patterns, and a hint of the controls that fades once play starts.
+ * from the faces' own patterns, and a sheet of the controls that folds to a tab once play starts.
  */
 export async function create(patterns: readonly ImageBitmap[]) {
   const bar = document.querySelector<HTMLElement>('#hotbar')!;
-  const hint = document.querySelector<HTMLElement>('#hint')!;
+  const start = document.querySelector<HTMLElement>('#start')!;
+  const sheet = document.querySelector<HTMLElement>('#keys')!;
+  const tab = sheet.querySelector('button')!;
   const told = document.querySelector<HTMLElement>('#told')!;
   const canvas = new OffscreenCanvas(SIDE, SIDE);
   const context = canvas.getContext('2d', { willReadFrequently: true })!;
@@ -47,9 +49,21 @@ export async function create(patterns: readonly ImageBitmap[]) {
       return slot;
     }),
   );
-  let faded: ReturnType<typeof setTimeout> | undefined;
+  let folded: ReturnType<typeof setTimeout> | undefined;
   let quiet: ReturnType<typeof setTimeout> | undefined;
   let rested: ReturnType<typeof setTimeout> | undefined;
+  let played = false;
+  const extend = (open: boolean) => {
+    clearTimeout(folded);
+    sheet.classList.toggle('open', open);
+    tab.setAttribute('aria-expanded', String(open));
+  };
+  const toggle = () => extend(!sheet.classList.contains('open'));
+  tab.addEventListener('click', () => {
+    toggle();
+    // The tab keeps no focus, or Space would press it in play
+    tab.blur();
+  });
 
   return {
     /** Marks the slot of the kind that placing puts down. */
@@ -67,15 +81,17 @@ export async function create(patterns: readonly ImageBitmap[]) {
       clearTimeout(quiet);
       quiet = setTimeout(() => told.classList.remove('shown'), 2600);
     },
+    /** Extends the sheet of controls, or folds it back to its tab. */
+    keys: toggle,
     /**
-     * Asks for a click while the mouse is free. The controls show once, as the first play starts,
-     * and fade; after that nothing stays on screen during play.
+     * Asks for a click while the mouse is free. The sheet of controls is out as the first play
+     * starts and folds to its tab a moment later; after that it moves only when asked.
      */
     playing(locked: boolean) {
-      clearTimeout(faded);
-      hint.classList.toggle('waiting', !locked);
-      hint.classList.toggle('gone', locked && hint.classList.contains('told'));
-      if (locked) faded = setTimeout(() => hint.classList.add('gone', 'told'), 6000);
+      start.classList.toggle('gone', locked);
+      if (!locked || played) return;
+      played = true;
+      folded = setTimeout(() => extend(false), 6000);
     },
   };
 }

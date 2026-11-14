@@ -199,7 +199,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
      * it is fast enough to feel the air.
      */
     wind(eye: readonly number[], velocity: readonly number[]) {
-      const speed = Math.hypot(...velocity);
+      const speed = Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!);
       gusts.rate = Math.max(0, speed - STREAKING) * GUSTS;
       const ahead = 0.3;
       for (let axis = 0; axis < 3; axis++) {

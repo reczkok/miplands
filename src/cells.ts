@@ -1,3 +1,8 @@
+/** Whether a kind is a tree's: its wood, bark or leaves. */
+export const woody = (kind: number) => {
+  'use gpu';
+  return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
+};
 /** The sea's surface: a column lower than this stands in water. */
 export const SEA = 40;
 /** Columns end below this height, within their 11 bits: the tallest peaks stand some 1,500 cells over the sea. */

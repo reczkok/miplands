@@ -1,12 +1,27 @@
 import * as web from '@typegpu/kit/web';
-import { PATTERNS } from './faces.ts';
-import { createScene } from './scene.ts';
+import { LEAVES, PATTERNS } from './faces.ts';
+import type * as flightOf from './flight.ts';
+import { createScene, UPSCALE } from './scene.ts';
 import * as uiOf from './ui.ts';
 
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight'];
+/** The free flight's keys, by the way each flies. */
+const FLIGHT: Record<string, flightOf.Held> = {
+  KeyW: 'forward',
+  KeyS: 'back',
+  KeyA: 'left',
+  KeyD: 'right',
+  Space: 'up',
+  KeyE: 'up',
+  KeyQ: 'down',
+  ShiftLeft: 'fast',
+  ShiftRight: 'fast',
+};
 
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
+/** Which of the leaves' treatments shows: a temporary switch. */
+let leaves = 0;
 const query = new URLSearchParams(location.search);
 /**
  * With `?profile`: the GPU debug panel, a 2560 by 1440 picture, or as `?profile=3456x2234` gives,
@@ -14,6 +29,8 @@ const query = new URLSearchParams(location.search);
  * parts in the views `measure.ts` names and resolves with the lines it measured.
  */
 const profiling = query.has('profile');
+/** How many times smaller per side the world is drawn than shown: full size while profiling, so timings hold. */
+let upscale = profiling ? 1 : UPSCALE;
 const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
 readout.hidden = !profiling && !query.has('stats');
 /** When each part of the load ended, in milliseconds since the navigation. */
@@ -47,7 +64,7 @@ let wisps = 0;
 
 web.host(
   createScene,
-  { blocks },
+  { blocks, upscale },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -69,6 +86,7 @@ web.host(
         'mousedown',
         (event) => {
           if (!locked()) void canvas.requestPointerLock();
+          else if (scene.flight) return;
           else if (event.button === 0) scene.dig();
           else if (event.button === 2) scene.place();
         },
@@ -78,23 +96,54 @@ web.host(
       document.addEventListener(
         'mousemove',
         (event) => {
-          if (locked()) scene.player.turn(event.movementX, event.movementY);
+          if (!locked()) return;
+          const { flight } = scene;
+          if (!flight) scene.player.turn(event.movementX, event.movementY);
+          else {
+            flight.goal.yaw -= event.movementX * 0.002;
+            flight.goal.pitch += event.movementY * 0.002;
+          }
         },
         listen,
+      );
+      canvas.addEventListener(
+        'wheel',
+        (event) => {
+          if (!scene.flight) return;
+          event.preventDefault();
+          scene.flight.goal.distance *= Math.exp(event.deltaY * 0.001);
+        },
+        { ...listen, passive: false },
       );
       document.addEventListener(
         'keydown',
         (event) => {
+          if (event.code === 'KeyH' && !event.repeat) ui.keys();
           if (!locked()) return;
-          if (MOVES.includes(event.code)) {
+          const way = FLIGHT[event.code];
+          if (scene.flight && way) {
+            event.preventDefault();
+            scene.flight.hold(way, true);
+            return;
+          } else if (MOVES.includes(event.code)) {
             event.preventDefault();
             scene.player.keys.add(event.code);
           }
           if (event.repeat) return;
           if (event.code === 'KeyF') scene.player.toggleFlying();
+          if (event.code === 'KeyC') {
+            scene.player.keys.clear();
+            ui.tell(scene.toggleFlight() ? 'Free flight' : 'Player');
+          }
           if (event.code === 'KeyT') scene.day.skip();
+          if (event.code === 'KeyK') {
+            leaves = (leaves + 1) % LEAVES.length;
+            scene.paintLeaves(leaves);
+            ui.tell(`Leaves: ${LEAVES[leaves]}`);
+          }
           if (event.code === 'KeyL') scene.toggleLevels();
           if (event.code === 'KeyV') ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off');
+          if (event.code === 'KeyU') ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn 1/${upscale}`);
           if (event.code === 'KeyG') scene.throwCharge();
           if (event.code === 'KeyB') scene.setCharge();
           if (event.code === 'KeyQ') scene.raise();
@@ -107,12 +156,28 @@ web.host(
         },
         listen,
       );
-      document.addEventListener('keyup', (event) => scene.player.keys.delete(event.code), listen);
-      window.addEventListener('blur', () => scene.player.keys.clear(), listen);
+      document.addEventListener(
+        'keyup',
+        (event) => {
+          scene.player.keys.delete(event.code);
+          const way = FLIGHT[event.code];
+          if (way) scene.flight?.hold(way, false);
+        },
+        listen,
+      );
+      window.addEventListener(
+        'blur',
+        () => {
+          scene.player.keys.clear();
+          scene.flight?.release();
+        },
+        listen,
+      );
       document.addEventListener(
         'pointerlockchange',
         () => {
           scene.player.keys.clear();
+          scene.flight?.release();
           ui.playing(locked());
         },
         listen,
@@ -144,7 +209,8 @@ web.host(
       if (frame.index % 15 !== 0) return;
 
       const { compiled, cpu, faces, lost } = scene.stats();
-      const [x, y, z] = scene.player.position.map((along) => along.toFixed(0));
+      const { flight } = scene;
+      const [x, y, z] = (flight?.position ?? scene.player.position).map((along) => along.toFixed(0));
       const total = faces.reduce((sum, count) => sum + count, 0);
       const dropped = lost.reduce((sum, count) => sum + count, 0);
       const loaded =
@@ -154,7 +220,7 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${x}, ${y}, ${z} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · K leaves: ${LEAVES[leaves]} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;
     },

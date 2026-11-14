@@ -170,6 +170,94 @@ it('keeps a tower on the GPU, near and in the far levels, when the player leaves
   shot.destroy();
 });
 
+it('keeps the air under a placed block when the volume climbs away and back', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { blocks, player, terrain } = loam;
+  const x = Math.floor(player.position[0]) + 3;
+  const z = Math.floor(player.position[2]);
+  const ground = blocks.ground(x, z);
+  loam.put(x, ground + 4, z, Kind.stone);
+  await shot.run(4);
+  const gap = async () => {
+    const volume = await terrain.volume.read();
+    return [1, 2, 3].map((up) => voxelOf(volume, x, ground + up, z));
+  };
+  expect(await gap()).toEqual([Kind.air, Kind.air, Kind.air]);
+  player.toggleFlying();
+  const floor = terrain.floor;
+  for (let n = 0; n < 12 && terrain.floor === floor; n++) {
+    player.position[1] += 40;
+    await shot.run(3);
+  }
+  expect(terrain.floor).toBeGreaterThan(floor);
+  // The volume fills again from level 0's map before the edits patch it, not from the block's top
+  player.position[1] = ground + 2;
+  for (let n = 0; n < 20 && terrain.floor !== floor; n++) await shot.run(3);
+  await shot.run(4);
+  expect(terrain.floor).toBe(floor);
+  expect(await gap()).toEqual([Kind.air, Kind.air, Kind.air]);
+
+  // Again after level 0 scrolls under the block: its base scrolls with the map, unpatched
+  const origin = terrain.origins[0]!.x;
+  for (let n = 0; n < 10 && terrain.origins[0]!.x === origin; n++) {
+    player.position[0] += 4;
+    await shot.run(2);
+  }
+  expect(terrain.origins[0]!.x).not.toBe(origin);
+  for (let n = 0; n < 12 && terrain.floor === floor; n++) {
+    player.position[1] += 40;
+    await shot.run(3);
+  }
+  expect(terrain.floor).toBeGreaterThan(floor);
+  player.position[1] = ground + 2;
+  for (let n = 0; n < 20 && terrain.floor !== floor; n++) await shot.run(3);
+  await shot.run(4);
+  expect(await gap()).toEqual([Kind.air, Kind.air, Kind.air]);
+  shot.destroy();
+});
+
+it('scrolls the maps over a crater, digs and a pour to what a whole fill and the edits give', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { blocks, player, terrain } = loam;
+  const [x, , z] = player.position.map(Math.floor) as [number, number, number];
+  loam.blast([x + 6.5, blocks.ground(x + 6, z - 4), z - 3.5], 5);
+  for (let n = 0; n < 12; n++) loam.put(x - 3 + (n % 4), blocks.ground(x - 3 + (n % 4), z + 5) - 1, z + 5 + Math.floor(n / 4), Kind.air);
+  loam.fluid.pour(x + 6, z - 4, { water: 4, reach: 1, seconds: 2 });
+  for (let n = 0; n < 60 && blocks.working; n++) await shot.run(1);
+  await shot.run(4);
+  expect(loam.fluid.depthsAt(x + 6, z - 4)?.water ?? 0).toBeGreaterThan(0);
+  const state = async () => ({
+    maps: await terrain.maps.read(),
+    looks: await terrain.looks.read(),
+    volume: (await terrain.volume.read()).voxels,
+    faces: [...loam.stats().faces],
+  });
+  player.toggleFlying();
+  // Away along x, so the edits cross level 0's edge at 128 cells and level 1's map scrolls over them
+  let compared = 0;
+  for (let leg = 0; leg < 6; leg++) {
+    for (let n = 0; n < 8; n++) {
+      player.position[0] += 4;
+      await shot.run(1);
+    }
+    await shot.run(2);
+    const scrolled = await state();
+    terrain.refill((1 << LEVELS) - 1);
+    await shot.run(3);
+    const whole = await state();
+    expect(scrolled.maps, `the maps after leg ${leg}`).toEqual(whole.maps);
+    expect(scrolled.looks, `the looks after leg ${leg}`).toEqual(whole.looks);
+    expect(scrolled.volume, `the volume after leg ${leg}`).toEqual(whole.volume);
+    // What the faces list from them, the edits' columns among it
+    expect(scrolled.faces, `the faces after leg ${leg}`).toEqual(whole.faces);
+    compared++;
+  }
+  expect(compared).toBe(6);
+  shot.destroy();
+}, 60_000);
+
 // Sparks over the lake fly in front of the sea, which once covered them as if they were under it
 it('shows sparks over the water', async () => {
   const shot = await landed();

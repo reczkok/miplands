@@ -3,6 +3,8 @@ import { it } from 'vitest';
 import { changeOf, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
+/** Frames before each picture: the six shadow layers a move outdates draw again one a frame. */
+const SETTLE = 8;
 
 /**
  * The pop measure: from one still eye, the share of pixels that change when a level moves under
@@ -34,12 +36,12 @@ it('measures pop as levels move', async () => {
   async function back(name: string, trip: () => Promise<void>) {
     const start = [...player.position];
     const [yaw, pitch] = [player.yaw, player.pitch];
-    await shot.run(3, 0);
+    await shot.run(SETTLE, 0);
     const before = await shot.pixels();
     await trip();
     player.position.splice(0, 3, ...start);
     player.face(yaw, pitch);
-    await shot.run(3, 0);
+    await shot.run(SETTLE, 0);
     const after = await shot.pixels();
     const marks = new Uint8Array(after.length);
     const changed = changeOf(before, after, marks).share;

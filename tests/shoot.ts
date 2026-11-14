@@ -161,7 +161,26 @@ function blocks() {
 }
 
 /** A scene on dawn.node drawing into a texture, stepped by hand. */
+/**
+ * With `SEEDED=1`, fixes what a run takes from outside the frames: `Math.random` restarts from one
+ * seed and `performance.now` advances 0.05 ms a call, so time-budgeted work does as much each frame.
+ * Two runs of one build then draw alike, for proofs that a change leaves the picture as it was.
+ */
+function seeded() {
+  if (process.env.SEEDED !== '1') return;
+  let seed = 1;
+  Math.random = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  let now = 0;
+  performance.now = () => (now += 0.05);
+}
+
 export async function stage(width: number, height: number, options?: Options) {
+  seeded();
   const root = await gpuRoot();
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });
   const loam: Loam = await createScene(root, surface, { blocks: blocks(), ...options });

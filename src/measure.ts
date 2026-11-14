@@ -12,6 +12,9 @@ export const TIMED: View[] = [
   find('ridges'),
   find('canyon-country'),
   find('forest'),
+  find('shore'),
+  find('wood-floor'),
+  find('feet'),
 ];
 
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -41,8 +44,8 @@ const median = (values: readonly number[]) => {
 };
 
 /**
- * Times the frame in each view, and each of the main pass's parts two ways, and gives the faces
- * each region lists there and how many were lost to its capacity.
+ * Times the frame in each view, its slowest too, and each of the main pass's parts two ways, and
+ * gives the faces each region lists there and how many were lost to its capacity.
  *
  * - Off: the whole frame's median GPU time minus the frame's with the part left out, from runs
  *   alternating with and without it, `pairs` of each. A part that hides others reads a little
@@ -56,10 +59,13 @@ const median = (values: readonly number[]) => {
  */
 export async function timeViews(loam: Loam, debug: GpuDebug, options: { names?: readonly string[]; seconds?: number; pairs?: number } = {}) {
   const { names, seconds = 1, pairs = 2 } = options;
-  /** A measurement's median GPU milliseconds, or undefined when the GPU returned no timed frames, as under load from elsewhere. */
+  /**
+   * A measurement's median and slowest GPU milliseconds, or undefined when the GPU returned no
+   * timed frames, as under load from elsewhere.
+   */
   const measure = async () => {
-    const measured = await debug.measure({ seconds, dt: 1 / 60, detail: 'group' });
-    return measured.frames > 0 && measured.gpu ? { gpu: measured.gpu.median, parts: measured.parts } : undefined;
+    const measured = await debug.measure({ seconds, dt: 1 / 60, detail: 'group' }).catch(() => undefined);
+    return measured?.gpu ? { gpu: measured.gpu.median, slowest: measured.gpu.max, parts: measured.parts } : undefined;
   };
   const range = (values: readonly number[]) => `${Math.min(...values).toFixed(2)} to ${Math.max(...values).toFixed(2)}`;
   const lines = ['ms; off = whole minus without the part, alternating; split = own pass (share of the whole main pass)'];
@@ -71,6 +77,7 @@ export async function timeViews(loam: Loam, debug: GpuDebug, options: { names?: 
     loam.splitMain(false);
     await wait(200);
     const wholes: number[] = [];
+    let slowest = 0;
     const mains: number[] = [];
     const off = new Map<string, number[]>();
     let dropped = split ? 0 : 1;
@@ -88,6 +95,7 @@ export async function timeViews(loam: Loam, debug: GpuDebug, options: { names?: 
           continue;
         }
         wholes.push(whole.gpu);
+        slowest = Math.max(slowest, whole.slowest);
         const main = whole.parts.find(({ name }) => name === 'main');
         if (main) mains.push(main.ms);
         differences.push(whole.gpu - without.gpu);
@@ -97,7 +105,7 @@ export async function timeViews(loam: Loam, debug: GpuDebug, options: { names?: 
     const main = mains.length > 0 ? median(mains) : Number.NaN;
     const splitParts = split?.parts.filter(({ name }) => loam.parts.includes(name)) ?? [];
     const splitMain = splitParts.reduce((sum, { ms }) => sum + ms, 0);
-    const whole = wholes.length > 0 ? `${median(wholes).toFixed(2)} (${range(wholes)}) over ${wholes.length} runs` : 'untimed';
+    const whole = wholes.length > 0 ? `${median(wholes).toFixed(2)} (${range(wholes)}) over ${wholes.length} runs, slowest frame ${slowest.toFixed(2)}` : 'untimed';
     const drops = dropped > 0 ? `; ${dropped} untimed runs left out` : '';
     lines.push(`${view.name}: whole gpu ${whole}, main pass ${main.toFixed(2)}; split gpu ${split?.gpu.toFixed(2) ?? 'untimed'}, its parts ${splitMain.toFixed(2)}${drops}`);
     const { faces, lost } = loam.stats();
