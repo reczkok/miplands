@@ -1,5 +1,4 @@
 import { Kind, SEA } from './cells.ts';
-import { BASE } from './clouds.ts';
 import type { Surface } from './terrain.ts';
 
 /** The way the wind blows over the land, along x and z, and how far upwind a slope is read. */
@@ -12,13 +11,14 @@ const UPWIND = 14;
 const RIDGE = { gain: 11, most: 10, above: 45 } as const;
 /**
  * Warm air off sunny ground: one column at most in each square this many cells wide, rising this
- * fast over its kind of ground by day, this wide, and up to the cloud deck or this high over the
+ * fast over its kind of ground by day, this wide, and up to `CEILING` or this high over the
  * ground, whichever is higher.
  */
 const SQUARE = 220;
 const WARMTH: Partial<Record<number, number>> = { [Kind.ash]: 15, [Kind.clay]: 11, [Kind.sand]: 8, [Kind.stone]: 5 };
 const RADIUS = 32;
 const HEIGHT = 300;
+const CEILING = 900;
 
 /** A column of warm air: where it stands, the highest ground around its foot, how fast it rises there and how high it reaches. */
 export interface Thermal {
@@ -57,7 +57,7 @@ export function create(surfaceAt: (x: number, z: number) => Surface | undefined,
     // Birds circle over the highest ground around, clear of a slope beside the column
     let base = surface.height;
     for (let n = 0; n < 8; n++) base = Math.max(base, heightAt(at[0] + Math.cos(n * 0.785) * RADIUS * 1.5, at[1] + Math.sin(n * 0.785) * RADIUS * 1.5) ?? base);
-    const top = Math.max(base + HEIGHT, BASE);
+    const top = Math.max(base + HEIGHT, CEILING);
     const thermal = warmth > 0 && roll() < 0.75 ? { x: at[0], z: at[1], base, rise: warmth * (0.8 + roll() * 0.4), top } : null;
     squares.set(key, thermal);
     return thermal ?? undefined;

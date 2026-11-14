@@ -48,12 +48,13 @@ const finite = (value: number) => {
 
 /**
  * The colour the picture holds for a pixel: one that is not finite, which no surface should
- * make, turns black, and a brighter one stops at `BRIGHTEST`.
+ * make, turns black, and a brighter one stops at `BRIGHTEST`. Its alpha holds what the clouds
+ * in front let through, which nothing downstream reads but a look at the picture may.
  */
-const seen = (color: d.v3f) => {
+const seen = (color: d.v3f, clear: number) => {
   'use gpu';
   const kept = finite(color.x) && finite(color.y) && finite(color.z);
-  return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), 1) });
+  return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), clear) });
 };
 const Surface = d.struct({ position: d.vec4f });
 /** How far the surface's plane reaches from the eye, past the farthest level. */
@@ -132,10 +133,13 @@ export function create(
    * contour rather than its cells, how far the point lies from the nearest column that stands out
    * of the water, and the level's spacing. The sea's depth, tint and foam come from these exact
    * heights, not from the depth buffer, whose precision far off is coarser than a shore's lip.
+   * Over the window, whose columns level 0 holds, a column stands out where the fluid holds no
+   * water, so the window's water and the sea's find their shores alike.
    */
   const shoreAt = (xz: d.v2f, smooth: number) => {
     'use gpu';
-    const level = std.clamp(d.i32(std.floor(octaveOf(xz))), 0, LEVELS - 1);
+    const windowed = fluid.inside(d.vec2i(std.floor(xz)));
+    const level = std.select(std.clamp(d.i32(std.floor(octaveOf(xz))), 0, LEVELS - 1), 0, windowed);
     const spacing = d.f32(d.i32(1) << d.u32(level));
     const local = (xz - d.vec2f(where.$.levels[level].xy)) / spacing;
     const cell = d.vec2i(std.floor(local));
@@ -146,7 +150,13 @@ export function create(
     for (let n = 0; n < 9; n++) {
       const offset = d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
       const there = cell + offset;
-      if (heightOf(map.$[d.u32(base + there.y * SPAN + there.x)]) >= SEA) {
+      const column = d.vec2i(where.$.levels[0].xy) + there;
+      const dry = std.select(
+        heightOf(map.$[d.u32(base + there.y * SPAN + there.x)]) >= SEA,
+        fluid.columnAt(column).y <= WET,
+        windowed && fluid.inside(column),
+      );
+      if (dry) {
         const apart = std.max(std.abs(inside - d.vec2f(offset) - 0.5) - 0.5, d.vec2f());
         nearest = std.min(nearest, std.length(apart));
       }
@@ -276,7 +286,7 @@ export function create(
     const at = ray.origin + ray.direction * distance;
     // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
     let bed = wave.deep;
-    let ashore = std.saturate(wave.share * 2 - 1);
+    let ashore = shoreAt(at.xz, d.f32(0)).y;
     let tilt = d.vec3f(wave.normal);
     let drift = d.vec2f(wave.drift);
     let churn = wave.churn;
@@ -350,7 +360,7 @@ export function create(
     'use gpu';
     const color = watered(corner);
     const cloud = clouds.over(corner.position.xy, corner.uv, std.textureLoad(scenery.$.depth, d.vec2i(corner.position.xy), 0));
-    return seen(color * cloud.w + cloud.xyz);
+    return seen(color * cloud.w + cloud.xyz, cloud.w);
   };
 
   /**

@@ -1,0 +1,174 @@
+import { baker, cameras, environment, shading, type Frame } from '@typegpu/kit';
+import { perlin2d } from '@typegpu/noise';
+import { d, std, type TgpuRoot, type TgpuUniform } from 'typegpu';
+
+/** The high sheet's level, far over the peaks, and the radius that bends it down to meet the horizon. */
+export const HIGH = 6500;
+const BENDS = 400000;
+/** How far the air drifted a second under the deck the sheet's pattern comes from. */
+const DRIFT = d.vec2f(7, 3);
+/**
+ * The sheet's heaps, the pattern of a deck that once hung at 760 cells, lifted to `HIGH` with
+ * every length across and its drift `K` times larger, so that from the shore it looks as that
+ * deck did. They are baked around a point of the drifting air on `HEAPS.texels` a side, centred
+ * on whole texels so a new bake keeps the pattern where it was, and baked again when the eye
+ * strays `HEAPS.stray` from that point. A cloud is shaded by how much thicker it grows
+ * `HEAPS.sunward` towards the sun, and thins away by e every `HEAPS.thins`.
+ */
+const K = 9;
+const SHEET_DRIFT = DRIFT.mul(K);
+const HEAPS = { texels: 1024, span: 24000 * K, stray: 3000 * K, sunward: 140 * K, billows: 3200 * K, cover: [9000 * K, 21000 * K], thins: 12000 * K } as const;
+/** How much brighter a high sun, between the heights `HIGH_SUN`, lights the sheet than the old deck took it, as today's snow is brighter. */
+const NOON_LIT = 1.12;
+const HIGH_SUN = [0.35, 0.7] as const;
+/** The sheet's shadow on what lies under it at its darkest, and where the sun is too low to cast it. */
+const SHADE = 0.72;
+const LOW_SUN = [0.08, 0.25] as const;
+
+/**
+ * Where the sheet's bake is centred in its drifting air, and the sky's state beside it: one
+ * uniform, written by both, since the land's pipelines bind as many uniform buffers as WebGPU
+ * guarantees.
+ */
+export const Weather = d.struct({
+  /** How far the night has come, from 0 by day to 1. */
+  night: d.f32,
+  /** How thick the low mist lies, from 0 to 1: most at dawn, least at noon. */
+  mist: d.f32,
+  /** Where the bake is centred in its drifting air. */
+  heaped: d.vec2f,
+});
+
+/**
+ * Creates the high sheet: a field of cloud on one level far over the peaks that nobody reaches,
+ * drifting with the air.
+ */
+export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
+  const weather = root.createUniform(Weather);
+  const heaps = root.createTexture({ size: [HEAPS.texels, HEAPS.texels], format: 'rgba8unorm' }).$usage('storage', 'sampled');
+  const heapsView = heaps.createView(d.texture2d(d.f32));
+  const smooth = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const placed = [Number.NaN, Number.NaN];
+  const baking = baker.create(root, heaps, {
+    texel: (uv) => {
+      'use gpu';
+      const air = weather.$.heaped + (uv - 0.5) * HEAPS.span;
+      // Fields of heaped cloud and open sky between them, wider than any one heap
+      const cover = perlin2d.sample(air / HEAPS.cover[0] + 3.3) * 0.45 + perlin2d.sample(air / HEAPS.cover[1] + 8.1) * 0.25;
+      let at = air / HEAPS.billows;
+      let billows = d.f32(0);
+      let weight = d.f32(0.6);
+      for (let octave = 0; octave < 5; octave++) {
+        // Billows: folded noise rounds the heaps' tops
+        billows += (std.abs(perlin2d.sample(at)) * 2 - 0.55) * weight;
+        at = at * 2.1 + 13.7;
+        weight *= 0.5;
+      }
+      return d.vec4f(0.58 + cover + billows, 0, 0, 1);
+    },
+  });
+
+  /** How thick the sheet is over a place of the land, from 0 to 1: drifting heaps, with gaps of sky, gone past its bake. */
+  const sheetAt = (xz: d.v2f) => {
+    'use gpu';
+    const uv = (xz + SHEET_DRIFT * time.$ - weather.$.heaped) / HEAPS.span + 0.5;
+    const heap = std.textureSampleLevel(heapsView.$, smooth.$, uv, 0).x;
+    return std.smoothstep(0.42, 0.78, heap) * std.saturate(5 - std.length(uv - 0.5) * 10);
+  };
+
+  /** How far a ray from a point meets the sheet, which bends down away from it, so it meets every ray. */
+  const reachOf = (from: d.v3f, direction: d.v3f) => {
+    'use gpu';
+    const above = HIGH - from.y;
+    const bend = std.dot(direction.xz, direction.xz) / (2 * BENDS);
+    return (2 * above) / (direction.y + std.sqrt(direction.y * direction.y + 4 * bend * above));
+  };
+
+  /** The sheet as seen along a ray: its light and how much of the sky it hides, before the air in between. */
+  const seenAlong = (from: d.v3f, direction: d.v3f, reach: number) => {
+    'use gpu';
+    const at = from.xz + direction.xz * reach;
+    const thick = sheetAt(at);
+    if (thick <= 0) return d.vec4f();
+    // Thicker cloud between this point and the sun shades it: lit rims, dark bellies, and thin
+    // edges towards the sun shine through
+    const sun = shading.towardsSun();
+    const shaded = std.saturate((sheetAt(at + std.normalize(sun.xz + 1e-4) * HEAPS.sunward) - thick) * 2.2 + thick * 0.6);
+    const air = shading.settings();
+    const forward = std.pow(std.max(std.dot(direction, sun), 0), 6);
+    const high = std.mix(1, NOON_LIT, std.smoothstep(HIGH_SUN[0], HIGH_SUN[1], sun.y));
+    const sunlit = air.sunColor * (air.sunIntensity * high * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
+    const skylit = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
+    return d.vec4f(sunlit + skylit * (1 - thick * 0.45), std.sqrt(thick) * std.exp(-reach / HEAPS.thins));
+  };
+
+  /** The share of the sun the sheet lets through to a point under it, along the sun, faded out as the sun gets low. */
+  const shadowAt = (position: d.v3f) => {
+    'use gpu';
+    const sun = shading.towardsSun();
+    const low = std.smoothstep(LOW_SUN[0], LOW_SUN[1], sun.y);
+    if (low <= 0) return d.f32(1);
+    return 1 - SHADE * sheetAt(position.xz + sun.xz * ((HIGH - position.y) / sun.y)) * low;
+  };
+
+  /** The sheet a reflected ray from a point meets, as light and cover, for the sea to mirror. */
+  const mirrored = (from: d.v3f, direction: d.v3f) => {
+    'use gpu';
+    if (direction.y < 0.01) return d.vec4f();
+    const reach = reachOf(from, direction);
+    const seen = seenAlong(from, direction, reach);
+    return d.vec4f(seen.xyz, seen.w * std.exp(-reach / 40000));
+  };
+
+  return {
+    weather,
+    reachOf,
+    seenAlong,
+    shadowAt,
+    mirrored,
+
+    /** Bakes the sheet again when the eye, `seconds` into the drift, strays far from where it was baked. */
+    record(frame: Frame, eye: readonly number[], seconds: number) {
+      const x = eye[0]! + SHEET_DRIFT.x * seconds;
+      const z = eye[2]! + SHEET_DRIFT.y * seconds;
+      if (Math.hypot(x - placed[0]!, z - placed[1]!) < HEAPS.stray) return;
+      const texel = HEAPS.span / HEAPS.texels;
+      placed.splice(0, 2, Math.round(x / texel) * texel, Math.round(z / texel) * texel);
+      weather.patch({ heaped: d.vec2f(placed[0]!, placed[1]!) });
+      baking.record(frame.encoder);
+    },
+
+    initAsync: () => baking.initAsync(),
+
+    destroy() {
+      heaps.destroy();
+    },
+  };
+}
+
+export type Sheet = ReturnType<typeof create>;
+
+/**
+ * The sheet over the open sky of the picture, drawn per pixel where nothing else is: the pixel's
+ * ray meets the level once.
+ */
+export function layer(sheet: Sheet) {
+  const over = (pixel: d.v2f, uv: d.v2f, depth: number) => {
+    'use gpu';
+    if (depth < 1) return d.vec4f(0, 0, 0, 1);
+    const view = cameras.current.$;
+    const ray = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
+    const reach = sheet.reachOf(ray.origin, ray.direction);
+    // The horizon's reach, where the bent level meets a level ray: the sheet fades out before it
+    const horizon = std.sqrt((2 * BENDS * std.max(HIGH - ray.origin.y, 1)) / std.max(std.dot(ray.direction.xz, ray.direction.xz), 1e-4));
+    const seen = sheet.seenAlong(ray.origin, ray.direction, reach);
+    const far = reach / horizon;
+    const covers = seen.w * (1 - std.smoothstep(0.65, 0.95, far));
+    if (covers <= 0) return d.vec4f(0, 0, 0, 1);
+    // It lies in the sky as the sky's own light does, through the air the sky already holds, and
+    // far off it sinks into the sky's colour at the horizon
+    const hazed = std.mix(seen.xyz, environment.backdrop(ray.direction), std.smoothstep(0.4, 0.9, far));
+    return d.vec4f(hazed * covers, 1 - covers);
+  };
+  return { over };
+}

@@ -48,8 +48,6 @@ const CHURNS = { drop: 1.5, follows: 0.04 };
 /** Water churned this hard throws up spray, from this many columns at most. */
 const SPRAYS = 0.5;
 const SPRAYING = 48;
-/** The most churn the waterline holds. */
-export const CHURNED = 8;
 /** The share of lava's glow that spreads to each column further from it. */
 const SPREADS = 0.82;
 /** Lava this deep and this hot burns what grows where it lies. */
@@ -134,11 +132,10 @@ const Wave = d.struct({
   position: d.vec4f,
   near: d.vec3f,
   normal: d.vec3f,
-  /** How deep the water is, how it runs and churns, and the share of the columns around that hold it. */
+  /** How deep the water is, and how it runs and churns. */
   deep: d.f32,
   drift: d.vec2f,
   churn: d.f32,
-  share: d.f32,
 });
 /** A corner of the lava's surface, from the eye, and the lava's heat there. */
 const Flow = d.struct({ position: d.vec4f, world: d.vec3f, near: d.vec3f, melt: d.f32 });
@@ -147,8 +144,8 @@ const Seen = d.struct({ color: d.vec4f });
 const DRY = 0x7f7fffff;
 /**
  * The water's surface over the window as the sea reads it, a pixel at a time: its distance from
- * the eye along the pixel's ray, its normal's x and z, its depth with the share of the columns
- * around it that hold water and its churn, and its drift, packed into bits.
+ * the eye along the pixel's ray, its normal's x and z, its depth and churn, and its drift, packed
+ * into bits.
  */
 export const waterline = passes.output(d.vec4u, {
   clear: d.vec4u(DRY, 0, 0, 0),
@@ -165,25 +162,24 @@ const lineOf = (wave: d.Infer<typeof Wave>) => {
     bits: d.vec4u(
       std.bitcastF32toU32(std.length(wave.near)),
       std.pack2x16float(normal.xz),
-      (std.pack2x16float(d.vec2f(wave.deep, 0)) & 0xffff) | (std.pack4x8unorm(d.vec4f(0, 0, wave.share, wave.churn / CHURNED)) & 0xffff0000),
+      std.pack2x16float(d.vec2f(wave.deep, wave.churn)),
       std.pack2x16float(wave.drift),
     ),
   });
 };
 const Around = d.struct({ top: d.f32, deep: d.f32, churn: d.f32, drift: d.vec2f, melt: d.f32, wet: d.f32 });
-const Unpacked = d.struct({ distance: d.f32, normal: d.vec3f, deep: d.f32, drift: d.vec2f, churn: d.f32, share: d.f32 });
-/** Unpacks a pixel of the waterline: its distance, normal, depth, drift, churn and share of wet columns around. */
+const Unpacked = d.struct({ distance: d.f32, normal: d.vec3f, deep: d.f32, drift: d.vec2f, churn: d.f32 });
+/** Unpacks a pixel of the waterline: its distance, normal, depth, drift and churn. */
 export const waveOf = (bits: d.v4u) => {
   'use gpu';
   const xz = std.unpack2x16float(bits.y);
-  const shares = std.unpack4x8unorm(bits.z);
+  const held = std.unpack2x16float(bits.z);
   return Unpacked({
     distance: std.bitcastU32toF32(bits.x),
     normal: d.vec3f(xz.x, std.sqrt(std.max(1 - std.dot(xz, xz), 0)), xz.y),
-    deep: std.unpack2x16float(bits.z).x,
+    deep: held.x,
     drift: std.unpack2x16float(bits.w),
-    churn: shares.w * CHURNED,
-    share: shares.z,
+    churn: held.y,
   });
 };
 /**
@@ -588,7 +584,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const waveAt = (vertexIndex: number) => {
     'use gpu';
     const corner = quadOf(vertexIndex, false);
-    if (corner.z === 0) return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0, share: 0 });
+    if (corner.z === 0) return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0 });
     const here = aroundCorner(corner.xy, false);
     let heights = d.vec4f();
     for (let side = 0; side < 4; side++) {
@@ -604,7 +600,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       deep: here.deep,
       drift: here.drift,
       churn: here.churn,
-      share: here.wet / 4,
     });
   };
 

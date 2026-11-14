@@ -90,6 +90,7 @@ web.host(
           if (event.code === 'KeyF') scene.player.toggleFlying();
           if (event.code === 'KeyT') scene.day.skip();
           if (event.code === 'KeyL') scene.toggleLevels();
+          if (event.code === 'KeyV') ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off');
           if (event.code === 'KeyG') scene.throwCharge();
           if (event.code === 'KeyB') scene.setCharge();
           if (event.code === 'KeyQ') scene.raise();

@@ -22,6 +22,8 @@ const SWIM = 2;
 const FLY = 45;
 /** Flight climbs and dives up to `CLIMB` times faster the longer it is held, fully after `RAMP` seconds. */
 const CLIMB = 4;
+/** The highest the eye may fly or glide, well under the high cloud. */
+const CEILING = 4000;
 const RAMP = 2;
 const JUMP = 7;
 const GRAVITY = 20;
@@ -113,6 +115,7 @@ export function create(world: World) {
       climbing = vertical === 0 ? 0 : Math.min(1, climbing + dt / RAMP);
       position[1] += vertical * FLY * (1 + (CLIMB - 1) * climbing) * dt;
       position[2] += alongZ * FLY * dt;
+      position[1] = Math.min(position[1], CEILING);
       rising = 0;
       return;
     }
@@ -231,8 +234,8 @@ export function create(world: World) {
       const slowed = Math.max(0, speed - (DRAG * speed + DRAG_SQUARED * speed * speed) * dt) / speed;
       for (let axis = 0; axis < 3; axis++) velocity[axis]! *= slowed;
     }
-    // The wings fly through the air, and rising air carries them up with it
-    const lift = world.updraft?.(position[0], position[1], position[2]) ?? 0;
+    // The wings fly through the air, and rising air carries them up with it, as far as the ceiling
+    const lift = position[1] < CEILING ? (world.updraft?.(position[0], position[1], position[2]) ?? 0) : 0;
     const stopped = travel([velocity[0] * dt, (velocity[1] + lift) * dt, velocity[2] * dt]);
     stopped.forEach((met, axis) => {
       if (met) velocity[axis] = 0;

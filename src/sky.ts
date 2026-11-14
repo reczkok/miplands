@@ -1,8 +1,8 @@
 import { cameras, clock, environment, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
-import { d, std, tgpu, type TgpuRoot } from 'typegpu';
+import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { Kind, SEA } from './cells.ts';
-import type { Clouds } from './clouds.ts';
 import { COLORS, SNOW } from './land.ts';
+import type { Weather } from './sheet.ts';
 
 /** Seconds a whole day takes. */
 export const DAY = 720;
@@ -43,11 +43,13 @@ const EDGE = [12800, 15800] as const;
 /**
  * The air before the eye as a volume over the view: columns across and down the screen, and
  * slices along each ray whose far ends lie from `SLICES[0]` to `SLICES[1]` cells out, each a fixed
- * share farther than the one before, so the valley's haze near the eye and the air 16 km away
- * both hold several. Past the last slice the same haze goes on analytically.
+ * share farther than the one before, 5% here, so the haze between them bends too little to band.
+ * Past the last slice the same haze goes on analytically. Nearer than the first slice the air
+ * takes that slice's light by its share of the distance, lit by one sample of the shade in its
+ * middle.
  */
-const FROXELS = [160, 90, 64] as const;
-const SLICES = [4, 16000] as const;
+export const FROXELS = [160, 90, 128] as const;
+export const SLICES = [32, 16000] as const;
 const RATIO = Math.log(SLICES[1] / SLICES[0]);
 /**
  * Air in shadow keeps this share of the haze's light, the sky's; the rest is the sun's. Looking
@@ -85,7 +87,7 @@ export function create(
   root: TgpuRoot,
   lamps: lighting.LightTable,
   eye: Injectable,
-  clouds: Clouds,
+  weather: TgpuUniform<typeof Weather>,
   shade: {
     /** The share of sunlight that reaches a point of the land past the land itself. */
     readonly sunlit: shading.SunShadowHook;
@@ -93,17 +95,30 @@ export function create(
     readonly sunAt: (position: d.v3f) => number;
     /** The warm light hot ground casts on a point near it, as a white matte surface takes it. */
     readonly warmthAt: (point: d.v3f) => d.v3f;
+    /** The share of the sun the clouds overhead let through to a point. */
+    readonly cloudAt: (position: d.v3f) => number;
   },
+  options: {
+    /** Fills the air analytically along the whole ray and unshadowed instead of from the volume, a reference for tests. */
+    readonly referenceAir?: boolean;
+  } = {},
 ) {
-  const { sunlit, sunAt: reaches, warmthAt } = shade;
+  const { sunlit, sunAt: reaches, warmthAt, cloudAt } = shade;
+  const reference = options.referenceAir ?? false;
   const sky = environment.create(root, { size: 64, samples: 16 });
 
-  const { weather } = clouds;
+  /** The sun's glow in sunlit air along a direction, by the haze's light. */
+  const glowingAlong = (direction: d.v3f) => {
+    'use gpu';
+    const settings = shading.settings();
+    const forward = std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
+    return settings.sunColor * (settings.sunIntensity * GLOW * forward);
+  };
 
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
   const clouded = (point: shading.Point) => {
     'use gpu';
-    return sunlit(point) * clouds.shadowAt(point.position);
+    return sunlit(point) * cloudAt(point.position);
   };
 
   /**
@@ -187,12 +202,15 @@ export function create(
     );
   };
 
-  /** The sun's glow in sunlit air along a direction, by the haze's light. */
-  const glowingAlong = (direction: d.v3f) => {
+  /** The light the haze adds along a ray from the eye between two distances, analytically and unshadowed. */
+  const hazeBeyond = (direction: d.v3f, start: number, distance: number) => {
     'use gpu';
-    const settings = shading.settings();
-    const forward = std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
-    return settings.sunColor * (settings.sunIntensity * GLOW * forward);
+    const height = cameras.current.$.position.y;
+    // The light let through as far as `start`, from its own depth: a ratio of the two far
+    // transmittances is 0/0 once both run out
+    const reached = std.exp(std.neg(opticalDepth(depthAlong(height, direction.y, start))));
+    const depth = depthAlong(height + direction.y * start, direction.y, distance - start);
+    return reached * tintOf(hazeAlong(direction), depth) * (1 - std.exp(std.neg(opticalDepth(depth))));
   };
 
   /**
@@ -208,13 +226,11 @@ export function create(
     const through = std.exp(std.neg(opticalDepth(depthAlong(view.position.y, direction.y, distance))));
     const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
     const coordinate = d.vec3f(uv, (std.min(index, FROXELS[2] - 1) + 0.5) / FROXELS[2]);
-    let added = std.textureSampleLevel(gathered.$, clamped.$, coordinate, 0).xyz * std.min(distance / SLICES[0], 1);
-    if (distance > SLICES[1]) {
-      const from = view.position.y + direction.y * SLICES[1];
-      const depth = depthAlong(from, direction.y, distance - SLICES[1]);
-      const kept = std.exp(std.neg(opticalDepth(depth)));
-      added += (through / kept) * tintOf(hazeAlong(direction), depth) * (1 - kept);
+    if (reference) {
+      return shading.Air({ added: hazeBeyond(direction, d.f32(0), distance), through });
     }
+    let added = std.textureSampleLevel(gathered.$, clamped.$, coordinate, 0).xyz * std.min(distance / SLICES[0], 1);
+    if (distance > SLICES[1]) added += hazeBeyond(direction, d.f32(SLICES[1]), distance);
     return shading.Air({ added, through });
   };
 
@@ -292,7 +308,7 @@ export function create(
           const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
           const point = ray.origin + ray.direction * ((from + to) * 0.5);
           const thick = thickness(point.y);
-          const seen = reaches(point) * clouds.shadowAt(point);
+          const seen = reaches(point) * cloudAt(point);
           const lightIn = tintOf(behind, thick) * (SHADED + (1 - SHADED) * seen) + glowing * seen;
           const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from));
           added += through * lightIn * (1 - kept);
@@ -325,7 +341,6 @@ export function create(
   return {
     light,
     sky,
-    airAlong,
     /** How far the night has come, from 0 by day to 1. */
     get night() {
       return std.saturate((-0.03 - sunAt(hour).y) * 8);

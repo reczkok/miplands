@@ -37,9 +37,6 @@ const LOOKOUT = [3900, -3300] as const;
 /** The summit of the range across the lake, some 1,560 cells up, and the way back down to the start. */
 const SUMMIT = [3983, -8405] as const;
 const HOMEWARD = Math.atan2(-(HOME_X - SUMMIT[0]), -(HOME_Z - SUMMIT[1]));
-/** On the way up the summit from the start, some 560 and 1,400 cells from its top. */
-const FLANK = [SUMMIT[0] + (HOME_X - SUMMIT[0]) * 0.09, SUMMIT[1] + (HOME_Z - SUMMIT[1]) * 0.09] as const;
-const FOOT = [SUMMIT[0] + (HOME_X - SUMMIT[0]) * 0.12, SUMMIT[1] + (HOME_Z - SUMMIT[1]) * 0.12] as const;
 
 /** Towards the moon at night. */
 const MOON = towards(NIGHT);
@@ -258,17 +255,10 @@ export const VIEWS: View[] = [
   // High over the range's flanks towards its summit, its slopes reaching off to the horizon
   { name: 'ridges', hour: 17.3, at: [2600, -6200], lift: 600, yaw: -0.6, pitch: -0.22 },
   { name: 'summit', hour: 16, at: SUMMIT, lift: 6, yaw: HOMEWARD, pitch: -0.25 },
-  // Over the night's cloud from the summit, towards the moon
+  // From the summit towards the moon
   { name: 'moonlit', hour: NIGHT, at: SUMMIT, lift: 4, yaw: MOONWARD, pitch: Math.min(Math.asin(MOON.y) - 0.3, 0.6) },
-  // Over the cloud from the summit, in it on the way up, and under its base on a lower slope
-  ...[NOON, GOLDEN].flatMap((hour) => {
-    const suffix = hour === NOON ? '' : '-golden';
-    return [
-      { name: `above-clouds${suffix}`, hour, at: SUMMIT, lift: 4, yaw: HOMEWARD, pitch: -0.1 },
-      { name: `in-cloud${suffix}`, hour, at: FLANK, height: 1100, yaw: HOMEWARD + Math.PI, pitch: 0.12 },
-      { name: `under-cloud${suffix}`, hour, at: FOOT, lift: 16, yaw: HOMEWARD, pitch: 0.2 },
-    ];
-  }),
+  // Gliding over the lakes at dusk, looking down along a chain of them toward the low sun's side
+  { name: 'dusk-lakes', hour: 18.4, at: LOOKOUT, lift: 450, yaw: 4.71, pitch: -0.5 },
   {
     name: 'glide',
     hour: 16.5,
