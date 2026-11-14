@@ -1,4 +1,5 @@
 import {
+  bindings,
   cameras,
   images,
   liveLists,
@@ -7,15 +8,14 @@ import {
   readback,
   shading,
   type Frame,
-  type Injectable,
 } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME } from './cells.ts';
 import { REACH as BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
-import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, GULLIES, gulliesAt, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, SNOW, snowLineAt, STEEP, strewnOf, treeOf, turfOf, unpackLook } from './land.ts';
-import { LEVELS, MARGIN, SPAN, STEP, type Terrain } from './terrain.ts';
+import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, GROVE, GULLIES, gulliesAt, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, SNOW, snowLineAt, STEEP, strewnOf, treeOf, trunkBase, turfOf, unpackLook } from './land.ts';
+import { LEVELS, levelReach, MARGIN, SPAN, STEP, type Terrain } from './terrain.ts';
 
 /** The volume, then each level's ring. */
 export const REGIONS = LEVELS + 1;
@@ -29,8 +29,17 @@ const GENTLE = 1.5;
 const FLANKS = 4;
 /** The most a corner moves, in its region's cells, as it smooths into the land and turns into the coarser level's: `FLANKS` of its own and of the coarser level's cells twice over. */
 const TURNS = FLANKS * 3;
-/** Faces a region can hold: a ring's cells with every side open, and their trees. */
-const CAPACITY = 1 << 18;
+/**
+ * Faces each region can hold, the volume then each level's ring, and where its part of the list
+ * starts. A face past its region's part is not listed but counted as lost. Levels 2 and 3 hold
+ * the most, a tree's boxes apiece over a ring's worth of woods, level 3's a trunk and one crown;
+ * the volume leaves room for what the player builds and digs.
+ */
+const CAPACITIES = [1 << 18, 1 << 18, 1 << 18, 1 << 19, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
+const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).reduce((sum: number, count) => sum + count, 0));
+const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1];
+const STARTS_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), STARTS);
+const CAPACITIES_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), [...CAPACITIES]);
 /** The regions that cast the sun's shadow: the volume and the three finest rings. */
 const CASTING = 4;
 /**
@@ -39,21 +48,27 @@ const CASTING = 4;
  * centre strays from the eye.
  */
 export const CASTS = ((SPAN / 2) << (CASTING - 2)) - (STEP << (CASTING - 2)) * 0.75;
-const HALF = SPAN / 2;
 /**
- * A coarser level reaches this many of its cells into the finer one, and over the outer part of
- * that overlap, from `FADE` of the finer level's cells from the eye for `FADING` more, the two
- * trade pixels: whichever way the levels have stepped, both are there across the band.
+ * Each level's ring covers its whole map, under the finer ones too, and from `FADE` of the finer
+ * level's cells from the eye for `FADING` more the two trade pixels: whichever way the levels
+ * have stepped, both are there across the band.
  */
-const BAND = 24;
-const FADE = 96;
-const FADING = 18;
+export const FADE = 96;
+export const FADING = 18;
 /**
  * Level 0's ring lies under the whole volume, and the volume gives way to it over this band of
  * distances from the eye, in cells, by the largest of their three ways: well inside the volume's
  * side, top and floor wherever it stands, so the hand-over stays where it is when the volume moves.
  */
-const HANDOVER = [40, 50] as const;
+export const HANDOVER = [40, 50] as const;
+/**
+ * The depth of the nearest land where levels fade, laid undithered before the fades: the two
+ * representations a pixel trades between fade from that land's point on its ray, so one of them
+ * keeps the pixel. A face farther or nearer than that point by more than `APART` of its own
+ * distance lies behind other land or in front of it, and fades from its own point.
+ */
+const Nearest = bindings.layout({ nearest: { texture: d.textureDepth2d() } });
+const APART = 0.25;
 /** How far, in cells, a face's pattern stands out of it up close. */
 const BUMP = 0.05;
 /** The bare soil's moss, as a share of its colour, and the straw strewn over it. */
@@ -83,7 +98,7 @@ const [TILT, EDGE_ON] = [0.6, 0.05];
 /**
  * A rectangle: the column of its least corner; then its shape, its two sizes less one in 12 bits
  * each and its direction; then its shade, the occlusion of its four corners in 8 bits, its
- * dryness in 3, its kind in 5, its region in 4 once its corners are drawn, whether it is the
+ * dryness in 3, its kind in 5, its region in 4, whether it is the
  * land's own top, and its least corner's height in 11.
  */
 const Face = d.struct({ x: d.i32, z: d.i32, shape: d.u32, shade: d.u32 });
@@ -93,12 +108,15 @@ const DRY_AT = 8;
 const KIND_AT = 11;
 const REGION_AT = 16;
 const HEIGHT_AT = 21;
+/** A region's draw, and how many faces it lost to its capacity when last listed. */
 const Draw = d.struct({
   vertexCount: d.atomic(d.u32),
   instanceCount: d.u32,
   firstVertex: d.u32,
   firstInstance: d.u32,
+  lost: d.atomic(d.u32),
 });
+const DRAW = d.sizeOf(Draw);
 
 export const AXES = tgpu.const(d.arrayOf(d.vec3i, 3), [d.vec3i(1, 0, 0), d.vec3i(0, 1, 0), d.vec3i(0, 0, 1)]);
 /** Occlusion of a face whose corners are all open. */
@@ -119,6 +137,26 @@ const directionOf = (shape: number) => {
 const regionOf = (shade: number) => {
   'use gpu';
   return (shade >>> REGION_AT) & 0xf;
+};
+/** The region whose part of the list holds slot `index`. */
+const regionAt = (index: number) => {
+  'use gpu';
+  let region = d.u32(0);
+  for (let next = d.u32(1); next < REGIONS; next++) {
+    if (index >= STARTS_AT.$[next]) region = next;
+  }
+  return region;
+};
+/** A place on a face's pattern turned and stretched for its second reading, which never lines up with the cells. */
+const rotated = (uv: d.v2f) => {
+  'use gpu';
+  return d.vec2f(uv.x * 0.8 - uv.y * 0.6, uv.x * 0.6 + uv.y * 0.8);
+};
+/** Noise at a place, weighted by how much of it survives the pixel, and not sampled where none does. */
+const keptNoise = (at: d.v2f, weight: number) => {
+  'use gpu';
+  if (weight <= 0) return d.f32(0);
+  return perlin2d.sample(at) * weight;
 };
 /** A column's dryness as a face's shade holds it. */
 const dryBits = (column: number) => {
@@ -184,9 +222,12 @@ const TINTS = tgpu.const(d.arrayOf(d.vec3f, REGIONS), [
 
 /**
  * What the faces show: `levels` 1 tints each level its own colour, 2 and 3 fill the bands between
- * levels with the finer or the coarser alone; `frame` counts the frames TAA blends.
+ * levels with the finer or the coarser alone; `frame` counts the frames TAA blends; `drawn` is
+ * the size of the picture drawn, in pixels; and a depth lies `depths.y / (depths.x - depth)` ahead
+ * of the eye, from the projection's near and far planes on the CPU, which keeps the far land's
+ * distance as exact as its depth.
  */
-export const Shown = d.struct({ levels: d.u32, frame: d.u32 });
+export const Shown = d.struct({ levels: d.u32, frame: d.u32, drawn: d.vec2f, depths: d.vec2f });
 
 const Corner = d.struct({
   position: d.vec4f,
@@ -225,15 +266,21 @@ export function create(
   root: TgpuRoot,
   terrain: Terrain,
   shown: TgpuUniform<typeof Shown>,
-  /** The eye the rings are drawn for, which keeps only the faces it may see. */
-  eye: Injectable,
+  /**
+   * The eye the rings are drawn for, which keeps only the faces it may see and places the land
+   * in every pass, the sun's shadow too, as it sees it.
+   */
+  eye: cameras.CameraBase,
+  /** The depth target the fading land's nearest depth is laid into, as it stands now. */
+  nearest: Parameters<typeof Nearest.bind>[0]['nearest'],
   /** The faces' patterns, `PATTERNS` layers of `public/blocks.png`. Default plain. */
   blocks: readonly images.Picture[] = PLAIN,
 ) {
   const texture = images.array(root, blocks, { color: 'linear', mips: blocks !== PLAIN });
   const patterns = texture.createView(d.texture2dArray(d.f32));
   const smooth = images.sampler(root, { anisotropy: 8 });
-  const list = root.createBuffer(d.arrayOf(Face, REGIONS * CAPACITY)).$usage('storage');
+  const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
+  const list = root.createBuffer(d.arrayOf(Face, LISTED)).$usage('storage');
   const draws = root.createBuffer(d.arrayOf(Draw, REGIONS)).$usage('storage', 'indirect');
   const stale = root.createUniform(d.u32);
   const counted = readback.create(root, draws, {
@@ -251,16 +298,17 @@ export function create(
   const emit = tgpu.fn([d.u32, d.vec3i, d.u32, d.vec2i, d.u32, d.u32])((region, corner, direction, size, kind, shade) => {
     'use gpu';
     const slot = std.intdiv(std.atomicAdd(counts.$[region].vertexCount, 6), 6);
-    if (slot >= CAPACITY) {
+    if (slot >= CAPACITIES_AT.$[region]) {
       std.atomicSub(counts.$[region].vertexCount, 6);
+      std.atomicAdd(counts.$[region].lost, 1);
       return;
     }
     const sizes = d.vec2u(size - 1);
-    faces.$[region * CAPACITY + slot] = Face({
+    faces.$[STARTS_AT.$[region] + slot] = Face({
       x: corner.x,
       z: corner.z,
       shape: sizes.x | (sizes.y << 12) | (direction << DIRECTION_SHIFT),
-      shade: shade | (kind << KIND_AT) | (d.u32(corner.y) << HEIGHT_AT),
+      shade: shade | (kind << KIND_AT) | (region << REGION_AT) | (d.u32(corner.y) << HEIGHT_AT),
     });
   });
 
@@ -282,6 +330,47 @@ export function create(
     const held = std.clamp(cell, d.vec2i(), d.vec2i(SPAN - 1));
     return map.$[(level * SPAN + d.u32(held.y)) * SPAN + d.u32(held.x)];
   });
+
+  /** The height of the coarser level's block at a corner of one of `level`'s cells. */
+  const coarserAt = (level: number, at: d.v2i) => {
+    'use gpu';
+    const coarser = level + 1;
+    return heightOf(columnAt(d.u32(coarser), std.bitShiftRight(at - where.$.levels[coarser].xy, d.vec2u(d.u32(coarser)))));
+  };
+
+  /**
+   * The corner shade, from 0 to 1, that the coarser level's block over `middle` gives the point
+   * `at` of its face facing `direction`, as `listRings` shades that block's faces.
+   */
+  const coarserShadeAt = (level: number, direction: number, middle: d.v2f, at: d.v3f) => {
+    'use gpu';
+    const coarser = d.u32(level + 1);
+    const spacing = d.f32(d.i32(1) << coarser);
+    const origin = where.$.levels[coarser].xy;
+    const cell = std.bitShiftRight(d.vec2i(std.floor(middle)) - origin, d.vec2u(coarser));
+    const local = std.saturate((at.xz - d.vec2f(origin + cell * d.i32(spacing))) / spacing);
+    const top = heightOf(columnAt(coarser, cell));
+    if (direction === 2) {
+      const lowX = heightOf(columnAt(coarser, cell + d.vec2i(-1, 0))) > top;
+      const highX = heightOf(columnAt(coarser, cell + d.vec2i(1, 0))) > top;
+      const lowZ = heightOf(columnAt(coarser, cell + d.vec2i(0, -1))) > top;
+      const highZ = heightOf(columnAt(coarser, cell + d.vec2i(0, 1))) > top;
+      const near = std.mix(d.f32(cornerShade(lowZ, lowX, heightOf(columnAt(coarser, cell + d.vec2i(-1, -1))) > top)), d.f32(cornerShade(lowZ, highX, heightOf(columnAt(coarser, cell + d.vec2i(1, -1))) > top)), local.x);
+      const far = std.mix(d.f32(cornerShade(highZ, lowX, heightOf(columnAt(coarser, cell + d.vec2i(-1, 1))) > top)), d.f32(cornerShade(highZ, highX, heightOf(columnAt(coarser, cell + d.vec2i(1, 1))) > top)), local.x);
+      return std.mix(near, far, local.y) / 3;
+    }
+    const out = towards(direction).xz;
+    const turn = std.abs(out.yx);
+    const foot = heightOf(columnAt(coarser, cell + out));
+    if (foot >= top) return d.f32(1);
+    const before = heightOf(columnAt(coarser, cell + out - turn));
+    const after = heightOf(columnAt(coarser, cell + out + turn));
+    const along = std.dot(local, d.vec2f(turn));
+    const up = std.saturate((at.y - d.f32(foot)) / std.min(d.f32(top - foot), spacing));
+    const low = std.mix(d.f32(cornerShade(before > foot, true, before > foot - 1)), d.f32(cornerShade(after > foot, true, after > foot - 1)), along);
+    const high = std.mix(d.f32(cornerShade(before >= top, false, before > top)), d.f32(cornerShade(after >= top, false, after > top)), along);
+    return std.mix(low, high, up) / 3;
+  };
 
   /**
    * Whether a cell of the volume is filled, from its corner and floor, or one just beside, over or
@@ -345,10 +434,6 @@ export function create(
       if (id.x >= SPAN || id.y >= SPAN || level >= LEVELS) return;
       if (((stale.$ >>> (level + 1)) & 1) === 0) return;
       const cell = d.vec2i(id.xy);
-      // Level 0 has no hole: it lies under the volume, which gives way to it by distance
-      const hole = where.$.levels[level].zw + BAND;
-      const across = std.select(d.i32(HALF - BAND * 2), d.i32(0), level === 0);
-      if (std.all(std.ge(cell, hole)) && std.all(std.lt(cell, hole + across))) return;
 
       const region = level + 1;
       const spacing = d.i32(1) << level;
@@ -378,15 +463,21 @@ export function create(
         const lift = out * spacing * d.i32(1 - (direction & 1));
         const base = d.vec3i(at.x + lift.x, 0, at.y + lift.y);
         const upright = sidesOf(direction).x === 1;
-        // At the map's edge and at the finer level's a skirt drops under the side to the bottom,
-        // apart from it, so the side shades as any other
-        const inner = std.all(std.ge(beside, hole)) && std.all(std.lt(beside, hole + across));
+        // At the map's edge a skirt drops under the side to the bottom, apart from it, so the
+        // side shades as any other
         const outer = std.any(std.lt(beside, d.vec2i())) || std.any(std.ge(beside, d.vec2i(SPAN)));
         const foot = std.min(around[out.x + 1 + (out.y + 1) * 3], top);
-        if ((inner || outer) && foot > 0) {
+        if (outer && foot > 0) {
           emit(region, base, direction, std.select(d.vec2i(spacing, foot), d.vec2i(foot, spacing), upright), kind, d.u32(OPEN) | dry);
         }
-        if (foot >= top) continue;
+        if (foot >= top) {
+          // Where the coarser level's blocks step down and this level's do not, a side a cell
+          // high hides against the block in front, and grows into the coarser level's wall as the
+          // land slides to it
+          if (top <= 0 || level >= SMOOTH - 2 || coarserAt(level, at) <= coarserAt(level, at + out * spacing)) continue;
+          emit(region, d.vec3i(base.x, top - 1, base.z), direction, std.select(d.vec2i(spacing, 1), d.vec2i(1, spacing), upright), kind, d.u32(OPEN) | dry);
+          continue;
+        }
 
         // The columns in front to either side shade the face's corners, as cells would
         const turn = std.abs(out.yx);
@@ -402,14 +493,22 @@ export function create(
 
       const tree = treeOf(column);
       if (tree.tall > 0) {
-        const foot = low + d.vec3i(tree.offset.x, tree.rise, tree.offset.y);
+        const foot = low + d.vec3i(tree.offset.x + trunkBase(spacing), tree.rise, tree.offset.y + trunkBase(spacing));
         // The crowns of `land.treeAt` in a few boxes each, on a trunk that reaches down to the
         // cell's top where the cell lies under the tree's own column
         const tall = tree.tall;
         const leaf = tree.leaf;
         const sunk = std.max(tree.rise, 0);
         const trunk = d.vec3i(foot.x, top + std.min(tree.rise, 0), foot.z);
-        if (leaf === Kind.fir) {
+        if (spacing === GROVE) {
+          // A grove's cell holds its tree as a trunk under one box of its crown's main mass
+          const narrow = leaf === Kind.fir || leaf === Kind.birch;
+          const crown = std.select(d.i32(2), d.i32(1), narrow);
+          const base = std.select(tall - 2, d.i32(2), leaf === Kind.fir);
+          const high = std.select(std.select(d.i32(3), d.i32(4), leaf === Kind.birch), tall, leaf === Kind.fir);
+          box(region, trunk, d.vec3i(1, base + sunk, 1), 0x33, std.select(d.u32(Kind.wood), d.u32(Kind.bark), leaf === Kind.birch), 0xaa);
+          box(region, foot + d.vec3i(-crown, base, -crown), d.vec3i(crown * 2 + 1, high, crown * 2 + 1), 0x37, leaf, OPEN);
+        } else if (leaf === Kind.fir) {
           box(region, trunk, d.vec3i(1, tall + sunk, 1), 0x33, Kind.wood, 0xaa);
           box(region, foot + d.vec3i(-2, 2, -2), d.vec3i(5, 2, 5), 0x3f, leaf, OPEN);
           box(region, foot + d.vec3i(-1, 4, -1), d.vec3i(3, tall - 3, 3), 0x37, leaf, OPEN);
@@ -465,16 +564,38 @@ export function create(
     return std.mix(near, far, t.y);
   };
 
-  /** How far from the eye a point lies across the land, the larger of its two ways. */
+  /** The height of `level`'s block under `xz`. */
+  const blockUnder = (level: number, xz: d.v2f) => {
+    'use gpu';
+    const cell = std.bitShiftRight(d.vec2i(std.floor(xz)) - where.$.levels[level].xy, d.vec2u(d.u32(level)));
+    return d.f32(heightOf(columnAt(d.u32(level), cell)));
+  };
+  /**
+   * The height `level`'s block of `height` under `xz` slides to as it fades to the coarser block's
+   * by `morph`, climbing at most `TURNS` of its cells, as the culling allows.
+   */
+  const slidFrom = (level: number, xz: d.v2f, height: number, morph: number) => {
+    'use gpu';
+    const most = d.f32(d.i32(1) << d.u32(level)) * TURNS;
+    return height + morph * std.clamp(blockUnder(level + 1, xz) - height, -most, most);
+  };
+
+  /** How far from the eye a point lies for the levels. */
   const reachFrom = (point: d.v3f) => {
     'use gpu';
-    const eye = cameras.current.$.position;
-    return std.max(std.abs(point.x - eye.x), std.abs(point.z - eye.z));
+    return levelReach(std.abs(point - cameras.current.$.position));
   };
   /** How far from the eye a point lies for the volume's hand-over, the largest of its three ways. */
   const handReachFrom = (point: d.v3f) => {
     'use gpu';
-    return std.max(reachFrom(point), std.abs(point.y - cameras.current.$.position.y));
+    const off = std.abs(point - cameras.current.$.position);
+    return std.max(std.max(off.x, off.z), off.y);
+  };
+  /** How far a ring at `reach` has faded out to the coarser level, the last ring apart. */
+  const fadedOf = (region: number, reach: number) => {
+    'use gpu';
+    const cell = d.f32(d.u32(1) << d.u32(std.max(d.i32(region) - 1, 0)));
+    return std.saturate((reach / cell - FADE) / FADING) * std.select(d.f32(0), d.f32(1), region > 0 && region < REGIONS - 1);
   };
   /** How far a region's land at `reach` from the eye has turned from blocks to one surface: the last region of blocks turns over the cells before it fades. */
   const smoothedIn = (region: number, reach: number) => {
@@ -508,13 +629,14 @@ export function create(
       d.vec3f(d.f32(face.x), d.f32(face.shade >>> HEIGHT_AT), d.f32(face.z)) +
       d.vec3f(AXES.$[along.x]) * (uv.x * size.x) +
       d.vec3f(AXES.$[along.y]) * (uv.y * size.y);
-    const region = std.intdiv(index, CAPACITY);
+    const region = regionOf(face.shade);
     const cell = d.f32(d.u32(1) << d.u32(std.max(d.i32(region) - 1, 0)));
     // Up a ring's side, how far each corner lies under its top
     const tall = std.select(size.y, size.x, along.x === 1);
     const up = std.select(uv.y, uv.x, along.x === 1);
     const side = region > 0 && axisOf(direction) !== 1;
-    const reach = reachFrom(world);
+    // From the eye in every pass, so the sun's shadow casts the land as the eye sees it
+    const reach = levelReach(std.abs(world - eye.uniform.$.position));
     const smoothed = smoothedIn(region, reach);
     if (smoothed > 0 && world.y > 0) {
       world.y = std.mix(world.y, cornerHeight(d.i32(region) - 1, world), smoothed);
@@ -522,6 +644,29 @@ export function create(
       // between stand alike
       const morph = std.saturate((reach / cell - FADE + PARENT) / PARENT) * std.select(d.f32(0), d.f32(1), region < REGIONS - 1);
       if (morph > 0) world.y = std.mix(world.y, surfaceOver(d.i32(region), world.xz, world.y), morph);
+    } else if (region > 0 && region < SMOOTH - 1 && world.y > 0 && fadedOf(region, reach) > 0) {
+      // As a level of blocks fades, each block's top slides to the coarser block's under it and a
+      // side's foot to the one in front, so the walls follow and the two levels the dither trades
+      // between stand alike; a tree rides on the block under it
+      const kind = (face.shade >>> KIND_AT) & 0x1f;
+      const tree = leafy(kind) || kind === Kind.wood || kind === Kind.bark;
+      const level = d.i32(region) - 1;
+      const out = d.vec3f(towards(direction));
+      // The middle of the block the face belongs to
+      const middle = d.vec3f(d.f32(face.x), 0, d.f32(face.z)) + d.vec3f(AXES.$[along.x]) * (size.x * 0.5) + d.vec3f(AXES.$[along.y]) * (size.y * 0.5) - out * 0.5;
+      const morph = fadedOf(region, reach);
+      const own = blockUnder(level, middle.xz);
+      const slid = slidFrom(level, middle.xz, own, morph);
+      if (side && !tree) {
+        // Up the wall from the top of the block in front to its own. A wall whose block slides
+        // under the one in front folds flat on that block's top rather than turning inside out
+        const front = blockUnder(level, middle.xz + out.xz);
+        const ahead = slidFrom(level, middle.xz + out.xz, front, morph);
+        const rise = std.select(up, std.saturate((world.y - front) / (own - front)), own > front);
+        world.y = std.max(std.mix(ahead, slid, rise), ahead);
+      } else {
+        world.y += slid - own;
+      }
     }
     return Corner({
       position: cameras.current.$.viewProjection * d.vec4f(world, 1),
@@ -531,7 +676,7 @@ export function create(
       across: (uv * size) / std.min(size, d.vec2f(cell)),
       below: std.select(d.f32(0), tall * (1 - up), side),
       shape: face.shape,
-      shade: face.shade | (region << REGION_AT),
+      shade: face.shade,
     });
   };
   const at = (vertexIndex: number, _instanceIndex: number) => {
@@ -547,17 +692,37 @@ export function create(
     const along = sidesOf(directionOf(face.shape));
     const low = d.vec3f(d.f32(face.x), d.f32(face.shade >>> HEIGHT_AT), d.f32(face.z));
     const extent = d.vec3f(AXES.$[along.x]) * size.x + d.vec3f(AXES.$[along.y]) * size.y;
-    return Box({ low, extent, cell: d.f32(d.u32(1) << d.u32(std.intdiv(index, CAPACITY) - 1)) });
+    return Box({ low, extent, cell: d.f32(d.u32(1) << (regionOf(face.shade) - 1)) });
+  };
+  /**
+   * How far a ring's face lies from the eye, as high and as low as its corners may turn: its
+   * nearest and farthest for the levels, then its nearest and farthest by the largest of its three ways.
+   */
+  const reachesOf = (box: d.Infer<typeof Box>) => {
+    'use gpu';
+    const eye = cameras.current.$.position;
+    const turns = d.vec3f(0, box.cell * TURNS, 0);
+    const low = box.low - turns;
+    const high = box.low + box.extent + turns;
+    const nearest = std.max(std.max(low - eye, eye - high), d.vec3f());
+    const farthest = std.max(std.abs(low - eye), std.abs(high - eye));
+    return d.vec4f(levelReach(nearest), levelReach(farthest), std.max(std.max(nearest.x, nearest.z), nearest.y), std.max(std.max(farthest.x, farthest.z), farthest.y));
   };
   /**
    * Whether a ring's face is listed this frame: it holds a face, and the face may show to the eye.
-   * One wholly out of view, as far as its land may turn towards smoother and coarser land, is not.
+   * One wholly past where its level has faded out, wholly where the finer level or the volume
+   * stands alone, or wholly out of view, as far as its land may turn towards smoother and coarser
+   * land, is not.
    */
   const listedInView = (i: number) => {
     'use gpu';
-    const index = CAPACITY + i;
-    if ((i % CAPACITY) * 6 >= std.atomicLoad(counts.$[std.intdiv(index, CAPACITY)].vertexCount)) return false;
+    const index = STARTS[1]! + i;
+    const region = regionAt(index);
+    if ((index - STARTS_AT.$[region]) * 6 >= std.atomicLoad(counts.$[region].vertexCount)) return false;
     const box = boxOf(index);
+    const reach = reachesOf(box);
+    if (region < REGIONS - 1 && reach.x >= (FADE + FADING) * box.cell) return false;
+    if (std.select(reach.y * 2 <= FADE * box.cell, reach.w <= HANDOVER[0], region === 1)) return false;
     return cameras.sees(cameras.current.$, box.low + box.extent * 0.5, std.length(box.extent) * 0.5 + box.cell * TURNS);
   };
   /**
@@ -566,19 +731,12 @@ export function create(
    */
   const fadingOf = (i: number) => {
     'use gpu';
-    const index = CAPACITY + i;
-    const region = std.intdiv(index, CAPACITY);
+    const index = STARTS[1]! + i;
+    const region = regionOf(listed.$[index].shade);
     const box = boxOf(index);
-    const eye = cameras.current.$.position;
-    const high = box.low + box.extent;
-    const nearest = std.max(std.max(box.low - eye, eye - high), d.vec3f());
-    const farthest = std.max(std.abs(box.low - eye), std.abs(high - eye));
-    const fadesOut = region < REGIONS - 1 && std.max(farthest.x, farthest.z) > FADE * box.cell;
-    const comesIn = std.select(
-      std.max(nearest.x, nearest.z) * 2 < (FADE + FADING) * box.cell,
-      std.max(std.max(nearest.x, nearest.z), nearest.y) < HANDOVER[1],
-      region === 1,
-    );
+    const reach = reachesOf(box);
+    const fadesOut = region < REGIONS - 1 && reach.y > FADE * box.cell;
+    const comesIn = std.select(reach.x * 2 < (FADE + FADING) * box.cell, reach.z < HANDOVER[1], region === 1);
     return std.select(d.u32(CLEAR), d.u32(FADES), fadesOut || comesIn);
   };
   /**
@@ -586,7 +744,7 @@ export function create(
    * corner reads the land around it, and most of each ring lies out of view.
    */
   const inView = liveLists.create(root, {
-    capacity: LEVELS * CAPACITY,
+    capacity: LISTED - STARTS[1]!,
     alive: tgpu.fn([d.u32], d.bool)(listedInView).pipe(eye.inject()),
     group: tgpu.fn([d.u32], d.u32)(fadingOf).pipe(eye.inject()),
     draws: [{ vertexCount: 4 }, { vertexCount: 4 }],
@@ -599,11 +757,11 @@ export function create(
   };
   const clearAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    return cornerAt(CAPACITY + inView.slot(CLEAR, instanceIndex), stripOf(vertexIndex));
+    return cornerAt(STARTS[1]! + inView.slot(CLEAR, instanceIndex), stripOf(vertexIndex));
   };
   const fadingAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    return cornerAt(CAPACITY + inView.slot(FADES, instanceIndex), stripOf(vertexIndex));
+    return cornerAt(STARTS[1]! + inView.slot(FADES, instanceIndex), stripOf(vertexIndex));
   };
 
   /**
@@ -670,9 +828,9 @@ export function create(
     const sunward = std.clamp((2 * normal.z) / flat, -1, 1);
     const steep = std.smoothstep(0.25, 1.2, slope);
     const blur = footprint * 3;
-    const roll = perlin2d.sample(at.xz / 150 + 5.3) * kept(150, blur);
-    const patches = perlin2d.sample(at.xz / 45 + 2.1) * kept(45, blur);
-    const grain = perlin2d.sample(at.xz / 16 + 9.1) * kept(16, blur);
+    const roll = keptNoise(at.xz / 150 + 5.3, kept(150, blur));
+    const patches = keptNoise(at.xz / 45 + 2.1, kept(45, blur));
+    const grain = keptNoise(at.xz / 16 + 9.1, kept(16, blur));
     // Strata of uneven thickness, each a ledge under a cliff over its top and its own tone, fading
     // before a band is thinner than a few pixels; a cliff's edge widens so it always spans some
     const holding = bareSlopeAt(at.y);
@@ -704,9 +862,9 @@ export function create(
     // meadow so the edge catches the light
     let woods = d.f32(0);
     if (look.canopy > 0.04 && bare < 1 && snow < 1) {
-      const crowns = perlin2d.sample(at.xz / CANOPY.crown + 4.4) * kept(CANOPY.crown, blur);
-      const groves = perlin2d.sample(at.xz / CANOPY.grove + 3.3) * kept(CANOPY.grove, blur);
-      const ragged = perlin2d.sample(at.xz / CANOPY.ragged + 7.2) * kept(CANOPY.ragged, blur);
+      const crowns = keptNoise(at.xz / CANOPY.crown + 4.4, kept(CANOPY.crown, blur));
+      const groves = keptNoise(at.xz / CANOPY.grove + 3.3, kept(CANOPY.grove, blur));
+      const ragged = keptNoise(at.xz / CANOPY.ragged + 7.2, kept(CANOPY.ragged, blur));
       const cover = std.saturate(look.canopy * 1.6) + 0.3 * ragged + 0.15 * groves + 0.12 * crowns - 0.38;
       // The edge spans what the cover changes across the pixel: the canopy's own change, measured,
       // and each pattern's steepest
@@ -715,7 +873,7 @@ export function create(
         footprint * (((2 * Math.PI * 0.3) / CANOPY.ragged) * kept(CANOPY.ragged, blur) + ((2 * Math.PI * 0.15) / CANOPY.grove) * kept(CANOPY.grove, blur) + ((2 * Math.PI * 0.12) / CANOPY.crown) * kept(CANOPY.crown, blur));
       const wooded = std.smoothstep(-edge, edge, cover) * (1 - bare) * (1 - snow);
       // Stands of conifer and broadleaf, darker and lighter, with conifers taking over up the slopes
-      const stands = perlin2d.sample(at.xz / CANOPY.stand + 8.8) * kept(CANOPY.stand, blur);
+      const stands = keptNoise(at.xz / CANOPY.stand + 8.8, kept(CANOPY.stand, blur));
       const broadleaf = std.saturate(patches + 0.5 + 1.2 * stands - 1.3 * std.smoothstep(CANOPY.conifers[0], CANOPY.conifers[1], at.y + roll * 60));
       const leaves = std.mix(colorOf(Kind.fir), colorOf(Kind.leaf), broadleaf) * (0.85 + 0.4 * stands) * (0.75 + 0.5 * crowns) * (0.65 + 0.75 * groves - 0.35 * std.smoothstep(-0.15, -0.5, groves));
       color = std.mix(color, leaves, wooded);
@@ -764,7 +922,7 @@ export function create(
     // mountain shows its form rather than stripes of lit tops and dark sides; a level about to
     // fade measures its cells as the coarser level's, and the volume smooths as level 0 does only
     // where it hands over
-    const reach = reachOf(corner);
+    const reach = reachFrom(at);
     const parent = std.saturate((reach / cell - FADE + PARENT) / PARENT) * std.select(d.f32(0), d.f32(1), region > 0 && region < REGIONS - 1);
     let smoothing = std.saturate(3 - (cell * (1 + parent)) / footprint) * std.select(handing(handReachFrom(at)), d.f32(1), region > 0);
     smoothing = std.max(smoothing, smoothedIn(region, reach));
@@ -785,6 +943,15 @@ export function create(
       else if (corner.below > 1 && kind === Kind.grass) kind = Kind.soil;
     }
 
+    // Far off, tops and sides blend into the land they make, and a cliff's tall sides take on
+    // the far land's rock, strata and snow; where they take it whole the block's own material is
+    // not worked out, nor its pattern once the pattern's bump has faded but for a lamp's glow
+    const earthen = kind < Kind.lamp || kind === Kind.snow || kind >= Kind.ash;
+    const cliff = std.select(d.f32(0), std.saturate(footprint * 2 - 0.5), axis !== 1 && earthen && !leafy(kind));
+    const farShare = std.max(smoothing, cliff);
+    const bumping = std.saturate(1.5 - footprint * 6);
+    const nearMaterial = farShare < 1;
+
     // The pattern of a block's face, a cell of it to a world cell; a grass cell's sides and a
     // trunk's ends have patterns of their own
     let uv = d.vec2f(at.x, -at.y);
@@ -795,64 +962,70 @@ export function create(
     if (kind === Kind.clay) layer = Kind.sand;
     if (kind === Kind.grass && axis !== 1) layer = 0;
     if (kind === Kind.wood && axis === 1) layer = SIDES;
-    const pattern = std.textureSample(patterns.$, smooth.$, uv, layer);
     // Ground and leaves blend two turned, stretched readings of their pattern, so it never
-    // repeats from block to block; turf sides, lamps and bark keep theirs to the cell
-    const turned = d.vec2f(uv.x * 0.8 - uv.y * 0.6, uv.x * 0.6 + uv.y * 0.8);
-    const loose =
-      std.textureSample(patterns.$, smooth.$, uv * 0.43 + 0.31, layer).x +
-      std.textureSample(patterns.$, smooth.$, turned * 0.71, layer).x;
+    // repeats from block to block; turf sides, lamps and bark keep theirs to the cell. The
+    // pattern is read with the gradients its place has across the pixel, taken here where every
+    // pixel takes them
+    const turned = rotated(uv);
+    const across = std.dpdx(uv);
+    const down = std.dpdy(uv);
     const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.wood || kind === Kind.bark;
-    const detail = std.select(loose, pattern.x * 2, aligned);
+    let pattern = d.vec4f();
+    let detail = d.f32(1);
+    if (nearMaterial || bumping > 0 || kind === Kind.lamp) {
+      pattern = std.textureSampleGrad(patterns.$, smooth.$, uv, layer, across, down);
+      const loose =
+        std.textureSampleGrad(patterns.$, smooth.$, uv * 0.43 + 0.31, layer, across * 0.43, down * 0.43).x +
+        std.textureSampleGrad(patterns.$, smooth.$, turned * 0.71, layer, rotated(across) * 0.71, rotated(down) * 0.71).x;
+      detail = std.select(loose, pattern.x * 2, aligned);
+    }
 
     const dry = d.f32((corner.shade >>> DRY_AT) & DRY_MASK) / DRY_MASK;
-    let color = colorOf(kind);
-    if (kind === Kind.stone) color = color * alpineToneOf(at.y, stratumOf(at.y, at.xz), std.max(cell, climb * 3));
-    if ((corner.shade & GROUND) !== 0) {
-      // A snowfield's look holds the ground under it, for the far land to lay its own snow over
-      color = std.select(look.color, colorOf(Kind.snow), kind === Kind.snow);
-      if (kind === Kind.grass) {
-        // Turf near the eye lies bare under the blades, darker in their shade where the lawn is
-        // thick; out where they thin away it takes on the colour they gave the lawn
-        const near = std.saturate((LAWN - away) / (LAWN * 0.4));
-        let bare = color * (1 - 0.55 * near * std.saturate(clumpOf(std.floor(at.xz)) - 0.35));
-        // Close under the blades it shows what it grows from: patches of bare soil and of darker
-        // moss, strewn with straw, fading before they are finer than a pixel
-        const fine = near * std.saturate(1.5 - footprint * 10);
-        if (fine > 0) {
-          const patches = perlin2d.sample(at.xz * 1.3);
-          const flecks = perlin2d.sample(at.xz * 7.1 + 11.7);
-          bare = std.mix(bare, colorOf(Kind.soil) * 0.8, std.saturate(patches * 1.8 - 0.2) * 0.8 * fine);
-          bare = std.mix(bare, bare * MOSS, std.saturate(-patches * 1.8 - 0.1) * 0.7 * fine);
-          bare = std.mix(bare, STRAW * (0.5 + 0.5 * flecks), std.saturate(flecks * 3 - 1.4) * 0.55 * fine);
+    let color = d.vec3f();
+    if (nearMaterial) {
+      color = colorOf(kind);
+      if (kind === Kind.stone) color = color * alpineToneOf(at.y, stratumOf(at.y, at.xz), std.max(cell, climb * 3));
+      if ((corner.shade & GROUND) !== 0) {
+        // A snowfield's look holds the ground under it, for the far land to lay its own snow over
+        color = std.select(look.color, colorOf(Kind.snow), kind === Kind.snow);
+        if (kind === Kind.grass) {
+          // Turf near the eye lies bare under the blades, darker in their shade where the lawn is
+          // thick; out where they thin away it takes on the colour they gave the lawn
+          const near = std.saturate((LAWN - away) / (LAWN * 0.4));
+          let bare = color * (1 - 0.55 * near * std.saturate(clumpOf(std.floor(at.xz)) - 0.35));
+          // Close under the blades it shows what it grows from: patches of bare soil and of darker
+          // moss, strewn with straw, fading before they are finer than a pixel
+          const fine = near * std.saturate(1.5 - footprint * 10);
+          if (fine > 0) {
+            const patches = perlin2d.sample(at.xz * 1.3);
+            const flecks = perlin2d.sample(at.xz * 7.1 + 11.7);
+            bare = std.mix(bare, colorOf(Kind.soil) * 0.8, std.saturate(patches * 1.8 - 0.2) * 0.8 * fine);
+            bare = std.mix(bare, bare * MOSS, std.saturate(-patches * 1.8 - 0.1) * 0.7 * fine);
+            bare = std.mix(bare, STRAW * (0.5 + 0.5 * flecks), std.saturate(flecks * 3 - 1.4) * 0.55 * fine);
+          }
+          color = std.mix(bare, lawnOf(color, dry, at.xz, away), std.saturate((away / BLADES - 0.3) / 0.7));
         }
-        color = std.mix(bare, lawnOf(color, dry, at.xz, away), std.saturate((away / BLADES - 0.3) / 0.7));
+        // Where pebbles shrink away, the ground takes on their colour
+        const strewn = strewnOf(kind, at.y, look.rock) * std.saturate((away / PEBBLES - 0.6) / 0.4);
+        color = std.mix(color, pebbleOf(kind, look.color), strewn * COVER);
+      } else if (kind === Kind.grass) {
+        // A grass cell's sides show the soil under a fringe of its turf
+        color = std.mix(colorOf(Kind.soil), turfOf(dry), pattern.y);
       }
-      // Where pebbles shrink away, the ground takes on their colour
-      const strewn = strewnOf(kind, at.y, look.rock) * std.saturate((away / PEBBLES - 0.6) / 0.4);
-      color = std.mix(color, pebbleOf(kind, look.color), strewn * COVER);
-    } else if (kind === Kind.grass) {
-      // A grass cell's sides show the soil under a fringe of its turf
-      color = std.mix(colorOf(Kind.soil), turfOf(dry), pattern.y);
+      if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
+      if (kind === Kind.clay || (kind === Kind.stone && axis !== 1)) {
+        // Rock lies in bands a few cells thick, each its own shade, red rock's from rust to pale,
+        // evening out to their mean before a band is thinner than a few pixels
+        randf.seed2(d.vec2f(std.floor(at.y / 3 - facing.y * 0.1), std.floor(at.x / 61 + at.z / 89)));
+        const clay = kind === Kind.clay;
+        const band = std.select(0.85 + 0.25 * randf.sample(), 0.6 + 0.65 * randf.sample(), clay);
+        color *= std.mix(std.select(d.f32(0.975), 0.925, clay), band, kept(6, footprint * 3));
+      }
+      color *= std.max(1 + (detail - 1) * std.select(2.8, 2.2, aligned), 0.35);
+      // Each block of the volume and the finest ring differs a little in tone from the next
+      randf.seed3(std.floor(at - facing * 0.5));
+      color *= 1 + (randf.sample() - 0.5) * 0.08 * (1 - parent) * std.select(d.f32(0), d.f32(1), level === 0);
     }
-    if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
-    if (kind === Kind.clay || (kind === Kind.stone && axis !== 1)) {
-      // Rock lies in bands a few cells thick, each its own shade, red rock's from rust to pale,
-      // evening out to their mean before a band is thinner than a few pixels
-      randf.seed2(d.vec2f(std.floor(at.y / 3 - facing.y * 0.1), std.floor(at.x / 61 + at.z / 89)));
-      const clay = kind === Kind.clay;
-      const band = std.select(0.85 + 0.25 * randf.sample(), 0.6 + 0.65 * randf.sample(), clay);
-      color *= std.mix(std.select(d.f32(0.975), 0.925, clay), band, kept(6, footprint * 3));
-    }
-    color *= std.max(1 + (detail - 1) * std.select(2.8, 2.2, aligned), 0.35);
-    // Each block of the volume and the finest ring differs a little in tone from the next
-    randf.seed3(std.floor(at - facing * 0.5));
-    color *= 1 + (randf.sample() - 0.5) * 0.08 * (1 - parent) * std.select(d.f32(0), d.f32(1), level === 0);
-    // Far off, tops and sides blend into the land they make, and a cliff's tall sides take on
-    // the far land's rock, strata and snow
-    const earthen = kind < Kind.lamp || kind === Kind.snow || kind >= Kind.ash;
-    const cliff = std.select(d.f32(0), std.saturate(footprint * 2 - 0.5), axis !== 1 && earthen && !leafy(kind));
-    const farShare = std.max(smoothing, cliff);
     let farRelief = d.f32(0);
     if (farShare > 0) {
       const far = farLandOf(look, kind, dry, at, footprint, climb, away, cell * (1 + parent), canopyChange);
@@ -878,17 +1051,23 @@ export function create(
     }
 
     const t = std.saturate(corner.across);
-    const open =
+    let open =
       std.mix(
         std.mix(d.f32(corner.shade & 3), d.f32((corner.shade >>> 2) & 3), t.x),
         std.mix(d.f32((corner.shade >>> 4) & 3), d.f32((corner.shade >>> 6) & 3), t.x),
         t.y,
       ) / 3;
+    // A sliding block stands where the coarser block stands, so it eases to that block's corner
+    // shade, worked out here at the pixel: the coarser level darkens only a cell up its walls
+    const slid = std.select(fadedOf(region, reach), d.f32(0), region >= SMOOTH - 1);
+    if (slid > 0 && !leafy(kind) && kind !== Kind.wood && kind !== Kind.bark) {
+      open = std.mix(open, coarserShadeAt(level, direction, (at - facing * 0.5).xz, at), slid);
+    }
     const creased = std.mix(open, 0.8, smoothing);
     const material = materials.matte(color * (0.78 + 0.22 * creased));
     // Up close the pattern stands out of the face a little, fading before its grain is finer than
     // a pixel; the roughness widens where the normal changes faster than a pixel can show
-    const relief = (detail - 1) * BUMP * std.saturate(1.5 - footprint * 6) * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || leafy(kind)) + farRelief;
+    const relief = (detail - 1) * BUMP * bumping * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || leafy(kind)) + farRelief;
     const shaded = std.normalize(bumped(dx, dy, normal, relief) - bent);
     const changing = std.dot(std.dpdx(shaded), std.dpdx(shaded)) + std.dot(std.dpdy(shaded), std.dpdy(shaded));
     const rough = std.mix(roughnessOf(kind), 0.9, smoothing);
@@ -908,8 +1087,9 @@ export function create(
   /**
    * Whether a pixel drops where `out` of the face fades out and `1 - into` has yet to fade in, by
    * one threshold per pixel that every pair of levels shares, and that moves on each frame TAA
-   * takes so its history blends the pair. With `levels` at 2 the finer level fills each band
-   * alone, at 3 the coarser.
+   * takes so its history blends the pair. It is drawn from the pixel and the frame as integers,
+   * so the pass that lays a fade's depth and the pass that shades it drop the same pixels. With
+   * `levels` at 2 the finer level fills each band alone, at 3 the coarser.
    */
   const dropped = (corner: d.Infer<typeof Corner>, out: number, into: number) => {
     'use gpu';
@@ -923,14 +1103,29 @@ export function create(
       gone = std.select(d.f32(0), 1, out > 0);
       come = std.select(d.f32(0), 1, into > 0);
     }
-    const at = std.floor(corner.position.xy) + 5.588238 * d.f32(shown.$.frame);
-    const pattern = std.fract(52.9829189 * std.fract(std.dot(at, d.vec2f(0.06711056, 0.00583715))));
+    randf.seed3(d.vec3f(std.floor(corner.position.xy), d.f32(shown.$.frame)));
+    const pattern = randf.sample();
     return pattern < gone || pattern >= come;
   };
-  /** How far a corner lies from the eye across the land, the larger of its two ways. */
-  const reachOf = (corner: d.Infer<typeof Corner>) => {
+  /** How far ahead of the eye a depth lies. */
+  const aheadOf = (depth: number) => {
     'use gpu';
-    return reachFrom(corner.world);
+    return shown.$.depths.y / (shown.$.depths.x - depth);
+  };
+  /**
+   * Where a pixel fades from: the nearest fading land's point along its ray, or its own. It reads
+   * only the pixel's place and depth, which every pass draws alike, so the passes that lay a fade's
+   * depth and shade it drop the same pixels.
+   */
+  const fadingFrom = (corner: d.Infer<typeof Corner>) => {
+    'use gpu';
+    const view = cameras.current.$;
+    const across = (corner.position.xy / shown.$.drawn) * 2 - 1;
+    const ray = cameras.rayOf(view, d.vec2f(across.x, -across.y));
+    const own = aheadOf(corner.position.z);
+    const nearest = aheadOf(std.textureLoad(Nearest.$.nearest, d.vec2i(corner.position.xy), 0));
+    const ahead = std.select(own, nearest, std.abs(nearest - own) <= own * APART);
+    return view.position + ray.direction * (ahead / std.dot(ray.direction, cameras.forwardOf(view)));
   };
   const handing = (reach: number) => {
     'use gpu';
@@ -940,7 +1135,7 @@ export function create(
   /** Whether the volume's pixel has given way to level 0's ring, over the hand-over band. */
   const volumeDropped = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
-    return dropped(corner, handing(handReachFrom(corner.world)), d.f32(1));
+    return dropped(corner, handing(handReachFrom(fadingFrom(corner))), d.f32(1));
   };
 
   /**
@@ -964,9 +1159,10 @@ export function create(
     'use gpu';
     const region = regionOf(corner.shade);
     const spacing = d.f32(d.u32(1) << (region - 1));
-    const reach = reachOf(corner);
-    const out = std.select(std.saturate((reach / spacing - FADE) / FADING), d.f32(0), region === REGIONS - 1);
-    const into = std.select(handing(handReachFrom(corner.world)), std.saturate(((reach * 2) / spacing - FADE) / FADING), region > 1);
+    const from = fadingFrom(corner);
+    const reach = reachFrom(from);
+    const out = fadedOf(region, reach);
+    const into = std.select(handing(handReachFrom(from)), std.saturate(((reach * 2) / spacing - FADE) / FADING), region > 1);
     return dropped(corner, out, into);
   };
 
@@ -1001,7 +1197,7 @@ export function create(
   };
 
   const drawRegions = (first: number, end: number) => (pass: TgpuRenderCommands) => {
-    for (let region = first; region < end; region++) pass.drawIndirect(draws, region * 16);
+    for (let region = first; region < end; region++) pass.drawIndirect(draws, region * DRAW);
   };
   const primitive = { cullMode: 'back' } as const;
   const strip = { topology: 'triangle-strip', cullMode: 'back' } as const;
@@ -1010,8 +1206,9 @@ export function create(
     Array.from({ length: REGIONS }, (_, region) => ({
       vertexCount: 0,
       instanceCount: 1,
-      firstVertex: region * CAPACITY * 6,
+      firstVertex: STARTS[region]! * 6,
       firstInstance: 0,
+      lost: 0,
     })),
   );
 
@@ -1019,7 +1216,12 @@ export function create(
     /** How many faces each region held when its list was last read back. */
     get counts() {
       const words = counted.latest;
-      return Array.from({ length: REGIONS }, (_, region) => (words?.[region * 4] ?? 0) / 6);
+      return Array.from({ length: REGIONS }, (_, region) => (words?.[(region * DRAW) / 4] ?? 0) / 6);
+    },
+    /** How many faces each region lost to its capacity when its list was last read back. */
+    get lost() {
+      const words = counted.latest;
+      return Array.from({ length: REGIONS }, (_, region) => words?.[(region * DRAW) / 4 + 4] ?? 0);
     },
     /** The volume's faces near the eye. */
     drawing: passes.drawing({
@@ -1031,7 +1233,43 @@ export function create(
       primitive,
       draw: drawRegions(0, 1),
     }),
-    /** The volume's faces out where it gives way to level 0's ring. */
+    /** The nearest depth of the land where levels fade, which the passes that fade read. */
+    nearest: laid,
+    /** The faces where levels fade, as depth alone and whole, laying that nearest depth. */
+    nearestDepth: [
+      passes.drawing({
+        label: 'nearest handover depth',
+        Vertex: Corner,
+        at: volumeAt(true),
+        writeMask: 0,
+        invariant: true,
+        primitive,
+        draw: drawRegions(0, 1),
+      }),
+      passes.drawing({
+        label: 'nearest fading depth',
+        Vertex: Corner,
+        at: fadingAt,
+        writeMask: 0,
+        invariant: true,
+        primitive: strip,
+        draw: (pass) => inView.draw(pass, FADES),
+      }),
+    ],
+    /**
+     * The volume's faces out where it gives way to level 0's ring, as the rings' fading faces
+     * draw: their depth, then their colour where it stands.
+     */
+    handoverDepth: passes.drawing({
+      label: 'handover depth',
+      Vertex: Corner,
+      at: volumeAt(true),
+      cutout: volumeDropped,
+      writeMask: 0,
+      invariant: true,
+      primitive,
+      draw: drawRegions(0, 1),
+    }),
     handover: passes.drawing({
       label: 'handover',
       Vertex: Corner,
@@ -1039,6 +1277,8 @@ export function create(
       cutout: volumeDropped,
       pixelOf,
       color: passes.shaded,
+      invariant: true,
+      depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
       primitive,
       draw: drawRegions(0, 1),
     }),
@@ -1055,7 +1295,8 @@ export function create(
     /**
      * The rings' faces in view where their levels fade from each into the next, in two drawings:
      * first the depth of the pixels each keeps, then their colour where that depth stands, so no
-     * pixel behind nearer land is shaded, as it would be behind faces that drop pixels.
+     * pixel behind nearer land is shaded, as it would be behind faces that drop pixels. The colour
+     * drops the same pixels, so where two levels' land lies level only the one that keeps it shades.
      */
     fadingDepth: passes.drawing({
       label: 'fading ring depth',
@@ -1071,6 +1312,7 @@ export function create(
       label: 'fading rings',
       Vertex: Corner,
       at: fadingAt,
+      cutout: ringDropped,
       pixelOf,
       color: passes.shaded,
       invariant: true,
@@ -1094,7 +1336,7 @@ export function create(
     record(frame: Frame, regions: number) {
       if (regions !== 0) stale.write(regions);
       for (let region = 0; region < REGIONS; region++) {
-        if ((regions >> region) & 1) draws.patch({ [region]: { vertexCount: 0 } });
+        if ((regions >> region) & 1) draws.patch({ [region]: { vertexCount: 0, lost: 0 } });
       }
       const pass = frame.encoder.beginComputePass();
       if (regions & 1) listVolume.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8, STOREYS / 4);

@@ -1,7 +1,8 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { halvesOf, stage } from './shoot.ts';
-import { place, VIEWS } from './views.ts';
+import { VIEWS } from '../src/views.ts';
+import { place } from './shoot.ts';
 
 /** The scene's linear colour over `dusk-lakes`, before the exposure, for the air's stripes across its lakes. */
 it('saves the dusk lakes in linear light', async () => {

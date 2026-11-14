@@ -38,8 +38,12 @@ const BOUNCE = 0.6;
 const SAGE = d.vec3f(0.445, 0.527, 0.485);
 const PEARL = d.vec3f(0.687, 0.546, 0.402);
 const NIGHT_AIR = d.vec3f(0.007, 0.02, 0.036);
-/** Where the farthest level's land is hidden whatever the haze, before its edge, by reach across. */
-const EDGE = [12800, 15800] as const;
+/**
+ * Where the farthest level's land is hidden whatever the haze, by reach across: gone before its
+ * map can end however far its centre lags, at half its 256 columns of 128 cells less three
+ * quarters of its 2,048-cell step, 14,848 cells.
+ */
+const EDGE = [11800, 14800] as const;
 /**
  * The air before the eye as a volume over the view: columns across and down the screen, and
  * slices along each ray whose far ends lie from `SLICES[0]` to `SLICES[1]` cells out, each a fixed

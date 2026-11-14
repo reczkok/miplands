@@ -3,7 +3,8 @@ import { it } from 'vitest';
 import { FAR, FOV, nearFor } from '../src/scene.ts';
 import { FROXELS, SLICES } from '../src/sky.ts';
 import { depthsOf, halvesOf, stage } from './shoot.ts';
-import { place, VIEWS } from './views.ts';
+import { VIEWS } from '../src/views.ts';
+import { place } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 const VIEW = VIEWS.find(({ name }) => name === 'dusk-lakes')!;

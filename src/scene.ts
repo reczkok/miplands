@@ -1,4 +1,5 @@
 import {
+  bindings,
   bloom,
   cameras,
   exposure,
@@ -176,7 +177,24 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
-  const faces = facesOf.create(root, terrain, shown, view, options.blocks);
+  const pixels = options.pixels ?? 2560 * 1440;
+  const screen = targets.create(
+    root,
+    surface,
+    {
+      hdr: { format: 'rgba16float', sampled: true },
+      depth: { format: 'depth32float', sampled: true },
+      // The land with the sea laid over it, which the sea draws while it reads the land
+      lit: { format: 'rgba16float', sampled: true },
+      // The window's water, which the sea reads where it covers the land
+      waterline: { format: 'rgba32uint', sampled: true },
+      // The nearest of the land where levels fade, whose point the fades share
+      nearest: { format: 'depth32float', sampled: true },
+    },
+    { resolution: () => Math.min(1, Math.sqrt(pixels / (surface.width * surface.height))) },
+  );
+  const faces = facesOf.create(root, terrain, shown, view, screen.textures.nearest, options.blocks);
+  const fadesRead = bindings.share(root, { nearest: faces.nearest });
   const aimed = highlightOf.create(root);
   const lamps = table.create(root, lighting.PointLight, {
     capacity: 24,
@@ -204,20 +222,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const wisps = wispsOf.create(root, terrain.surfaceAt);
   const birds = birdsOf.create(root, air);
 
-  const pixels = options.pixels ?? 2560 * 1440;
-  const screen = targets.create(
-    root,
-    surface,
-    {
-      hdr: { format: 'rgba16float', sampled: true },
-      depth: { format: 'depth32float', sampled: true },
-      // The land with the sea laid over it, which the sea draws while it reads the land
-      lit: { format: 'rgba16float', sampled: true },
-      // The window's water, which the sea reads where it covers the land
-      waterline: { format: 'rgba32uint', sampled: true },
-    },
-    { resolution: () => Math.min(1, Math.sqrt(pixels / (surface.width * surface.height))) },
-  );
   const aa = taa.create(root, {
     source: () => screen.textures.lit,
     region: screen.regions.lit,
@@ -230,15 +234,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let smooth = options.smooth !== false;
   aa.enable(smooth);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline });
-  const sea = waterOf.create(land(), terrain, time, { mirrored: sheet.mirrored, over: sheetOf.layer(sheet).over }, fluid);
+  const sea = waterOf.create(land(), terrain, time, { mirrored: sheet.mirrored, over: sheetOf.layer(sheet).over }, fluid, shown);
   // What the land, lava, sea and vapour draw reads noise's gradients from, not hashes, repeating
   // every so many cells of noise
   const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
-  // The depth of the rings where their levels fade, laid first, so the scene shades only what
-  // stays in front
-  const fades = passes.create(root, screen, { depth: passes.depth }, { jitter: aa.jitter }).pipe(view.inject());
+  // The nearest of the land where levels fade, undithered; then the depth of the pixels the fades
+  // keep, so the scene shades only what stays in front
+  const nearest = passes.create(root, screen, { nearest: passes.depth }, { jitter: aa.jitter }).pipe(view.inject());
+  const fades = passes.create(root, screen, { depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject());
   const scene = passes
-    .create(root, screen, { hdr: passes.color, depth: passes.depth }, { jitter: aa.jitter })
+    .create(root, screen, { hdr: passes.color, depth: passes.depth }, { jitter: aa.jitter, label: 'main', shared: fadesRead })
     .pipe(view.inject())
     .pipe(gradients.inject())
     .beneath(light.inject());
@@ -265,21 +270,22 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .pipe(gradients.inject())
     .pipe(day.sky.inject())
     .beneath(light.inject());
-  const drawn = [
-    scene.add(faces.drawing),
-    scene.add(faces.handover),
-    scene.add(faces.rings),
-    scene.add(faces.fading),
-    scene.add(fluid.lava),
-    scene.add(grass.drawing),
-    scene.add(pebbles.drawing),
-    scene.add(bodies.renderer),
-    scene.add(wisps.renderer),
-    scene.add(birds.renderer),
-    scene.add(day.background),
-    scene.add(aimed.drawing),
+  // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
+  // outline too
+  const parts = [
+    { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
+    { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
+    { name: 'lava', drawn: [scene.add(fluid.lava)] },
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing)] },
+    { name: 'bodies', drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)] },
+    { name: 'sky', drawn: [scene.add(day.background), scene.add(aimed.drawing)] },
   ];
-  const fading = [fades.add(faces.fadingDepth)];
+  /** The main pass's drawings with the part at each index left out, and at the end with none. */
+  const without = [...parts.keys(), -1].map((left) => parts.flatMap((part, n) => (n === left ? [] : part.drawn)));
+  let omitted = parts.length;
+  let split = false;
+  const nearestOf = faces.nearestDepth.map((drawing) => nearest.add(drawing));
+  const fading = [fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
   const waves = [lined.add(fluid.water)];
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth)];
@@ -305,7 +311,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = performance.now();
-  await pipelines.compile([terrain, fluid, faces, shadow, sheet, day, effects, fades, scene, lined, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, faces, shadow, sheet, day, effects, nearest, fades, scene, lined, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
   player.position.splice(0, 3, ...SPAWN.position);
@@ -571,7 +577,25 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
-    stats: () => ({ compiled, cpu, faces: faces.counts }),
+    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost }),
+
+    /**
+     * Records the main pass as a pass per part, for a measure to time the terrain, far land,
+     * lava, detail, bodies and sky apart. Each part stores the picture and the next loads it, so
+     * split parts add up to more than the whole pass.
+     */
+    splitMain(on: boolean) {
+      split = on;
+    },
+
+    /** The names of the main pass's parts, in drawing order. */
+    parts: parts.map((part) => part.name),
+
+    /** Leaves the main pass's part of this name out of every frame, for a measure to time the frame without it, or none. */
+    omitPart(name?: string) {
+      omitted = name === undefined ? parts.length : parts.findIndex((part) => part.name === name);
+      if (omitted < 0) throw new Error(`No part of the main pass is called ${name}`);
+    },
 
     /** Takes the picture as it is at once, after a jump of place or hour. */
     settle() {
@@ -581,7 +605,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
     frame(frame: Frame) {
       const began = performance.now();
-      if (screen.fit()) sea.part.replace(land());
+      if (screen.fit()) {
+        sea.part.replace(land());
+        faces.nearest.replace({ nearest: screen.textures.nearest });
+      }
       if (blocks.ready) {
         if (!started) {
           const [x, , z] = player.position.map(Math.floor) as [number, number, number];
@@ -636,9 +663,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const side = Math.hypot(dx, dz) || 1;
       const up = [(-dz / side) * Math.sin(roll), Math.cos(roll), (dx / side) * Math.sin(roll)];
       const clearance = eye[1] - (terrain.surfaceAt(eye[0], eye[2])?.height ?? eye[1]);
-      mat4.perspective(fov, surface.width / surface.height, nearFor(clearance), FAR, projection);
+      const near = nearFor(clearance);
+      mat4.perspective(fov, surface.width / surface.height, near, FAR, projection);
       mat4.lookAt(eye, [eye[0] + dx, eye[1] + dy, eye[2] + dz], up, looking);
       view.write(looking, projection);
+      const { width, height } = screen.regions.hdr;
+      shown.patch({ drawn: [width, height], depths: [FAR / (FAR - near), (near * FAR) / (FAR - near)] });
 
       effects.wind(eye, gliding ? velocity.map((v) => v * (1 + player.surge)) : [0, 0, 0]);
       effects.trail(eye, gliding ? velocity : [0, 0, 0], player.surge);
@@ -665,8 +695,19 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       sheet.record(frame, eye, frame.time);
       shadow.record(frame, day.hour, skyOf.towards, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0, (stale & 0b111) !== 0);
       day.record(frame);
+      nearest.record(frame, nearestOf);
       fades.record(frame, fading);
-      scene.record(frame, drawn, { clear: ['hdr'] });
+      if (split) {
+        const encoder = root.unwrap(frame.encoder);
+        let first = true;
+        for (const [n, part] of parts.entries()) {
+          if (n === omitted) continue;
+          encoder.pushDebugGroup(part.name);
+          scene.record(frame, part.drawn, first ? { clear: ['hdr'] } : kept);
+          encoder.popDebugGroup();
+          first = false;
+        }
+      } else scene.record(frame, without[omitted]!, { clear: ['hdr'] });
       lined.record(frame, waves, { clear: ['waterline'] });
       over.record(frame, water);
       level.record(frame, surfaced, kept);
@@ -680,7 +721,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain, gradients]) {
+      for (const made of [glow, adapted, aa, level, over, lined, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, faces, fluid, terrain, gradients]) {
         made.destroy();
       }
     },

@@ -3,7 +3,8 @@ import { it } from 'vitest';
 import { facing } from '../src/player.ts';
 import { FAR, FOV, nearFor } from '../src/scene.ts';
 import { changeOf, depthsOf, flickerShare, marked, savePng, stage } from './shoot.ts';
-import { place, VIEWS } from './views.ts';
+import { VIEWS } from '../src/views.ts';
+import { place } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 /** Pixels whose land lies farther than this, in cells, are the far ones the measure reads. */

@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest';
 import { facing } from '../src/player.ts';
 import { badPixels, halvesOf, stage } from './shoot.ts';
-import { place, VIEWS } from './views.ts';
+import { VIEWS } from '../src/views.ts';
+import { place } from './shoot.ts';
 
 /** The pitches of the sweep through the horizon, a hundredth of a radian apart, and the yaws it is taken at. */
 const PITCHES = Array.from({ length: 61 }, (_, n) => (n - 30) / 100);

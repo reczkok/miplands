@@ -1,7 +1,8 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { savePng, stage } from './shoot.ts';
-import { GOLDEN, place, VIEWS, type View } from './views.ts';
+import { GOLDEN, VIEWS, type View } from '../src/views.ts';
+import { place } from './shoot.ts';
 
 const WIDTH = Number(process.env.WIDTH ?? 2560);
 const HEIGHT = (WIDTH * 9) / 16;
@@ -69,7 +70,7 @@ function shrink(pixels: Uint8Array) {
 /**
  * The look checkpoint: a still of every view under `shots/`, beside each a 1:1 crop of its busiest
  * region, and a contact sheet of them all. `ONLY=vista,pit` takes some, `WIDTH=1280` smaller ones,
- * and `SPOTS='x,z,yaw,pitch,lift,hour;…'` other places.
+ * and `SPOTS='x,z,yaw,pitch,lift,hour;…'` other places; those write their sheet and notes as `-some`.
  */
 it('takes the stills', async () => {
   const only = process.env.ONLY?.split(',');
@@ -111,6 +112,7 @@ it('takes the stills', async () => {
       sheet.set(line, ((top + row) * columns * FRAME[0] + left) * 4);
     }
   });
-  savePng(only || spots.length ? 'sheet-some' : 'sheet', columns * FRAME[0], rows * FRAME[1], sheet);
-  writeFileSync('shots/look.txt', notes.join('\n'));
+  const some = only || spots.length ? '-some' : '';
+  savePng(`sheet${some}`, columns * FRAME[0], rows * FRAME[1], sheet);
+  writeFileSync(`shots/look${some}.txt`, notes.join('\n'));
 }, 1_800_000);

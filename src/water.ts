@@ -2,9 +2,10 @@ import { bindings, cameras, environment, materials, passes, shading } from '@typ
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuUniform } from 'typegpu';
 import { heightOf } from './land.ts';
-import { LEVELS, octaveOf, SPAN, type Terrain } from './terrain.ts';
+import { LEVELS, levelReach, octaveOf, SPAN, type Terrain } from './terrain.ts';
 import { NEAR, SEA, VOLUME } from './cells.ts';
 import { LEVEL, WET, waveOf, type Fluid } from './fluid.ts';
+import { FADE, FADING, HANDOVER, type Shown } from './faces.ts';
 const DEEP = d.vec3f(0.003, 0.03, 0.055);
 const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
 const FOAM = d.vec3f(0.75, 0.8, 0.78);
@@ -123,6 +124,7 @@ export function create(
     readonly over: (pixel: d.v2f, uv: d.v2f, depth: number) => d.v4f;
   },
   fluid: Fluid,
+  shown: TgpuUniform<typeof Shown>,
 ) {
   const map = terrain.maps.as('readonly');
   const { where } = terrain;
@@ -136,10 +138,11 @@ export function create(
    * Over the window, whose columns level 0 holds, a column stands out where the fluid holds no
    * water, so the window's water and the sea's find their shores alike.
    */
-  const shoreAt = (xz: d.v2f, smooth: number) => {
+  const shoreAt = (at: d.v3f, smooth: number) => {
     'use gpu';
+    const xz = at.xz;
     const windowed = fluid.inside(d.vec2i(std.floor(xz)));
-    const level = std.select(std.clamp(d.i32(std.floor(octaveOf(xz))), 0, LEVELS - 1), 0, windowed);
+    const level = std.select(std.clamp(d.i32(std.floor(octaveOf(at))), 0, LEVELS - 1), 0, windowed);
     const spacing = d.f32(d.i32(1) << d.u32(level));
     const local = (xz - d.vec2f(where.$.levels[level].xy)) / spacing;
     const cell = d.vec2i(std.floor(local));
@@ -246,6 +249,31 @@ export function create(
     return std.select(d.f32(-1e9), held.x + held.z + held.y, held.y > WET);
   };
 
+  /**
+   * The sea in the levels' tints, keeping its brightness: blue where the sea reads an even level
+   * and orange where it reads an odd one, with a blue line where it steps; red over the land's
+   * fade bands and the volume's hand-over; green over the span where the mirror's trace fades;
+   * yellow where the plane hands over to the levels' exact heights; magenta over the window.
+   */
+  const tinted = (color: d.v3f, at: d.v3f, exact: number, patch: number) => {
+    'use gpu';
+    const eye = cameras.current.$.position;
+    const off = std.abs(at - eye);
+    const reach = levelReach(off);
+    const octave = octaveOf(at);
+    let tint = std.select(d.vec3f(0.25, 0.45, 1), d.vec3f(1, 0.6, 0.2), d.i32(std.floor(octave)) % 2 === 1);
+    const fading = reach / std.exp2(std.max(std.floor(std.log2(reach / FADE)), 0));
+    const handing = std.max(std.max(off.x, off.z), off.y);
+    if ((fading >= FADE && fading <= FADE + FADING) || (handing >= HANDOVER[0] && handing <= HANDOVER[1])) tint = d.vec3f(1, 0.1, 0.06);
+    const far = std.distance(at, eye);
+    if (far > TRACED[0] && far < TRACED[1]) tint = std.mix(tint, d.vec3f(0.2, 1, 0.2), 0.5);
+    if (exact > 0 && exact < 1) tint = std.mix(tint, d.vec3f(1, 0.9, 0.1), 0.5);
+    if (fluid.inside(d.vec2i(std.floor(at.xz)))) tint = d.vec3f(1, 0.1, 1);
+    // An octave of the reader spans `reach` ln 2 cells here
+    if (std.abs(octave - std.round(octave)) * reach * 0.69 < patch * 1.5) tint = d.vec3f(0.1, 0.2, 1);
+    return tint * (std.dot(color, d.vec3f(0.3, 0.6, 0.1)) * 2 + 0.005);
+  };
+
   /** The land at a pixel with the water over it, if any. */
   const watered = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
     'use gpu';
@@ -286,12 +314,12 @@ export function create(
     const at = ray.origin + ray.direction * distance;
     // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
     let bed = wave.deep;
-    let ashore = shoreAt(at.xz, d.f32(0)).y;
+    let ashore = shoreAt(at, d.f32(0)).y;
     let tilt = d.vec3f(wave.normal);
     let drift = d.vec2f(wave.drift);
     let churn = wave.churn;
     if (onPlane) {
-      const under = shoreAt(at.xz, exact);
+      const under = shoreAt(at, exact);
       // A column out of the water where the ray meets the surface stands in front of it
       if (under.x >= SEA) {
         return d.vec3f(land);
@@ -351,7 +379,9 @@ export function create(
     const opacity = std.max(1 - std.exp(-sunk * 0.45), std.max(shore * 0.9, steep * 0.6));
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
     const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
-    return d.vec3f(std.mix(land, water, covered));
+    const shaded = std.mix(land, water, covered);
+    if (shown.$.levels === 1) return tinted(shaded, at, exact, patch);
+    return d.vec3f(shaded);
   };
 
   // The clouds lie over the land and the sea alike, from the land's depth: under the sea's

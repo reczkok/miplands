@@ -4,7 +4,8 @@ import { Kind, SEA } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { HOURS } from '../src/sky.ts';
-import { badPixels, hover, knollsAhead, marked, pixelsOf, savePng, stage } from './shoot.ts';
+import { badPixels, marked, pixelsOf, savePng, stage } from './shoot.ts';
+import { hover, knollsAhead } from '../src/views.ts';
 
 /** A fullscreen browser on a 16-inch MacBook Pro at two device pixels to a CSS pixel. */
 const [WIDTH, HEIGHT] = [3456, 2234];

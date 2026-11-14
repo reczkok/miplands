@@ -10,7 +10,8 @@ const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
 /**
  * With `?profile`: the GPU debug panel, a 2560 by 1440 picture, or as `?profile=3456x2234` gives,
- * and the stage on `window.loam`.
+ * the stage on `window.loam`, and `window.loamTime()`, which times the frame and the main pass's
+ * parts in the views `measure.ts` names and resolves with the lines it measured.
  */
 const profiling = query.has('profile');
 const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
@@ -18,12 +19,11 @@ readout.hidden = !profiling && !query.has('stats');
 /** When each part of the load ended, in milliseconds since the navigation. */
 const load = { script: performance.now(), scene: 0, world: 0, mirror: 0 };
 
-if (profiling) {
-  const { gpuDebug } = await import('@typegpu/kit/debug');
-  const debug = gpuDebug.install();
-  debug.start();
-  Object.assign(window, { loamDebug: debug, measureText: gpuDebug.measureText });
-}
+const debug = profiling ? (await import('@typegpu/kit/debug')).gpuDebug : undefined;
+const watching = debug?.install();
+watching?.start();
+if (debug) Object.assign(window, { loamDebug: watching, measureText: debug.measureText });
+const timing = profiling ? await import('./measure.ts') : undefined;
 
 const clockOf = (hour: number) =>
   `${String(Math.floor(hour)).padStart(2, '0')}:${String(Math.floor((hour % 1) * 60)).padStart(2, '0')}`;
@@ -56,7 +56,11 @@ web.host(
     attach(stage) {
       const { scene } = stage;
       load.scene = performance.now();
-      if (profiling) Object.assign(window, { loam: stage, loamLoad: load });
+      if (profiling && watching && timing) {
+        Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
+      }
+      // With `?parts` the main pass is a pass per part, so the GPU debug panel's measure times them apart
+      scene.splitMain(query.has('parts'));
       const abort = new AbortController();
       const listen = { signal: abort.signal };
       const locked = () => document.pointerLockElement === canvas;
@@ -139,9 +143,10 @@ web.host(
       if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
       if (frame.index % 15 !== 0) return;
 
-      const { compiled, cpu, faces } = scene.stats();
+      const { compiled, cpu, faces, lost } = scene.stats();
       const [x, y, z] = scene.player.position.map((along) => along.toFixed(0));
       const total = faces.reduce((sum, count) => sum + count, 0);
+      const dropped = lost.reduce((sum, count) => sum + count, 0);
       const loaded =
         frame.time < 12 && load.world > 0 && load.mirror > 0
           ? ` · loaded in ${load.world.toFixed(0)} ms: script ${load.script.toFixed(0)}, ` +
@@ -149,7 +154,8 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${x}, ${y}, ${z} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces · ` +
+        `${x}, ${y}, ${z} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;
     },
 

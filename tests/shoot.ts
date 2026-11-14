@@ -5,8 +5,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import type { TgpuRoot } from 'typegpu';
 import { PATTERNS } from '../src/faces.ts';
-import { EYE, facing, type Player } from '../src/player.ts';
-import { createScene, type Loam, type Options } from '../src/scene.ts';
+import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
+import { hover, type View } from '../src/views.ts';
 
 /** Writes RGBA bytes as a PNG under `shots/`. */
 export function savePng(name: string, width: number, height: number, pixels: Uint8Array) {
@@ -58,11 +58,6 @@ export function flickerShare(first: Uint8Array, second: Uint8Array, third: Uint8
     count++;
   }
   return flickered / Math.max(count, 1);
-}
-
-/** Puts the eye where a standing player's would be `lift` over ground at `ground`, whatever the body's height. */
-export function hover(player: Player, ground: number, lift: number) {
-  player.position[1] = ground + lift + EYE - (player.eye[1] - player.position[1]);
 }
 
 /** Reads a texture of four bytes a pixel back from the GPU. */
@@ -198,12 +193,27 @@ export async function stage(width: number, height: number, options?: Options) {
   };
 }
 
-/** Puts each Cinderknoll on the ground at a spot `ahead` cells along the view and `side` across it, those without one far off. */
-export function knollsAhead(loam: Loam, x: number, z: number, ...spots: [ahead: number, side: number][]) {
-  const [dx, , dz] = facing(loam.player.yaw, 0);
-  loam.creatures.actors.forEach((knoll, n) => {
-    const [ahead, side] = spots[n] ?? [0, 400 + n * 3];
-    const [at, bt] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
-    Object.assign(knoll, { x: at, y: loam.blocks.ground(Math.floor(at), Math.floor(bt)), z: bt, angle: Math.atan2(-dz, -dx), heading: Math.atan2(-dz, -dx) });
-  });
+/** Stands the player where `view` says, runs its `before` and lets the picture settle. */
+export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View) {
+  const { loam } = shot;
+  const { player, blocks } = loam;
+  loam.day.hour = view.hour;
+  const [x, z] = (view.at ?? [SPAWN.position[0], SPAWN.position[2]]).map(Math.floor) as [number, number];
+  player.toggleFlying();
+  player.position.splice(0, 3, x + 0.5, 100, z + 0.5);
+  player.face(view.yaw ?? SPAWN.yaw, view.pitch ?? SPAWN.pitch);
+  for (let n = 0; n < 150 && !(blocks.ready && blocks.ground(x, z) > 0); n++) await shot.run(1);
+  // The scene sets the player on the ground in the frame after the land arrives
+  await shot.run(1);
+  const ground = blocks.ground(x, z);
+  hover(player, ground, view.height === undefined ? (view.lift ?? 0) : Math.max(2, view.height - ground));
+  view.before?.(loam, x, ground - 1, z);
+  await shot.run(Math.round((view.wait ?? 0.2) * 30), 1 / 30);
+  loam.settle();
+  await shot.run(40, 1 / 60);
+  // Particles near the eye, such as the rush of a wisp caught on arrival, die out before the
+  // picture, the eye held where it stands
+  const placed = [...player.position];
+  await shot.run(120, 1 / 60);
+  player.position.splice(0, 3, ...placed);
 }

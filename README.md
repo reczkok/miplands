@@ -96,8 +96,9 @@ The GPU makes the world and the CPU runs the game.
   the vertex shader from the level 0 map, dense within 14 cells, in clumps that share a hue, with
   flower colonies whose tint the far lawn keeps. `pebbles.ts` strews small flattened stones on
   beaches, scree and stony floors within 20 cells, and the land takes on their colour as they
-  shrink away. `sky.ts` moves the sun through the kit's `environment` and `lighting`, and bakes a
-  cloud deck into a texture with the kit's `baker` that the sky, the fog and the sun's shadow read.
+  shrink away. `sky.ts` moves the sun through the kit's `environment` and `lighting`, and
+  `sheet.ts` bakes a high sheet of cloud with the kit's `baker` that the sky, the sea's mirror
+  and the sun's shadow read.
 - How much sky a point sees: `terrain.ts` keeps each volume column's roof and crown, and a kernel
   fills a 64 by 64 by 80 texture by looking along eight ways for the land's horizon, counting
   leaves as half and rock overhead as shelter. The land, grass and pebbles darken by it under

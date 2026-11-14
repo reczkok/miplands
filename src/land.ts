@@ -900,10 +900,19 @@ export const groundColorOf = (kind: number, dry: number, forest: number, height:
 };
 
 /**
+ * How far into a cell its trunk's offset counts from: a grove's cell holds its one trunk three or
+ * four columns in, so two bits hold the offset in cells of any spacing up to a grove's.
+ */
+export const trunkBase = (spacing: number) => {
+  'use gpu';
+  return std.select(d.i32(0), d.i32(3), spacing === GROVE);
+};
+
+/**
  * The column of a level's cell, `spacing` columns wide from `cell`, packed: its height, surface
- * kind, dryness and tree; and its look's colour. Up to a spacing of 4 a cell holds the tree whose
- * trunk stands in it; a wider cell rises to the crowns as often as crowns cover the ground under
- * it, and takes their colour.
+ * kind, dryness and tree; and its look's colour. Up to a grove's spacing a cell holds the tree
+ * whose trunk stands in it; a wider cell rises to the crowns as often as crowns cover the ground
+ * under it, and takes their colour.
  */
 export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
   'use gpu';
@@ -913,17 +922,17 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
   let height = d.u32(ground.height);
   let kind = ground.kind;
   let tree = d.u32(0);
-  const offset = d.vec2u(grove.trunk - cell);
+  const offset = d.vec2u(grove.trunk - cell - trunkBase(spacing));
   if (ground.pond > 0) {
     height += d.u32(ground.pond);
     tree = d.u32(ground.pond) << POND_SHIFT;
-  } else if (spacing >= GROVE) {
+  } else if (spacing > GROVE) {
     if (kind === Kind.grass && grove.roll < ground.forest * CROWN) {
       const tree = zoned(grove, ground.height);
       height += tree.tall + 1;
       kind = tree.leaf;
     }
-  } else if (std.all(std.lt(offset, d.vec2u(d.u32(spacing))))) {
+  } else if (std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
     if (under.kind === Kind.grass && grove.roll < under.forest) {
       const grown = zoned(grove, under.height);

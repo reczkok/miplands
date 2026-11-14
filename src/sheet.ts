@@ -5,20 +5,18 @@ import { d, std, type TgpuRoot, type TgpuUniform } from 'typegpu';
 /** The high sheet's level, far over the peaks, and the radius that bends it down to meet the horizon. */
 export const HIGH = 6500;
 const BENDS = 400000;
-/** How far the air drifted a second under the deck the sheet's pattern comes from. */
-const DRIFT = d.vec2f(7, 3);
 /**
- * The sheet's heaps, the pattern of a deck that once hung at 760 cells, lifted to `HIGH` with
- * every length across and its drift `K` times larger, so that from the shore it looks as that
- * deck did. They are baked around a point of the drifting air on `HEAPS.texels` a side, centred
- * on whole texels so a new bake keeps the pattern where it was, and baked again when the eye
- * strays `HEAPS.stray` from that point. A cloud is shaded by how much thicker it grows
- * `HEAPS.sunward` towards the sun, and thins away by e every `HEAPS.thins`.
+ * The sheet's heaps. Their lengths and drift are set as for a layer `K` times nearer, some 720
+ * cells up, and scaled by `K`, so from the ground they span the angles low heaped cloud does and
+ * cross the sky as fast. They are baked around a point of the drifting air on `HEAPS.texels` a
+ * side, centred on whole texels so a new bake keeps the pattern where it was, and baked again
+ * when the eye strays `HEAPS.stray` from that point. A cloud is shaded by how much thicker it
+ * grows `HEAPS.sunward` towards the sun, and thins away by e every `HEAPS.thins`.
  */
 const K = 9;
-const SHEET_DRIFT = DRIFT.mul(K);
+const DRIFT = d.vec2f(7, 3).mul(K);
 const HEAPS = { texels: 1024, span: 24000 * K, stray: 3000 * K, sunward: 140 * K, billows: 3200 * K, cover: [9000 * K, 21000 * K], thins: 12000 * K } as const;
-/** How much brighter a high sun, between the heights `HIGH_SUN`, lights the sheet than the old deck took it, as today's snow is brighter. */
+/** How much brighter a high sun, between the heights `HIGH_SUN`, lights the sheet, so its rims at noon stand beside sunlit snow as they do at a lower sun. */
 const NOON_LIT = 1.12;
 const HIGH_SUN = [0.35, 0.7] as const;
 /** The sheet's shadow on what lies under it at its darkest, and where the sun is too low to cast it. */
@@ -71,7 +69,7 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
   /** How thick the sheet is over a place of the land, from 0 to 1: drifting heaps, with gaps of sky, gone past its bake. */
   const sheetAt = (xz: d.v2f) => {
     'use gpu';
-    const uv = (xz + SHEET_DRIFT * time.$ - weather.$.heaped) / HEAPS.span + 0.5;
+    const uv = (xz + DRIFT * time.$ - weather.$.heaped) / HEAPS.span + 0.5;
     const heap = std.textureSampleLevel(heapsView.$, smooth.$, uv, 0).x;
     return std.smoothstep(0.42, 0.78, heap) * std.saturate(5 - std.length(uv - 0.5) * 10);
   };
@@ -129,8 +127,8 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
 
     /** Bakes the sheet again when the eye, `seconds` into the drift, strays far from where it was baked. */
     record(frame: Frame, eye: readonly number[], seconds: number) {
-      const x = eye[0]! + SHEET_DRIFT.x * seconds;
-      const z = eye[2]! + SHEET_DRIFT.y * seconds;
+      const x = eye[0]! + DRIFT.x * seconds;
+      const z = eye[2]! + DRIFT.y * seconds;
       if (Math.hypot(x - placed[0]!, z - placed[1]!) < HEAPS.stray) return;
       const texel = HEAPS.span / HEAPS.texels;
       placed.splice(0, 2, Math.round(x / texel) * texel, Math.round(z / texel) * texel);

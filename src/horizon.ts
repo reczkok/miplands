@@ -139,7 +139,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
    */
   const sunlit = (position: d.v3f) => {
     'use gpu';
-    const octave = octaveOf(position.xz);
+    const octave = octaveOf(position);
     const level = std.clamp(d.i32(std.floor(octave)), 0, LEVELS - 1);
     const lit = litIn(level, position);
     const edge = std.saturate((octave - d.f32(level) - 0.7) / 0.3);

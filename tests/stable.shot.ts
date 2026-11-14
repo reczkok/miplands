@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { changeOf, hover, marked, savePng, stage } from './shoot.ts';
+import { changeOf, marked, savePng, stage } from './shoot.ts';
+import { hover } from '../src/views.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 

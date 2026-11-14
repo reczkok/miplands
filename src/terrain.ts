@@ -47,7 +47,7 @@ const LEAVES = 0.5;
 const ROOFED = 0.15;
 
 const Where = d.struct({
-  /** For each level, the world column of its cell (0, 0), then its cell where the finer one begins. */
+  /** For each level, the world column of its cell (0, 0) in x and y. */
   levels: d.arrayOf(d.vec4i, LEVELS),
   /** A bit per level whose map fills this frame. */
   moved: d.u32,
@@ -73,11 +73,22 @@ const treeKind = (kind: number) => {
   return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
 };
 
-/** How many octaves out from level 0 a point lies from the eye: its level is the floor, clamped. */
-export const octaveOf = (xz: d.v2f) => {
+/**
+ * How far an offset from the eye reaches for the levels: square across the land, so each level's
+ * band follows its map's square, and straight in height, so under a high eye the finer levels
+ * fade before they reach the land. The faces fade by it and the sea and the horizon read by it.
+ */
+export const levelReach = (off: d.v3f) => {
   'use gpu';
-  const off = std.abs(xz - cameras.current.$.position.xz);
-  return std.log2(std.max(std.max(off.x, off.y), 1) / SERVES);
+  return std.length(d.vec2f(std.max(off.x, off.z), off.y));
+};
+/**
+ * How many octaves out from level 0 a point lies from the eye: its level is the floor, clamped.
+ * Height only takes it coarser, to a larger map, so the level still holds the point.
+ */
+export const octaveOf = (point: d.v3f) => {
+  'use gpu';
+  return std.log2(std.max(levelReach(std.abs(point - cameras.current.$.position)), 1) / SERVES);
 };
 
 /**
@@ -485,9 +496,6 @@ export function create(root: TgpuRoot) {
       const origin = origins[level]!;
       origin.x = centres[level]![0]! - half;
       origin.y = centres[level]![1]! - half;
-      const finer = level === 0 ? [origin.x + MARGIN, origin.y + MARGIN] : origins[level - 1]!;
-      origin.z = (finer[0]! - origin.x) >> level;
-      origin.w = (finer[1]! - origin.y) >> level;
     }
     return moved;
   }
@@ -594,8 +602,9 @@ export function create(root: TgpuRoot) {
       }
       far.capture(frame);
 
-      // A ring is stale when its level moved or the finer one moved inside it, or a stamp landed
-      const rings = stamped ? ((1 << LEVELS) - 1) << 1 : ((moved | (moved << 1)) & ((1 << LEVELS) - 1)) << 1;
+      // A ring is stale when its level moved or a stamp landed, and the rings that slide to the
+      // coarser maps (levels 0–2, and level 3 under them) when an edit patched a map
+      const rings = stamped ? ((1 << LEVELS) - 1) << 1 : (moved << 1) | (patchCount ? 0b11110 : 0);
       return { stale: rings | (shifted || edited ? 1 : 0), moved };
     },
 

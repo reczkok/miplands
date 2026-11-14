@@ -1,8 +1,7 @@
-import { Kind, SEA } from '../src/cells.ts';
-import * as playerOf from '../src/player.ts';
-import { SPAWN, type Loam } from '../src/scene.ts';
-import { HOURS, towards } from '../src/sky.ts';
-import { hover, knollsAhead, type stage } from './shoot.ts';
+import { Kind, SEA } from './cells.ts';
+import { EYE, facing, type Player } from './player.ts';
+import { SPAWN, type Loam } from './scene.ts';
+import { HOURS, towards } from './sky.ts';
 
 export const [DAWN, NOON, GOLDEN, NIGHT] = HOURS;
 export interface View {
@@ -24,7 +23,7 @@ export interface View {
 }
 
 const [HOME_X, , HOME_Z] = SPAWN.position;
-const [AHEAD_X, , AHEAD_Z] = playerOf.facing(SPAWN.yaw, 0);
+const [AHEAD_X, , AHEAD_Z] = facing(SPAWN.yaw, 0);
 /** A place by the water ahead of the start, and a bank a little above the sea. */
 const SHORE = [HOME_X + AHEAD_X * 16, HOME_Z + AHEAD_Z * 16] as const;
 const BANK = [HOME_X + AHEAD_X * 10, HOME_Z + AHEAD_Z * 10] as const;
@@ -215,7 +214,7 @@ export const VIEWS: View[] = [
     yaw: SPAWN.yaw + 0.5,
     pitch: -0.28,
     before(loam) {
-      const [dx, dy, dz] = playerOf.facing(loam.player.yaw, loam.player.pitch);
+      const [dx, dy, dz] = facing(loam.player.yaw, loam.player.pitch);
       loam.player.openWings([dx * 48, dy * 48, dz * 48]);
     },
   },
@@ -227,7 +226,7 @@ export const VIEWS: View[] = [
     yaw: -2.356,
     pitch: -0.08,
     before(loam) {
-      const [dx, dy, dz] = playerOf.facing(loam.player.yaw, loam.player.pitch);
+      const [dx, dy, dz] = facing(loam.player.yaw, loam.player.pitch);
       loam.player.openWings([dx * 40, dy * 40, dz * 40]);
     },
   },
@@ -326,27 +325,17 @@ export const VIEWS: View[] = [
   { name: 'levels', hour: NOON, lift: 30, pitch: -0.3, before: (loam) => loam.toggleLevels() },
 ];
 
-/** Stands the player where `view` says, runs its `before` and lets the picture settle. */
-export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View) {
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  loam.day.hour = view.hour;
-  const [x, z] = (view.at ?? [SPAWN.position[0], SPAWN.position[2]]).map(Math.floor) as [number, number];
-  player.toggleFlying();
-  player.position.splice(0, 3, x + 0.5, 100, z + 0.5);
-  player.face(view.yaw ?? SPAWN.yaw, view.pitch ?? SPAWN.pitch);
-  for (let n = 0; n < 150 && !(blocks.ready && blocks.ground(x, z) > 0); n++) await shot.run(1);
-  // The scene sets the player on the ground in the frame after the land arrives
-  await shot.run(1);
-  const ground = blocks.ground(x, z);
-  hover(player, ground, view.height === undefined ? (view.lift ?? 0) : Math.max(2, view.height - ground));
-  view.before?.(loam, x, ground - 1, z);
-  await shot.run(Math.round((view.wait ?? 0.2) * 30), 1 / 30);
-  loam.settle();
-  await shot.run(40, 1 / 60);
-  // Particles near the eye, such as the rush of a wisp caught on arrival, die out before the
-  // picture, the eye held where it stands
-  const placed = [...player.position];
-  await shot.run(120, 1 / 60);
-  player.position.splice(0, 3, ...placed);
+/** Puts the eye where a standing player's would be `lift` over ground at `ground`, whatever the body's height. */
+export function hover(player: Player, ground: number, lift: number) {
+  player.position[1] = ground + lift + EYE - (player.eye[1] - player.position[1]);
+}
+
+/** Puts each Cinderknoll on the ground at a spot `ahead` cells along the view and `side` across it, those without one far off. */
+export function knollsAhead(loam: Loam, x: number, z: number, ...spots: [ahead: number, side: number][]) {
+  const [dx, , dz] = facing(loam.player.yaw, 0);
+  loam.creatures.actors.forEach((knoll, n) => {
+    const [ahead, side] = spots[n] ?? [0, 400 + n * 3];
+    const [at, bt] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
+    Object.assign(knoll, { x: at, y: loam.blocks.ground(Math.floor(at), Math.floor(bt)), z: bt, angle: Math.atan2(-dz, -dx), heading: Math.atan2(-dz, -dx) });
+  });
 }

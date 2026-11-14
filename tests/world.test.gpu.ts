@@ -5,7 +5,8 @@ import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { REGIONS } from '../src/faces.ts';
 import { LEVELS, SPAN } from '../src/terrain.ts';
-import { badPixels, hover, stage } from './shoot.ts';
+import { badPixels, stage } from './shoot.ts';
+import { hover } from '../src/views.ts';
 
 /** A stage whose land around the player has reached the CPU. */
 async function landed() {
@@ -55,7 +56,7 @@ it('draws a day and a night, a walk over a level border and edits without a WebG
   const counts = loam.stats().faces;
   expect(counts).toHaveLength(REGIONS);
   expect(Math.min(...counts)).toBeGreaterThan(5_000);
-  expect(Math.max(...counts)).toBeLessThan(1 << 18);
+  expect(loam.stats().lost).toEqual(counts.map(() => 0));
   expect(await lit()).toBeGreaterThan(0.08);
 
   // Dusk: the hour that follows golden hour in `skip` is night
