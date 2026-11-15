@@ -6,6 +6,7 @@ import { LEVELS, levelReach, octaveOf, SPAN, type Terrain } from './terrain.ts';
 import { NEAR, VOLUME } from './cells.ts';
 import { beds, lineOf, Wave, WET, waterline, waveOf, type Fluid } from './fluid.ts';
 import { FADE, FADING, fadeOf, HANDOVER, keptOf, TURNS, type Shown } from './faces.ts';
+import * as fallsOf from './falls.ts';
 const DEEP = d.vec3f(0.003, 0.03, 0.055);
 const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
 const FOAM = d.vec3f(0.75, 0.8, 0.78);
@@ -386,16 +387,19 @@ export function create(
     return shading.surrounded(material, point, environment.irradiance(point.normal), reflection);
   };
 
-  /** The surface over the eye's column: the water the window's column holds, else level 0's word's. */
+  /**
+   * The surface over the eye's column: the water the window's column holds, else level 0's word's;
+   * none where the eye is under the column's ground, in a cave under the water.
+   */
   const surfaceOver = (eye: d.v3f) => {
     'use gpu';
     const column = d.vec2i(std.floor(eye.xz));
     if (!fluid.inside(column)) {
       const held = waterAt(0, eye.xz);
-      return std.select(d.f32(-1e9), held.surface, held.wet);
+      return std.select(d.f32(-1e9), held.surface, held.wet && eye.y >= held.ground);
     }
     const held = fluid.columnAt(column);
-    return std.select(d.f32(-1e9), held.x + held.z + held.y, held.y > WET);
+    return std.select(d.f32(-1e9), held.x + held.z + held.y, held.y > WET && eye.y >= held.x);
   };
 
   /**
@@ -435,10 +439,23 @@ export function create(
     const land = landed.xyz;
     const reach = cameras.distanceOf(view, held) / std.dot(ray.direction, cameras.forwardOf(view));
     const down = -ray.direction.y;
+    const meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
+    const wave = waveOf(std.textureLoad(scenery.$.waterline, pixel, 0));
+    const sunken = view.position.y < surfaceOver(view.position);
+    // How far the land's depth may be off along the ray, from one step of the depth buffer there,
+    // and as far as it may be at the nearest near plane, which no move of the eye changes
+    const step = std.abs(cameras.distanceOf(view, held * (1 - 1.2e-7)) - cameras.distanceOf(view, held));
+    const coarsest = (reach * reach * 1.2e-7) / NEAR;
+    // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
+    // it lies from the levels' exact heights, or its depth and rims would turn with every move or
+    // with the near plane; the depth then only finds land standing well in front of it
+    const exact = std.smoothstep(0.5, 2, coarsest);
+    const blur = std.mix(0.03 + step * 1.5, coarsest * 5.5, exact);
+    // No water lies in front of the land: neither the window's nor a box's, nor the sea's plane
+    if (!sunken && wave.distance >= reach + blur && (meets <= 0 || meets >= reach + blur)) return d.vec3f(land);
     // Where the ray meets the sea's plane, which holds beyond the window where either level whose
     // land the pixel may draw holds the sea, or over the sky either level about the crossing, and
     // the window's water and the far boxes
-    const meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
     const crossing = ray.origin + ray.direction * meets;
     const band = bandOf(crossing);
     let shows = d.vec2i(band);
@@ -450,25 +467,15 @@ export function create(
     const finer = waterAt(shows.x, crossing.xz).sea;
     const crossed = std.select(shows.y, shows.x, finer);
     const plane = meets > 0 && !fluid.inside(d.vec2i(std.floor(crossing.xz))) && (finer || waterAt(shows.y, crossing.xz).sea);
-    const wave = waveOf(std.textureLoad(scenery.$.waterline, pixel, 0));
     const onPlane = plane && meets < wave.distance;
     const distance = std.select(wave.distance, meets, onPlane);
 
-    if (view.position.y < surfaceOver(view.position)) {
+    if (sunken) {
       const through = std.min(reach, distance);
       const hidden = std.max(1 - std.exp(-through * 0.13), 0.3);
       const murk = std.mix(SHALLOW, DEEP, 0.5) * shading.incoming(view.position) * 0.6;
       return d.vec3f(std.mix(land, murk, hidden));
     }
-    // How far the land's depth may be off along the ray, from one step of the depth buffer there,
-    // and as far as it may be at the nearest near plane, which no move of the eye changes
-    const step = std.abs(cameras.distanceOf(view, held * (1 - 1.2e-7)) - cameras.distanceOf(view, held));
-    const coarsest = (reach * reach * 1.2e-7) / NEAR;
-    // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
-    // it lies from the levels' exact heights, or its depth and rims would turn with every move or
-    // with the near plane; the depth then only finds land standing well in front of it
-    const exact = std.smoothstep(0.5, 2, coarsest);
-    const blur = std.mix(0.03 + step * 1.5, coarsest * 5.5, exact);
     if (distance >= reach + blur) {
       return d.vec3f(land);
     }
@@ -505,14 +512,16 @@ export function create(
       broken = std.mix(broken, std.saturate(carried.z * 0.8 + 0.5), running);
     }
     const slope = ripples * (0.16 * calm);
-    const normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
+    let normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
     // Foam: a broken rim where the water meets the land, laps that run up the shallows, white
     // water where it runs fast and along its moving edges, streaks down a fall and the churn
     // where a fall lands
     const lap = std.fract(time.$ * 0.22 - ashore * 0.9 + broken * 0.35);
     const rim = 1 - std.smoothstep(0.04, 0.3 + broken * 0.3, ashore);
     const laps = std.smoothstep(0.82, 0.95, lap) * (1 - std.smoothstep(0.3, 1.8, ashore)) * broken;
-    const white = std.smoothstep(RUNS, RUNS * 3, swift) * (0.4 + 0.6 * broken);
+    // Running water whitens in the falls' streaks, laid along its flow
+    let white = d.f32(0);
+    if (swift > RUNS * 0.4) white = std.smoothstep(RUNS * 0.4, RUNS * 2, swift) * (0.2 + 0.8 * fallsOf.runAt(at.xz, drift, bed, time.$));
     const fronts = (1 - std.smoothstep(0.2, 1, ashore)) * std.smoothstep(FRONTS, FRONTS * 4, swift) * broken;
     const steep = std.smoothstep(FALLS.from, FALLS.to, tilt.y);
     let streaks = d.f32(0);
@@ -523,7 +532,15 @@ export function create(
     }
     const churned = std.smoothstep(CHURNING[0], CHURNING[1], churn) * (0.45 + 0.55 * broken);
     // A fall's edges are not a shore's: its streaks alone whiten it
-    const shore = std.max(std.saturate(rim + laps + white + fronts + churned) * (1 - steep), streaks) * calm;
+    let shore = std.max(std.saturate(rim + laps + white + fronts + churned) * (1 - steep), streaks) * calm;
+    // A fall's upright sheet carries its lip and foot about the point in its drift and its flux in its depth
+    const falling = !onPlane && fallsOf.isFall(wave.churn);
+    let sheet = fallsOf.Sheet({ normal, cover: 0, white: 0, rough: 0, shown: 1 });
+    if (falling) {
+      sheet = fallsOf.fallAt(at, wave.normal, wave.churn, at.y + drift.x, at.y - drift.y, bed, time.$);
+      normal = d.vec3f(sheet.normal);
+      shore = sheet.white;
+    }
 
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(bed / 5)), FOAM, shore);
     // Ripples smaller than a pixel would glint on one frame and not the next: they roughen instead,
@@ -533,10 +550,12 @@ export function create(
     const smooth = std.mix(0.3, 0.09, calm);
     const rough = std.min(std.sqrt(smooth * smooth + spread * spread), 0.4);
     const material = materials.glossy(body, std.mix(rough, d.f32(0.8), shore));
+    if (falling) material.roughness = sheet.rough;
     // Falling water is thick with air, too pale to see through far
-    const opacity = std.max(1 - std.exp(-sunk * 0.45), std.max(shore * 0.9, steep * 0.6));
+    let opacity = std.max(1 - std.exp(-sunk * 0.45), std.max(shore * 0.9, steep * 0.6));
+    if (falling) opacity = sheet.cover;
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
-    const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
+    const water = std.mix(land, std.max(color.xyz + land * (1 - color.w), d.vec3f()), sheet.shown);
     const shaded = std.mix(land, water, covered);
     if (shown.$.levels === 1) return tinted(shaded, at, exact, patch);
     return d.vec3f(shaded);

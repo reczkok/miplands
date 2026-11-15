@@ -16,7 +16,8 @@ export async function wordsOf(shot: Shot) {
  * - over the window, those that say dry, or put the surface within half a cell of the cell's bed,
  *   where the window holds more than a cell of water over them;
  * - past it, given the words `was` read before an edit, those that said sea there and no longer
- *   do, though their bed lies more than a cell under the sea's level.
+ *   hold water within a tenth of a cell of the sea's level, the sea's or a tile's own, though
+ *   their bed lies more than a cell under it.
  *
  * Returns how many there are, and a line on each level with some of them.
  */
@@ -55,7 +56,7 @@ export async function farFaults(shot: Shot, was?: Awaited<ReturnType<typeof word
         } else {
           if (!same || (was.waters[at]! & 3) !== 1 || bed >= LEVEL - 1) continue;
           checked++;
-          if ((word & 3) === 1) continue;
+          if ((word & 3) === 1 || ((word & 3) === 2 && surface >= LEVEL - 0.1)) continue;
         }
         faults++;
         if (examples.length < 12) {

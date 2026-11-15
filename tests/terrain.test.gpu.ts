@@ -1,12 +1,13 @@
 import { frames } from '@typegpu/kit';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
-import type { TgpuBuffer, TgpuRoot } from 'typegpu';
+import { d, tgpu, type TgpuBuffer, type TgpuRoot } from 'typegpu';
 import { expect, it } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
 import * as blocksOf from '../src/blocks.ts';
 import { Mode, SIDE } from '../src/bricks.ts';
 import { HEIGHT_MASK, Kind, STOREYS, VOLUME } from '../src/cells.ts';
 import * as editorOf from '../src/editor.ts';
+import { heightOf, kindOf, shapeBox, treeOf, turnOf } from '../src/land.ts';
 import * as terrainOf from '../src/terrain.ts';
 
 const { LEVELS, MARGIN, SPAN, STEP } = terrainOf;
@@ -394,3 +395,44 @@ it('lays the wider levels from the edited columns under each cell as their mean,
   expect(differ).toEqual(differ.map(() => 0));
   at.destroy();
 }, 120_000);
+
+it("fills every cell of a leafy crown's boxes in the volume, so a crown keeps its body when the volume takes it from a ring", async () => {
+  // Every broadleaf, birch and rust the volume holds in a wood by the spawn and in a fir wood up high, the eye at their height
+  const trees = new Map<number, number>();
+  const holes = new Map<number, number>();
+  for (const [x0, y0, z0] of [
+    [3700, 50, -2840],
+    [-20, 255, -4004],
+  ] as const) {
+    const at = await edited([x0, y0, z0]);
+    await at.settle();
+    const maps = await at.maps();
+    const origin = at.terrain.origins[0]!;
+    for (let z = origin.y; z < origin.y + SPAN; z++) {
+      for (let x = origin.x; x < origin.x + SPAN; x++) {
+        const column = maps(0, x, z)!;
+        const tree = treeOf(column);
+        if (!at.blocks.holds(x, z) || tree.tall === 0 || tree.leaf === Kind.fir || kindOf(column) === Kind.ash) continue;
+        const trunk = d.vec2i(x + tree.offset.x, z + tree.offset.y);
+        const foot = [trunk.x, heightOf(column) + tree.rise, trunk.y] as const;
+        trees.set(tree.leaf, (trees.get(tree.leaf) ?? 0) + 1);
+        // The lobe's turn rolls the noise's seed, which the CPU reads only in a simulation
+        const turn = tgpu['~unstable'].simulate(() => turnOf(trunk)).value;
+        for (let n = 1; n <= 4; n++) {
+          const { low, size } = shapeBox(tree.leaf, tree.tall, turn, n);
+          for (let dy = 0; dy < size.y; dy++) {
+            for (let dz = 0; dz < size.z; dz++) {
+              for (let dx = 0; dx < size.x; dx++) {
+                const [cx, cy, cz] = [foot[0] + low.x + dx, foot[1] + low.y + dy, foot[2] + low.z + dz];
+                if (at.blocks.holds(cx, cz) && at.blocks.get(cx, cy, cz) === Kind.air) holes.set(tree.leaf, (holes.get(tree.leaf) ?? 0) + 1);
+              }
+            }
+          }
+        }
+      }
+    }
+    at.destroy();
+  }
+  expect([Kind.leaf, Kind.birch, Kind.rust].map((kind) => (trees.get(kind) ?? 0) >= (kind === Kind.rust ? 3 : 30))).toEqual([true, true, true]);
+  expect(Object.fromEntries(holes)).toEqual({});
+}, 240_000);

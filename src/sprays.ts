@@ -1,11 +1,11 @@
-import { cameras, liveLists, materials, passes, shading, type Frame } from '@typegpu/kit';
+import { cameras, liveLists, passes, type Frame } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { STOREYS, VOLUME } from './cells.ts';
-import { AXES, directionOf, type Faces, HEIGHT_AT, KIND_AT, sidesOf, sprayable, sprayedUnder, towards, BOTH } from './faces.ts';
+import { AXES, directionOf, type Faces, HEIGHT_AT, KIND_AT, sidesOf, SPRAYED, sprayable, towards } from './faces.ts';
 import { GROVE, treeColorOf } from './land.ts';
 import { MARGIN, type Terrain } from './terrain.ts';
-import { facingEye } from './cards.ts';
+import * as foliage from './foliage.ts';
 
 /** The volume's faces the list can hold. */
 const CAPACITY = 1 << 18;
@@ -13,9 +13,16 @@ const CAPACITY = 1 << 18;
  * Leaves on a face: two on each of its edges, then the rest over it, twice as many on a face
  * nearer than `THICK[1]`, the extra ones growing in from there to `THICK[0]`.
  */
-const LEAVES = 16;
 const EDGED = 8;
-const THICK = [12, 24] as const;
+/**
+ * Leaves a face by its distance: each group's count, the distance it holds from, by group, and how
+ * it thins from there to the next group's half, the leaves left growing larger so the cover holds.
+ */
+const COUNTS = [4, 8, 16, 32] as const;
+const TIERS = [56, 44, 32, 16] as const;
+const sizeFor = (count: number) => (32 / count) ** 0.45;
+/** The order leaves thin in: the last half of a group's go first, so the half that stays keeps edges and middle. */
+const ORDER = tgpu.const(d.arrayOf(d.u32, 32), [0, 2, 4, 6, 8, 9, 10, 11, 1, 3, 5, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
 /** A leaf's outline, across it from -1 to 1 and along it from 0 to 1, and its four triangles. */
 const OUTLINE = tgpu.const(d.arrayOf(d.vec2f, 6), [
   d.vec2f(0, 0),
@@ -33,30 +40,20 @@ const Leaf = d.struct({
   position: d.vec4f,
   world: d.vec3f,
   color: d.vec3f,
-  /** The way out of the crown, bulging about the leaf's middle, and the face's normal it grows from. */
+  /** The way out of the crown, the leaf's bulge about its middle, and the face's normal it grows from. */
   normal: d.vec3f,
+  bend: d.vec3f,
   outward: d.vec3f,
   /** How far along the leaf, from 0 to 1, and across it, from -1 to 1. */
   up: d.f32,
-  /** How far it has faded into the face under it, from 0 to 1. */
-  faded: d.f32,
   side: d.f32,
-  sunlit: d.f32,
+  /** The sun on the leaf and through its crown, and the sky it sees: see `foliage`. */
+  sun: d.vec2f,
   sky: d.f32,
 });
 const Seen = d.struct({ color: d.vec4f });
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 
-const leafSunlit = tgpu.privateVar(d.f32);
-const shadeLeaf = tgpu
-  .fn([shading.Material, shading.Point], d.vec3f)((material, point) => {
-    'use gpu';
-    return shading.shade(material, point);
-  })
-  .with(shading.sunShadow, () => {
-    'use gpu';
-    return leafSunlit.$;
-  });
 
 /**
  * Creates the sprays: leaves standing out of the crowns' faces near the eye, placed in the vertex
@@ -83,28 +80,36 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     'use gpu';
     if (i >= faces.volumeCount()) return false;
     const face = faces.volumeFace(i);
-    if (!sprayable(where.$.leaves, 0, (face.shade >>> KIND_AT) & 31)) return false;
+    if (!sprayable(0, (face.shade >>> KIND_AT) & 31)) return false;
     const toward = fromEye(i);
     const away = std.length(toward);
-    return away < sprayedUnder(where.$.leaves).x && std.dot(toward, cameras.forwardOf(cameras.current.$)) > away * 0.55 - 1.5 && std.dot(d.vec3f(towards(directionOf(face.shape))), toward) < 1;
+    return away < SPRAYED[0] && std.dot(toward, cameras.forwardOf(cameras.current.$)) > away * 0.55 - 1.5 && std.dot(d.vec3f(towards(directionOf(face.shape))), toward) < 1;
   };
   const groupOf = (i: number) => {
     'use gpu';
-    return std.select(d.u32(0), d.u32(1), std.length(fromEye(i)) < THICK[1]);
+    const away = std.length(fromEye(i));
+    return std.select(std.select(std.select(d.u32(0), d.u32(1), away < TIERS[0]), d.u32(2), away < TIERS[1]), d.u32(3), away < TIERS[2]);
   };
   const near = liveLists.create(root, {
     capacity: CAPACITY,
     alive: tgpu.fn([d.u32], d.bool)(listedNear).pipe(eye.inject()),
     group: tgpu.fn([d.u32], d.u32)(groupOf).pipe(eye.inject()),
-    draws: [{ vertexCount: LEAVES * 12 }, { vertexCount: LEAVES * 2 * 12 }],
+    draws: COUNTS.map((count) => ({ vertexCount: count * 12 })),
     label: 'sprays',
   });
 
-  const atOf = (group: number) => (vertexIndex: number, instanceIndex: number) => {
+  const atOf = (group: number) => {
+    const count = COUNTS[group]!;
+    const half = count / 2;
+    const lo = group === 3 ? TIERS[3] : TIERS[group]!;
+    const hi = group === 3 ? TIERS[2] : group === 0 ? 1e4 : TIERS[group - 1]!;
+    const [sizeHalf, sizeAll] = [sizeFor(half), sizeFor(count)];
+    return (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const view = cameras.current.$;
     const face = faces.volumeFace(near.slot(group, instanceIndex));
-    const leaf = std.intdiv(vertexIndex, 12);
+    const nth = std.intdiv(vertexIndex, 12);
+    const leaf = ORDER.$[nth];
     const shape = OUTLINE.$[TRIANGLES.$[vertexIndex % 12]];
     const direction = directionOf(face.shape);
     const kind = (face.shade >>> KIND_AT) & 31;
@@ -128,8 +133,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     // A top's leaves lie flat to catch the sun, a side's hang, an underside's droop
     let lean = d.vec3f(d.vec3f(u) * (randf.sample() * 1.4 - 0.7) + d.vec3f(v) * (randf.sample() * 1.4 - 0.7));
     const sized = randf.sample();
-    // Beside the cards their leaves take the tile's leaves' size, so the two read as one tree
-    let long = std.select(0.22 + 0.4 * sized * sized, 0.3 + 0.15 * sized, where.$.leaves === BOTH);
+    let long = 0.3 + 0.15 * sized;
     let out = std.select(std.select(d.f32(0.85), d.f32(0.6), hanging), d.f32(0.3), top);
     let droop = std.select(d.f32(0), d.f32(0.5), hanging);
     if (leaf < EDGED) {
@@ -157,12 +161,14 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     }
     const root = d.vec3f(least) + d.vec3f(u) * spot.x + d.vec3f(v) * spot.y - outward * 0.04;
     const away = std.distance(root, view.position);
-    const sprayedTo = sprayedUnder(where.$.leaves);
-    const grown = std.saturate((sprayedTo.x - away) / sprayedTo.y);
-    const faded = 1 - grown;
-    // Nearer than `THICK[0]` the leaves grow larger, and the extra ones grow in towards it
-    const nearer = std.saturate((THICK[1] - away) / (THICK[1] - THICK[0]));
-    const scale = grown * (1 + 0.3 * nearer) * std.select(d.f32(1), nearer, leaf >= LEAVES);
+    // The leaves give way one by one across the last stretch of their reach, each at its own distance
+    const crossing = std.saturate((away - (SPRAYED[0] - SPRAYED[1])) / SPRAYED[1]);
+    const fadeAt = std.mix(0.1, 0.9, randf.sample());
+    const grown = std.saturate((fadeAt - crossing) * 5 + 0.5);
+    // Further off a face's last half of leaves goes, the rest growing to keep its cover
+    const thinned = std.saturate((hi - away) / (hi - lo));
+    const nearer = std.saturate((TIERS[2] - away) / (TIERS[2] - TIERS[3]));
+    const scale = grown * (1 + 0.3 * nearer) * std.mix(sizeHalf, sizeAll, thinned) * std.select(d.f32(1), thinned, nth >= half);
     // The wind leans their tips, gusts crossing a canopy as they cross a lawn
     let reach = std.normalize(outward * out + lean - d.vec3f(0, droop, 0));
     const gust = perlin2d.sample(root.xz * 0.05 + time.$ * 0.3 * WIND) * 0.5 + 0.35;
@@ -172,19 +178,14 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     const flat = d.vec3f(u) * std.cos(turn) + d.vec3f(v) * std.sin(turn) + outward * 0.2;
     const wide = std.normalize(flat - reach * std.dot(flat, reach) + d.vec3f(1e-4, 0, 0));
     const normal = std.normalize(std.cross(wide, reach));
-    // Lit as the crown's mass, as the cards are: the way out of the crown, from the cell's open
-    // sides, each leaf bulging a little about its middle
-    let crownward = d.vec3f(0, 0.25, 0);
-    for (let open = d.u32(0); open < 6; open++) {
-      if (openAt(cell + towards(open))) crownward += d.vec3f(towards(open));
-    }
-    const lit = std.normalize(crownward) + (wide * shape.x + reach * (shape.y - 0.5)) * 0.35;
+    // Lit as the crown's mass, each leaf bulging a little about its middle
+    const bend = (wide * shape.x + reach * (shape.y - 0.5)) * 0.35;
     const length = long * scale;
-    const width = length * std.select(d.f32(0.45), d.f32(0.5), where.$.leaves === BOTH);
+    const width = length * 0.5;
     // Each leaf cups a little across its middle
     const world = root + reach * (shape.y * length) + wide * (shape.x * width) + normal * (shape.x * shape.x * width * 0.25);
     if (scale <= 0) {
-      return Leaf({ position: NOWHERE, world, color: d.vec3f(), normal: lit, outward, up: 0, faded: 0, side: 0, sunlit: 0, sky: 0 });
+      return Leaf({ position: NOWHERE, world, color: d.vec3f(), normal: outward, bend, outward, up: 0, side: 0, sun: d.vec2f(), sky: 0 });
     }
 
     // Shaded by its place in the crown as the face under it is
@@ -194,42 +195,31 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     const upright = std.abs(outward.y) < 0.5;
     let height = (under + std.saturate(world.y - d.f32(least.y))) / (under + 1 + over);
     if (!upright) height = std.select(under / (under + 1 + over), (under + 1) / (under + 1 + over), outward.y > 0);
-    const cap = std.select(std.select(d.f32(1), d.f32(1.12), outward.y > 0.5), d.f32(0.7), outward.y < -0.5);
-    const shaded = std.mix(0.5, 1.2, std.smoothstep(0, 1, height)) * cap;
-    // Fading, a leaf's tone eases to the face's
-    const color = treeColorOf(kind, std.floor(d.vec2f(cell.xz) / GROVE)) * shaded * std.mix(0.82 + 0.36 * randf.sample(), 1, faded);
+    const way = foliage.crownWayOf(root, outward, height);
+    const color = foliage.leafColorOf(treeColorOf(kind, std.floor(d.vec2f(cell.xz) / GROVE)), randf.sample(), d.f32(1), d.f32(1));
     return Leaf({
       position: view.viewProjection * d.vec4f(world, 1),
       world,
       color,
-      normal: lit,
+      normal: way,
+      bend,
       outward,
       up: shape.y,
-      faded,
       side: shape.x,
-      sunlit: shading.sunShare(shading.pointAt(root + outward * 0.3, outward)),
-      sky: shelterAt(root + outward * 0.5, d.f32(1)),
+      sun: foliage.sunOf(d.vec3f(cell) + 0.5, outward, (1 - height) * (under + 1 + over)),
+      sky: foliage.skyOf(height, shelterAt(root + outward * 0.5, d.f32(1))),
     });
+  };
   };
 
   const pixelOf = (leaf: d.Infer<typeof Leaf>) => {
     'use gpu';
-    // Fading, a leaf loses its rib and shades as the face under it, so the last cells of the reach meet the flat crowns
-    const rib = std.mix(1 - 0.25 * leaf.side * leaf.side + 0.1 * std.saturate(1 - std.abs(leaf.side) * 6), 1, leaf.faded);
-    const color = leaf.color * rib * std.mix(0.88 + 0.2 * leaf.up, 1, leaf.faded) * std.mix(0.7, 1, leaf.sky);
-    const sun = shading.towardsSun();
-    const point = shading.pointAt(leaf.world, facingEye(std.normalize(std.mix(std.normalize(leaf.normal), leaf.outward, leaf.faded)), leaf.world));
-    const air = shading.settings();
-    const through = std.pow(std.saturate(-std.dot(point.view, sun)), 4) * leaf.sunlit * (1 - leaf.faded);
-    const material = materials.matte(color);
-    material.occlusion = (0.6 + 0.4 * leaf.up) * leaf.sky;
-    leafSunlit.$ = leaf.sunlit;
-    const lit = shadeLeaf(material, point) + color * air.sunColor * (air.sunIntensity * through * 0.3);
-    return Seen({ color: d.vec4f(lit, 1) });
+    const color = leaf.color * foliage.ribOf(leaf.side, leaf.up);
+    return Seen({ color: d.vec4f(foliage.leafLit(color, leaf.world, std.normalize(leaf.normal), leaf.bend, leaf.sun, leaf.sky, foliage.WRAP), 1) });
   };
 
   return {
-    drawings: [0, 1].map((group) =>
+    drawings: COUNTS.map((_, group) =>
       passes.drawing({
         label: `sprays ${group}`,
         Vertex: Leaf,

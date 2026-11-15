@@ -26,16 +26,18 @@ import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fluidOf from './fluid.ts';
+import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as spraysOf from './sprays.ts';
-import * as cardsOf from './cards.ts';
+import * as fringesOf from './fringes.ts';
 import * as highlightOf from './highlight.ts';
 import { Kind, NEAR } from './cells.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
+import * as foliage from './foliage.ts';
 import * as skyOf from './sky.ts';
 import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
@@ -204,12 +206,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     return Math.max(rise, air.updraft(x, y, z));
   };
-  /** Whether a point is in water: in the window, under the water a column holds; out of it, in the sea. */
+  /**
+   * Whether a point is in water: in the window, under the water a column holds and over its ground,
+   * the top of its highest solid cell, so a cave under a lake is air; out of it, in the sea.
+   */
   const wet = (x: number, y: number, z: number) => {
     const depths = fluid.depthsAt(x, z);
     if (!depths) return blocks.wet(x, y, z);
-    const [cx, cz] = [Math.floor(x), Math.floor(z)];
-    return depths.water > fluidOf.WET && y < blocks.ground(cx, cz) + depths.lava + depths.water && !blocks.solid(cx, Math.floor(y), cz);
+    const ground = blocks.ground(Math.floor(x), Math.floor(z));
+    return depths.water > fluidOf.WET && y >= ground && y < ground + depths.lava + depths.water;
   };
   const player = playerOf.create({ solid: blocks.solid, wet, updraft });
   let editor: ReturnType<typeof editorOf.create> | undefined;
@@ -217,6 +222,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
+  const falls = fallsOf.create(root, fluid, time);
   const pixels = options.pixels ?? 2560 * 1440;
   /** How many times smaller per side the world is drawn than TAA resolves it. */
   let upscale = options.upscale ?? 1;
@@ -248,6 +254,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
   const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY });
   const sheet = sheetOf.create(root, time);
+  // A crown's leaves read the sun once over its trunk, in the sun's shadow and the clouds'
+  const crownSun = (cell: d.v3f, top: number) => {
+    'use gpu';
+    const over = foliage.overOf(cell, top);
+    return shadow.sunAt(over) * sheet.shadowAt(over);
+  };
   const day = skyOf.create(
     root,
     lamps,
@@ -261,7 +273,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const grass = grassOf.create(terrain, time, shown);
   const pebbles = pebblesOf.create(terrain);
   const sprays = spraysOf.create(root, faces, terrain, time, view);
-  const cards = cardsOf.create(root, faces, terrain, time, view);
+  const fringes = fringesOf.create(faces, terrain);
   const effects = effectsOf.create(root, view);
   const creatures = creaturesOf.create(blocks, player, KNOLLS, flare, Math.random, (x, y, z) =>
     effects.chip(Math.floor(x), Math.floor(y) - 1, Math.floor(z), blocks.get(Math.floor(x), Math.floor(y) - 1, Math.floor(z))),
@@ -296,6 +308,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const scene = passes
     .create(root, screen, { hdr: passes.color, depth: passes.depth }, { ...depthed, label: 'main', shared: fadesRead })
     .pipe(view.inject())
+    .pipe((cfg) => cfg.with(foliage.crownSun, crownSun))
     .pipe(gradients.inject())
     .beneath(light.inject());
   // The window's water and the far water's boxes, in front of the land, for the sea to read: the
@@ -328,7 +341,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...sprays.drawings.map((drawing) => scene.add(drawing)), scene.add(cards.drawing)] },
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...sprays.drawings.map((drawing) => scene.add(drawing)), scene.add(fringes.drawing)] },
     { name: 'bodies', drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)] },
     { name: 'sky', drawn: [scene.add(day.background), scene.add(aimed.drawing)] },
   ];
@@ -338,7 +351,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let split = false;
   const nearestOf = faces.nearestDepth.map((drawing) => nearest.add(drawing));
   const fading = [fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
-  const waves = [boxed.add(fluid.water), boxed.add(sea.tops)];
+  const waves = [boxed.add(fluid.water), boxed.add(falls.bodies), boxed.add(sea.tops)];
   const coverage = options.coverage && {
     nearest: passes.create(root, screen, { probeMin: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
     counted: passes.create(root, screen, { probeSum: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
@@ -379,7 +392,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = performance.now();
-  await pipelines.compile([terrain, fluid, sea, faces, sprays, cards, shadow, sheet, day, effects, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, sprays, shadow, sheet, day, effects, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
   player.position.splice(0, 3, ...SPAWN.position);
@@ -850,11 +863,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       return flight !== undefined;
     },
 
-    /** Paints the leaves in treatment `treatment` of `faces.LEAVES`: a temporary switch. */
-    paintLeaves(treatment: number) {
-      terrain.paintLeaves(treatment);
-    },
-
     /** Draws the world at full size or `UPSCALE` times smaller per side, and says how many times smaller. */
     toggleUpscale() {
       upscale = upscale === 1 ? UPSCALE : 1;
@@ -1039,7 +1047,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       fluid.record(frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, eye[0], eye[1], eye[2]);
       sprays.record(frame);
-      cards.record(frame);
       sea.record(frame, wet);
       let bodiesNear = false;
       for (let i = 0; i < creatures.actors.length && !bodiesNear; i++) {
@@ -1067,6 +1074,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         coverage.nearest.record(frame, covered.nearest, cleared.probeMin);
         coverage.counted.record(frame, covered.counted, cleared.probeSum);
       }
+      falls.record(frame);
       boxed.record(frame, waves, cleared.waves);
       over.record(frame, water);
       level.record(frame, surfaced, kept);
@@ -1080,7 +1088,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, sprays, cards, faces, sea, fluid, terrain, gradients]) {
+      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, sprays, faces, sea, falls, fluid, terrain, gradients]) {
         made.destroy();
       }
     },

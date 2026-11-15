@@ -8,6 +8,8 @@ const LAYERS = [
 ] as const;
 /** How far, in tiles, a texel's leaf centre may lie from it, as blue and alpha hold it. */
 export const SPAN = 0.25;
+/** Cells a leaf tile spans on the far crowns, so their leaves are the sprays' size where they hand over. */
+export const FAR = 1.5;
 
 /**
  * Paints the leaf tile: a few dozen pointed leaves with a midrib in overlapping layers, darker

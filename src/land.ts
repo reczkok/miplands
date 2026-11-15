@@ -1248,7 +1248,7 @@ export const crownOf = (leaf: number, tall: number, turn: number) => {
   return Crown({ centre: d.vec3f(0.5 + pushed.x, bottom + high, 0.5 + pushed.y), wide, high });
 };
 /** The first cell and the count of cells whose middles lie within `half` of `centre`. */
-const spanOf = (centre: number, half: number) => {
+export const spanOf = (centre: number, half: number) => {
   'use gpu';
   const low = d.i32(std.ceil(centre - half - 0.5));
   return d.vec2i(low, std.max(d.i32(std.floor(centre + half - 0.5)) - low + 1, 1));
@@ -1257,10 +1257,10 @@ const spanOf = (centre: number, half: number) => {
 /**
  * The kind of a tree's cell `offset` from its foot, standing on `trunk`: bark, leaf or air. A fir
  * is a trunk through one-cell plates, each a diamond, a cell of trunk and sky between them,
- * narrowing to a two-cell spike; a broadleaf or birch is the cells of its crown's ellipsoid, a fifth
- * of those on its surface rolled out (a third on a birch) and a few just outside rolled in, per
- * tree and cell. Its boxes, `shapeBox`, are what `faces` draws a far tree with, so a tree keeps its
- * shape when the volume takes it over from a ring.
+ * narrowing to a two-cell spike; a broadleaf or birch is its crown's boxes, full, and past them the
+ * cells of its crown's ellipsoid, a fifth of those on its surface rolled out (a third on a birch)
+ * and a few just outside rolled in, per tree and cell. Its boxes, `shapeBox`, are what `faces`
+ * draws a far tree with, so a tree keeps its shape when the volume takes it over from a ring.
  */
 export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, trunk) => {
   'use gpu';
@@ -1277,8 +1277,14 @@ export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, tr
     return std.select(d.u32(0), tree.leaf, std.max(x, z) <= r && x + z <= r + (r >> 1));
   }
   const birch = tree.leaf === Kind.birch;
-  const crown = crownOf(tree.leaf, tree.tall, turnOf(trunk));
+  const turn = turnOf(trunk);
+  const crown = crownOf(tree.leaf, tree.tall, turn);
   if (centred && offset.y >= 0 && d.f32(offset.y) < crown.centre.y) return std.select(d.u32(Kind.wood), d.u32(Kind.bark), birch);
+  // The crown's boxes are its body, full, as the rings draw it far off
+  for (let n = 1; n <= 4; n++) {
+    const part = shapeBox(tree.leaf, tree.tall, turn, n);
+    if (std.all(std.ge(offset, part.low)) && std.all(std.lt(offset, part.low + part.size))) return tree.leaf;
+  }
   const off = (d.vec3f(offset) + 0.5 - crown.centre) / d.vec3f(crown.wide, crown.high, crown.wide);
   const q = std.dot(off, off);
   if (q > 1.35) return d.u32(0);

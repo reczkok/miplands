@@ -70,8 +70,6 @@ const Where = d.struct({
   /** The height of the volume's lowest layer. */
   floor: d.i32,
   edits: d.u32,
-  /** Which of the leaves' treatments `faces` paints: a temporary switch. */
-  leaves: d.u32,
 });
 /**
  * How many big blasts' footprints the land keeps burnt. A scene that keeps more drops its oldest,
@@ -605,8 +603,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   const redone = Array.from({ length: LEVELS }, () => d.vec4i());
   /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
   let forced = 0;
-  /** Which of the leaves' treatments `faces` paints. */
-  let leaves = 0;
 
   /**
    * The highest land under the volume's columns, by level 2's map, with a tree and a cell's
@@ -764,7 +760,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
 
       if (moved) scroll(frame, moved, whole);
       editor?.upload(origins, kept, redone, floor, moved, shifted, counts);
-      where.write({ levels: origins, kept, redone, moved, floor, edits: counts.edits, leaves });
+      where.write({ levels: origins, kept, redone, moved, floor, edits: counts.edits });
 
       let pass = frame.encoder.beginComputePass();
       if (moved || counts.patches) {
@@ -879,12 +875,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     /** Fills the levels `levels` has a bit for again at the next frame, the volume with level 0: for timing. */
     refill(levels: number) {
       forced |= levels;
-    },
-
-    /** Paints the leaves in treatment `treatment`: a temporary switch. */
-    paintLeaves(treatment: number) {
-      leaves = treatment;
-      where.writePartial({ leaves });
     },
 
     /**

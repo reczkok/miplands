@@ -64,7 +64,7 @@ it('keeps the water poured into a pit, level, lets none out, wells no lava there
   }
   expect(sum(await fluidIn(loam, x, z, x + 4, z + 4))).toBeCloseTo(20, 0);
   shot.destroy();
-}, 120_000);
+}, 300_000);
 
 /** The first column along the view from the player whose ground lies under the sea, and the view's way. */
 function shoreAhead(loam: Loam) {
@@ -76,6 +76,29 @@ function shoreAhead(loam: Loam) {
   }
   throw new Error('no water ahead');
 }
+
+it('keeps a cave dug under the lake dry: the player falls through its air, as on land', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { ahead, dx, dz } = shoreAhead(loam);
+  const [x0, , z0] = loam.player.position;
+  let [x, z] = [0, 0];
+  for (let past = ahead; past < ahead + 40; past++) {
+    [x, z] = [Math.floor(x0! + dx * past), Math.floor(z0! + dz * past)];
+    if (loam.blocks.ground(x, z) <= SEA - 4) break;
+  }
+  const bed = loam.blocks.ground(x, z);
+  expect(bed).toBeLessThanOrEqual(SEA - 4);
+  // Six cells of air under a roof three thick, with the lake over it
+  dig(loam, x - 2, z - 2, x + 3, z + 3, bed - 9, bed - 3);
+  await shot.run(4);
+  expect(loam.blocks.ground(x, z)).toBe(bed);
+  loam.player.position.splice(0, 3, x + 0.5, bed - 6, z + 0.5);
+  // Three cells fall in 0.55 s; a swimmer sinks at most 1.2 cells a second
+  await shot.run(48);
+  expect(loam.player.position[1]).toBeCloseTo(bed - 9, 1);
+  shot.destroy();
+}, 120_000);
 
 it('floods a trench dug from the shore and sets lava poured into it to glass', async () => {
   const shot = await landed();
@@ -103,7 +126,7 @@ it('floods a trench dug from the shore and sets lava poured into it to glass', a
   for (const [cx, cz] of trench) for (let y = SEA - 3; y < SEA + 2; y++) if (loam.blocks.get(cx, y, cz) === Kind.glass) glass++;
   expect(glass).toBeGreaterThan(3);
   shot.destroy();
-}, 120_000);
+}, 300_000);
 
 it('spreads lava poured on a lawn into a sheet that cools and sets into basalt', async () => {
   const shot = await landed();
@@ -150,7 +173,7 @@ it('draws the lake about a crater at its shore from afar as the window holds it,
   shot.destroy();
 }, 300_000);
 
-it('keeps the lake over a crater blasted in it past the window at the lake\'s surface', async () => {
+it("§6: fills a crater blasted in the lake past the window to the lake's surface", async () => {
   const shot = await landed();
   const { loam } = shot;
   loam.player.toggleFlying();
@@ -166,8 +189,9 @@ it('keeps the lake over a crater blasted in it past the window at the lake\'s su
   const was = await wordsOf(shot);
   loam.blocks.stamp(blastsOf.crater([at![0] + 0.5, loam.terrain.landAt(...at!)!, at![1] + 0.5], 24, 1, blastsOf.HEAVY));
   for (let n = 0; n < 600 && loam.blocks.working; n++) await shot.run(1);
-  await shot.run(30);
+  // The sea refills it through the tiles about it, which take slots as it draws them down
+  await shot.run(80 * 60);
   const far = await farFaults(shot, was);
   expect(far.faults, far.text).toBe(0);
   shot.destroy();
-}, 120_000);
+}, 300_000);

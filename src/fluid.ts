@@ -2,6 +2,7 @@ import { bindings, cameras, clock, materials, passes, readback, shading, type Fr
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { sequence } from './blasts.ts';
+import { FALL } from './falls.ts';
 import { placeOf, SIDE, tileKey } from './bricks.ts';
 import { SEA, VOLUME } from './cells.ts';
 import { heightOf, LEVEL, stillOf, volcanoNear } from './land.ts';
@@ -60,6 +61,8 @@ const RING = 4096;
 const TILE = 16;
 /** The side of the square of columns about the player read back every frame, in columns. */
 const PROBED = 8;
+/** Seconds of steps a pour waits for a tile it reaches to be stepped before it is dropped. */
+const WAITS = 30;
 /** Pours running at once. */
 const POURS = 16;
 
@@ -285,6 +288,9 @@ interface Running {
   lava: number;
   hot: boolean;
   left: number;
+  /** Seconds of steps it has been held back for, since it last ran. */
+  held: number;
+  dropped?: () => unknown;
 }
 
 /**
@@ -940,9 +946,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /**
    * About a corner where four columns meet, the highest surface of the fluid over those that hold
    * it, so water spills over a step's lip rather than dipping under it, their mean depth, water's
-   * drift and churn or lava's heat, and how many hold it.
+   * drift and churn or lava's heat, and how many hold it; surfaces over `under` are left out.
    */
-  const aroundCorner = (corner: d.v2i, lava: boolean) => {
+  const aroundCorner = (corner: d.v2i, lava: boolean, under: number) => {
     'use gpu';
     let top = d.f32(-1e9);
     let sums = d.vec4f();
@@ -954,8 +960,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       if (!within(local)) continue;
       const there = held.$[slotOf(column)];
       const amount = std.select(there.water, there.lava, lava);
-      if (amount > WET) {
-        top = std.max(top, groundAt(local) + there.lava + std.select(there.water, d.f32(0), lava));
+      const surface = groundAt(local) + there.lava + std.select(there.water, d.f32(0), lava);
+      if (amount > WET && surface <= under) {
+        top = std.max(top, surface);
         sums += d.vec4f(amount, there.churn, there.drift);
         melt += there.melt;
         wet += 1;
@@ -980,10 +987,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     'use gpu';
     const corner = quadOf(vertexIndex, false);
     if (corner.z === 0) return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0 });
-    const here = aroundCorner(corner.xy, false);
+    const own = columnAt(corner.xy - QUAD.$[vertexIndex % 6]);
+    // Surfaces a fall's height over this column's are a fall's foot or lip: the water does not join them
+    const under = own.x + own.y + own.z + FALL;
+    const here = aroundCorner(corner.xy, false, under);
     let heights = d.vec4f();
     for (let side = 0; side < 4; side++) {
-      const there = aroundCorner(corner.xy + SIDES.$[side], false);
+      const there = aroundCorner(corner.xy + SIDES.$[side], false, under);
       heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.select(here.top, there.top, there.wet > 0);
     }
     const world = d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y));
@@ -1003,7 +1013,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     'use gpu';
     const corner = quadOf(vertexIndex, true);
     if (corner.z === 0) return Flow({ position: NOWHERE, world: d.vec3f(), near: d.vec3f(), melt: 0 });
-    const around = aroundCorner(corner.xy, true);
+    const around = aroundCorner(corner.xy, true, d.f32(1e9));
     const world = d.vec3f(d.f32(corner.x), around.top, d.f32(corner.y));
     const view = cameras.current.$;
     return Flow({ position: view.viewProjection * d.vec4f(world, 1), world, near: world - view.position, melt: around.melt });
@@ -1066,7 +1076,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** The window's least tile when it last took its columns. */
   let corner: [number, number] | undefined;
   const tileSlots = new Uint32Array(2 * TILES * TILES);
-  const stats = { claimed: 0, refused: 0, woken: 0, slept: 0, over: 0, served: 0, laid: 0, latency: 0, awake: 0, stepping: 0, heads: 0, flowing: 0, moving: 0, released: 0 };
+  const stats = { claimed: 0, refused: 0, woken: 0, slept: 0, released: 0, awake: 0, stepping: 0 };
   /** The tiles to write into their slots this frame, by key, and the list the GPU takes. */
   const writes = new Set<number>();
   const stored = Array.from({ length: TILES * TILES }, () => d.vec4i());
@@ -1125,9 +1135,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       queue.delete(nearest);
       serving = true;
-      if (wake(...placeOf(nearest)) >= 0) {
-        stats.served++;
-      }
+      wake(...placeOf(nearest));
       serving = false;
     }
   };
@@ -1152,7 +1160,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     // free entry goes to the waiting tile nearest the eye
     const index = awakeKeys.indexOf(-1);
     if (index < 0 || (queue.size > 0 && !serving)) {
-      if (!queue.has(key)) stats.over++;
       queue.add(key);
       return -1;
     }
@@ -1208,8 +1215,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    * so the next packet asks again.
    */
   const keepAwake = (act: Uint32Array, packet: typeof filling) => {
-    stats.latency = frames - packet.frame;
-    stats.heads = stats.flowing = stats.moving = 0;
     farChanged = true;
     for (let index = 0; index < high; index++) {
       if (!ready[index] || generations[index] !== packet.generations[index]) continue;
@@ -1224,14 +1229,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         if (queue.has(tileKey(bx + dx, bz + dz))) heads &= ~(1 << side);
       });
       let loud = (marks & FLOWING) !== 0 || heads !== 0 || terrain.bedding(index) || sourced(bx, bz);
-      if (marks & 15) stats.heads++;
-      if (marks & FLOWING) stats.flowing++;
       if (sinceLaid[index]! + moved >= LAYS_AT) {
         terrain.watered(bx, bz);
-        stats.laid++;
         sinceLaid[index] = 0;
         loud = true;
-        stats.moving++;
       } else sinceLaid[index]! += moved;
       ways.forEach(([dx, dz], side) => {
         if (marks & (1 << side)) wake(bx + dx, bz + dz);
@@ -1298,6 +1299,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   return {
     cells,
     columnAt,
+    /** Where a world column of the window sends its water, in cells a second towards +x, -x, +z and -z. */
+    outAt: (column: d.v2i) => {
+      'use gpu';
+      if (!within(column - cornerOf())) return d.vec4f();
+      return d.vec4f(held.$[slotOf(column)].waterOut);
+    },
     warmthAt,
     /** The window's corner, in world columns. */
     cornerOf,
@@ -1342,12 +1349,14 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     /**
      * Pours water and lava, in cells a second, on each column within `reach` of a point for
      * `seconds` of the steps. With `hot`, lava wells only from hot rock, a volcano's. Lava pours
-     * only in the window. Returns whether it runs: past 16 running at once, a pour is refused.
+     * only in the window. Returns whether it runs: past 16 running at once, a pour is refused. A
+     * pour held back for 30 seconds of steps by a tile past the window that is never stepped is
+     * dropped, and calls `dropped`.
      */
-    pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; lava?: number; hot?: boolean }) {
+    pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; lava?: number; hot?: boolean; dropped?: () => unknown }) {
       if (running.length >= POURS) return false;
-      const { seconds, reach = 0.5, water = 0, lava = 0, hot = false } = options;
-      const pour: Running = { at: [Math.floor(x), Math.floor(z)], reach, water, lava, hot, left: seconds };
+      const { seconds, reach = 0.5, water = 0, lava = 0, hot = false, dropped } = options;
+      const pour: Running = { at: [Math.floor(x), Math.floor(z)], reach, water, lava, hot, left: seconds, held: 0, dropped };
       running.push(pour);
       // Whoever steps a column pours on it: the window's tiles take slots, the tiles past it wake
       sourcedTiles(pour, (bx, bz) => {
@@ -1364,7 +1373,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
 
     awakeSlots: () => farTiles.filter((tile) => tile.slot !== SHUT).map((tile) => [tile.tile.x, tile.tile.y, tile.slot] as const),
 
-    /** The tiles given their own water so far, and those refused it with the pools full. */
+    /**
+     * The tiles given their own water so far and those refused it with the pools full; those woken,
+     * put to sleep and whose slots went back; those awake and stepping now, and waiting.
+     */
     get pooled() {
       return { ...stats, waiting: queue.size };
     },
@@ -1574,9 +1586,15 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             const index = awakeOf.get(tileKey(bx, bz));
             if (!inWindow(bx, bz) && (index === undefined || !ready[index] || farTiles[index]!.slot === SHUT)) stepped = false;
           });
+          pour.held = stepped ? 0 : pour.held + steps * STEP;
           return stepped && (pour.left -= steps * STEP) >= 0;
         });
-        for (let n = running.length - 1; n >= 0; n--) if (running[n]!.left < 0) running.splice(n, 1);
+        for (let n = running.length - 1; n >= 0; n--) {
+          const pour = running[n]!;
+          if (pour.left >= 0 && pour.held < WAITS) continue;
+          running.splice(n, 1);
+          if (pour.left >= 0) pour.dropped?.();
+        }
         pours.write({
           count: pouring.length,
           items: Array.from({ length: POURS }, (_, n) => {

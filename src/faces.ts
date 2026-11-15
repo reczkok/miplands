@@ -1,3 +1,4 @@
+import * as foliage from './foliage.ts';
 import {
   bindings,
   cameras,
@@ -14,7 +15,7 @@ import { d, std, tgpu, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform 
 import { DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME } from './cells.ts';
 import { REACH as BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
-import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, treeColorOf, treeOf, trunkBase, trunkOf, turfOf, turnOf, unpackLook } from './land.ts';
+import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, treeColorOf, treeOf, trunkBase, turfOf, turnOf, unpackLook } from './land.ts';
 import { LEVELS, levelReach, MARGIN, SPAN, STEP, type Terrain } from './terrain.ts';
 import { leafTile } from './leaftile.ts';
 
@@ -136,6 +137,8 @@ const [TILT, EDGE_ON] = [0.6, 0.05];
 const Face = d.struct({ x: d.i32, z: d.i32, shape: d.u32, shade: d.u32 });
 const SIZE_MASK = 0xfff;
 const DIRECTION_SHIFT = 24;
+/** A leaf face's grove of the four round its middle, as `foliage.aroundNear` picks it. */
+const GROVE_SHIFT = 27;
 const DRY_AT = 8;
 export const KIND_AT = 11;
 const REGION_AT = 16;
@@ -167,32 +170,25 @@ const crownBits = (under: number, over: number) => {
 };
 /** How much light a crown lets through towards the eye against a low sun. */
 const GLOW = 0.7;
-/** The leaves' treatments, which `Where.leaves` picks: a temporary switch. */
-export const LEAVES = ['leaves', 'cards', 'clumps', 'dabs', 'quiet', 'today', 'sprays'] as const;
-export const [BOTH, CARDS, CLUMPS, DABS, QUIET, TODAY, SPRAYS] = [0, 1, 2, 3, 4, 5, 6];
-/** Sprays of leaves stand on the crowns' faces this near the eye, shrinking into them over the last `SPRAYED[1]`. */
-export const SPRAYED = [32, 8] as const;
-/** Under both, sprays stand this near and shrink over the last `CROSSED[1]` as the cards grow over it. */
-export const CROSSED = [22, 10] as const;
-/** How near sprays stand under `treatment`, and the last stretch they shrink over. */
-export const sprayedUnder = (treatment: number) => {
+/** Sprays stand this near, growing in leaf by leaf over the last `SPRAYED[1]` on the crown's blocks, which stay. */
+export const SPRAYED = [42, 16] as const;
+/**
+ * The faces under the sprays sink and darken from `SUNK[0]` to `SUNK[1]` cells, as the 32 leaves
+ * a face come to cover them; further off a crown's blocks are its full, plainly lit body.
+ */
+const SUNK = [16, 8] as const;
+/** How far a face under sprays has turned into the crown's sunk shade at `distance`. */
+const coreOf = (distance: number) => {
   'use gpu';
-  return std.select(d.vec2f(SPRAYED[0], SPRAYED[1]), d.vec2f(CROSSED[0], CROSSED[1]), treatment === BOTH);
+  return std.saturate((SUNK[0] - distance) / (SUNK[0] - SUNK[1]));
 };
-/** Cards stand on a broadleaf crown's cells this near the eye, shrinking into their cell over the last `CARDED[1]`. */
-export const CARDED = [44, 10] as const;
 /** How far, in cells, a face under sprays sinks into its crown, and how dark it turns there: the crown's shade. */
 const [SINK, CORE] = [0.33, 0.35];
-/** Whether a face of `kind` in `region` carries sprays under treatment `treatment`: a broadleaf's in the volume. */
-export const sprayable = (treatment: number, region: number, kind: number) => {
+/** Whether a face of `kind` in `region` carries sprays: a broadleaf's in the volume. */
+export const sprayable = (region: number, kind: number) => {
   'use gpu';
-  return (treatment === SPRAYS || treatment === BOTH) && region === 0 && leafy(kind) && kind !== Kind.fir;
+  return region === 0 && leafy(kind) && kind !== Kind.fir;
 };
-/**
- * The painted leaves: cycles a cell, the pattern's values under which a gap shows
- * and over which a tip, and the mean of its three tones.
- */
-const [LEAF_GRAIN, LEAF_GAP, LEAF_TIP, LEAF_MEAN] = [7, -0.12, 0.15, 0.91];
 /**
  * Over this many of its cells before a level starts to fade into the next, its land's look turns
  * to the coarser level's, so the two trade pixels that look alike.
@@ -315,6 +311,8 @@ const Corner = d.struct({
   shape: d.u32,
   /** The face's shade, then its region. */
   shade: d.u32,
+  /** A leaf face's trunk: the nearest to the middle of its cell, which is the crown's it belongs to. */
+  trunk: d.vec2f,
 });
 const Seen = d.struct({ color: d.vec4f });
 const Box = d.struct({ low: d.vec3f, extent: d.vec3f, cell: d.f32 });
@@ -380,10 +378,16 @@ export function create(
       return;
     }
     const sizes = d.vec2u(size - 1);
+    let grove = d.u32(0);
+    if (leafy(kind)) {
+      const along = sidesOf(direction);
+      const middle = d.vec2f(corner.xz) + d.vec3f(AXES.$[along.x]).xz * (d.f32(size.x) * 0.5) + d.vec3f(AXES.$[along.y]).xz * (d.f32(size.y) * 0.5) - d.vec3f(towards(direction)).xz * 0.5;
+      grove = foliage.aroundNear(middle);
+    }
     faces.$[STARTS_AT.$[region] + slot] = Face({
       x: corner.x,
       z: corner.z,
-      shape: sizes.x | (sizes.y << 12) | (direction << DIRECTION_SHIFT),
+      shape: sizes.x | (sizes.y << 12) | (direction << DIRECTION_SHIFT) | (grove << GROVE_SHIFT),
       shade: shade | (kind << KIND_AT) | (region << REGION_AT) | (d.u32(corner.y) << HEIGHT_AT),
     });
   });
@@ -775,6 +779,11 @@ export function create(
         world.y += slid - own;
       }
     }
+    let trunk = d.vec2f();
+    if (leafy((face.shade >>> KIND_AT) & 0x1f)) {
+      const middle = d.vec2f(d.f32(face.x), d.f32(face.z)) + d.vec3f(AXES.$[along.x]).xz * (size.x * 0.5) + d.vec3f(AXES.$[along.y]).xz * (size.y * 0.5) - d.vec3f(towards(direction)).xz * 0.5;
+      trunk = foliage.trunkAround(middle, (face.shape >>> GROVE_SHIFT) & 3);
+    }
     return Corner({
       position: cameras.current.$.viewProjection * d.vec4f(world, 1),
       world,
@@ -784,6 +793,7 @@ export function create(
       below: std.select(d.f32(0), tall * (1 - up), side),
       shape: face.shape,
       shade: face.shade,
+      trunk,
     });
   };
   const at = (vertexIndex: number, _instanceIndex: number) => {
@@ -1144,7 +1154,8 @@ export function create(
         const band = std.select(0.85 + 0.25 * randf.sample(), 0.6 + 0.65 * randf.sample(), clay);
         color *= std.mix(std.select(d.f32(0.975), 0.925, clay), band, kept(6, footprint * 3));
       }
-      const calm = std.select(d.f32(1), std.select(std.select(std.select(d.f32(0), d.f32(0.08), where.$.leaves === TODAY), d.f32(0.23), where.$.leaves === QUIET), d.f32(0), where.$.leaves === CARDS || where.$.leaves === BOTH), leafy(kind));
+      // A crown takes its grain from its painted leaves, not the pattern's
+      const calm = std.select(d.f32(1), d.f32(0), leafy(kind));
       color *= std.max(1 + (detail - 1) * (std.select(2.8, 2.2, aligned) * calm), 0.35);
       // Each block of the volume and the finest ring differs a little in tone from the next
       randf.seed3(std.floor(at - facing * 0.5));
@@ -1164,6 +1175,14 @@ export function create(
     const crowned = leafy(kind) && region <= 4;
     let height = d.f32(1);
     let thin = d.f32(0);
+    // Under the fringe a broadleaf's face shows the fringe's own leaves, lit as every leaf is
+    let leafing = false;
+    let albedo = d.vec3f();
+    let leafWay = d.vec3f(0, 1, 0);
+    let leafTop = d.f32(0);
+    let leafCell = d.vec3f();
+    let leafNudge = d.vec3f();
+    let leafBend = d.vec3f();
     if (leafy(kind)) {
       const near = std.saturate(2 - footprint * 2.5);
       const far = std.saturate(2 - footprint * 0.5) * (1 - smoothing * 0.5);
@@ -1179,60 +1198,26 @@ export function create(
       }
       if (!crowned) color *= std.select(std.select(d.f32(1), d.f32(1.12), facing.y > 0.5), d.f32(0.55), facing.y < -0.5);
       if (crowned) {
-        // Leaves at leaf scale: dark gaps, leaves and light tips with edges, laid by the face's
-        // place in the world, turning to their mean before they are finer than a pixel
-        const treatment = where.$.leaves;
         // Under sprays a face is the crown's shade, seen between the leaves; past their reach, and
         // on a fir, which carries none, it takes the look the sprays fade into
-        const sprayed = sprayable(treatment, region, kind);
-        const sprayedTo = sprayedUnder(treatment);
-        const bare = std.select(d.f32(1), std.smoothstep(sprayedTo.x - sprayedTo.y, sprayedTo.x, std.length(corner.near)), sprayed);
-        let painting = treatment;
-        if (treatment === SPRAYS) painting = DABS;
-        if (treatment === BOTH) painting = CARDS;
-        let painted = d.f32(1);
-        if (painting === CARDS) {
-          // The leaf tile, one to a cell: leaves over the crown's shade, a fir's darker
-          const tile = std.textureSampleGrad(patterns.$, smooth.$, uv, LEAF_LAYER, across, down);
-          const covered = std.smoothstep(0.04, 0.2, tile.x);
-          painted = std.mix(0.3, 0.45 + 0.7 * tile.y, covered) * std.select(d.f32(1), d.f32(0.85), kind === Kind.fir);
-          // Under the cards a broadleaf's faces are the crown's depth, so the cards carry its light
-          if (region === 0 && kind !== Kind.fir) {
-            painted *= std.mix(0.5, 1, std.smoothstep(CARDED[0] - CARDED[1], CARDED[0], std.length(corner.near)));
-          }
-        } else if (painting === QUIET) {
-          // The pattern's few percent, and each leaf cell a step lighter or darker than the next
-          randf.seed3(std.floor(at - facing * 0.5) + 0.25);
-          painted = 1 + (randf.sample() - 0.5) * 0.07 * std.saturate(2 - footprint * 3);
-        } else if (painting === CLUMPS) {
-          // Bunches a third of a cell across, two cells to the layer, lit on their upper side
-          painted = std.textureSampleGrad(patterns.$, smooth.$, uv * 0.5, layer, across * 0.5, down * 0.5).y * 2;
-        } else if (painting === DABS) {
-          // Leaves hang away from their trunk: down and outward on a side, outward on a top
-          const out = at.xz - (d.vec2f(trunkOf(d.vec2i(std.floor(at.xz / GROVE)) * GROVE)) + 0.5);
-          let along = d.vec2f(uv);
-          let alongX = d.vec2f(across);
-          let alongY = d.vec2f(down);
-          if (axis === 1) {
-            const way = std.normalize(out + d.vec2f(1e-3, 0));
-            along = d.vec2f(uv.x * way.y - uv.y * way.x, uv.x * way.x + uv.y * way.y);
-            alongX = d.vec2f(across.x * way.y - across.y * way.x, across.x * way.x + across.y * way.y);
-            alongY = d.vec2f(down.x * way.y - down.y * way.x, down.x * way.x + down.y * way.y);
-          } else {
-            const flip = std.select(d.f32(1), d.f32(-1), std.select(out.x, out.y, axis === 0) < 0);
-            along = d.vec2f(uv.x * flip, uv.y);
-            alongX = d.vec2f(across.x * flip, across.y);
-            alongY = d.vec2f(down.x * flip, down.y);
-          }
-          painted = std.textureSampleGrad(patterns.$, smooth.$, along * 0.5, layer, alongX * 0.5, alongY * 0.5).z * 2;
+        const bare = std.select(d.f32(1), 1 - coreOf(std.length(corner.near)), sprayable(region, kind));
+        // The dabs: leaves hang away from their trunk, down and outward on a side, outward on a top
+        const out = at.xz - corner.trunk;
+        let along = d.vec2f(uv);
+        let alongX = d.vec2f(across);
+        let alongY = d.vec2f(down);
+        if (axis === 1) {
+          const way = std.normalize(out + d.vec2f(1e-3, 0));
+          along = d.vec2f(uv.x * way.y - uv.y * way.x, uv.x * way.x + uv.y * way.y);
+          alongX = d.vec2f(across.x * way.y - across.y * way.x, across.x * way.x + across.y * way.y);
+          alongY = d.vec2f(down.x * way.y - down.y * way.x, down.x * way.x + down.y * way.y);
         } else {
-          const leaves = perlin2d.sampleWithGradient(uv * LEAF_GRAIN + d.vec2f(d.f32(axis) * 17.3, 3.7));
-          const edge = std.length(leaves.yz) * LEAF_GRAIN * footprint + 1e-4;
-          const leafed = std.smoothstep(LEAF_GAP - edge, LEAF_GAP + edge, leaves.x);
-          const tipped = std.smoothstep(LEAF_TIP - edge, LEAF_TIP + edge, leaves.x);
-          const tone = std.mix(0.45, std.mix(1, 1.25, tipped), leafed) / LEAF_MEAN;
-          painted = std.mix(1, tone, std.saturate(2 - footprint * LEAF_GRAIN * 4));
+          const flip = std.select(d.f32(1), d.f32(-1), std.select(out.x, out.y, axis === 0) < 0);
+          along = d.vec2f(uv.x * flip, uv.y);
+          alongX = d.vec2f(across.x * flip, across.y);
+          alongY = d.vec2f(down.x * flip, down.y);
         }
+        const painted = std.textureSampleGrad(patterns.$, smooth.$, along * 0.5, layer, alongX * 0.5, alongY * 0.5).z * 2;
         color *= std.mix(CORE, painted, bare);
 
         // Dark under the crown and deep in it, lit at its cap: the leaves under a face and over
@@ -1253,6 +1238,20 @@ export function create(
         const shaded = std.mix(0.5, std.select(d.f32(1.2), d.f32(1.08), fir), std.smoothstep(0, 1, height)) * cap;
         color *= shaded;
         thin = std.saturate(1 - over / 2) * (0.3 + 0.7 * height);
+        if (!fir) {
+          // The crown's blocks, painted with the dabs and lit as its leaves: under sprays the
+          // crown's depth between them, past them the plain leaves
+          leafing = true;
+          albedo = foliage.leafColorOf(treeColorOf(kind, std.floor(at.xz / GROVE)), 0.5, bare, painted) * std.mix(d.f32(1), foliage.BLOCK.share, bare);
+          leafWay = foliage.crownWayAt(at, corner.trunk, facing, height);
+          // Under sprays a face sinks and its edges stretch up to SINK past its cell: the sun and
+          // the sky are the face's own cell's there, not the neighbour's the stretched edge reaches into
+          const way = sidesOf(direction);
+          const inward = d.vec3f(AXES.$[way.x]) * std.sign(sides.x * 0.5 - corner.across.x) + d.vec3f(AXES.$[way.y]) * std.sign(sides.y * 0.5 - corner.across.y);
+          leafNudge = inward * std.select(d.f32(0), SINK, region === 0);
+          leafCell = std.floor(at - facing * 0.5 + leafNudge) + 0.5;
+          leafTop = (1 - height) * (under + tall + over);
+        }
       }
 
       const tilt = fine.yz * (0.4 * near * calm) + broad.yz * (0.4 * far * calm);
@@ -1279,7 +1278,7 @@ export function create(
     const creased = std.mix(open, 0.8, smoothing);
     // The sky the volume's air sees, or out in the rings the open the land's look gives earth;
     // deep in a crown leaves darken by it
-    const sky = shelterAt(at + normal * 0.5, std.select(1, look.open, earthen));
+    const sky = shelterAt(at + normal * 0.5 + leafNudge, std.select(1, look.open, earthen));
     if (crowned) color *= std.mix(0.7, 1, sky);
     const material = materials.matte(color * (0.78 + 0.22 * creased));
     // Up close the pattern stands out of the face a little, fading before its grain is finer than
@@ -1291,8 +1290,13 @@ export function create(
     material.roughness = std.sqrt(std.min(rough * rough + std.min(changing * 0.5, 0.18), 1));
     material.occlusion = (0.22 + 0.78 * creased * creased) * sky;
     if (kind === Kind.lamp) material.emission = d.vec3f(1.1, 0.48, 0.12) * (0.1 + pattern.y);
-    let lit = shading.shade(material, shading.pointAt(at, shaded));
-    if (crowned) {
+    let lit = d.vec3f();
+    if (leafing) {
+      lit = foliage.leafLit(albedo, at, leafWay, leafBend, foliage.sunOf(leafCell, facing, leafTop), foliage.skyOf(height, sky), d.f32(foliage.BLOCK.wrap));
+    } else {
+      lit = shading.shade(material, shading.pointAt(at, shaded));
+    }
+    if (crowned && !leafing) {
       // A low sun behind a crown glows through its thin upper edges towards the eye
       const sun = shading.towardsSun();
       const behind = std.pow(std.saturate(std.dot(std.normalize(corner.near), sun)), 8);
@@ -1404,12 +1408,11 @@ export function create(
     const reach = handReachFrom(d.vec3f(least) + 0.5);
     const direction = directionOf(face.shape);
     const kind = (face.shade >>> KIND_AT) & 0x1f;
-    if (sprayable(where.$.leaves, 0, kind)) {
+    if (sprayable(0, kind)) {
       // Under sprays the face sinks into its crown, easing out with the leaves: each edge of the
       // face moves in with it where the crown steps down past it and out where a wall rises from
       // it, so the sunk faces still meet at every corner
-      const sprayedTo = sprayedUnder(where.$.leaves);
-      const sink = SINK * std.saturate((sprayedTo.x - std.distance(corner.world, eye.uniform.$.position)) / sprayedTo.y);
+      const sink = SINK * coreOf(std.distance(corner.world, eye.uniform.$.position));
       if (sink > 0) {
         const step = towards(direction);
         const uv = cornerOf(vertexIndex);
@@ -1517,6 +1520,8 @@ export function create(
       const words = counted.latest;
       return Array.from({ length: REGIONS }, (_, region) => words?.[(region * DRAW) / 4 + 4] ?? 0);
     },
+    /** The packed column of ring level `level`'s map at `cell`. */
+    ringColumn: columnAt,
     /** The leaf tile at `uv`, a tile to a cell, at mip `lod`. */
     leafAt: (uv: d.v2f, lod: number) => {
       'use gpu';

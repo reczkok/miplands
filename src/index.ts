@@ -1,5 +1,5 @@
 import * as web from '@typegpu/kit/web';
-import { LEAVES, PATTERNS } from './faces.ts';
+import { PATTERNS } from './faces.ts';
 import type * as flightOf from './flight.ts';
 import { createScene, UPSCALE } from './scene.ts';
 import * as uiOf from './ui.ts';
@@ -20,8 +20,6 @@ const FLIGHT: Record<string, flightOf.Held> = {
 
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
-/** Which of the leaves' treatments shows: a temporary switch. */
-let leaves = 0;
 const query = new URLSearchParams(location.search);
 /**
  * With `?profile`: the GPU debug panel, a 2560 by 1440 picture, or as `?profile=3456x2234` gives,
@@ -137,11 +135,6 @@ web.host(
             ui.tell(scene.toggleFlight() ? 'Free flight' : 'Player');
           }
           if (event.code === 'KeyT') scene.day.skip();
-          if (event.code === 'KeyK') {
-            leaves = (leaves + 1) % LEAVES.length;
-            scene.paintLeaves(leaves);
-            ui.tell(`Leaves: ${LEAVES[leaves]}`);
-          }
           if (event.code === 'KeyL') scene.toggleLevels();
           if (event.code === 'KeyV') ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off');
           if (event.code === 'KeyU') ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn 1/${upscale}`);
@@ -222,7 +215,7 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · K leaves: ${LEAVES[leaves]} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;
     },

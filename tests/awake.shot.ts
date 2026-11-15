@@ -218,7 +218,7 @@ async function watch(name: string, distance: number, circling: boolean) {
   const p = loam.fluid.pooled;
   const lost = (await loam.sea.lost()).reduce((sum, n) => sum + n, 0);
   note(`${name} holes/coarsened/wide each half second: ${counts.join(' ')}`);
-  note(`${name}: most holes ${holes}, most wide coarsened ${wide}${holes + wide ? ` (worst at ${worst} s)` : ''}; runs lost ${lost}; awake ${p.awake}, woken ${p.woken}, slept ${p.slept}, over ${p.over}`);
+  note(`${name}: most holes ${holes}, most wide coarsened ${wide}${holes + wide ? ` (worst at ${worst} s)` : ''}; runs lost ${lost}; awake ${p.awake}, woken ${p.woken}, slept ${p.slept}, waiting ${p.waiting}`);
   await shot.shoot(`awake-${name}-60s`);
   shot.destroy();
   return { holes, wide, lost };
