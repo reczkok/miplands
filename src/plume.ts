@@ -259,6 +259,7 @@ const Corner = d.struct({
   seed: d.f32,
 });
 const Seen = d.struct({ color: d.vec4f });
+const Facing = d.struct({ right: d.vec3f, up: d.vec3f });
 /** A corner of an opaque puff's core, laid into depth before the puffs are drawn. */
 const Core = d.struct({ position: d.vec4f, local: d.vec2f });
 const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1, 1)]);
@@ -311,6 +312,18 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const billowAt = (at: d.v2f) => {
     'use gpu';
     return std.textureSampleLevel(billowed.$, tiled.$, at / TILE, 0).xyz;
+  };
+  /**
+   * The two axes across a puff's card at `at`, turned to the eye at `eye` rather than to the view's
+   * plane, so looking round turns no puff and only moving does; `fallback` where the eye is
+   * straight over or under it.
+   */
+  const facingFrom = (eye: d.v3f, at: d.v3f, fallback: d.v3f) => {
+    'use gpu';
+    const toEye = std.normalize(eye - at);
+    const level = std.cross(d.vec3f(0, 1, 0), toEye);
+    const right = std.select(std.normalize(level), fallback, std.dot(level, level) < 1e-6);
+    return Facing({ right, up: std.cross(toEye, right) });
   };
   const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 16 });
   const bursts = Array.from({ length: PLUMES }, () => ({ origin: d.vec3f(), scale: 1, radius: 0, at: -1e9 }));
@@ -431,7 +444,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     if (puff.size <= 0 || puff.alpha <= 0) {
       return Corner({ position: NOWHERE, local: corner, sun: d.vec3f(), sky: d.vec3f(), normal: d.vec3f(), right: d.vec3f(), up: d.vec3f(), heat: 0, inner: 0, alpha: 0, seed: 0 });
     }
-    const world = puff.position + (camera.right * corner.x + camera.up * corner.y) * puff.size;
+    const facing = facingFrom(camera.position, puff.position, camera.right);
+    const world = puff.position + (facing.right * corner.x + facing.up * corner.y) * puff.size;
     const air = shading.settings();
     // The cap keeps the sun off the column under it as the sun climbs
     const capped = 1 - 0.65 * std.saturate(shading.towardsSun().y * 1.3) * puff.under;
@@ -442,8 +456,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       sun: puff.albedo * air.sunColor * (air.sunIntensity * share * capped),
       sky: puff.albedo * environment.irradiance(puff.normal) * puff.open,
       normal: puff.normal,
-      right: camera.right,
-      up: camera.up,
+      right: facing.right,
+      up: facing.up,
       heat: puff.heat,
       inner: 1 - puff.open,
       alpha: puff.alpha,
@@ -506,7 +520,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       }
       const camera = cameras.current.$;
       const away = std.normalize(puff.position - camera.position);
-      const world = puff.position + away * (puff.size * 0.05) + (camera.right * corner.x + camera.up * corner.y) * (puff.size * COVERS.core);
+      const facing = facingFrom(camera.position, puff.position, camera.right);
+      const world = puff.position + away * (puff.size * 0.05) + (facing.right * corner.x + facing.up * corner.y) * (puff.size * COVERS.core);
       return Core({ position: camera.viewProjection * d.vec4f(world, 1), local: corner });
     },
     cutout: (core: d.Infer<typeof Core>) => {

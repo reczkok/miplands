@@ -199,6 +199,15 @@ export async function stage(width: number, height: number, options?: Options) {
         await root.device.queue.onSubmittedWorkDone();
       }
     },
+    /** Runs one frame and returns how long, in milliseconds, its recording took and then the GPU's finishing it. */
+    async timed() {
+      const began = performance.now();
+      loop.run(seconds);
+      seconds += 1 / 60;
+      const recorded = performance.now();
+      await root.device.queue.onSubmittedWorkDone();
+      return [recorded - began, performance.now() - recorded] as const;
+    },
     pixels: () => pixelsOf(root, surface.texture),
     async shoot(name: string) {
       savePng(name, surface.width, surface.height, await pixelsOf(root, surface.texture));

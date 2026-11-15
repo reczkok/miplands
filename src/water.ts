@@ -1,11 +1,11 @@
-import { bindings, cameras, environment, materials, passes, shading } from '@typegpu/kit';
+import { bindings, cameras, environment, materials, passes, shading, type Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuUniform } from 'typegpu';
-import { heightOf } from './land.ts';
+import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { heightOf, LEVEL, seaOf, surfaceOf, wetOf } from './land.ts';
 import { LEVELS, levelReach, octaveOf, SPAN, type Terrain } from './terrain.ts';
-import { NEAR, SEA, VOLUME } from './cells.ts';
-import { LEVEL, WET, waveOf, type Fluid } from './fluid.ts';
-import { FADE, FADING, HANDOVER, type Shown } from './faces.ts';
+import { NEAR, VOLUME } from './cells.ts';
+import { beds, lineOf, Wave, WET, waterline, waveOf, type Fluid } from './fluid.ts';
+import { FADE, FADING, fadeOf, HANDOVER, keptOf, TURNS, type Shown } from './faces.ts';
 const DEEP = d.vec3f(0.003, 0.03, 0.055);
 const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
 const FOAM = d.vec3f(0.75, 0.8, 0.78);
@@ -30,6 +30,7 @@ const scenery = bindings.layout({
   depth: { texture: d.textureDepth2d() },
   land: { texture: d.texture2d(d.f32) },
   waterline: { texture: d.texture2d(d.u32) },
+  nearest: { texture: d.textureDepth2d() },
 });
 type Land = Parameters<typeof scenery.bind>[0];
 const Seen = d.struct({ color: d.vec4f });
@@ -57,11 +58,43 @@ const seen = (color: d.v3f, clear: number) => {
   const kept = finite(color.x) && finite(color.y) && finite(color.z);
   return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), clear) });
 };
-const Surface = d.struct({ position: d.vec4f });
+const Surface = d.struct({ position: d.vec4f, world: d.vec3f });
+/** Runs of cells listed per level, each a top over at most `RUN` cells of one surface along x. */
+const TOPS = 1 << 14;
+const RUN = 32;
+/** A run of cells along x that hold water at one surface, from its first cell's corner, with the lowest ground under it. */
+const Run = d.struct({ x: d.i32, z: d.i32, length: d.u32, bed: d.f32 });
+/** What a level's cell holds: whether it is wet and whether with the sea, its surface, and the ground the land draws there. */
+const Held = d.struct({ wet: d.bool, sea: d.bool, surface: d.f32, ground: d.f32 });
+/** The four cells beside one. */
+const BESIDE = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(-1, 0), d.vec2i(1, 0), d.vec2i(0, -1), d.vec2i(0, 1)]);
+/** A run's top and the four sides that stand from it, six vertices each. */
+const FACES = 5;
+/** A level's draw of its runs, `FACES` quads each, and how many runs it has had no room to list. */
+const Draw = d.struct({ vertexCount: d.atomic(d.u32), instanceCount: d.u32, firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32) });
+const DRAW = d.sizeOf(Draw);
+/** A corner of a run's box, from the eye, with its level, its surface and, on a side, the way it faces. */
+const Top = d.struct({ position: d.vec4f, near: d.vec3f, level: d.u32, surface: d.f32, facing: d.vec2f });
+const NOWHERE = d.vec4f(0, 0, 2, 1);
+/** A quad's corners as two triangles, from 0 to 1 along x and z. */
+const QUAD = tgpu.const(d.arrayOf(d.vec2f, 6), [d.vec2f(0, 0), d.vec2f(0, 1), d.vec2f(1, 0), d.vec2f(1, 0), d.vec2f(0, 1), d.vec2f(1, 1)]);
 /** How far the surface's plane reaches from the eye, past the farthest level. */
 const REACH = 36000;
-/** The plane's four quads around the window, as which side of the window each corner takes on x and z: 0 the far side, 1 the window's near edge, 2 its far edge, 3 the far side beyond. */
-const AROUND = tgpu.const(d.arrayOf(d.vec4u, 4), [d.vec4u(0, 3, 0, 1), d.vec4u(0, 3, 2, 3), d.vec4u(0, 1, 1, 2), d.vec4u(2, 3, 1, 2)]);
+/**
+ * The plane's eight quads around the window, as which side of the window each corner takes on x
+ * and z: 0 the far side, 1 the window's near edge, 2 its far edge, 3 the far side beyond. They
+ * share every edge they meet along, so no pixel falls between them.
+ */
+const AROUND = tgpu.const(d.arrayOf(d.vec4u, 8), [
+  d.vec4u(0, 1, 0, 1),
+  d.vec4u(1, 2, 0, 1),
+  d.vec4u(2, 3, 0, 1),
+  d.vec4u(0, 1, 1, 2),
+  d.vec4u(2, 3, 1, 2),
+  d.vec4u(0, 1, 2, 3),
+  d.vec4u(1, 2, 2, 3),
+  d.vec4u(2, 3, 2, 3),
+]);
 /**
  * Steps a reflected ray takes over the land's depth, the first one long, each the next longer:
  * about 348 cells in all, as far as 20 growing 1.25 reached. Growing 1.6 reaches 467 and mirrors
@@ -114,10 +147,13 @@ const carriedAt = (xz: d.v2f, drift: d.v2f, time: number) => {
 
 /**
  * Creates the water: over the window, the surface the fluid's columns hold, drawn into the
- * waterline; beyond it, one plane at sea level. Either is laid over the finished land wherever the
+ * waterline; beyond it, what the maps' water words hold, from the level the land there is drawn
+ * from: one plane at sea level where they hold the sea, and tops over the cells into the waterline
+ * where they hold water at another height. Either is laid over the finished land wherever the
  * land's depth lies under it. Seen from under the surface, the water tints and dims everything.
  */
 export function create(
+  root: TgpuRoot,
   land: Land,
   terrain: Terrain,
   time: TgpuUniform<d.F32>,
@@ -129,9 +165,110 @@ export function create(
   },
   fluid: Fluid,
   shown: TgpuUniform<typeof Shown>,
+  faces: {
+    /** The finer and coarser levels whose land a pixel may draw at a depth, with the nearest depth its fades laid. */
+    readonly levelsAt: (pixel: d.v2f, land: number, nearer: number) => d.v2i;
+  },
 ) {
   const map = terrain.maps.as('readonly');
+  const words = terrain.waters.as('readonly');
   const { where } = terrain;
+  const runs = root.createBuffer(d.arrayOf(Run, LEVELS * TOPS)).$usage('storage');
+  const listed = runs.as('readonly');
+  const listing = runs.as('mutable');
+  const draws = root.createBuffer(d.arrayOf(Draw, LEVELS)).$usage('storage', 'indirect');
+  const counts = draws.as('mutable');
+  const stale = root.createUniform(d.u32);
+  draws.write(Array.from({ length: LEVELS }, (_, level) => ({ vertexCount: 0, instanceCount: 1, firstVertex: level * TOPS * FACES * 6, firstInstance: 0, lost: 0 })));
+
+  /** The cell of `level`'s map a point lies over, clamped to the map, as an index. */
+  const cellIn = (level: number, xz: d.v2f) => {
+    'use gpu';
+    const spacing = d.f32(d.i32(1) << d.u32(level));
+    const cell = std.clamp(d.vec2i(std.floor((xz - d.vec2f(where.$.levels[level].xy)) / spacing)), d.vec2i(), d.vec2i(SPAN - 1));
+    return d.u32((level * SPAN + cell.y) * SPAN + cell.x);
+  };
+  /** What the cell at an index of the levels' maps holds. */
+  const heldIn = (cell: number) => {
+    'use gpu';
+    const word = words.$[cell];
+    return Held({ wet: wetOf(word), sea: seaOf(word), surface: surfaceOf(word), ground: d.f32(heightOf(map.$[cell])) });
+  };
+  /** What the cell of `level`'s map a point lies over holds. */
+  const waterAt = (level: number, xz: d.v2f) => {
+    'use gpu';
+    return heldIn(cellIn(level, xz));
+  };
+  /**
+   * The lowest the land a level draws over the cells from `from` to `to` may stand: the ground of
+   * those cells and the cells about them, which its smoothing blends, and of the coarser level's
+   * there, which its morph slides it towards.
+   */
+  const lowestOver = (level: number, from: d.v2i, to: d.v2i) => {
+    'use gpu';
+    const spacing = d.f32(d.i32(1) << d.u32(level));
+    const low = d.vec2f(where.$.levels[level].xy);
+    let lowest = d.f32(1e9);
+    for (let z = from.y - 1; z <= to.y + 1; z++) {
+      for (let x = from.x - 1; x <= to.x + 1; x++) {
+        const at = low + (d.vec2f(d.f32(x), d.f32(z)) + 0.5) * spacing;
+        lowest = std.min(lowest, waterAt(level, at).ground);
+        if (level + 1 < LEVELS) lowest = std.min(lowest, waterAt(level + 1, at).ground);
+      }
+    }
+    return lowest;
+  };
+  /**
+   * Whether a cell of a level's map draws its water as a box: water other than the sea, even under
+   * its map's ground, which the land drawn there may dip below, or the sea beside a cell whose
+   * water, or land as low as the morph may slide it, may lie lower than the sea's surface, or
+   * beside the window, whose water meets it there; never a cell wholly in the window, so a run
+   * ends at the window's edge with a side there.
+   */
+  const boxed = (level: number, cell: d.v2i) => {
+    'use gpu';
+    const spacing = d.i32(1) << d.u32(level);
+    const corner = d.vec2i(where.$.levels[level].xy) + cell * spacing;
+    if (fluid.inside(corner) && fluid.inside(corner + spacing - 1)) return false;
+    const held = heldIn(d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x));
+    if (held.wet && !held.sea) return true;
+    if (!held.sea) return false;
+    let lower = false;
+    for (let n = 0; n < 4; n++) {
+      const next = std.clamp(cell + BESIDE.$[n], d.vec2i(), d.vec2i(SPAN - 1));
+      const there = heldIn(d.u32((d.i32(level) * SPAN + next.y) * SPAN + next.x));
+      const top = std.select(there.ground, std.max(there.surface, there.ground), there.wet);
+      const beside = corner + BESIDE.$[n] * spacing;
+      if (!there.sea && top - d.f32(spacing * TURNS) < held.surface) lower = true;
+      if (fluid.inside(beside) && fluid.inside(beside + spacing - 1)) lower = true;
+    }
+    return lower;
+  };
+
+  /**
+   * The two levels whose land a point may show, the finer and the coarser, as the land's rings
+   * trade them across a fade band, or one level twice outside one. With `levels` at 2 the finer
+   * level fills each band alone, at 3 the coarser.
+   */
+  const bandOf = (at: d.v3f) => {
+    'use gpu';
+    const reach = levelReach(std.abs(at - cameras.current.$.position));
+    const octave = d.i32(std.floor(std.log2(std.max(reach, 1) / FADE)));
+    if (octave < 0) return d.vec2i(0, 0);
+    if (octave >= LEVELS - 1) return d.vec2i(LEVELS - 1, LEVELS - 1);
+    const faded = fadeOf(octave, reach);
+    let finer = std.select(octave, octave + 1, faded >= 1);
+    let coarser = std.select(octave, octave + 1, faded > 0);
+    if (shown.$.levels === 2) coarser = finer;
+    if (shown.$.levels === 3) finer = coarser;
+    return d.vec2i(finer, coarser);
+  };
+  /** The level of a point's band whose water a point shows: the finer where it is wet, else the coarser. */
+  const servedAt = (at: d.v3f) => {
+    'use gpu';
+    const band = bandOf(at);
+    return std.select(band.y, band.x, waterAt(band.x, at.xz).wet);
+  };
 
   /**
    * The land under a point of the surface, from the level that serves it: the height of its
@@ -142,11 +279,11 @@ export function create(
    * Over the window, whose columns level 0 holds, a column stands out where the fluid holds no
    * water, so the window's water and the sea's find their shores alike.
    */
-  const shoreAt = (at: d.v3f, smooth: number) => {
+  const shoreAt = (at: d.v3f, smooth: number, served: number) => {
     'use gpu';
     const xz = at.xz;
     const windowed = fluid.inside(d.vec2i(std.floor(xz)));
-    const level = std.select(std.clamp(d.i32(std.floor(octaveOf(at))), 0, LEVELS - 1), 0, windowed);
+    const level = std.select(served, 0, windowed);
     const spacing = d.f32(d.i32(1) << d.u32(level));
     const local = (xz - d.vec2f(where.$.levels[level].xy)) / spacing;
     const cell = d.vec2i(std.floor(local));
@@ -158,8 +295,9 @@ export function create(
       const offset = d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
       const there = cell + offset;
       const column = d.vec2i(where.$.levels[0].xy) + there;
+      const held = heldIn(d.u32(base + there.y * SPAN + there.x));
       const dry = std.select(
-        heightOf(map.$[d.u32(base + there.y * SPAN + there.x)]) >= SEA,
+        !held.wet || held.surface <= held.ground,
         fluid.columnAt(column).y <= WET,
         windowed && fluid.inside(column),
       );
@@ -177,6 +315,10 @@ export function create(
     return d.vec3f(std.mix(d.f32(height), blended, smooth), nearest * spacing, spacing);
   };
 
+  const under = beds.bind(
+    { depth: land.depth, land: land.land, nearest: land.nearest },
+    { unshared: 'The far water reads the land\'s depth: give its `beds` to the pass that draws its boxes as `shared`.' },
+  );
   const part = scenery.bind(
     land,
     { unshared: 'The sea reads the land\'s targets: give its `part` to the pass as `shared`.' },
@@ -244,11 +386,14 @@ export function create(
     return shading.surrounded(material, point, environment.irradiance(point.normal), reflection);
   };
 
-  /** The surface over the eye's column: the water the window's column holds, else the sea's. */
+  /** The surface over the eye's column: the water the window's column holds, else level 0's word's. */
   const surfaceOver = (eye: d.v3f) => {
     'use gpu';
     const column = d.vec2i(std.floor(eye.xz));
-    if (!fluid.inside(column)) return LEVEL;
+    if (!fluid.inside(column)) {
+      const held = waterAt(0, eye.xz);
+      return std.select(d.f32(-1e9), held.surface, held.wet);
+    }
     const held = fluid.columnAt(column);
     return std.select(d.f32(-1e9), held.x + held.z + held.y, held.y > WET);
   };
@@ -286,12 +431,25 @@ export function create(
     const pixel = d.vec2i(corner.position.xy);
     drawn.$ = corner.position.xy / corner.uv;
     const held = std.textureLoad(scenery.$.depth, pixel, 0);
-    const land = std.textureLoad(scenery.$.land, pixel, 0).xyz;
+    const landed = std.textureLoad(scenery.$.land, pixel, 0);
+    const land = landed.xyz;
     const reach = cameras.distanceOf(view, held) / std.dot(ray.direction, cameras.forwardOf(view));
     const down = -ray.direction.y;
-    // Where the ray meets the sea's plane, which holds beyond the window, and the window's water
+    // Where the ray meets the sea's plane, which holds beyond the window where either level whose
+    // land the pixel may draw holds the sea, or over the sky either level about the crossing, and
+    // the window's water and the far boxes
     const meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
-    const plane = meets > 0 && !fluid.inside(d.vec2i(std.floor(ray.origin.xz + ray.direction.xz * meets)));
+    const crossing = ray.origin + ray.direction * meets;
+    const band = bandOf(crossing);
+    let shows = d.vec2i(band);
+    if (held > 0) {
+      const kept = keptOf(landed.w);
+      shows = d.vec2i(kept, kept);
+      if (kept < 0) shows = faces.levelsAt(corner.position.xy, held, std.textureLoad(scenery.$.nearest, pixel, 0));
+    }
+    const finer = waterAt(shows.x, crossing.xz).sea;
+    const crossed = std.select(shows.y, shows.x, finer);
+    const plane = meets > 0 && !fluid.inside(d.vec2i(std.floor(crossing.xz))) && (finer || waterAt(shows.y, crossing.xz).sea);
     const wave = waveOf(std.textureLoad(scenery.$.waterline, pixel, 0));
     const onPlane = plane && meets < wave.distance;
     const distance = std.select(wave.distance, meets, onPlane);
@@ -309,7 +467,7 @@ export function create(
     // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
     // it lies from the levels' exact heights, or its depth and rims would turn with every move or
     // with the near plane; the depth then only finds land standing well in front of it
-    const exact = std.select(d.f32(0), std.smoothstep(0.5, 2, coarsest), onPlane);
+    const exact = std.smoothstep(0.5, 2, coarsest);
     const blur = std.mix(0.03 + step * 1.5, coarsest * 5.5, exact);
     if (distance >= reach + blur) {
       return d.vec3f(land);
@@ -318,16 +476,12 @@ export function create(
     const at = ray.origin + ray.direction * distance;
     // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
     let bed = wave.deep;
-    const under = shoreAt(at, exact);
+    const under = shoreAt(at, exact, std.select(std.select(servedAt(at), std.select(shows.y, shows.x, waterAt(shows.x, at.xz).wet), held > 0), crossed, onPlane));
     let ashore = under.y;
     let tilt = d.vec3f(wave.normal);
     let drift = d.vec2f(wave.drift);
     let churn = wave.churn;
     if (onPlane) {
-      // A column out of the water where the ray meets the surface stands in front of it
-      if (under.x >= SEA) {
-        return d.vec3f(land);
-      }
       bed = std.select(LEVEL - under.x, std.max(reach - distance, 0) * down, under.x < 0);
       ashore = under.y;
       tilt = d.vec3f(0, 1, 0);
@@ -398,7 +552,7 @@ export function create(
   };
 
   /**
-   * The sea's plane around the window, in depth alone: four quads reaching past the far land,
+   * The sea's plane around the window, in depth alone: eight quads reaching past the far land,
    * framing the window, where the fluid's water stands instead.
    */
   const surfaceAt = (vertexIndex: number) => {
@@ -409,7 +563,99 @@ export function create(
     const window = d.vec2f(fluid.cornerOf());
     const edges = d.arrayOf(d.vec2f, 4)([eye - REACH, window, window + VOLUME, eye + REACH]);
     const xz = d.vec2f(edges[sides[corner.x]].x, edges[sides[2 + corner.y]].y);
-    return Surface({ position: cameras.current.$.viewProjection * d.vec4f(xz.x, LEVEL, xz.y, 1) });
+    const world = d.vec3f(xz.x, LEVEL, xz.y);
+    return Surface({ position: cameras.current.$.viewProjection * d.vec4f(world, 1), world });
+  };
+
+  /**
+   * Lists, on the levels whose bit `stale` has past the volume's, the runs of cells whose water
+   * draws as a box, each from its first cell to where the surface strays a hundredth from the
+   * first's, the boxes end or a `RUN`-cell segment does, with the lowest the land drawn over it may
+   * stand. A thread walks a segment, so every such cell lies in exactly one run however its surface
+   * slopes.
+   */
+  const listTops = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      const level = id.z;
+      if (id.x >= d.u32(SPAN / RUN) || id.y >= SPAN || level >= LEVELS) return;
+      if (((stale.$ >>> (level + 1)) & 1) === 0) return;
+      const row = (level * SPAN + id.y) * SPAN;
+      const spacing = d.i32(1) << level;
+      const end = (id.x + 1) * RUN;
+      let x = id.x * RUN;
+      while (x < end) {
+        let length = d.u32(1);
+        if (boxed(level, d.vec2i(d.i32(x), d.i32(id.y)))) {
+          const first = heldIn(row + x);
+          while (x + length < end && boxed(level, d.vec2i(d.i32(x + length), d.i32(id.y)))) {
+            if (std.abs(heldIn(row + x + length).surface - first.surface) >= 0.01) break;
+            length++;
+          }
+          const bed = lowestOver(d.i32(level), d.vec2i(d.i32(x), d.i32(id.y)), d.vec2i(d.i32(x + length) - 1, d.i32(id.y)));
+          const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, FACES * 6), FACES * 6);
+          if (slot >= TOPS) {
+            std.atomicSub(counts.$[level].vertexCount, FACES * 6);
+            std.atomicAdd(counts.$[level].lost, 1);
+            return;
+          }
+          const corner = where.$.levels[level].xy + d.vec2i(d.i32(x), d.i32(id.y)) * spacing;
+          listing.$[level * TOPS + slot] = Run({ x: corner.x, z: corner.y, length, bed });
+        }
+        x += length;
+      }
+    }),
+  });
+
+  /**
+   * A corner of a run's box: its top, at the surface its first cell holds now, or a side that faces
+   * the eye, from there down past the lowest the land drawn over the run may stand. A ray that reaches a bed under
+   * the surface entered its box through one of these, so the water is whole whatever the cells
+   * beside hold. Nowhere where that cell is dry now, the run lies wholly past its level's band or
+   * the side faces away.
+   */
+  const topAt = (vertexIndex: number) => {
+    'use gpu';
+    const index = std.intdiv(vertexIndex, FACES * 6);
+    const face = d.i32(std.intdiv(vertexIndex % (FACES * 6), 6));
+    const quad = QUAD.$[vertexIndex % 6];
+    const level = std.intdiv(index, TOPS);
+    const run = listed.$[index];
+    const spacing = d.f32(d.i32(1) << level);
+    const low = d.vec2f(d.f32(run.x), d.f32(run.z));
+    const size = d.vec2f(d.f32(run.length) * spacing, spacing);
+    const held = waterAt(d.i32(level), low + spacing * 0.5);
+    const view = cameras.current.$;
+    const off = std.max(std.max(d.vec2f(low - view.position.xz), d.vec2f(view.position.xz - low - size)), d.vec2f());
+    // Past its level's band no land the level draws lies behind the box; nearer, land beyond may
+    const bottom = run.bed - spacing;
+    const above = std.max(std.max(bottom - view.position.y, view.position.y - held.surface), 0);
+    const banded = level === LEVELS - 1 || levelReach(d.vec3f(off.x, above, off.y)) < (FADE + FADING) * spacing;
+    // A side: 1 and 2 along x at the run's low and high z, 3 and 4 along z at its low and high x
+    const fixed = d.f32((face - 1) & 1);
+    const along = std.select(std.select(d.vec2f(fixed, quad.x), d.vec2f(quad.x, fixed), face < 3), quad, face === 0);
+    const facing = std.select(std.select(d.vec2f(fixed * 2 - 1, 0), d.vec2f(0, fixed * 2 - 1), face < 3), d.vec2f(), face === 0);
+    const edge = low + along * size;
+    if (!held.wet || !banded || (face > 0 && std.dot(view.position.xz - edge, facing) <= 0)) {
+      return Top({ position: NOWHERE, near: d.vec3f(), level, surface: 0, facing: d.vec2f() });
+    }
+    const world = d.vec3f(edge.x, std.select(held.surface, std.mix(bottom, held.surface, quad.y), face > 0), edge.y);
+    return Top({ position: view.viewProjection * d.vec4f(world, 1), near: world - view.position, level, surface: held.surface, facing });
+  };
+  /** The point of a box's own cells a pixel of it shows: on a side, just inside the side. */
+  const ownedOf = (top: d.Infer<typeof Top>) => {
+    'use gpu';
+    const at = top.near + cameras.current.$.position;
+    return at.xz - top.facing * (d.f32(d.i32(1) << top.level) * 0.01);
+  };
+  /** Whether a pixel of a box lies off its water: over the window, which draws its own, or where its cell is dry now. */
+  const unowned = (top: d.Infer<typeof Top>) => {
+    'use gpu';
+    const owned = ownedOf(top);
+    return fluid.inside(d.vec2i(std.floor(owned))) || !waterAt(d.i32(top.level), owned).wet;
+  };
+  const drawTops = (pass: Parameters<NonNullable<Parameters<typeof passes.drawing>[0]['draw']>>[0]) => {
+    for (let level = 0; level < LEVELS; level++) pass.drawIndirect(draws, level * DRAW);
   };
 
   return {
@@ -423,8 +669,83 @@ export function create(
       label: 'sea depth',
       Vertex: Surface,
       at: surfaceAt,
-      draw: (pass) => pass.draw(24),
+      cutout: (surface: d.Infer<typeof Surface>) => {
+        'use gpu';
+        const band = bandOf(surface.world);
+        return !waterAt(band.x, surface.world.xz).sea && !waterAt(band.y, surface.world.xz).sea;
+      },
+      draw: (pass) => pass.draw(48),
     }),
+    /** The land's depth the far water's boxes read, for their pass to share and to replace on a resize. */
+    beds: under,
+    /**
+     * The far water as boxes into the waterline the sea reads, in a pass of their own whose depth
+     * starts clear, so the nearest box's fragment holds each pixel; each drops behind the land.
+     */
+    tops: passes.drawing({
+      label: 'water boxes',
+      Vertex: Top,
+      at: topAt,
+      // Each pixel keeps the water of the levels whose land it may draw, wherever on its ray the
+      // boxes that water fills are entered
+      cutout: (top: d.Infer<typeof Top>) => {
+        'use gpu';
+        const pixel = d.vec2i(top.position.xy);
+        const land = std.textureLoad(beds.$.depth, pixel, 0);
+        if (top.position.z <= land) return true;
+        const kept = keptOf(std.textureLoad(beds.$.land, pixel, 0).w);
+        if (kept >= 0) return kept !== d.i32(top.level) || unowned(top);
+        const levels = faces.levelsAt(top.position.xy, land, std.textureLoad(beds.$.nearest, pixel, 0));
+        return (levels.x !== d.i32(top.level) && levels.y !== d.i32(top.level)) || unowned(top);
+      },
+      // As deep as the land drawn behind it lies under it, with a side's own normal
+      pixelOf: (top: d.Infer<typeof Top>) => {
+        'use gpu';
+        const view = cameras.current.$;
+        const direction = std.normalize(top.near);
+        const land = cameras.distanceOf(view, std.textureLoad(beds.$.depth, d.vec2i(top.position.xy), 0)) / std.dot(direction, cameras.forwardOf(view));
+        const deep = std.max(top.near.y - direction.y * land, 0);
+        const normal = std.select(d.vec3f(0, 1, 0), d.vec3f(top.facing.x, 0, top.facing.y), top.facing.x !== 0 || top.facing.y !== 0);
+        return lineOf(Wave({ position: top.position, near: top.near, normal, deep, drift: d.vec2f(), churn: 0 }));
+      },
+      color: waterline,
+      flat: ['level', 'facing'],
+      draw: drawTops,
+    }),
+    /** The boxes in depth alone, as the sea's surface is. */
+    topsDepth: passes.drawing({
+      label: 'water boxes depth',
+      Vertex: Top,
+      at: topAt,
+      cutout: (top: d.Infer<typeof Top>) => {
+        'use gpu';
+        const band = bandOf(top.near + cameras.current.$.position);
+        return unowned(top) || (band.x !== d.i32(top.level) && band.y !== d.i32(top.level));
+      },
+      flat: ['level', 'facing'],
+      draw: drawTops,
+    }),
+
+    /** Lists the tops again on the levels whose bit `wet` has past the volume's, as the terrain's `record` gives them. */
+    record(frame: Frame, wet: number) {
+      if (wet >> 1 === 0) return;
+      stale.write(wet);
+      for (let level = 0; level < LEVELS; level++) {
+        if ((wet >> (level + 1)) & 1) draws.patch({ [level]: { vertexCount: 0 } });
+      }
+      const pass = frame.encoder.beginComputePass();
+      listTops.with(pass).dispatchWorkgroups(Math.ceil(SPAN / RUN / 8), SPAN / 8, LEVELS);
+      pass.end();
+    },
+
+    /** How many runs each level has had no room to list since the sea was made, read back: none, or its water may break. */
+    lost: async () => (await draws.read()).map((draw) => draw.lost),
+
+    initAsync: () => listTops.initAsync(),
+
+    destroy() {
+      for (const made of [runs, draws]) made.destroy();
+    },
     drawing: passes.drawing({
       ...passes.fullScreen,
       label: 'sea',

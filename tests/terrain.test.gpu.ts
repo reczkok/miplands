@@ -283,8 +283,11 @@ it('lays a crater made far out as one made nearby, on every map, after a blast b
     const eye = [x + from, 220, z];
     const at = await edited(eye);
     await at.settle();
-    at.terrain.burn(x + 20, z, 60);
+    const unburnt = await at.maps();
+    // A big blast's footprint, as the scene burns it, its burst twenty columns off
+    at.terrain.burn([{ x: x + 20.5, z: z + 0.5, reach: 430, seed: 0.37 }]);
     await at.settle();
+    expect(within(await at.maps(), unburnt, x, z, 80).every((level) => level.held === 0 || level.differ > 0)).toBe(true);
     at.blocks.stamp(blastsOf.crater(SITE, 48, 1, blastsOf.HEAVY));
     await at.settle();
     const seen = [await at.maps()];
@@ -334,4 +337,60 @@ it('derives the tiles a small pool dropped again to the same maps', async () => 
     const compared = within(seen, whole.seen[n]!, x + 100, z, 200);
     expect(compared.map((level) => level.differ), `the maps ${n ? 'after the trip' : 'at first'}`).toEqual(compared.map(() => 0));
   }
+}, 120_000);
+
+it('lays the wider levels from the edited columns under each cell as their mean, sunk or risen', async () => {
+  const at = await edited([PLAIN[0], 220, PLAIN[1]]);
+  await at.settle();
+  const before = await at.maps();
+  at.blocks.stamp(blastsOf.crater(SITE, 48, 1, blastsOf.HEAVY));
+  await at.settle();
+  const after = await at.maps();
+  const heightOf = (word: number) => word & HEIGHT_MASK;
+  /** A wide cell's top and kind from its level 0 columns: a column is edited where its word changed. */
+  const expected = (level: number, x0: number, z0: number) => {
+    const side = 2 ** level;
+    const all = side * side;
+    const columns: { height: number; was: number; word: number }[] = [];
+    for (let z = z0; z < z0 + side; z++) {
+      for (let x = x0; x < x0 + side; x++) {
+        const [word, was] = [after(0, x, z)!, before(0, x, z)!];
+        if ((word & 0xffff) !== (was & 0xffff)) columns.push({ height: heightOf(word), was: heightOf(was), word });
+      }
+    }
+    const cell = before(level, x0, z0)! & 0xffff;
+    if (columns.length === 0) return cell;
+    let tallest = columns[0]!;
+    for (const column of columns) if (column.height >= tallest.height) tallest = column;
+    const nearest = (height: number) => {
+      let near = tallest;
+      for (const column of columns) if (Math.abs(column.height - height) < Math.abs(near.height - height)) near = column;
+      return (near.word & 0xffff & ~HEIGHT_MASK) | height;
+    };
+    const sum = columns.reduce((total, column) => total + column.height, 0);
+    if (columns.length * 2 >= all) return nearest(Math.round(sum / columns.length));
+    const lowered = columns.reduce((total, column) => total + column.was - column.height, 0);
+    const stood = columns.reduce((total, column) => total + column.was, 0);
+    if (lowered * 2 >= all) {
+      const sunk = nearest(Math.max(0, Math.round(stood / columns.length - lowered / all)));
+      return heightOf(sunk) < heightOf(cell) ? sunk : cell;
+    }
+    let risen: (typeof columns)[number] | undefined;
+    for (const column of columns) if (column.height > column.was && column.height >= (risen?.height ?? 0)) risen = column;
+    return risen && risen.height > heightOf(cell) ? risen.word & 0xffff : cell;
+  };
+  const differ = Array.from({ length: LEVELS }, (_, level) => {
+    let count = 0;
+    const side = 2 ** level;
+    for (let z = PLAIN[1] - 64; z < PLAIN[1] + 64; z += side) {
+      for (let x = PLAIN[0] - 64; x < PLAIN[0] + 64; x += side) {
+        const [x0, z0] = [Math.floor(x / side) * side, Math.floor(z / side) * side];
+        if (after(0, x0, z0) === undefined || after(0, x0 + side - 1, z0 + side - 1) === undefined) continue;
+        if ((after(level, x0, z0)! & 0xffff) !== expected(level, x0, z0)) count++;
+      }
+    }
+    return count;
+  });
+  expect(differ).toEqual(differ.map(() => 0));
+  at.destroy();
 }, 120_000);

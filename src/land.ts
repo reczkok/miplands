@@ -1,5 +1,6 @@
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
+import { DRAFT } from './blocks.ts';
 import { CEILING, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, TREE_SHIFT } from './cells.ts';
 
 /** One tree may stand in each square of this many columns, its crown inside the square. */
@@ -174,8 +175,11 @@ const SEED = d.vec2f(1830, -2440);
 
 /** A point's land: its height, surface kind, dryness and woods, and the depth of a pond over it. */
 const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32, pond: d.f32 });
-/** A map cell: its packed column, and the first word of its look. */
-export const Cell = d.struct({ column: d.u32, look: d.u32 });
+/**
+ * A map cell: its packed column, the first word of its look, and the top of the still water the
+ * land holds over it, as `stillOf` reads it: the sea's, a pond's, or 0 for none.
+ */
+export const Cell = d.struct({ column: d.u32, look: d.u32, still: d.u32 });
 const Grove = d.struct({ trunk: d.vec2i, roll: d.f32, tall: d.u32, leaf: d.u32, pick: d.f32, age: d.f32, grain: d.f32 });
 /**
  * A column's tree: `tall` trunk cells, 0 for none, standing `offset` columns into its cell and
@@ -237,12 +241,12 @@ const TARNS = 0.85;
 const DISTRICTS = 4200;
 const BANK = 1.6;
 /**
- * A bank raises the land around a pond by this many cells at most, and water lies only where the
- * pond is at most `DEEPEST` deep: where the land falls away under it, it spills, rather than
- * standing as a column of water.
+ * A pond stands only where the broad land a radius from its centre, at `SHORE` points around it
+ * in the warped field, lies at most this many cells under its surface, so no bank stands as a dam
+ * over land falling away.
  */
-const BANKED = 6;
-const DEEPEST = 10;
+const FALLS = 10;
+const SHORE = 4;
 
 /** A point of the noise warped as every large field bends. */
 const warped = (p: d.v2f) => {
@@ -584,6 +588,20 @@ const tarnOf = (cell: d.v2f) => {
   return d.vec4f(centre, radius, std.select(d.f32(0), surface, fits));
 };
 
+/** Whether a raised pond stands: the broad land about its shore lies at most `FALLS` under its surface all around. */
+const holds = (tarn: d.v4f) => {
+  'use gpu';
+  const centre = warped(tarn.xy);
+  for (let n = 0; n < SHORE; n++) {
+    const angle = (d.f32(n) / SHORE) * Math.PI * 2;
+    const q = centre + d.vec2f(std.cos(angle), std.sin(angle)) * tarn.z;
+    const country = countryOf(q);
+    const low = lowlandOf(q, country);
+    if (low.x + rangeOf(q, low, d.f32(1)).rise < tarn.w - FALLS) return false;
+  }
+  return true;
+};
+
 /**
  * Fine relief in four octaves that settle on slopes: each octave weighs less where the ones before
  * it already slope, so hollows stay smooth and crests stay rough. Octaves finer than `spacing`
@@ -767,16 +785,16 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   }
   height = std.clamp(height, 2, CEILING - 14);
   // A raised pond, shaped last so nothing raises its bed: a bowl under its surface, and a bank a
-  // cell over it all around that slopes back to the land, so the pond holds wherever it lies
+  // cell over it all around, as far as a column beside the water, that slopes back to the land,
+  // so each column of water stands beside water at its surface or land over it
   const tarn = tarnOf(std.floor(p / TARN_CELL));
   let pond = d.f32(0);
   if (tarn.w > 0) {
     const off = std.distance(p, tarn.xy) / tarn.z;
-    if (off < BANK) {
-      height = std.max(height, std.min(std.mix(tarn.w + 1, height, std.smoothstep(1.05, BANK, off)), height + BANKED));
-      const bed = std.min(height, tarn.w - 0.5 - 4 * (1 - off * off) + perlin2d.sample(q / 9) * 0.6);
-      if (off < 1 && tarn.w - std.floor(bed) <= DEEPEST) {
-        height = bed;
+    if (off < BANK && holds(tarn)) {
+      height = std.max(height, std.mix(tarn.w + 1, height, std.smoothstep(std.max(1.05, 1 + 1 / tarn.z), BANK, off)));
+      if (off < 1) {
+        height = std.min(height, tarn.w - 0.5 - 4 * (1 - off * off) + perlin2d.sample(q / 9) * 0.6);
         pond = tarn.w - std.floor(height);
       }
     }
@@ -803,7 +821,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   if (ash > 0.5 && height > SEA + 3) kind = Kind.ash;
   // A volcanic field's lowland lies on dark flows of old lava
   if (country.w * inland * (1 - table) * (1 - range.foot) > 0.5 && kind === Kind.grass && patchy + perlin2d.sample(q / 420 + 6.6) > 0.1) kind = Kind.basalt;
-  if (pond > 0) kind = Kind.water;
+  if (pond > 0) kind = Kind.sand;
 
   // Woods fill the wet valleys and thin out up the slopes; on the ranges they cloak the flanks up to
   // the treeline, over meadows that dry as they climb; dry country holds a tree here and there
@@ -1045,16 +1063,15 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   let offset = d.vec2u(grove.trunk - cell - trunkBase(spacing));
   // A grove's cell holds a trunk anywhere in it in steps of two, so two bits still hold it
   if (spacing === GROVE) offset = d.vec2u(std.bitShiftRight(grove.trunk - cell - 1, d.vec2u(1)));
-  if (ground.pond > 0) {
-    height += d.u32(ground.pond);
-    tree = d.u32(ground.pond) << POND_SHIFT;
-  } else if (spacing > GROVE) {
+  // A pond lies over its bed, where no tree stands, and the sea over land under its surface
+  const still = std.select(std.select(d.u32(0), d.u32(SEA), ground.height < SEA), d.u32(ground.height) + d.u32(ground.pond), ground.pond > 0);
+  if (spacing > GROVE) {
     if (kind === Kind.grass && burnt >= BURNT.charred && grove.roll < densityOf(ground.forest, centre) * CROWN * standing * (1 - barren)) {
       const tree = zoned(grove, ground.height, ground.forest);
       height += tree.tall + 1;
       kind = std.select(tree.leaf, d.u32(Kind.rust), fringe);
     }
-  } else if (std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
+  } else if (ground.pond === 0 && std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
     const growing = densityOf(under.forest, d.vec2f(grove.trunk)) * standing;
     if (under.kind === Kind.grass && burnt >= BURNT.bare && grove.roll < growing) {
@@ -1085,6 +1102,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   return Cell({
     column: height | (kind << KIND_SHIFT) | (d.u32(dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
     look: std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(color)), canopy)),
+    still,
   });
 });
 
@@ -1120,12 +1138,55 @@ export const heightOf = tgpu.fn([d.u32], d.i32)((column) => {
   return d.i32(column & HEIGHT_MASK);
 });
 
-/** A pond's depth past a column's tree bits: no tree stands in a pond. */
-const POND_SHIFT = 3;
-/** How deep the pond is over a packed column, 0 where none lies; its height is the pond's surface. */
-export const pondOf = (column: number) => {
+/** The sea's surface, which the generator's sea and lowland lakes stand at. */
+export const LEVEL = SEA - DRAFT;
+/**
+ * The surface of still water whose top, as `columnAt` gives it, is `top`: the sea's level, or a
+ * pond's surface the draft under its top.
+ */
+export const stillOf = (top: number) => {
   'use gpu';
-  return std.select(d.i32(0), d.i32((column >>> (TREE_SHIFT + POND_SHIFT)) & 0x7f), kindOf(column) === Kind.water);
+  return std.select(d.f32(top) - DRAFT, LEVEL, top === SEA);
+};
+
+/**
+ * A map cell's water word, beside its column: dry, the sea, or water at another surface, with the
+ * share of the cell's columns that hold water and the wet columns' surface. A word of 0 is dry.
+ */
+export const Water = { dry: 0, sea: 1, pool: 2 } as const;
+/** Steps of a cell's height in a water word's surface, and its wet share's. */
+const SURFACE_STEPS = 1024;
+const SHARES = 255;
+/** The water word of a cell of kind `kind` in `Water`, a share from 0 to 1 of it wet, at `surface`. */
+export const waterWord = (kind: number, share: number, surface: number) => {
+  'use gpu';
+  return d.u32(kind) | (d.u32(std.saturate(share) * SHARES + 0.5) << 2) | (d.u32(std.max(surface, 0) * SURFACE_STEPS + 0.5) << 10);
+};
+/** The water word of still water whose top is `top`, a whole cell of it, as the generator lays it. */
+export const stillWord = (top: number) => {
+  'use gpu';
+  if (top === 0) return d.u32(0);
+  return waterWord(std.select(d.u32(Water.pool), d.u32(Water.sea), top === SEA), d.f32(1), stillOf(top));
+};
+/** Whether a water word holds water. */
+export const wetOf = (word: number) => {
+  'use gpu';
+  return (word & 3) !== Water.dry;
+};
+/** Whether a water word holds the sea. */
+export const seaOf = (word: number) => {
+  'use gpu';
+  return (word & 3) === Water.sea;
+};
+/** The surface of the water a water word holds. */
+export const surfaceOf = (word: number) => {
+  'use gpu';
+  return d.f32(word >>> 10) / SURFACE_STEPS;
+};
+/** The share of a water word's cell that holds water. */
+export const shareOf = (word: number) => {
+  'use gpu';
+  return d.f32((word >>> 2) & 0xff) / SHARES;
 };
 
 /** The kind of a packed column's top cell. */

@@ -1,8 +1,10 @@
 import { expect, it } from 'vitest';
 import { Kind, SEA, VOLUME } from '../src/cells.ts';
-import { LEVEL } from '../src/fluid.ts';
+import * as blastsOf from '../src/blasts.ts';
+import { LEVEL } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
+import { farFaults, wordsOf } from './far.ts';
 import { stage } from './shoot.ts';
 
 /** A stage whose land around the player has reached the CPU. */
@@ -123,3 +125,49 @@ it('spreads lava poured on a lawn into a sheet that cools and sets into basalt',
   expect(basalt).toBeGreaterThan(20);
   shot.destroy();
 }, 240_000);
+
+it('draws the lake about a crater at its shore from afar as the window holds it, as the window swings', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  loam.player.toggleFlying();
+  const { ahead, dx, dz } = shoreAhead(loam);
+  const [x, z] = [loam.player.position[0]! + dx * ahead, loam.player.position[2]! + dz * ahead];
+  loam.blast([x, loam.blocks.ground(Math.floor(x), Math.floor(z)), z], 6);
+  for (let n = 0; n < 600 && loam.blocks.working; n++) await shot.run(1);
+  await shot.run(600);
+  let far = await farFaults(shot);
+  expect(far.faults, far.text).toBe(0);
+  // Back and forth five tiles a frame, so the crater's tiles and those about it leave the window and come back
+  const home = loam.player.position[0]!;
+  for (let n = 0; n < 300; n++) {
+    loam.player.position[0] = home + (n % 2) * 80;
+    await shot.run(1);
+  }
+  loam.player.position[0] = home;
+  await shot.run(30);
+  far = await farFaults(shot);
+  expect(far.faults, far.text).toBe(0);
+  shot.destroy();
+}, 300_000);
+
+it('keeps the lake over a crater blasted in it past the window at the lake\'s surface', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  loam.player.toggleFlying();
+  const [dx, , dz] = facing(loam.player.yaw, 0);
+  const [x0, , z0] = loam.player.position;
+  let at: [number, number] | undefined;
+  for (let ahead = 100; !at && ahead < 128; ahead++) {
+    const [x, z] = [Math.floor(x0! + dx * ahead), Math.floor(z0! + dz * ahead)];
+    for (let n = 0; n < 300 && loam.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
+    if (loam.terrain.landAt(x, z)! < SEA - 4) at = [x, z];
+  }
+  expect(at).toBeDefined();
+  const was = await wordsOf(shot);
+  loam.blocks.stamp(blastsOf.crater([at![0] + 0.5, loam.terrain.landAt(...at!)!, at![1] + 0.5], 24, 1, blastsOf.HEAVY));
+  for (let n = 0; n < 600 && loam.blocks.working; n++) await shot.run(1);
+  await shot.run(30);
+  const far = await farFaults(shot, was);
+  expect(far.faults, far.text).toBe(0);
+  shot.destroy();
+}, 120_000);

@@ -37,16 +37,11 @@ export const Kind = {
   glass: 15,
   /** The rough dark rock lava cools into. */
   basalt: 16,
-  /**
-   * A raised pond's still surface, on a level's map alone: the volume holds the ground under it
-   * and the fluid the water.
-   */
-  water: 17,
 } as const;
 
 /**
  * A column packs its top's height in 11 bits, its surface kind in 5, its grass's dryness in 3 and
- * the tree standing in it in 13, or for a pond's surface the pond's depth from the tree's fourth.
+ * the tree standing in it in 13.
  */
 export const HEIGHT_MASK = 0x7ff;
 export const KIND_SHIFT = 11;

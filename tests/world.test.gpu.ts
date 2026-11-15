@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
-import { heightOf, pondOf } from '../src/land.ts';
+import { heightOf } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { REGIONS } from '../src/faces.ts';
@@ -128,8 +128,7 @@ it('mirrors on the CPU the land the level map describes', async () => {
   let differing = 0;
   for (let z = 64; z < 64 + VOLUME; z++) {
     for (let x = 64; x < 64 + VOLUME; x++) {
-      // A pond's surface stands on its bed, where the volume's ground lies
-      if (blocks.ground(origin.x + x, origin.y + z) !== heightOf(map[z * SPAN + x]!) - pondOf(map[z * SPAN + x]!)) differing++;
+      if (blocks.ground(origin.x + x, origin.y + z) !== heightOf(map[z * SPAN + x]!)) differing++;
     }
   }
   expect(differing).toBe(0);
