@@ -54,37 +54,53 @@ const Where = d.struct({
    * z and w; it fills the rest.
    */
   kept: d.arrayOf(d.vec4i, LEVELS),
+  /** For each level, the columns that fill again as the edits over them changed, from x and y to z and w. */
+  redone: d.arrayOf(d.vec4i, LEVELS),
   /** A bit per level whose map fills this frame. */
   moved: d.u32,
   /** The height of the volume's lowest layer. */
   floor: d.i32,
   edits: d.u32,
-  patches: d.u32,
-  /** The stamps to put into the volume: from `fresh`, those not yet in it, up to `stamps`. */
-  fresh: d.u32,
-  stamps: d.u32,
   /** Which of the leaves' treatments `faces` paints: a temporary switch. */
   leaves: d.u32,
 });
+/**
+ * How many big blasts' footprints the land keeps burnt. A scene that keeps more drops its oldest,
+ * and the land round that crater grows back.
+ */
+export const BLASTS = 64;
+/** A big blast's footprint: its centre column, how far out it burns and the seed of its outline. */
+export interface Burn {
+  readonly x: number;
+  readonly z: number;
+  readonly reach: number;
+  readonly seed: number;
+}
+/** The footprints of big blasts, as `Burn` holds each in x, y, z and w. */
+const Blasts = d.struct({ count: d.u32, sites: d.arrayOf(d.vec4f, BLASTS) });
 /** The volume's cells, x fastest, then z, then up from its floor; `origin` holds its corner column and its floor. */
 const Volume = d.struct({ origin: d.vec4i, voxels: d.arrayOf(d.u32, (VOLUME * VOLUME * STOREYS) / 4) });
 
-/** What `create` hands a terrain's editor: its uniform, and the volume and the levels' maps to change. */
+/**
+ * What `create` hands a terrain's editor: its uniform, the volume and the levels' maps to change,
+ * and where a point lies in the big blasts' footprints, which the land's columns take.
+ */
 export interface Editing {
   readonly where: TgpuUniform<typeof Where>;
   readonly cells: TgpuMutable<typeof Volume>;
   readonly map: TgpuMutable<d.WgslArray<d.U32>>;
   readonly volume: TgpuBuffer<typeof Volume>;
+  readonly blastedAt: (xz: d.v2f) => d.v4f;
 }
 /** What an editor puts into the volume and maps this frame, for the terrain's `Where`. */
 export interface Edits {
   edits: number;
+  /** How many places of the edited land fill again and are laid again over the maps, as they changed. */
   patches: number;
-  /** The first stamp not yet in the volume, and how many there are. */
-  fresh: number;
-  stamps: number;
-  /** Whether a stamp arrived, which changes the land far out too. */
-  stamped: boolean;
+  /** Whether the volume fills again for the changes to be laid over it whole. */
+  refill: boolean;
+  /** Whether a shape arrived, which changes the land far out too. */
+  landed: boolean;
 }
 /**
  * Changes the land after the terrain fills it, called by the terrain's `record` where each step
@@ -96,8 +112,13 @@ export interface Editor {
   take(): void;
   /** Whether the land was edited since the last call. */
   changed(): boolean;
-  /** Uploads the changes the volume and maps lack, writing what they are into `counts`. */
-  upload(origins: readonly d.v4i[], floor: number, moved: number, shifted: boolean, counts: Edits): void;
+  /**
+   * Uploads the changes the volume and maps lack, writing what they are into `counts`: for each
+   * level that `moved`, its map holds the columns of the rectangle `kept` gives, from x and y to z
+   * and w, and fills the rest. Sets each level's rectangle in `redone` to the columns that fill
+   * again as the edits over them changed.
+   */
+  upload(origins: readonly d.v4i[], kept: readonly d.v4i[], redone: d.v4i[], floor: number, moved: number, shifted: boolean, counts: Edits): void;
   /** Copies the volume as filled, before the changes. */
   copy(frame: Frame): void;
   /** Puts the changes into the volume and maps. */
@@ -106,6 +127,8 @@ export interface Editor {
   capture(frame: Frame): void;
   /** The top of the highest cell changed from `x0, z0` up to `x1, z1`, or 0. */
   raisedWithin(x0: number, z0: number, x1: number, z1: number): number;
+  /** Takes the land generated from `x0, z0` up to `x1, z1` to have changed, as a blast burns it. */
+  regenerated(x0: number, z0: number, x1: number, z1: number): void;
   initAsync(): Promise<unknown>;
   destroy(): void;
 }
@@ -138,13 +161,63 @@ export const octaveOf = (point: d.v3f) => {
  * The kind of a ground cell `depth` cells under a surface of `surface`: snow lies four cells deep,
  * as a ring's side shows it, so a snowfield's steps are snow to their foot.
  */
-const groundKind = tgpu.fn([d.u32, d.i32], d.u32)((surface, depth) => {
+export const groundKind = tgpu.fn([d.u32, d.i32], d.u32)((surface, depth) => {
   'use gpu';
   if (depth === 0) return surface;
   if (surface === Kind.ash || surface === Kind.clay || (surface === Kind.snow && depth <= 4)) return surface;
   if (depth > 3 || surface === Kind.stone || surface === Kind.snow) return d.u32(Kind.stone);
   return std.select(d.u32(Kind.soil), d.u32(Kind.sand), surface === Kind.sand);
 });
+
+/**
+ * A column of a level's map `spacing` wide as shaping leaves it, from its neighbours' heights by x
+ * then z and its steepest drop to one that is not a crown: snow over the heights, and rock bared on
+ * cliffs and high slopes. A column whose kind changes loses its tree.
+ */
+export const shapedColumn = (column: number, around: d.v4i, drop: number, xz: d.v2f, spacing: number) => {
+  'use gpu';
+  const kind = kindOf(column);
+  const top = heightOf(column);
+  const steep = d.f32(drop) / d.f32(spacing);
+  // How far the slope faces the noon sun, towards +z
+  const sunward = std.clamp(d.f32(around.z - around.w) / d.f32(spacing), -1, 1);
+  const line = snowLineAt(xz, sunward);
+  let laid = kind;
+  if (kind === Kind.grass || kind === Kind.stone || kind === Kind.snow) {
+    laid = std.select(kind, d.u32(Kind.snow), d.f32(top) > line && steep < STEEP * SNOW.holds);
+    const scree = d.f32(top) > ALPINE.bare - 140 && steep > STEEP * SNOW.scree;
+    if (steep > bareSlopeAt(d.f32(top)) || (scree && laid !== Kind.snow)) laid = Kind.stone;
+  }
+  if (laid === kind) return column;
+  return (column & (HEIGHT_MASK | (DRY_MASK << DRY_SHIFT))) | (laid << KIND_SHIFT);
+};
+
+/**
+ * The first of the four groves whose trees can reach a word of four cells from column `at`, and the
+ * ways to the other three along x and z: a word's cells share a grove, and a trunk off the lattice
+ * reaches across its square's edge, so the nearest three beside it are read too.
+ */
+export const grovesNear = (at: d.v2i) => {
+  'use gpu';
+  const square = std.bitShiftRight(at, d.vec2u(3));
+  const within = at - square * GROVE;
+  return d.vec4i(square, std.select(1, -1, within.x < 4), std.select(1, -1, within.y < 4));
+};
+
+/**
+ * What a cell over the ground at column `at`, `y` high, holding `have` from the trees before,
+ * takes from the tree of the shaped column `under` whose trunk stands at `trunk`: a trunk's wood
+ * over any leaves, and leaves only into air, none on burnt ground.
+ */
+export const grownFrom = (have: number, at: d.v2i, y: number, trunk: d.v2i, under: number) => {
+  'use gpu';
+  const tree = treeOf(under);
+  if (tree.tall === 0) return have;
+  const kind = treeAt(d.vec3i(at.x - trunk.x, y - heightOf(under), at.y - trunk.y), tree, trunk);
+  const wooden = kind === Kind.wood || kind === Kind.bark;
+  if (kind !== 0 && (wooden || kindOf(under) !== Kind.ash) && (have === 0 || wooden)) return kind;
+  return have;
+};
 
 /**
  * Creates the terrain's data: a map of packed columns per clipmap level and a volume of voxels
@@ -163,6 +236,25 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   const unedited = bases.as('readonly');
   const volume = root.createBuffer(Volume).$usage('storage');
   const where = root.createUniform(Where);
+  const blasts = root.createUniform(Blasts);
+  /** The footprints last burnt into the land. */
+  let burnt: readonly Burn[] = [];
+
+  /**
+   * Where a point lies in the nearest blast's footprint, as `land.burntOf` takes it: how far out,
+   * in its reaches, under 1 inside, the way from its burst and its seed.
+   */
+  const blastedAt = (xz: d.v2f) => {
+    'use gpu';
+    let nearest = d.vec4f(2, 0, 0, 0);
+    for (let n = d.u32(0); n < blasts.$.count; n++) {
+      const site = blasts.$.sites[n];
+      const off = xz - site.xy;
+      const apart = std.length(off);
+      if (apart / site.z < nearest.x) nearest = d.vec4f(apart / site.z, off / std.max(apart, 1e-3), site.w);
+    }
+    return nearest;
+  };
   const map = maps.as('mutable');
   const look = looks.as('mutable');
   const cells = volume.as('mutable');
@@ -170,12 +262,14 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   const scratch = root.createBuffer(d.arrayOf(d.u32, SPAN * SPAN * 3));
   const between = root.unwrap(scratch);
 
-  /** Whether a level's column fills this frame: its level moved and the column is not kept. */
+  /** Whether a level's column fills this frame: its level moved and the column is not kept, or the edits over it changed. */
   const fills = (level: number, column: d.v2u) => {
     'use gpu';
+    const at = d.vec2i(column);
+    const redone = where.$.redone[level];
+    if (std.all(std.ge(at, redone.xy)) && std.all(std.lt(at, redone.zw))) return true;
     if (((where.$.moved >>> d.u32(level)) & 1) === 0) return false;
     const kept = where.$.kept[level];
-    const at = d.vec2i(column);
     return std.any(std.lt(at, kept.xy)) || std.any(std.ge(at, kept.zw));
   };
 
@@ -189,7 +283,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       if (!fills(id.z, id.xy)) return;
       const spacing = d.i32(1) << id.z;
       const cell = where.$.levels[id.z].xy + d.vec2i(id.xy) * spacing;
-      const filled = columnAt(cell, spacing);
+      const filled = columnAt(cell, spacing, blastedAt(d.vec2f(cell) + d.f32(spacing) * 0.5));
       map.$[(id.z * SPAN + id.y) * SPAN + id.x] = filled.column;
       look.$[(id.z * SPAN + id.y) * SPAN + id.x] = d.vec2u(filled.look, 0);
     }),
@@ -226,20 +320,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       }
       let first = look.$[at].x;
       const xz = d.vec2f(where.$.levels[id.z].xy + d.vec2i(id.xy) * spacing) + d.f32(spacing) * 0.5;
-      const steep = d.f32(drop) / d.f32(spacing);
-      // How far the slope faces the noon sun, towards +z
-      const sunward = std.clamp(d.f32(around.z - around.w) / d.f32(spacing), -1, 1);
-      const line = snowLineAt(xz, sunward);
-      let laid = kind;
-      if (kind === Kind.grass || kind === Kind.stone || kind === Kind.snow) {
-        laid = std.select(kind, d.u32(Kind.snow), d.f32(top) > line && steep < STEEP * SNOW.holds);
-        const scree = d.f32(top) > ALPINE.bare - 140 && steep > STEEP * SNOW.scree;
-        if (steep > bareSlopeAt(d.f32(top)) || (scree && laid !== Kind.snow)) laid = Kind.stone;
-      }
-      let shaped = column;
-      if (laid !== kind) {
-        kind = laid;
-        shaped = (column & (HEIGHT_MASK | (DRY_MASK << DRY_SHIFT))) | (kind << KIND_SHIFT);
+      const shaped = shapedColumn(column, around, drop, xz, spacing);
+      if (shaped !== column) {
+        kind = kindOf(shaped);
         map.$[at] = shaped;
         // A snowfield's look keeps the rock under it: the far land lays snow per pixel
         const bare = groundColorOf(std.select(kind, d.u32(Kind.stone), kind === Kind.snow), dryOf(column), d.f32(0), d.f32(top), xz, d.f32(spacing));
@@ -269,26 +352,17 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
         const top = heightOf(column) - pond;
         if (y < top) word |= groundKind(std.select(kindOf(column), d.u32(Kind.sand), pond > 0), top - 1 - y) << d.u32(k * 8);
       }
-      // A word's four cells share a grove, whose crown can reach them; a trunk off the lattice
-      // reaches across its square's edge, so the nearest three groves beside it are read too
-      const square = std.bitShiftRight(corner + first, d.vec2u(3));
-      const within = corner + first - square * GROVE;
-      const side = d.vec2i(std.select(1, -1, within.x < 4), std.select(1, -1, within.y < 4));
+      const groves = grovesNear(corner + first);
       for (let n = 0; n < 4; n++) {
-        const trunk = trunkOf((square + d.vec2i(n & 1, n >> 1) * side) * GROVE) - corner;
+        const trunk = trunkOf((groves.xy + d.vec2i(n & 1, n >> 1) * groves.zw) * GROVE) - corner;
         const under = unedited.$[d.u32((trunk.y + MARGIN) * SPAN + trunk.x + MARGIN)];
-        const tree = treeOf(under);
-        if (tree.tall === 0) continue;
+        if (treeOf(under).tall === 0) continue;
         for (let k = 0; k < 4; k++) {
           const at = first + d.vec2i(k, 0);
-          const have = (word >>> d.u32(k * 8)) & 0xff;
           const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
           if (y < heightOf(column) - pondOf(column)) continue;
-          const offset = d.vec3i(at.x - trunk.x, y - heightOf(under), at.y - trunk.y);
-          const kind = treeAt(offset, tree, trunk + corner);
-          if (kind !== 0 && (have === 0 || kind === Kind.wood || kind === Kind.bark)) {
-            word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (kind << d.u32(k * 8));
-          }
+          const kind = grownFrom((word >>> d.u32(k * 8)) & 0xff, at + corner, y, trunk + corner, under);
+          word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (kind << d.u32(k * 8));
         }
       }
       cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = word;
@@ -414,8 +488,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
 
-  const editor = edit?.({ where, cells, map, volume });
-  const counts: Edits = { edits: 0, patches: 0, fresh: 0, stamps: 0, stamped: false };
+  const editor = edit?.({ where, cells, map, volume, blastedAt });
+  const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false };
 
   // Every level's columns, for the CPU to know the lay of the land out to the farthest
   const far = readback.create(root, maps, {
@@ -440,6 +514,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   /** Each level's origin when its map was last filled, and the columns it keeps as it moves. */
   const filled = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
   const kept = Array.from({ length: LEVELS }, () => d.vec4i());
+  const redone = Array.from({ length: LEVELS }, () => d.vec4i());
   /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
   let forced = 0;
   /** Which of the leaves' treatments `faces` paints. */
@@ -591,45 +666,46 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
         return { stale: 0, moved };
       }
 
-      editor?.upload(origins, floor, moved, shifted, counts);
       if (moved) scroll(frame, moved, whole);
-      where.write({ levels: origins, kept, moved, floor, edits: counts.edits, patches: counts.patches, fresh: counts.fresh, stamps: counts.stamps, leaves });
+      editor?.upload(origins, kept, redone, floor, moved, shifted, counts);
+      where.write({ levels: origins, kept, redone, moved, floor, edits: counts.edits, leaves });
 
       let pass = frame.encoder.beginComputePass();
-      if (moved) {
+      if (moved || counts.patches) {
         fillMaps.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
         shape.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
       }
-      if (shifted) {
+      if (shifted || counts.refill) {
         fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
-        if (editor) {
+        if (shifted && editor) {
           pass.end();
           editor.copy(frame);
           pass = frame.encoder.beginComputePass();
         }
       }
       editor?.apply(pass, counts);
-      if (shifted || counts.edits || counts.stamped) {
+      if (shifted || counts.edits || counts.refill) {
         raise.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         shelter.with(pass).dispatchWorkgroups(SHELTER / 4, SHELTER / 4, LAYERS / 4);
       }
       pass.end();
       editor?.capture(frame);
-      if (moved) {
+      // The CPU's copy follows the maps as they move and as edits are laid over them
+      if (moved || counts.patches) {
         origins.forEach((origin, level) => farAsked[level]!.splice(0, 2, origin.x, origin.y));
         far.request();
       }
       far.capture(frame);
 
-      // A ring is stale when its level moved or a stamp landed, and the rings that slide to the
+      // A ring is stale when its level moved or a shape landed, and the rings that slide to the
       // coarser maps (levels 0–2, and level 3 under them) when an edit patched a map
-      const rings = counts.stamped ? ((1 << LEVELS) - 1) << 1 : (moved << 1) | (counts.patches ? 0b11110 : 0);
+      const rings = counts.landed ? ((1 << LEVELS) - 1) << 1 : (moved << 1) | (counts.patches ? 0b11110 : 0);
       return { stale: rings | (shifted || edited ? 1 : 0), moved };
     },
 
     /**
      * The highest land `level` may draw within `reach` of `x, z` either way, with a tree on it, and
-     * the blocks' stamps and edits there; undefined until the levels reach the CPU, or past the
+     * the shapes and cells set there; undefined until the levels reach the CPU, or past the
      * columns `level` read last.
      */
     highestWithin(level: number, x: number, z: number, reach: number) {
@@ -657,6 +733,27 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     /** The height of the volume's lowest layer. */
     get floor() {
       return floor;
+    },
+
+    /**
+     * Burns big blasts' footprints, up to `BLASTS` of them, into the land: the levels that hold a
+     * footprint that came or went since the last burn, and the volume with level 0, fill again at
+     * the next frame.
+     */
+    burn(sites: readonly Burn[]) {
+      const held = sites.slice(-BLASTS);
+      const same = (a: Burn, b: Burn) => a.x === b.x && a.z === b.z && a.reach === b.reach && a.seed === b.seed;
+      const changed = [...held.filter((site) => !burnt.some((was) => same(was, site))), ...burnt.filter((was) => !held.some((site) => same(was, site)))];
+      burnt = held;
+      blasts.write({ count: held.length, sites: Array.from({ length: BLASTS }, (_, n) => (held[n] ? d.vec4f(held[n].x, held[n].z, held[n].reach, held[n].seed) : d.vec4f())) });
+      for (const { x, z, reach } of changed) {
+        editor?.regenerated(x - reach, z - reach, x + reach, z + reach);
+        for (let level = 0; level < LEVELS; level++) {
+          const half = (SPAN / 2) << level;
+          const [cx, cz] = centres[level]!;
+          if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) < half + reach) forced |= 1 << level;
+        }
+      }
     },
 
     /** Fills the levels `levels` has a bit for again at the next frame, the volume with level 0: for timing. */

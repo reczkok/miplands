@@ -38,7 +38,40 @@ export const Weather = d.struct({
   heaped: d.vec2f,
   /** The sky's light on the sheet from under it and over it, the same along every ray: set where the sky is baked. */
   skyLight: d.vec3f,
+  /** A big charge's burst: where its fireball stands, and how hard it lights all around, 0 while none shines. */
+  blast: d.vec4f,
+  /** Its shock front: the burst's place on the land, how far out the front has run, and how strongly it shows, 0 while none runs. */
+  front: d.vec4f,
 });
+
+/** The burst's light: its colour, and how far off it has fallen to half. */
+const FLASHED = d.vec3f(1, 0.9, 0.75);
+const BLAST_REACH = 3000;
+
+/**
+ * The light a big charge's burst casts on a point facing `normal`, as a second sun low over the
+ * land: no shadow, and fading only slowly with distance.
+ */
+export const blastLight = (blast: d.v4f, at: d.v3f, normal: d.v3f) => {
+  'use gpu';
+  if (blast.w <= 0) return d.vec3f();
+  const off = blast.xyz - at;
+  const far = std.length(off);
+  const facing = std.saturate(std.dot(normal, off / std.max(far, 1)) * 0.9 + 0.1);
+  return FLASHED * (blast.w * facing / (1 + (far / BLAST_REACH) * (far / BLAST_REACH)));
+};
+
+/**
+ * The dust a shock front kicks up from the land as it passes a point, from 0 to 1: a thin bright
+ * edge and a fainter haze behind it.
+ */
+export const frontAt = (front: d.v4f, at: d.v3f) => {
+  'use gpu';
+  if (front.w <= 0) return d.f32(0);
+  const wide = 18 + front.z * 0.012;
+  const off = (std.distance(at.xz, front.xy) - front.z) / wide;
+  return front.w * (std.exp(-off * off) + 0.35 * std.exp(-((off + 3) * (off + 3)) / 4));
+};
 
 /**
  * Creates the high sheet: a field of cloud on one level far over the peaks that nobody reaches,
@@ -101,7 +134,9 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
     const high = std.mix(1, NOON_LIT, std.smoothstep(HIGH_SUN[0], HIGH_SUN[1], sun.y));
     const sunlit = air.sunColor * (air.sunIntensity * high * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
     const skylit = held.$.skyLight;
-    return d.vec4f(sunlit + skylit * (1 - thick * 0.45), std.sqrt(thick) * std.exp(-reach / HEAPS.thins));
+    // A burst lights the sheet's bellies from below
+    const burst = blastLight(held.$.blast, d.vec3f(at.x, HIGH, at.y), d.vec3f(0, -1, 0)) * 0.12;
+    return d.vec4f(sunlit + skylit * (1 - thick * 0.45) + burst, std.sqrt(thick) * std.exp(-reach / HEAPS.thins));
   };
 
   /** The share of the sun the sheet lets through to a point under it, along the sun, faded out as the sun gets low. */

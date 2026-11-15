@@ -1,38 +1,139 @@
 import { readback } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
-import { type Blocks, Mode, SINKS, STAMP_WORDS, STAMPS, WHOLE } from './blocks.ts';
-import { heightOf } from './land.ts';
-import { Kind, STOREYS, VOLUME, woody } from './cells.ts';
-import { MARGIN, SPAN, type Editing, type Editor } from './terrain.ts';
+import { type Blocks } from './blocks.ts';
+import { applied, type Brick, IDENTITY, LEAVE, placeOf, SIDE, type Tile, tileKey } from './bricks.ts';
+import { CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, STOREYS, VOLUME, woody } from './cells.ts';
+import { columnAt, GROVE, heightOf, kindOf, leafy, pondOf, trunkOf } from './land.ts';
+import { groundKind, grownFrom, grovesNear, LEVELS, MARGIN, shapedColumn, SPAN, type Editing, type Editor } from './terrain.ts';
 
-/** Words of voxels the edits can patch at once: every edit in the volume goes after it fills. */
+/** Words of voxels the cells set in a frame can patch at once. */
 const EDITS = 1 << 17;
-/** Cells of the levels' maps the edited columns patch: a crater's columns fill a few hundred. */
-const PATCHES = 1 << 16;
 /** Words of four voxels along the volume's x. */
 const ROW = VOLUME / 4;
+/** Words of the GPU's cache of bricks and openings: 16 MiB, four times the most the volume's bricks take. */
+const CACHE = 1 << 22;
+/** The volume's bricks along x and z, and up. */
+const ACROSS = VOLUME / SIDE;
+const UP = STOREYS / SIDE;
+/** A tile's bricks up to the columns' ceiling. */
+const STACK = Math.ceil(CEILING / SIDE);
+/** Words of a tile's opening in the cache: two heights a word. */
+const OPENING = (SIDE * SIDE) / 2;
+/** A column of bricks not opened, and a tile with no derived columns. */
+const SHUT = 0xffffffff;
+/** Words of a brick's cells a bit each. */
+const PLANE = (SIDE * SIDE * SIDE) / 32;
+/** Words of a brick of `width` bits a cell in the cache: its cells, then room for a palette that width can index, two rules a word. */
+const wordsOf = (width: number) => PLANE * width + (width === 16 ? 0 : 1 << (width - 1));
+
+/** A tile's columns in the pool. */
+const COLUMNS = SIDE * SIDE;
+/** Tiles of derived columns the GPU keeps: 4 MiB. */
+const POOL = 4096;
+/** Tiles derived in a frame at most, and the words of each one's job: its place, slot, opening and top, then its bricks. */
+const DERIVES = 256;
+const DERIVE_WORDS = 8 + STACK * 2;
+/** Places laid over the maps in a frame at most, and the slots of the tiles they read. */
+const LAYS = 1 << 13;
+const LISTED = 1 << 16;
+/** A derived column's bit set where the edits changed it, and where the generated top lies in it. */
+const EDITED = 0x80000000;
+const BASE_SHIFT = 16;
+/** Columns of the land around a tile that shaping reads. */
+const AROUND = SIDE + 2;
 
 /** Bytes of a word of voxels to keep, and the kinds to put in the others. */
 const Edit = d.struct({ word: d.u32, keep: d.u32, kinds: d.u32 });
-const Patch = d.struct({ cell: d.u32, column: d.u32 });
-/** A stamp's box from its least cell, its kind and mode in `w`, and its size with its first word of bits. */
-const Stamp = d.struct({ min: d.vec4i, size: d.vec4i });
+/**
+ * The volume's bricks, x fastest, then z, then up: the rule of a brick of one rule with a width of
+ * 0, else its first word in the cache and its width; and each column of bricks' opening's first
+ * word in the cache, or `SHUT`.
+ */
+const Table = d.struct({ bricks: d.arrayOf(d.vec2u, ACROSS * ACROSS * UP), opens: d.arrayOf(d.u32, ACROSS * ACROSS) });
+const Jobs = d.struct({ derives: d.u32, lays: d.u32 });
+
+/** Where a brick or a tile's opening lies in the cache, as which version, in which of its lives. */
+interface Held {
+  at: number;
+  words: number;
+  version: number;
+  life: number;
+}
+
+/** A place to lay over a level's map: a tile, or a cell wider than a tile, by its least column. */
+interface Lay {
+  level: number;
+  x: number;
+  z: number;
+}
+
+/** A tile's slot in the pool, and which of its edits its columns there were derived from. */
+interface Pooled {
+  slot: number;
+  edits: number;
+}
 
 /**
- * Creates the terrain's editor for `terrain.create`: it puts the blocks' stamps, voxel edits and
- * column patches into the volume and the levels' maps after they fill, and mirrors the volume as
- * filled into the blocks, which lay their edits over it.
+ * Creates the terrain's editor for `terrain.create`: it lays the bricks' rules over the volume each
+ * time it fills, puts the cells set since into it, derives the columns of the tiles the edits
+ * touched and lays them over the levels' maps, and mirrors the volume as filled into the blocks,
+ * which lay the rules over it themselves.
+ *
+ * The GPU keeps the bricks the volume and the tiles being derived need in a cache, from which a
+ * table for the volume and each derive job read. A brick changed on the CPU is copied again the
+ * next time it is needed, its old place freed for one of its size. When a frame's bricks no longer
+ * fit, the cache starts a new life: every place is free, and only the bricks the frame needs are
+ * copied in again. `size`, the cache's words, must hold the bricks of any one place of the volume.
+ *
+ * A touched tile's columns are derived once a change, into a slot of a pool: the land's column
+ * generated and shaped as the volume takes it, the tile's opening and its bricks' rules over it,
+ * and the top of the highest cell left that is not a tree the land grew. A tile dropped from the
+ * pool is derived again when a map needs it. The maps take the derived columns after their own
+ * fill, where they change and where a level fills them again.
  */
-export function create(root: TgpuRoot, blocks: Blocks, editing: Editing): Editor {
-  const { where, cells, map, volume } = editing;
+export function create(
+  root: TgpuRoot,
+  blocks: Blocks,
+  editing: Editing,
+  size = CACHE,
+  pooled = POOL,
+): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid', number>> } {
+  const { where, cells, map, volume, blastedAt } = editing;
   const edits = root.createBuffer(d.arrayOf(Edit, EDITS)).$usage('storage');
-  const patches = root.createBuffer(d.arrayOf(Patch, PATCHES)).$usage('storage');
-  const stamps = root.createBuffer(d.arrayOf(Stamp, STAMPS)).$usage('storage');
-  const stampBits = root.createBuffer(d.arrayOf(d.u32, STAMP_WORDS)).$usage('storage');
-  const stamped = stamps.as('readonly');
-  const marks = stampBits.as('readonly');
+  const cache = root.createBuffer(d.arrayOf(d.u32, size)).$usage('storage');
+  const tables = root.createBuffer(Table).$usage('storage');
+  const pool = root.createBuffer(d.arrayOf(d.u32, pooled * COLUMNS)).$usage('storage');
+  const deriveJobs = root.createBuffer(d.arrayOf(d.u32, DERIVES * DERIVE_WORDS)).$usage('storage');
+  const layJobs = root.createBuffer(d.arrayOf(d.vec4i, LAYS)).$usage('storage');
+  const lists = root.createBuffer(d.arrayOf(d.u32, LISTED)).$usage('storage');
+  const jobs = root.createUniform(Jobs);
   const edit = edits.as('readonly');
-  const patch = patches.as('readonly');
+  const cached = cache.as('readonly');
+  const table = tables.as('readonly');
+  const derived = pool.as('mutable');
+  const deriving = deriveJobs.as('readonly');
+  const laying = layJobs.as('readonly');
+  const listed = lists.as('readonly');
+
+  /** The rule a brick holds for a cell, by its place in the brick, from its entry in a table. */
+  const ruleIn = (brick: d.v2u, local: d.v3u) => {
+    'use gpu';
+    let rule = brick.x;
+    if (brick.y !== 0) {
+      const bit = (local.x + SIDE * (local.z + SIDE * local.y)) * brick.y;
+      rule = (cached.$[brick.x + (bit >>> 5)] >>> (bit & 31)) & ((d.u32(1) << brick.y) - 1);
+      if (brick.y !== 16) {
+        const palette = brick.x + brick.y * PLANE;
+        rule = (cached.$[palette + (rule >>> 1)] >>> ((rule & 1) * 16)) & 0xffff;
+      }
+    }
+    return rule;
+  };
+  /** The height from which a tile's column is open, by its place in the tile, from the opening's first word in the cache. */
+  const openFrom = (opening: number, at: number) => {
+    'use gpu';
+    return (cached.$[opening + (at >>> 1)] >>> ((at & 1) * 16)) & 0xffff;
+  };
 
   const applyEdits = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -47,60 +148,262 @@ export function create(root: TgpuRoot, blocks: Blocks, editing: Editing): Editor
   });
 
   /**
-   * Puts the stamps into the volume in their order: a thread to each column of words, so stamps
-   * that overlap take their cells one after another.
+   * Lays the bricks' rules over the volume as filled: a thread to each word of four cells, which
+   * opens a column to the sky from its opening's height and then takes its cell's rule.
    */
-  const applyStamps = root.createComputePipeline({
+  const applyBricks = root.createComputePipeline({
     compute: tgpu.computeFn({
-      workgroupSize: [8, 8],
+      workgroupSize: [4, 8, 8],
       in: { id: d.builtin.globalInvocationId },
     })(({ id }) => {
       'use gpu';
-      if (id.x >= ROW || id.y >= VOLUME) return;
-      const corner = where.$.levels[0].xy + MARGIN;
-      const x = corner.x + d.i32(id.x * 4);
-      const z = corner.y + d.i32(id.y);
-      for (let n = where.$.fresh; n < where.$.stamps; n++) {
-        const stamp = stamped.$[n];
-        const reach = stamp.min.xyz + stamp.size.xyz;
-        if (z < stamp.min.z || z >= reach.z || x + 3 < stamp.min.x || x >= reach.x) continue;
-        const kind = d.u32(stamp.min.w & 0xff);
-        const mode = stamp.min.w >> 8;
-        const floor = where.$.floor;
-        for (let y = std.max(stamp.min.y, floor); y < std.min(reach.y, floor + STOREYS); y++) {
-          const word = id.x + ROW * (id.y + VOLUME * d.u32(y - floor));
-          let packed = cells.$.voxels[word];
-          for (let c = d.u32(0); c < 4; c++) {
-            const local = d.vec3i(x + d.i32(c), y, z) - stamp.min.xyz;
-            if (local.x < 0 || local.x >= stamp.size.x) continue;
-            const bit = d.u32(local.x + stamp.size.x * (local.z + stamp.size.z * local.y));
-            if (((marks.$[d.u32(stamp.size.w) + (bit >>> 5)] >>> (bit & 31)) & 1) === 0) continue;
-            const was = (packed >>> (c * 8)) & 0xff;
-            if ((mode === Mode.coat && (was === Kind.air || woody(was))) || (mode === Mode.fill && was !== Kind.air)) continue;
-            packed = (packed & ~(d.u32(0xff) << (c * 8))) | (kind << (c * 8));
-          }
-          cells.$.voxels[word] = packed;
-        }
+      if (id.x >= ROW || id.y >= VOLUME || id.z >= STOREYS) return;
+      const column = (id.x >>> 2) + ACROSS * (id.y >>> 4);
+      const brick = table.$.bricks[column + ACROSS * ACROSS * (id.z >>> 4)];
+      const opening = table.$.opens[column];
+      if (brick.y === 0 && brick.x === IDENTITY && opening === SHUT) return;
+      const word = id.x + ROW * (id.y + VOLUME * id.z);
+      const y = d.u32(where.$.floor + d.i32(id.z));
+      let packed = cells.$.voxels[word];
+      for (let c = d.u32(0); c < 4; c++) {
+        const local = d.vec3u((id.x & 3) * 4 + c, id.z & (SIDE - 1), id.y & (SIDE - 1));
+        let kind = (packed >>> (c * 8)) & 0xff;
+        if (opening !== SHUT && y >= openFrom(opening, local.x + SIDE * local.z)) kind = Kind.air;
+        kind = applied(ruleIn(brick, local), kind);
+        packed = (packed & ~(d.u32(0xff) << (c * 8))) | (kind << (c * 8));
       }
+      cells.$.voxels[word] = packed;
     }),
   });
 
-  const applyPatches = root.createComputePipeline({
+  /** The land's column at a cell as generated, before shaping. */
+  const generated = (cell: d.v2i) => {
+    'use gpu';
+    return columnAt(cell, 1, blastedAt(d.vec2f(cell) + 0.5)).column;
+  };
+  /** A column at a cell as level 0's map shapes it, from its generated column and its neighbours' by x then z. */
+  const shapedFrom = (column: number, beside: d.v4u, cell: d.v2i) => {
+    'use gpu';
+    const around = d.vec4i(heightOf(beside.x), heightOf(beside.y), heightOf(beside.z), heightOf(beside.w));
+    let drop = d.i32(0);
+    for (let n = 0; n < 4; n++) if (!leafy(kindOf(beside[n]))) drop = std.max(drop, std.abs(around[n] - heightOf(column)));
+    return shapedColumn(column, around, drop, d.vec2f(cell) + 0.5, 1);
+  };
+
+  const region = tgpu.workgroupVar(d.arrayOf(d.u32, AROUND * AROUND));
+  const trunks = tgpu.workgroupVar(d.arrayOf(d.vec2i, 16));
+  const unders = tgpu.workgroupVar(d.arrayOf(d.u32, 16));
+
+  /**
+   * Derives a tile's columns into its slot of the pool, a workgroup to a tile and a thread to a
+   * column: the land generated and shaped around the tile and the trees of the sixteen groves that
+   * reach it, then each column walked down from its highest brick or its ground, through its
+   * opening and its bricks' rules, to the first cell that is solid and not a tree the land grew.
+   * A column keeps its height and kind there, its ground as generated, and whether they differ.
+   */
+  const derive = root.createComputePipeline({
     compute: tgpu.computeFn({
-      workgroupSize: [64],
-      in: { id: d.builtin.globalInvocationId },
-    })(({ id }) => {
+      workgroupSize: [COLUMNS],
+      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ wid, lid }) => {
       'use gpu';
-      if (id.x >= where.$.patches) return;
-      const change = patch.$[id.x];
-      // Level 0 takes an edited column as it is; a wider cell takes it whole, sinks to it or
-      // rises to it, as the patch says
-      const cell = change.cell & (SINKS - 1);
-      const mode = change.cell - cell;
-      const height = heightOf(change.column);
-      const sinks = mode === SINKS && height < heightOf(map.$[cell]);
-      const rises = mode === 0 && height > heightOf(map.$[cell]);
-      if (cell < SPAN * SPAN || mode === WHOLE || sinks || rises) map.$[cell] = change.column;
+      if (wid.x >= jobs.$.derives) return;
+      const job = wid.x * DERIVE_WORDS;
+      const corner = d.vec2i(d.i32(deriving.$[job]), d.i32(deriving.$[job + 1])) * SIDE;
+      for (let i = lid; i < AROUND * AROUND; i += COLUMNS) {
+        region.$[i] = generated(corner + d.vec2i(d.i32(i % AROUND) - 1, d.i32(std.intdiv(i, AROUND)) - 1));
+      }
+      const groves = std.bitShiftRight(corner, d.vec2u(3)) - 1;
+      if (lid < 16) {
+        const trunk = trunkOf((groves + d.vec2i(d.i32(lid & 3), d.i32(lid >>> 2))) * GROVE);
+        trunks.$[lid] = d.vec2i(trunk);
+        const beside = d.vec4u(generated(trunk - d.vec2i(1, 0)), generated(trunk + d.vec2i(1, 0)), generated(trunk - d.vec2i(0, 1)), generated(trunk + d.vec2i(0, 1)));
+        unders.$[lid] = shapedFrom(generated(trunk), beside, trunk);
+      }
+      std.workgroupBarrier();
+      const local = d.vec2u(lid & (SIDE - 1), lid >>> 4);
+      const cell = corner + d.vec2i(local);
+      const at = (local.y + 1) * AROUND + local.x + 1;
+      const column = shapedFrom(region.$[at], d.vec4u(region.$[at - 1], region.$[at + 1], region.$[at - AROUND], region.$[at + AROUND]), cell);
+      // A pond's ground lies at its bed, sand, as the volume holds it
+      const pond = pondOf(column);
+      const ground = heightOf(column) - pond;
+      const surface = std.select(kindOf(column), d.u32(Kind.sand), pond > 0);
+      const near = grovesNear(corner + d.vec2i(d.i32(local.x & 12), d.i32(local.y)));
+      const opening = deriving.$[job + 3];
+      let open = d.i32(CEILING);
+      if (opening !== SHUT) open = d.i32(openFrom(opening, local.x + SIDE * local.y));
+      let top = d.i32(0);
+      let kind = d.u32(Kind.stone);
+      for (let y = std.max(ground, d.i32(deriving.$[job + 4])) - 1; y >= 0; y--) {
+        const entry = job + 8 + d.u32(y >> 4) * 2;
+        const brick = d.vec2u(deriving.$[entry], deriving.$[entry + 1]);
+        // Over the ground a brick of no rule leaves air
+        if (y >= ground && brick.y === 0 && brick.x === IDENTITY) {
+          y = std.max(y - (y & (SIDE - 1)), ground);
+          continue;
+        }
+        const rule = ruleIn(brick, d.vec3u(local.x, d.u32(y) & (SIDE - 1), local.y));
+        let was = d.u32(Kind.air);
+        if (y < ground) was = groundKind(surface, ground - 1 - y);
+        else if (((rule ^ (rule >>> 5)) & LEAVE) !== 0) {
+          // The trees matter only to a rule that tells them from air
+          for (let n = 0; n < 4; n++) {
+            const grove = near.xy + d.vec2i(n & 1, n >> 1) * near.zw - groves;
+            was = grownFrom(was, cell, y, trunks.$[grove.y * 4 + grove.x], unders.$[grove.y * 4 + grove.x]);
+          }
+        }
+        if (y >= open) was = Kind.air;
+        const made = applied(rule, was);
+        if (made !== Kind.air && !(woody(made) && ((rule >>> 5) & LEAVE) === LEAVE)) {
+          top = y + 1;
+          kind = made;
+          break;
+        }
+      }
+      const changed = top !== ground || kind !== surface;
+      derived.$[deriving.$[job + 2] * COLUMNS + lid] =
+        std.select(d.u32(0), d.u32(EDITED), changed) | (d.u32(ground) << BASE_SHIFT) | (kind << KIND_SHIFT) | d.u32(top);
+    }),
+  });
+
+  /** The derived column `x, z` columns into a lay job's square, from its list of slots `n` tiles a side, or 0 where none is. */
+  const derivedIn = (list: number, n: number, x: number, z: number) => {
+    'use gpu';
+    const slot = listed.$[list + (z >>> 4) * n + (x >>> 4)];
+    if (slot === SHUT) return d.u32(0);
+    return derived.$[slot * COLUMNS + (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1))];
+  };
+
+  /** A tile's cells at level 1, the most a lay job reduces. */
+  const MOST = (SIDE / 2) * (SIDE / 2);
+  const counted = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  const summed = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  const stood = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  const lowered = tgpu.workgroupVar(d.arrayOf(d.atomic(d.i32), MOST));
+  const tallest = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  const risen = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  const nearest = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  const targets = tgpu.workgroupVar(d.arrayOf(d.u32, MOST));
+  /** How a wider cell takes its edited columns: not at all, whole, sinking to them, or rising to the tallest. */
+  const NONE = 0;
+  const WHOLE = 1;
+  const SINKS = 2;
+  const RISES = 3;
+  const modes = tgpu.workgroupVar(d.arrayOf(d.u32, MOST));
+
+  /**
+   * Lays derived columns over a level's map, a workgroup to a tile, or to a cell wider than a tile: level 0 takes each edited column as it is. A wider cell most of whose columns
+   * were edited, as a crater's are, takes their mean height whole; one they lowered by half a cell
+   * or more on the whole sinks by that much from the height they stood at; one with columns built
+   * up rises to the tallest of them; any other is left as it is. Each carries the kind of the
+   * edited column nearest its height, the tallest first, then the first by z and x.
+   */
+  const lay = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [COLUMNS],
+      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ wid, lid }) => {
+      'use gpu';
+      if (wid.x >= jobs.$.lays) return;
+      const job = laying.$[wid.x];
+      const level = d.u32(job.x);
+      const least = job.yz;
+      const list = d.u32(job.w);
+      const side = d.u32(1) << level;
+      const shift = std.max(d.u32(4), level);
+      const square = d.u32(1) << shift;
+      const n = square >>> 4;
+      const across = square >>> level;
+      const origin = where.$.levels[level].xy;
+      if (level === 0) {
+        const column = derivedIn(list, d.u32(1), lid & (SIDE - 1), lid >>> 4);
+        const cell = least + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4)) - origin;
+        if ((column & EDITED) !== 0 && std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN)))) {
+          map.$[d.u32(cell.y * SPAN + cell.x)] = column & 0xffff;
+        }
+        return;
+      }
+      if (lid < across * across) {
+        std.atomicStore(counted.$[lid], 0);
+        std.atomicStore(summed.$[lid], 0);
+        std.atomicStore(stood.$[lid], 0);
+        std.atomicStore(lowered.$[lid], 0);
+        std.atomicStore(tallest.$[lid], 0);
+        std.atomicStore(risen.$[lid], 0);
+        std.atomicStore(nearest.$[lid], 0xffffffff);
+      }
+      std.workgroupBarrier();
+      for (let i = lid; i < square * square; i += COLUMNS) {
+        const x = i & (square - 1);
+        const z = i >>> shift;
+        const column = derivedIn(list, n, x, z);
+        if ((column & EDITED) === 0) continue;
+        const height = column & HEIGHT_MASK;
+        const base = (column >>> BASE_SHIFT) & HEIGHT_MASK;
+        const c = (z >>> level) * across + (x >>> level);
+        const order = (z & (side - 1)) * side + (x & (side - 1));
+        std.atomicAdd(counted.$[c], 1);
+        std.atomicAdd(summed.$[c], height);
+        std.atomicAdd(stood.$[c], base);
+        std.atomicAdd(lowered.$[c], d.i32(base) - d.i32(height));
+        std.atomicMax(tallest.$[c], (height << 14) | order);
+        if (height > base) std.atomicMax(risen.$[c], (height << 14) | order);
+      }
+      std.workgroupBarrier();
+      if (lid < across * across) {
+        const count = std.atomicLoad(counted.$[lid]);
+        const sum = std.atomicLoad(summed.$[lid]);
+        const all = side * side;
+        const sunk = std.atomicLoad(lowered.$[lid]);
+        let mode = d.u32(NONE);
+        let target = d.u32(0);
+        if (count > 0 && count * 2 >= all) {
+          mode = WHOLE;
+          target = std.intdiv(sum, count) + std.select(d.u32(0), d.u32(1), (sum % count) * 2 >= count);
+        } else if (count > 0 && sunk * 2 >= d.i32(all)) {
+          // Rounded as the mean height they stood at, less how far they sank on the whole
+          const was = std.atomicLoad(stood.$[lid]);
+          const mean = d.i32(std.intdiv(was, count)) - std.intdiv(sunk, d.i32(all));
+          const part = d.i32((was % count) * all) - (sunk % d.i32(all)) * d.i32(count);
+          mode = SINKS;
+          target = d.u32(std.max(0, mean + std.select(0, 1, part * 2 >= d.i32(count * all)) - std.select(0, 1, part * 2 < -d.i32(count * all))));
+        } else if (std.atomicLoad(risen.$[lid]) !== 0) mode = RISES;
+        modes.$[lid] = mode;
+        targets.$[lid] = target;
+      }
+      std.workgroupBarrier();
+      for (let i = lid; i < square * square; i += COLUMNS) {
+        const x = i & (square - 1);
+        const z = i >>> shift;
+        const c = (z >>> level) * across + (x >>> level);
+        if (modes.$[c] !== WHOLE && modes.$[c] !== SINKS) continue;
+        const column = derivedIn(list, n, x, z);
+        if ((column & EDITED) === 0) continue;
+        const order = (z & (side - 1)) * side + (x & (side - 1));
+        const height = d.i32(column & HEIGHT_MASK);
+        const first = std.select(order + 1, d.u32(0), (std.atomicLoad(tallest.$[c]) & 0x3fff) === order);
+        std.atomicMin(nearest.$[c], (d.u32(std.abs(height - d.i32(targets.$[c]))) << 15) | first);
+      }
+      std.workgroupBarrier();
+      if (lid >= across * across || modes.$[lid] === NONE) return;
+      const mode = modes.$[lid];
+      let order = std.atomicLoad(risen.$[lid]) & 0x3fff;
+      if (mode !== RISES) {
+        const first = std.atomicLoad(nearest.$[lid]) & 0x7fff;
+        order = std.select(first - 1, std.atomicLoad(tallest.$[lid]) & 0x3fff, first === 0);
+      }
+      const corner = d.vec2u(lid % across, std.intdiv(lid, across)) * side;
+      const chosen = derivedIn(list, n, corner.x + order % side, corner.y + std.intdiv(order, side)) & 0xffff;
+      let column = chosen;
+      if (mode !== RISES) column = (chosen & ~d.u32(HEIGHT_MASK)) | targets.$[lid];
+      const cell = std.bitShiftRight(least + d.vec2i(corner) - origin, d.vec2u(level));
+      if (std.any(std.lt(cell, d.vec2i())) || std.any(std.ge(cell, d.vec2i(SPAN)))) return;
+      const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
+      const height = heightOf(column);
+      const sinks = mode === SINKS && height < heightOf(map.$[at]);
+      const rises = mode === RISES && height > heightOf(map.$[at]);
+      if (mode === WHOLE || sinks || rises) map.$[at] = column;
     }),
   });
 
@@ -113,10 +416,151 @@ export function create(root: TgpuRoot, blocks: Blocks, editing: Editing): Editor
     }),
   });
   const editWords = new Uint32Array(EDITS * 3);
-  const patchWords = new Uint32Array(PATCHES * 2);
-  /** How many of the blocks' stamps the GPU holds, and how many of those are in its volume. */
-  let sent = 0;
-  let laid = 0;
+  const tableWords = new Uint32Array(ACROSS * ACROSS * UP * 2 + ACROSS * ACROSS);
+  const deriveWords = new Uint32Array(DERIVES * DERIVE_WORDS);
+  const layWords = new Int32Array(LAYS * 4);
+  const listWords = new Uint32Array(LISTED);
+  const staged = new Uint32Array(wordsOf(16));
+
+  /** The cache's life, the words its lives have used, and the places freed in this one by their size. */
+  const held = new WeakMap<Brick | Tile, Held>();
+  let life = 0;
+  let used = 0;
+  const free = new Map<number, number[]>();
+  const stats = { lives: 1, copied: 0, words: 0, derived: 0, laid: 0 };
+
+  /**
+   * The first word of a brick or an opening in the cache, copied in with `write` unless it is there
+   * as this version already; -1 when the cache has no room left for it.
+   */
+  function hold(item: Brick | Tile, words: number, version: number, write: (out: Uint32Array) => void) {
+    const was = held.get(item);
+    if (was?.life === life) {
+      if (was.version === version && was.words === words) return was.at;
+      if (!free.has(was.words)) free.set(was.words, []);
+      free.get(was.words)!.push(was.at);
+    }
+    let at = free.get(words)?.pop();
+    if (at === undefined) {
+      if (used + words > size) return -1;
+      at = used;
+      used += words;
+    }
+    write(staged);
+    cache.write(staged.subarray(0, words), { startOffset: at * 4 });
+    held.set(item, { at, words, version, life });
+    stats.copied++;
+    stats.words += words;
+    return at;
+  }
+
+  const writeBrick = (brick: Brick) => (out: Uint32Array) => {
+    out.set(brick.words);
+    const cells = brick.words.length;
+    if (brick.width === 16) return;
+    out.fill(0, cells, wordsOf(brick.width));
+    brick.palette.forEach((rule, n) => (out[cells + (n >> 1)]! |= rule << ((n & 1) * 16)));
+  };
+  const writeOpening = (open: Uint16Array) => (out: Uint32Array) => out.set(new Uint32Array(open.buffer, open.byteOffset, OPENING));
+
+  /** Writes a brick's entry in a table at `at`: its rule alone, or its first word in the cache and its width; false if the cache is full. */
+  function enter(words: Uint32Array, at: number, brick: Brick | undefined) {
+    if (!brick || brick.width === 0) {
+      words[at] = brick?.palette[0] ?? IDENTITY;
+      words[at + 1] = 0;
+      return true;
+    }
+    const first = hold(brick, wordsOf(brick.width), brick.version, writeBrick(brick));
+    words[at] = first;
+    words[at + 1] = brick.width;
+    return first >= 0;
+  }
+  /** Writes a tile's opening's first word in the cache at `at` of `words`, or `SHUT`; false if the cache is full. */
+  function enterOpening(words: Uint32Array, at: number, tile: Tile | undefined) {
+    const open = tile?.open;
+    const first = open ? hold(tile, OPENING, tile.version, writeOpening(open)) : SHUT;
+    words[at] = first;
+    return first >= 0;
+  }
+
+  /** Writes the table of the volume with its least brick at `bx, by, bz`, copying in what it lacks; false if the cache is full. */
+  function tabulate(bx: number, by: number, bz: number) {
+    for (let column = 0; column < ACROSS * ACROSS; column++) {
+      const tile = blocks.bricks.tile(bx + (column % ACROSS), bz + Math.floor(column / ACROSS));
+      if (!enterOpening(tableWords, ACROSS * ACROSS * UP * 2 + column, tile)) return false;
+      for (let up = 0; up < UP; up++) if (!enter(tableWords, (column + ACROSS * ACROSS * up) * 2, tile?.bricks[by + up])) return false;
+    }
+    tables.write(tableWords.buffer);
+    return true;
+  }
+
+  /** Writes the derive job `n` for `tile` into `slot`, copying in its bricks; false if the cache is full. */
+  function enterDerive(n: number, key: number, tile: Tile, slot: number) {
+    const at = n * DERIVE_WORDS;
+    const [bx, bz] = placeOf(key);
+    deriveWords[at] = bx >>> 0;
+    deriveWords[at + 1] = bz >>> 0;
+    deriveWords[at + 2] = slot;
+    if (!enterOpening(deriveWords, at + 3, tile)) return false;
+    let top = 0;
+    for (let by = 0; by < STACK; by++) {
+      if (!enter(deriveWords, at + 8 + by * 2, tile.bricks[by])) return false;
+      if (deriveWords[at + 8 + by * 2] !== IDENTITY || deriveWords[at + 9 + by * 2] !== 0) top = (by + 1) * SIDE;
+    }
+    deriveWords[at + 4] = top;
+    return true;
+  }
+
+  /** Each tile's slot in the pool, the tile in each slot, the frame each slot was last read in, and the slot to look at next for one to take. */
+  const slots = new Map<Tile, Pooled>();
+  const owners = Array.from<Tile | undefined>({ length: pooled });
+  const read = new Int32Array(pooled).fill(-1);
+  let hand = 0;
+  let frame = 0;
+  /** The tiles kept by chunk of `CHUNK` tiles a side, to find those in a strip without passing over the rest. */
+  const CHUNK = 8;
+  const chunks = new Map<number, number[]>();
+  const chunked = new Set<number>();
+  /** The places to lay that waited for the pool or the job lists last frame. */
+  let waiting: Lay[] = [];
+  /** The tiles to derive and places to lay this frame. */
+  let pending = { derives: 0, lays: 0 };
+
+  /** The tiles kept from `x0, z0` up to `x1, z1` in columns, by key. */
+  function tilesWithin(x0: number, z0: number, x1: number, z1: number, visit: (key: number) => void) {
+    const reach = CHUNK * SIDE;
+    for (let cz = Math.floor(z0 / reach); cz * reach < z1; cz++) {
+      for (let cx = Math.floor(x0 / reach); cx * reach < x1; cx++) {
+        for (const key of chunks.get(tileKey(cx, cz)) ?? []) {
+          const [bx, bz] = placeOf(key);
+          if (bx * SIDE < x1 && bz * SIDE < z1 && (bx + 1) * SIDE > x0 && (bz + 1) * SIDE > z0) visit(key);
+        }
+      }
+    }
+  }
+
+  /** A slot holding `tile`'s columns as they now are, deriving them into one first if needed: -1 when the frame has no slot or job left. */
+  function slotOf(key: number, tile: Tile, derives: [number, Tile, number][]) {
+    let entry = slots.get(tile);
+    if (entry && entry.edits === tile.edits) {
+      read[entry.slot] = frame;
+      return entry.slot;
+    }
+    if (derives.length === DERIVES) return -1;
+    if (!entry) {
+      let slot = -1;
+      for (let n = 0; n < pooled && slot < 0; n++, hand = (hand + 1) % pooled) if (read[hand] !== frame) slot = hand;
+      if (slot < 0) return -1;
+      const owner = owners[slot];
+      if (owner) slots.delete(owner);
+      owners[slot] = tile;
+      slots.set(tile, (entry = { slot, edits: 0 }));
+    }
+    entry.edits = tile.edits;
+    read[entry.slot] = frame;
+    derives.push([key, tile, entry.slot]);
+    return entry.slot;
+  }
 
   return {
     take() {
@@ -124,57 +568,173 @@ export function create(root: TgpuRoot, blocks: Blocks, editing: Editing): Editor
       if (taken) blocks.adopt(taken.voxels, taken.corner[0]!, taken.corner[2]!, taken.corner[1]!);
     },
 
-    changed: () => blocks.changed(),
+    changed: () => blocks.changed() || waiting.length > 0,
 
-    upload(origins, floor, moved, shifted, counts) {
+    upload(origins, kept, redone, floor, moved, shifted, counts) {
+      frame++;
       const corner = [origins[0]!.x + MARGIN, floor, origins[0]!.y + MARGIN] as const;
-      const editCount = blocks.voxelEdits(corner, editWords, shifted);
-      const patchCount = blocks.columnEdits(origins, SPAN, patchWords, moved);
-      if (editCount) edits.write(editWords.buffer.slice(0, editCount * 12), { endOffset: editCount * 12 });
-      if (patchCount) {
-        patches.write(patchWords.buffer.slice(0, patchCount * 8), { endOffset: patchCount * 8 });
+      const landed = blocks.landed();
+      counts.refill = shifted || landed;
+      counts.landed = landed;
+
+      // The places to lay: those waiting, every tile's over the columns that fill again around the
+      // tiles changed, with one more each way for shaping, and those the levels that moved fill again
+      const places = new Map<number, Lay>();
+      const add = (level: number, bx: number, bz: number) => {
+        const side = Math.max(SIDE, 1 << level);
+        const [x, z] = [Math.floor((bx * SIDE) / side) * side, Math.floor((bz * SIDE) / side) * side];
+        places.set(tileKey(x / SIDE, z / SIDE) * LEVELS + level, { level, x, z });
+      };
+      for (const place of waiting) places.set(tileKey(place.x / SIDE, place.z / SIDE) * LEVELS + place.level, place);
+      const changed = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const key of blocks.bricks.changes()) {
+        const [bx, bz] = placeOf(key);
+        if (!chunked.has(key)) {
+          chunked.add(key);
+          const chunk = tileKey(Math.floor(bx / CHUNK), Math.floor(bz / CHUNK));
+          if (!chunks.has(chunk)) chunks.set(chunk, []);
+          chunks.get(chunk)!.push(key);
+        }
+        changed.splice(0, 4, Math.min(changed[0]!, bx * SIDE), Math.min(changed[1]!, bz * SIDE), Math.max(changed[2]!, (bx + 1) * SIDE), Math.max(changed[3]!, (bz + 1) * SIDE));
       }
-      const { stamps: made } = blocks;
-      // A new stamp lowers or raises the land far out too, so every ring takes its patches
-      counts.stamped = made.length > laid;
-      if (shifted) laid = 0;
-      if (made.length > sent) {
-        const fresh = made.slice(sent);
-        const headers = new Int32Array(fresh.length * 8);
-        fresh.forEach(({ min, size, kind, mode, first }, n) => headers.set([...min, kind | (mode << 8), ...size, first], n * 8));
-        stamps.write(headers.buffer, { startOffset: sent * 32, endOffset: made.length * 32 });
-        const words = new Uint32Array(made.at(-1)!.first + made.at(-1)!.bits.length - fresh[0]!.first);
-        for (const stamp of fresh) words.set(stamp.bits, stamp.first - fresh[0]!.first);
-        stampBits.write(words.buffer, { startOffset: fresh[0]!.first * 4, endOffset: fresh[0]!.first * 4 + words.byteLength });
-        sent = made.length;
+      let changes = 0;
+      for (let level = 0; level < LEVELS; level++) {
+        const [origin, redo] = [origins[level]!, redone[level]!];
+        const cellOf = (along: number, from: number, round: (n: number) => number, out: number) =>
+          Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
+        redo.x = cellOf(changed[0]!, origin.x, Math.floor, -1);
+        redo.y = cellOf(changed[1]!, origin.y, Math.floor, -1);
+        redo.z = cellOf(changed[2]!, origin.x, Math.ceil, 1);
+        redo.w = cellOf(changed[3]!, origin.y, Math.ceil, 1);
+        if (!(redo.x < redo.z && redo.y < redo.w)) {
+          redo.x = redo.y = redo.z = redo.w = 0;
+          continue;
+        }
+        const visit = (key: number) => {
+          add(level, ...placeOf(key));
+          changes++;
+        };
+        tilesWithin(origin.x + (redo.x << level), origin.y + (redo.y << level), origin.x + (redo.z << level), origin.y + (redo.w << level), visit);
       }
-      counts.edits = editCount;
-      counts.patches = patchCount;
-      counts.fresh = laid;
-      counts.stamps = made.length;
+      for (let level = 0; level < LEVELS; level++) {
+        if (((moved >> level) & 1) === 0) continue;
+        const [origin, keep] = [origins[level]!, kept[level]!];
+        const [x0, z0] = [origin.x, origin.y];
+        const [x1, z1] = [x0 + (SPAN << level), z0 + (SPAN << level)];
+        const visit = (key: number) => add(level, ...placeOf(key));
+        if (keep.x >= keep.z) {
+          tilesWithin(x0, z0, x1, z1, visit);
+          continue;
+        }
+        // The strips around the columns it keeps
+        const [k0, k1] = [x0 + (keep.x << level), x0 + (keep.z << level)];
+        const [l0, l1] = [z0 + (keep.y << level), z0 + (keep.w << level)];
+        tilesWithin(x0, z0, x1, l0, visit);
+        tilesWithin(x0, l1, x1, z1, visit);
+        tilesWithin(x0, l0, k0, l1, visit);
+        tilesWithin(k1, l0, x1, l1, visit);
+      }
+
+      // Each place with its tiles' slots, deriving the tiles that changed or left the pool
+      const derives: [number, Tile, number][] = [];
+      const lays: Lay[] = [];
+      let listing = 0;
+      waiting = [];
+      for (const place of places.values()) {
+        const n = Math.max(1, (1 << place.level) / SIDE);
+        if (lays.length === LAYS || listing + n * n > LISTED) {
+          waiting.push(place);
+          continue;
+        }
+        const [bx, bz] = [place.x / SIDE, place.z / SIDE];
+        let fits = true;
+        for (let tz = 0; tz < n && fits; tz++) {
+          for (let tx = 0; tx < n && fits; tx++) {
+            const key = tileKey(bx + tx, bz + tz);
+            const tile = blocks.bricks.tiles.get(key);
+            const slot = tile ? slotOf(key, tile, derives) : SHUT;
+            fits = slot !== -1;
+            listWords[listing + tz * n + tx] = slot;
+          }
+        }
+        if (!fits) {
+          waiting.push(place);
+          continue;
+        }
+        layWords.set([place.level, place.x, place.z, listing], lays.length * 4);
+        lays.push(place);
+        listing += n * n;
+      }
+
+      // The bricks the volume and the derive jobs read, all in one life of the cache
+      const enterAll = () => {
+        if (counts.refill && !tabulate(...(corner.map((along) => along / SIDE) as [number, number, number]))) return false;
+        return derives.every(([key, tile, slot], n) => enterDerive(n, key, tile, slot));
+      };
+      if (!enterAll()) {
+        life++;
+        used = 0;
+        free.clear();
+        stats.lives++;
+        // Past what one life holds the jobs wait for the next frame's
+        if (!enterAll()) {
+          for (const [, tile] of derives) slots.get(tile)!.edits = -1;
+          waiting.push(...lays);
+          derives.length = lays.length = 0;
+          if (counts.refill) tabulate(...(corner.map((along) => along / SIDE) as [number, number, number]));
+        }
+      }
+      if (derives.length) deriveJobs.write(deriveWords.subarray(0, derives.length * DERIVE_WORDS), { endOffset: derives.length * DERIVE_WORDS * 4 });
+      if (lays.length) {
+        layJobs.write(layWords.subarray(0, lays.length * 4), { endOffset: lays.length * 16 });
+        lists.write(listWords.subarray(0, listing), { endOffset: listing * 4 });
+      }
+      pending = { derives: derives.length, lays: lays.length };
+      jobs.write(pending);
+      stats.derived += derives.length;
+      stats.laid += lays.length;
+
+      const editCount = blocks.voxelEdits(corner, editWords);
+      // Laid again, the bricks hold the cells set since
+      counts.edits = counts.refill ? 0 : editCount;
+      if (counts.edits) edits.write(editWords.buffer.slice(0, editCount * 12), { endOffset: editCount * 12 });
+      counts.patches = changes;
     },
 
-    // The mirror copies the land before the edits, which the CPU lays over it itself
+    // The mirror copies the land before the bricks, which the CPU lays over it itself
     copy(frame) {
       mirror.request();
       mirror.capture(frame);
     },
 
     apply(pass, counts) {
-      if (counts.stamps > laid) applyStamps.with(pass).dispatchWorkgroups(ROW / 8, VOLUME / 8);
-      laid = counts.stamps;
+      if (counts.refill) applyBricks.with(pass).dispatchWorkgroups(ROW / 4, VOLUME / 8, STOREYS / 8);
       if (counts.edits) applyEdits.with(pass).dispatchWorkgroups(Math.ceil(counts.edits / 64));
-      if (counts.patches) applyPatches.with(pass).dispatchWorkgroups(Math.ceil(counts.patches / 64));
+      if (pending.derives) derive.with(pass).dispatchWorkgroups(pending.derives);
+      if (pending.lays) lay.with(pass).dispatchWorkgroups(pending.lays);
     },
 
     capture: (frame) => mirror.capture(frame),
 
     raisedWithin: (x0, z0, x1, z1) => blocks.raisedWithin(x0, z0, x1, z1),
 
-    initAsync: () => Promise.all([applyStamps, applyEdits, applyPatches].map((kernel) => kernel.initAsync())),
+    regenerated(x0, z0, x1, z1) {
+      tilesWithin(x0, z0, x1, z1, (key) => {
+        const tile = blocks.bricks.tiles.get(key);
+        const entry = tile && slots.get(tile);
+        if (entry) entry.edits = -1;
+      });
+    },
+
+    /** The cache's lives so far, the bricks and openings copied into it and their words, the words in use, and the tiles derived and places laid. */
+    get cached() {
+      return { ...stats, used };
+    },
+
+    initAsync: () => Promise.all([applyBricks, applyEdits, derive, lay].map((kernel) => kernel.initAsync())),
 
     destroy() {
-      for (const made of [edits, patches, stamps, stampBits, mirror]) made.destroy();
+      for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, mirror]) made.destroy();
     },
   };
 }

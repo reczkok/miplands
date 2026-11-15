@@ -14,7 +14,7 @@ import { d, std, tgpu, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform 
 import { DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME } from './cells.ts';
 import { REACH as BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
-import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, treeColorOf, treeOf, trunkBase, turfOf, turnOf, unpackLook } from './land.ts';
+import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, treeColorOf, treeOf, trunkBase, trunkOf, turfOf, turnOf, unpackLook } from './land.ts';
 import { LEVELS, levelReach, MARGIN, SPAN, STEP, type Terrain } from './terrain.ts';
 
 /** The volume, then each level's ring. */
@@ -32,10 +32,10 @@ const TURNS = FLANKS * 3;
 /**
  * Faces each region can hold, the volume then each level's ring, and where its part of the list
  * starts. A face past its region's part is not listed but counted as lost. Levels 2 and 3 hold
- * the most, a tree's boxes apiece over a ring's worth of woods, level 3's a trunk and one crown;
+ * the most, a tree's boxes apiece over a ring's worth of woods, level 3's two;
  * the volume leaves room for what the player builds and digs.
  */
-const CAPACITIES = [1 << 18, 1 << 18, 1 << 18, 1 << 19, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
+const CAPACITIES = [1 << 18, 1 << 18, 3 << 17, 3 << 18, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
 const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).reduce((sum: number, count) => sum + count, 0));
 const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1];
 const STARTS_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), STARTS);
@@ -130,6 +130,8 @@ export const AXES = tgpu.const(d.arrayOf(d.vec3i, 3), [d.vec3i(1, 0, 0), d.vec3i
 const OPEN = 0xff;
 /** A face's shade has this bit when it is the land's own top, which shades from its cell's look. */
 const GROUND = 1 << 20;
+/** How much of burnt ground its bare trunks and their shadows darken from afar, where they stand thickest. */
+const TRUNKS = 0.8;
 /**
  * A leaf face's corner bits say where it sits in its crown instead: the leaf cells under it and
  * over it, 0 to 7 each.
@@ -141,7 +143,8 @@ const crownBits = (under: number, over: number) => {
 /** How much light a crown lets through towards the eye against a low sun. */
 const GLOW = 0.7;
 /** The leaves' treatments, which `Where.leaves` picks: a temporary switch. */
-export const LEAVES = ['today'] as const;
+export const LEAVES = ['clumps', 'dabs', 'quiet', 'today'] as const;
+const [CLUMPS, DABS, QUIET, TODAY] = [0, 1, 2, 3];
 /**
  * The painted leaves: cycles a cell, the pattern's values under which a gap shows
  * and over which a tip, and the mean of its three tones.
@@ -544,7 +547,13 @@ export function create(
         const leaf = tree.leaf;
         const sunk = std.max(tree.rise, 0);
         const trunk = d.vec3i(foot.x, top + std.min(tree.rise, 0), foot.z);
-        if (spacing < GROVE) {
+        // A tree on burnt ground stands bare, its trunk alone
+        const bare = kind === Kind.ash;
+        const bark = std.select(d.u32(Kind.wood), d.u32(Kind.bark), leaf === Kind.birch);
+        if (bare) {
+          const part = shapeBox(leaf, tall, turnOf(foot.xz), 0);
+          box(region, trunk, part.size + d.vec3i(0, sunk, 0), 0x33, bark, 0xaa);
+        } else if (spacing < GROVE) {
           // The tree's shape, box for box as the volume grows it
           const turn = turnOf(foot.xz);
           // The crown's height, for each box's place in it
@@ -559,29 +568,23 @@ export function create(
           for (let n = d.u32(0); n < SHAPE_BOXES; n++) {
             const part = shapeBox(leaf, tall, turn, n);
             if (part.size.y <= 0) continue;
-            if (n === 0) box(region, trunk, part.size + d.vec3i(0, sunk, 0), 0x33, std.select(d.u32(Kind.wood), d.u32(Kind.bark), leaf === Kind.birch), 0xaa);
+            if (n === 0) box(region, trunk, part.size + d.vec3i(0, sunk, 0), 0x33, bark, 0xaa);
             else {
               const placed = crownBits(part.low.y - crownLow, crownHigh - part.low.y - part.size.y);
               box(region, foot + part.low, part.size, 0x3f, leaf, placed);
             }
           }
         } else {
-          // A grove's cell holds its tree as a trunk under one box, the shape's hull: as wide as
-          // its widest box, a fir's narrowed to its cone's middle
+          // A grove's cell holds its tree in two boxes, its trunk under its crown or a fir's two tiers
           const turn = turnOf(foot.xz);
-          let base = d.i32(64);
-          let top = d.i32(-64);
-          let half = d.i32(0);
-          for (let n = d.u32(1); n < SHAPE_BOXES; n++) {
-            const part = shapeBox(leaf, tall, turn, n);
-            if (part.size.y <= 0) continue;
-            base = std.min(base, part.low.y);
-            top = std.max(top, part.low.y + part.size.y);
-            half = std.max(half, std.intdiv(part.size.x - 1, 2));
+          for (let n = d.u32(0); n < 2; n++) {
+            const part = groveBox(leaf, tall, turn, n);
+            const trunked = n === 0 && leaf !== Kind.fir;
+            const kind = std.select(leaf, bark, trunked);
+            const low = std.select(foot + part.low, trunk, trunked);
+            const size = part.size + d.vec3i(0, std.select(d.i32(0), sunk, trunked), 0);
+            box(region, low, size, std.select(d.u32(0x37), d.u32(0x33), trunked), kind, std.select(crownBits(0, 0), d.u32(0xaa), trunked));
           }
-          const crown = std.select(half, std.intdiv(half * 2 + 1, 3), leaf === Kind.fir);
-          box(region, trunk, d.vec3i(1, base + sunk, 1), 0x33, std.select(d.u32(Kind.wood), d.u32(Kind.bark), leaf === Kind.birch), 0xaa);
-          box(region, foot + d.vec3i(-crown, base, -crown), d.vec3i(crown * 2 + 1, top - base, crown * 2 + 1), 0x37, leaf, crownBits(0, 0));
         }
       }
     }),
@@ -925,7 +928,10 @@ export function create(
     // against the land's cover, ragged and fixed in the world, standing a few cells over the
     // meadow so the edge catches the light
     let woods = d.f32(0);
-    if (look.canopy > 0.04 && bare < 1 && snow < 1) {
+    // Burnt ground's bare trunks, thinner than a pixel from afar, darken it as they and their
+    // shadows do near, over the share of it they stand on; soil lies bare only where land burnt or under water
+    if (kind === Kind.ash || kind === Kind.soil) color = color * (1 - TRUNKS * look.canopy * std.smoothstep(0.3, 1, footprint));
+    else if (look.canopy > 0.04 && bare < 1 && snow < 1) {
       const crowns = keptNoise(at.xz / CANOPY.crown + 4.4, kept(CANOPY.crown, blur));
       const groves = keptNoise(at.xz / CANOPY.grove + 3.3, kept(CANOPY.grove, blur));
       const ragged = keptNoise(at.xz / CANOPY.ragged + 7.2, kept(CANOPY.ragged, blur));
@@ -1094,7 +1100,7 @@ export function create(
         const band = std.select(0.85 + 0.25 * randf.sample(), 0.6 + 0.65 * randf.sample(), clay);
         color *= std.mix(std.select(d.f32(0.975), 0.925, clay), band, kept(6, footprint * 3));
       }
-      const calm = std.select(d.f32(1), d.f32(0.08), leafy(kind));
+      const calm = std.select(d.f32(1), std.select(std.select(d.f32(0), d.f32(0.08), where.$.leaves === TODAY), d.f32(0.23), where.$.leaves === QUIET), leafy(kind));
       color *= std.max(1 + (detail - 1) * (std.select(2.8, 2.2, aligned) * calm), 0.35);
       // Each block of the volume and the finest ring differs a little in tone from the next
       randf.seed3(std.floor(at - facing * 0.5));
@@ -1131,12 +1137,40 @@ export function create(
       if (crowned) {
         // Leaves at leaf scale: dark gaps, leaves and light tips with edges, laid by the face's
         // place in the world, turning to their mean before they are finer than a pixel
-        const leaves = perlin2d.sampleWithGradient(uv * LEAF_GRAIN + d.vec2f(d.f32(axis) * 17.3, 3.7));
-        const edge = std.length(leaves.yz) * LEAF_GRAIN * footprint + 1e-4;
-        const leafed = std.smoothstep(LEAF_GAP - edge, LEAF_GAP + edge, leaves.x);
-        const tipped = std.smoothstep(LEAF_TIP - edge, LEAF_TIP + edge, leaves.x);
-        const tone = std.mix(0.45, std.mix(1, 1.25, tipped), leafed) / LEAF_MEAN;
-        color *= std.mix(1, tone, std.saturate(2 - footprint * LEAF_GRAIN * 4));
+        const treatment = where.$.leaves;
+        if (treatment === QUIET) {
+          // The pattern's few percent, and each leaf cell a step lighter or darker than the next
+          randf.seed3(std.floor(at - facing * 0.5) + 0.25);
+          color *= 1 + (randf.sample() - 0.5) * 0.07 * std.saturate(2 - footprint * 3);
+        } else if (treatment === CLUMPS) {
+          // Bunches a third of a cell across, two cells to the layer, lit on their upper side
+          color *= std.textureSampleGrad(patterns.$, smooth.$, uv * 0.5, layer, across * 0.5, down * 0.5).y * 2;
+        } else if (treatment === DABS) {
+          // Leaves hang away from their trunk: down and outward on a side, outward on a top
+          const out = at.xz - (d.vec2f(trunkOf(d.vec2i(std.floor(at.xz / GROVE)) * GROVE)) + 0.5);
+          let along = d.vec2f(uv);
+          let alongX = d.vec2f(across);
+          let alongY = d.vec2f(down);
+          if (axis === 1) {
+            const way = std.normalize(out + d.vec2f(1e-3, 0));
+            along = d.vec2f(uv.x * way.y - uv.y * way.x, uv.x * way.x + uv.y * way.y);
+            alongX = d.vec2f(across.x * way.y - across.y * way.x, across.x * way.x + across.y * way.y);
+            alongY = d.vec2f(down.x * way.y - down.y * way.x, down.x * way.x + down.y * way.y);
+          } else {
+            const flip = std.select(d.f32(1), d.f32(-1), std.select(out.x, out.y, axis === 0) < 0);
+            along = d.vec2f(uv.x * flip, uv.y);
+            alongX = d.vec2f(across.x * flip, across.y);
+            alongY = d.vec2f(down.x * flip, down.y);
+          }
+          color *= std.textureSampleGrad(patterns.$, smooth.$, along * 0.5, layer, alongX * 0.5, alongY * 0.5).z * 2;
+        } else {
+          const leaves = perlin2d.sampleWithGradient(uv * LEAF_GRAIN + d.vec2f(d.f32(axis) * 17.3, 3.7));
+          const edge = std.length(leaves.yz) * LEAF_GRAIN * footprint + 1e-4;
+          const leafed = std.smoothstep(LEAF_GAP - edge, LEAF_GAP + edge, leaves.x);
+          const tipped = std.smoothstep(LEAF_TIP - edge, LEAF_TIP + edge, leaves.x);
+          const tone = std.mix(0.45, std.mix(1, 1.25, tipped), leafed) / LEAF_MEAN;
+          color *= std.mix(1, tone, std.saturate(2 - footprint * LEAF_GRAIN * 4));
+        }
 
         // Dark under the crown and deep in it, lit at its cap: the leaves under a face and over
         // it say how high up the crown the pixel lies
@@ -1149,16 +1183,20 @@ export function create(
         const tall = std.select(sides.y, sides.x, upright);
         height = (under + up) / (under + tall + over);
         if (axis === 1) height = std.select(under / (under + 1 + over), (under + 1) / (under + 1 + over), facing.y > 0);
-        const shaded = std.mix(0.5, 1.2, std.smoothstep(0, 1, height)) * std.select(std.select(d.f32(1), d.f32(1.12), facing.y > 0.5), d.f32(0.7), facing.y < -0.5);
+        // A fir's plates catch less light at its cap than a broadleaf's crown, so a wood of them
+        // stays deep green from above
+        const fir = kind === Kind.fir;
+        const cap = std.select(std.select(d.f32(1), std.select(d.f32(1.12), d.f32(1.04), fir), facing.y > 0.5), d.f32(0.7), facing.y < -0.5);
+        const shaded = std.mix(0.5, std.select(d.f32(1.2), d.f32(1.08), fir), std.smoothstep(0, 1, height)) * cap;
         color *= shaded;
         thin = std.saturate(1 - over / 2) * (0.3 + 0.7 * height);
       }
 
       const tilt = fine.yz * (0.4 * near * calm) + broad.yz * (0.4 * far * calm);
       // The face's two ways across, as its pattern's x and y run
-      const across = std.select(d.vec3f(1, 0, 0), d.vec3f(0, 0, 1), axis === 0);
+      const sideways = std.select(d.vec3f(1, 0, 0), d.vec3f(0, 0, 1), axis === 0);
       const up = std.select(d.vec3f(0, -1, 0), d.vec3f(0, 0, 1), axis === 1);
-      bent = across * tilt.x + up * tilt.y;
+      bent = sideways * tilt.x + up * tilt.y;
     }
 
     const t = std.saturate(corner.across);
@@ -1270,14 +1308,20 @@ export function create(
 
   /**
    * The volume's corners, of the faces nearer than the hand-over or of those in and past it. The
-   * near faces draw without dropping pixels, so they keep early depth tests.
+   * near faces draw without dropping pixels, so they keep early depth tests. A face that opens
+   * under level 0's land, a cave's or an overhang's, has no face in the ring to give way to, so
+   * it draws with the near ones out to the volume's edge.
    */
   const volumeAt = (band: boolean) => (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const corner = at(vertexIndex, instanceIndex);
     const face = listed.$[std.intdiv(vertexIndex, 6)];
-    const reach = handReachFrom(d.vec3f(d.f32(face.x), d.f32(face.shade >>> HEIGHT_AT), d.f32(face.z)) + 0.5);
-    if (std.select(reach >= HANDOVER[0], reach < HANDOVER[0] - 2, band)) corner.position = d.vec4f(2, 2, 2, 1);
+    const least = d.vec3i(face.x, d.i32(face.shade >>> HEIGHT_AT), face.z);
+    const reach = handReachFrom(d.vec3f(least) + 0.5);
+    const direction = directionOf(face.shape);
+    const front = least - AXES.$[direction >>> 1] * d.i32(direction & 1);
+    const under = front.y < heightOf(columnAt(0, front.xz - where.$.levels[0].xy));
+    if (std.select(reach >= HANDOVER[0] && !under, reach < HANDOVER[0] - 2 || under, band)) corner.position = d.vec4f(2, 2, 2, 1);
     return corner;
   };
 

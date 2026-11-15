@@ -64,7 +64,7 @@ let wisps = 0;
 
 web.host(
   createScene,
-  { blocks, upscale },
+  { blocks, upscale, tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -119,6 +119,7 @@ web.host(
         'keydown',
         (event) => {
           if (event.code === 'KeyH' && !event.repeat) ui.keys();
+          if (event.code === 'KeyP' && !event.repeat) ui.bare();
           if (!locked()) return;
           const way = FLIGHT[event.code];
           if (scene.flight && way) {
@@ -146,6 +147,7 @@ web.host(
           if (event.code === 'KeyU') ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn 1/${upscale}`);
           if (event.code === 'KeyG') scene.throwCharge();
           if (event.code === 'KeyB') scene.setCharge();
+          if (event.code === 'KeyM') scene.throwBig();
           if (event.code === 'KeyQ') scene.raise();
           if (event.code === 'KeyR') scene.spring();
           const kind = Number(event.key);

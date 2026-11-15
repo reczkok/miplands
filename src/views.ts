@@ -1,3 +1,4 @@
+import { HEAVY, crater } from './blasts.ts';
 import { Kind, SEA } from './cells.ts';
 import { EYE, facing, type Player } from './player.ts';
 import { SPAWN, type Loam } from './scene.ts';
@@ -155,6 +156,21 @@ export const VIEWS: View[] = [
       loam.blast([bx + 0.5, loam.blocks.ground(bx, bz), bz + 0.5], 6);
     },
     wait: 35,
+  },
+  {
+    // Down in a big crater blasted into the flank twenty cells uphill, looking up its far wall:
+    // the rock it undercuts and the slope past the hand-over stand whole, no sky through them
+    name: 'bowl',
+    hour: NOON,
+    at: [CRATER[0] + 170, CRATER[1]],
+    lift: 2,
+    yaw: Math.PI / 2,
+    pitch: 0.35,
+    before(loam, x, _y, z) {
+      const [bx, bz] = [x - 20, z];
+      loam.blocks.stamp(crater([bx + 0.5, loam.blocks.ground(bx, bz), bz + 0.5], 48, 1, HEAVY));
+    },
+    wait: 6,
   },
   {
     // Water poured on the flank above, falling down its terraces

@@ -23,6 +23,7 @@ export async function create(patterns: readonly ImageBitmap[]) {
   const start = document.querySelector<HTMLElement>('#start')!;
   const sheet = document.querySelector<HTMLElement>('#keys')!;
   const tab = sheet.querySelector('button')!;
+  const marks = document.querySelector<HTMLElement>('#hud')!;
   const told = document.querySelector<HTMLElement>('#told')!;
   const canvas = new OffscreenCanvas(SIDE, SIDE);
   const context = canvas.getContext('2d', { willReadFrequently: true })!;
@@ -80,6 +81,10 @@ export async function create(patterns: readonly ImageBitmap[]) {
       told.classList.add('shown');
       clearTimeout(quiet);
       quiet = setTimeout(() => told.classList.remove('shown'), 2600);
+    },
+    /** Hides the words and marks over the picture, as for a recording, or shows them again. */
+    bare() {
+      marks.hidden = !marks.hidden;
     },
     /** Extends the sheet of controls, or folds it back to its tab. */
     keys: toggle,

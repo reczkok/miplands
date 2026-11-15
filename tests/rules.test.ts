@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
 import * as blocksOf from '../src/blocks.ts';
-import { Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
+import { applied, compose, Mode, ruleOf } from '../src/bricks.ts';
+import { Kind, SEA, STOREYS, VOLUME, woody } from '../src/cells.ts';
 import * as creaturesOf from '../src/creatures.ts';
 import * as playerOf from '../src/player.ts';
 
@@ -265,14 +266,105 @@ describe('the blocks', () => {
 
     const words = new Uint32Array(64);
     expect(blocks.voxelEdits([32, 0, -32], words)).toBe(6);
-    const columns = new Uint32Array(64);
-    expect(blocks.columnEdits([{ x: 0, y: 0 }], 256, columns)).toBe(1);
-    expect([columns[0], columns[1]]).toEqual([70 * 256 + 70, (SEA - 2) | (Kind.soil << KIND_SHIFT)]);
   });
 });
 
+describe('a rule', () => {
+  /** What a shape of `kind` laid as `mode` makes of a cell that held `was`. */
+  const press = (was: number, kind: number, mode: number) =>
+    (mode === Mode.coat && (was === Kind.air || woody(was))) || (mode === Mode.fill && was !== Kind.air) ? was : kind;
+
+  it('laid over a rule does what the two shapes do one after the other', () => {
+    const kinds = Object.values(Kind);
+    const modes = [Mode.all, Mode.coat, Mode.fill];
+    let wrong = 0;
+    for (const first of kinds) {
+      for (const then of kinds) {
+        for (const a of modes) {
+          for (const b of modes) {
+            const rule = compose(ruleOf(first, a), ruleOf(then, b));
+            for (const was of kinds) if (applied(rule, was) !== press(press(was, first, a), then, b)) wrong++;
+          }
+        }
+      }
+    }
+    expect(wrong).toBe(0);
+  });
+
+  it('keeps one rule a cell where a place is carved, heaped, coated and carved again, as the edits in order leave it', () => {
+    // Soil with a tree's trunk and crown through the place
+    const land = () => {
+      const cells = new Uint8Array(VOLUME * VOLUME * STOREYS).fill(Kind.soil, 0, VOLUME * VOLUME * (SEA + 4));
+      for (let y = SEA + 4; y < SEA + 14; y++) cells[66 + VOLUME * (64 + VOLUME * y)] = y < SEA + 10 ? Kind.wood : Kind.leaf;
+      return cells;
+    };
+    const at = [64.5, SEA + 4, 64.5];
+    const [heap] = [blastsOf.mound([64.5, SEA + 2.5, 64.5], 5, Kind.sand)];
+    const edits = [...shaped(blastsOf.crater(at, 6, 1)), heap!, { ...heap!, kind: Kind.ash, mode: Mode.coat }, ...shaped(blastsOf.crater(at, 4, 2))];
+    // The four edits pressed into the land in order, a cell at a time
+    const pressed = land();
+    for (const shape of edits) {
+      blocksOf.eachMarked(shape, (x, y, z) => {
+        const cell = x + VOLUME * (z + VOLUME * y);
+        pressed[cell] = press(pressed[cell]!, shape.kind, shape.mode);
+      });
+    }
+    const blocks = blocksOf.create();
+    blocks.adopt(land(), 0, 0, 0);
+    blocks.stamp(edits);
+    blocks.work();
+    const bytes = blocks.bricks.sizes().bytes;
+    const differing = () => {
+      let count = 0;
+      for (let y = 0; y < STOREYS; y++) for (let z = 0; z < VOLUME; z++) for (let x = 0; x < VOLUME; x++) if (blocks.get(x, y, z) !== pressed[x + VOLUME * (z + VOLUME * y)]) count++;
+      return count;
+    };
+    expect(differing()).toBe(0);
+    // Away and back, the volume is laid anew from the bricks alone
+    blocks.adopt(land(), 1024, 0, 0);
+    blocks.adopt(land(), 0, 0, 0);
+    expect(differing()).toBe(0);
+    // The same four again and again leave no more behind than once did
+    for (let n = 0; n < 9; n++) blocks.stamp(edits);
+    blocks.work();
+    expect(blocks.bricks.sizes().bytes).toBeLessThanOrEqual(bytes);
+  });
+});
+
+/** A shape's steps run to their end. */
+function shaped(steps: Generator<void, blocksOf.Shape[]>) {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
 describe('a blast', () => {
   const land = () => new Uint8Array(VOLUME * VOLUME * STOREYS).fill(Kind.soil, 0, VOLUME * VOLUME * (SEA + 4));
+
+  it('leaves room for two hundred big craters in a session, the last carved as deep as the first', () => {
+    const blocks = blocksOf.create(() => SEA + 4);
+    const big = shaped(blastsOf.crater([0.5, SEA + 4, 0.5], 48, 1, blastsOf.HEAVY));
+    // On a grid 110 cells apart, ten to a row
+    const centre = (n: number) => [(n % 10) * 110, Math.floor(n / 10) * 110] as const;
+    let landed = 0;
+    for (let n = 0; n < 200; n++) {
+      const [x, z] = centre(n);
+      blocks.stamp(
+        big.map((shape) => ({ ...shape, min: [shape.min[0] + x, shape.min[1], shape.min[2] + z] as const })),
+        () => landed++,
+      );
+    }
+    blocks.work();
+    expect(landed).toBe(200);
+    const depths = [0, 199].map((n) => {
+      const [x, z] = centre(n);
+      blocks.adopt(land(), x - 64, 0, z - 64);
+      return blocks.ground(x, z);
+    });
+    expect(depths[0]).toBeLessThan(SEA - 10);
+    expect(depths[1]).toBe(depths[0]);
+  }, 60_000);
 
   it('carves a crater lined with scorched rock, which an edit after it builds in and a refill keeps', () => {
     const blocks = blocksOf.create();
@@ -282,7 +374,7 @@ describe('a blast', () => {
     const stamped = vi.fn();
     blocks.stamp(blastsOf.crater(at, 6, 1), stamped);
     blocks.work();
-    expect(stamped).toHaveBeenCalledWith(true);
+    expect(stamped).toHaveBeenCalled();
     // The bowl: open at the burst, deeper than a few cells, and far less so out at its rim
     expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.air);
     expect(blocks.ground(64, 64)).toBeLessThan(SEA + 2);

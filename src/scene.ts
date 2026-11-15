@@ -24,6 +24,7 @@ import * as bodiesOf from './bodies.ts';
 import * as creaturesOf from './creatures.ts';
 import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
+import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fluidOf from './fluid.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
@@ -65,6 +66,29 @@ const NEAR_MOST = 3;
 export const nearFor = (clearance: number) => Math.min(NEAR_MOST, Math.max(NEAR, clearance * NEAR_PER_HEIGHT));
 /** A blast's flash: its light at the start, how long it fades, and how many may shine at once. */
 const FLASH = { intensity: 600, fades: 0.5, most: 2 };
+/**
+ * The big charge: its crater's radius; its fireball's light and how long it shines, fading as the
+ * plume's heat; its blast's scale, which its mushroom stands in; how bright its burst lights all
+ * around, as suns, and how fast that fades; how long the picture stays white and fades, and how
+ * far off it whitens it whole and at least; how far out it burns the land; how hard its front
+ * shoves a player within two radii; and the milliseconds a frame its crater takes to shape and carve.
+ */
+const BIG = {
+  radius: 48,
+  scale: 230,
+  flash: 14,
+  flashes: 0.6,
+  light: 60000,
+  glows: 6,
+  white: 0.07,
+  whitens: 0.4,
+  near: 300,
+  faint: 0.25,
+  burns: 430,
+  shove: 30,
+  shaping: 1,
+  carving: 4,
+};
 /** How far, in cells, the view shakes at most, and how fast a shake dies. */
 const SHAKE = { reach: 0.35, dies: 5 };
 /** How wide a mound the raise tool heaps. */
@@ -88,11 +112,14 @@ export const FAR = 40000;
 export const UPSCALE = 1.5;
 /** The cells of noise the drawn noise repeats over. */
 const GRADIENTS = 256;
-/** The milliseconds a frame gives the stamps waiting to go in, so a large crater takes a few frames, not one long one. */
+/** The milliseconds a frame gives the shapes waiting to go in, so a large crater takes a few frames, not one long one. */
 const STAMPING = 1.5;
 /** A burning tree's cells reach this far from where the lava touched it, its height counting a third. */
 const FELLED = 5;
 const NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+/** How far over a big crater's box a tree may stand, and the most cells a piece of trees may hold. */
+const TREE_TALL = 24;
+const PIECE = 4000;
 /** Whether a kind is a tree's: its wood, leaves or a kind of tree's crown or bark. */
 const grown = (kind: number) => kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
 const KNOLLS = 5;
@@ -133,6 +160,8 @@ const grade = (color: d.v3f, _uv: d.v2f) => {
 };
 
 export interface Options {
+  /** Tells the player something, as a line on the screen. Default nothing. */
+  readonly tell?: (words: string) => void;
   /** Smooths edges over time. Default true. */
   readonly smooth?: boolean;
   /** The blocks' patterns, the layers of `public/blocks.png`. Default plain faces. */
@@ -181,7 +210,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return depths.water > fluidOf.WET && y < blocks.ground(cx, cz) + depths.lava + depths.water && !blocks.solid(cx, Math.floor(y), cz);
   };
   const player = playerOf.create({ solid: blocks.solid, wet, updraft });
-  const terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing));
+  let editor: ReturnType<typeof editorOf.create> | undefined;
+  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing)));
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
@@ -313,6 +343,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth)];
   const airborne = effects.drawings.map((drawing) => aloft.add(drawing));
+  const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
+  const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
   const overlay = passes.create(root, surface).pipe(view.inject());
   const rushing = [overlay.add(effects.overlay)];
@@ -324,12 +356,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const adapted = exposure.create(root, { source: aa, settings: { lowest: 0.05, highest: 24 } });
   /** The night the exposure was last set for: a dark scene keeps a low key and a capped exposure. */
   let keyed = -1;
+  /** How white a big charge's burst turns the picture, from 0 to 1. */
+  const whiteout = root.createUniform(d.f32);
+  let whitened = 0;
   const final = finish.create(root, {
     format: surface.format,
     source: aa,
     glow,
     exposure: adapted,
-    grade,
+    grade: (color: d.v3f, uv: d.v2f) => {
+      'use gpu';
+      return std.mix(grade(color, uv), d.vec3f(1, 0.98, 0.94), whiteout.$);
+    },
     settings: { vignette: 0.22, glowIntensity: 0.1 },
   });
 
@@ -364,13 +402,32 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** The free flight the view takes while it is on, the player held where it stood. */
   let flight: flightOf.Flight | undefined;
   /** The blasts' flashes still fading, and how hard the view shakes. */
-  const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number }[] = [];
+  const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number; fades: number; intensity: number; heat?: boolean }[] = [];
   let shake = 0;
   let blasted = 0;
+  /** Big charges' craters being shaped while they fall, by charge, and whether one is carving. */
+  const shaping = new Map<blastsOf.Charge, { steps: Generator<void, blocksOf.Shape[]>; shapes?: blocksOf.Shape[] }>();
+  let carving = 0;
+  /** Big charges' bursts: where, how long ago, and whether their shock front has reached the eye. */
+  const bursts: { at: readonly number[]; age: number; reached: boolean; white: number }[] = [];
+  /** The newest burst's light and shock front, as the weather takes them. */
+  /** The big blasts' footprints burnt into the land, oldest first. */
+  const burns: terrainOf.Burn[] = [];
+  const shining = { blast: d.vec4f(), front: d.vec4f() };
+  /** How hard a big burst's ring shakes the view, on the player or in free flight. */
+  let quake = 0;
+  /** Big craters' bowls, and the sweeps for trees left adrift over them, a step at a time. */
+  const bowls: blocksOf.Shape[] = [];
+  const sweeps: Generator<void, void>[] = [];
+  let adopted = 0;
   /** The lights over lava's pools, and the time till they move again. */
   const poolLights: table.RowId<typeof lighting.PointLight>[] = [];
   let poolsIn = 0;
-  const blasts = blastsOf.create(blocks, explode);
+  // Out of the volume a charge lands on the land's height
+  const blasts = blastsOf.create(
+    { solid: (x, y, z) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY)) },
+    (at, radius, charge) => (charge.big ? burstBig(at, charge) : explode(at, radius)),
+  );
 
   /** A Cinderknoll flaring where it stands: a burst carves a crater of its own. */
   function flare(x: number, y: number, z: number, burst: boolean) {
@@ -398,7 +455,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
     if (flashes.length < FLASH.most) {
       const row = lamps.add({ position: [at[0]!, at[1]! + 1, at[2]!], color: [1, 0.62, 0.3], intensity: FLASH.intensity, range: radius * 6 });
-      flashes.push({ row, left: FLASH.fades });
+      flashes.push({ row, left: FLASH.fades, fades: FLASH.fades, intensity: FLASH.intensity });
     }
     const away = Math.hypot(player.position[0]! - at[0]!, player.eye[1] - at[1]!, player.position[2]! - at[2]!);
     shake = Math.min(1, Math.max(shake, (radius * 2) / (away + 4)));
@@ -408,6 +465,149 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const push = 14 * (1 - away / (radius * 2));
       player.shove((dx / length) * push, (dz / length) * push);
     }
+  }
+
+  /**
+   * A big charge bursting at a point: the picture whites out, a fireball grows and rises as a
+   * mushroom, a ring of dust races out over the land and the crater goes in under it all, shaped
+   * on the cell the charge rests in.
+   */
+  function burstBig(at: readonly number[], charge: blastsOf.Charge) {
+    const cell = at.map(Math.floor);
+    const prepared = shaping.get(charge) ?? { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) };
+    shaping.delete(charge);
+    const placed = (shapes: readonly blocksOf.Shape[]) =>
+      shapes.map((shape) => ({ ...shape, min: [shape.min[0] + cell[0]!, shape.min[1] + cell[1]!, shape.min[2] + cell[2]!] as const }));
+    const shaped = prepared.shapes
+      ? placed(prepared.shapes)
+      : (function* () {
+          for (let step = prepared.steps.next(); ; step = prepared.steps.next()) {
+            if (step.done) return placed(step.value);
+            yield;
+          }
+        })();
+    carving++;
+    blocks.stamp(shaped, ([bowl]) => {
+      carving--;
+      for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
+      bowls.push(bowl!);
+      sweeps.push(sweep(bowl!));
+    });
+    const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
+    effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
+    burns.push({ x: centre[0]!, z: centre[2]!, reach: BIG.burns, seed: (centre[0]! * 0.0131 + centre[2]! * 0.0217) % 1 });
+    if (burns.length > terrainOf.BLASTS) burns.shift();
+    terrain.burn(burns);
+    const away = Math.hypot(eye[0] - centre[0]!, eye[1] - centre[1]!, eye[2] - centre[2]!);
+    const white = Math.max(BIG.faint, Math.min(1, 1 - (away - BIG.near) / (BIG.near * 5)));
+    bursts.push({ at: centre, age: 0, reached: false, white });
+    const row = lamps.add({ position: [centre[0]!, centre[1]! + BIG.radius * 0.8, centre[2]!], color: [1, 0.72, 0.45], intensity: BIG.light, range: BIG.radius * 8 });
+    flashes.push({ row, left: BIG.glows, fades: BIG.glows, intensity: BIG.light, heat: true });
+  }
+
+  /**
+   * Moves big bursts on by `dt`: the white fading, the ring of dust racing out over the land, and
+   * the view shaken and the player shoved as it passes the eye.
+   */
+  function spreadBursts(dt: number) {
+    let white = 0;
+    let lit = false;
+    for (let n = bursts.length - 1; n >= 0; n--) {
+      const burst = bursts[n]!;
+      burst.age += dt;
+      const { age, at } = burst;
+      const fading = age < BIG.white ? 1 : Math.max(0, 1 - (age - BIG.white) / BIG.whitens);
+      white = Math.max(white, burst.white * fading * fading * (3 - 2 * fading));
+      // The newest burst lights the land and the sheet, and its shock front runs out over the land
+      const front = shockOf(age);
+      if (!lit && front < SHOCKS) {
+        lit = true;
+        const easing = Math.min(1, Math.max(0, (age - BIG.flashes) / BIG.flashes));
+        const flash = BIG.flash * (1 - easing * easing * (3 - 2 * easing) + 0.1 * heatOf(age));
+        shining.blast = d.vec4f(at[0]!, at[1]! + BIG.scale * 0.45, at[2]!, flash);
+        shining.front = d.vec4f(at[0]!, at[2]!, front, shockStrength(front, BIG.scale));
+        sheet.weather.patch(shining);
+      }
+      // The front shakes the view and shoves the player as it passes
+      const off = Math.hypot(eye[0] - at[0]!, eye[2] - at[2]!);
+      if (!burst.reached && front >= off) {
+        burst.reached = true;
+        quake = Math.max(quake, Math.min(1, 0.3 + 1.2 * (1 - off / SHOCKS)));
+        if (off < BIG.radius * 2) {
+          const [dx, dz] = [player.position[0]! - at[0]!, player.position[2]! - at[2]!];
+          const length = Math.max(0.5, Math.hypot(dx, dz));
+          const push = BIG.shove * (1 - off / (BIG.radius * 2));
+          player.shove((dx / length) * push, (dz / length) * push);
+        }
+      }
+      if (front >= SHOCKS) bursts.splice(n, 1);
+    }
+    if (!lit && shining.blast.w + shining.front.w > 0) {
+      shining.blast = d.vec4f();
+      shining.front = d.vec4f();
+      sheet.weather.patch(shining);
+    }
+    if (white !== whitened) whiteout.write((whitened = white));
+  }
+
+  /**
+   * Takes away the trees left in the air over a big crater's bowl, a row of its columns a step:
+   * each piece of trees over open air that no cell of it holds up from the ground goes whole. The
+   * volume holds only some of a wide crater, so a sweep runs again each time it moves.
+   */
+  function* sweep(bowl: blocksOf.Shape) {
+    const [x0, y0, z0] = bowl.min;
+    const [sx, sy, sz] = bowl.size;
+    const seen = new Set<string>();
+    for (let z = z0; z < z0 + sz; z++) {
+      for (let x = x0; x < x0 + sx; x++) {
+        if (!blocks.holds(x, z)) continue;
+        for (let y = y0; y < y0 + sy + TREE_TALL; y++) {
+          if (!grown(blocks.get(x, y, z)) || blocks.get(x, y - 1, z) !== Kind.air || seen.has(`${x},${y},${z}`)) continue;
+          // The piece of trees this cell belongs to, and whether any of it rests on the ground
+          const piece = [[x, y, z]];
+          seen.add(`${x},${y},${z}`);
+          let rooted = false;
+          for (let n = 0; n < piece.length && piece.length < PIECE; n++) {
+            const [cx, cy, cz] = piece[n] as [number, number, number];
+            const under = blocks.get(cx, cy - 1, cz);
+            if (under !== Kind.air && !grown(under)) rooted = true;
+            for (const [dx, dy, dz] of NEIGHBOURS) {
+              const key = `${cx + dx},${cy + dy},${cz + dz}`;
+              if (seen.has(key) || !grown(blocks.get(cx + dx, cy + dy, cz + dz))) continue;
+              seen.add(key);
+              piece.push([cx + dx, cy + dy, cz + dz]);
+            }
+          }
+          if (!rooted && piece.length < PIECE) for (const [cx, cy, cz] of piece) put(cx!, cy!, cz!, Kind.air);
+        }
+      }
+      yield;
+    }
+  }
+
+  /** Shapes the craters of big charges still falling, for as long as `budget` milliseconds. */
+  function shapeAhead(budget: number) {
+    const began = performance.now();
+    for (const prepared of shaping.values()) {
+      while (!prepared.shapes && performance.now() - began < budget) {
+        const step = prepared.steps.next();
+        if (step.done) prepared.shapes = step.value;
+      }
+    }
+  }
+  /**
+   * Whether a big charge's fuse has gone quiet: for the last second before it bursts, resting or
+   * falling to a landing fast enough to burst it.
+   */
+  function quietens(charge: blastsOf.Charge) {
+    if (charge.resting) return charge.fuse < 1;
+    const [x, y, z] = charge.position as [number, number, number];
+    const ground = terrain.surfaceAt(x, z)?.height;
+    if (ground === undefined) return false;
+    const rise = charge.velocity[1]!;
+    const landing = (rise + Math.sqrt(rise * rise + 2 * blastsOf.GRAVITY * Math.max(0, y - ground))) / blastsOf.GRAVITY;
+    return landing < 1 && Math.hypot(charge.velocity[0]!, rise - blastsOf.GRAVITY * landing, charge.velocity[2]!) > blastsOf.IMPACT;
   }
   let cpu = 0;
 
@@ -557,6 +757,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       blasts.throw(player.eye, playerOf.facing(player.yaw, player.pitch));
     },
 
+    /**
+     * Throws a big charge along the view, or drops it from the free flight's eye along its view:
+     * it bursts as it lands from high, or burns long enough to get clear.
+     */
+    throwBig() {
+      const from = flight ? flight.position : player.eye;
+      const direction = flight ? playerOf.facing(flight.yaw, -flight.pitch) : playerOf.facing(player.yaw, player.pitch);
+      const carried = flight || !player.gliding ? calm : player.velocity;
+      const charge = blasts.heave(from, direction, carried, BIG.radius);
+      shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
+    },
+
     /** Sets a charge down on the cell the player aims at, to burst after its fuse. */
     setCharge() {
       const { aim } = player;
@@ -641,7 +853,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
-    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost }),
+    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached }),
 
     /**
      * Records the main pass as a pass per part, for a measure to time the terrain, far land,
@@ -686,12 +898,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         creatures.daylight(day.dark);
         creatures.update(frame.dt);
         blasts.update(frame.dt);
-        for (const charge of blasts.burning) effects.fizz(charge.position);
+        for (const charge of blasts.burning) {
+          if (!charge.big) effects.fizz(charge.position);
+          else {
+            effects.shell(charge.position, charge.resting ? calm : charge.velocity);
+            if (!quietens(charge)) effects.fizz(charge.position, true);
+          }
+        }
       }
+      spreadBursts(frame.dt);
       for (let n = flashes.length - 1; n >= 0; n--) {
         const flash = flashes[n]!;
         flash.left -= frame.dt;
-        if (flash.left > 0) lamps.write(flash.row, { intensity: FLASH.intensity * (flash.left / FLASH.fades) ** 3 });
+        const fading = flash.heat ? heatOf(flash.fades - flash.left) : (flash.left / flash.fades) ** 3;
+        if (flash.left > 0) lamps.write(flash.row, { intensity: flash.intensity * fading });
         else {
           lamps.remove(flash.row);
           flashes.splice(n, 1);
@@ -712,14 +932,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
       // On open wings the view widens with speed and banks into turns
       const { gliding, velocity } = player;
-      // A blast shakes the view, hard at first and dying fast
+      // A blast shakes the view, hard at first and dying fast; a big one's ring, in free flight too
       shake *= Math.exp(-SHAKE.dies * frame.dt);
+      quake *= Math.exp(-SHAKE.dies * 0.6 * frame.dt);
       const jolt = shake * shake * SHAKE.reach;
       const t = frame.time;
-      if (flight?.land()) for (let n = 0; n < 3; n++) eye[n] = flight.position[n]!;
+      const rocked = quake * quake * SHAKE.reach * 2.5;
+      if (flight?.land()) for (let n = 0; n < 3; n++) eye[n] = flight.position[n]! + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
       else {
         const height = player.eyeHeight;
-        for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? height : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1);
+        for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? height : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
       }
       const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
       const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
@@ -775,7 +997,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
       sprayOverFalls(frame.dt, eye);
       lamps.flush();
-      blocks.work(STAMPING);
+      blocks.work(carving > 0 ? BIG.carving : STAMPING);
+      // A volume that moved holds more of the big craters, whose trees are swept again
+      if (blocks.adopted !== adopted) {
+        adopted = blocks.adopted;
+        for (const bowl of bowls) {
+          // The volume lies about the player, so it holds some of the bowl if it holds the bowl's column nearest them
+          const near = [0, 2].map((axis) => Math.min(bowl.min[axis]! + bowl.size[axis]! - 1, Math.max(bowl.min[axis]!, Math.floor(player.position[axis]!))));
+          if (blocks.holds(near[0]!, near[1]!)) sweeps.push(sweep(bowl));
+        }
+      }
+      if (!blocks.working && sweeps.length) {
+        const began = performance.now();
+        while (sweeps.length && performance.now() - began < STAMPING) if (sweeps[0]!.next().done) sweeps.shift();
+      }
+      if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
       const { stale, moved } = terrain.record(frame, eye[0], eye[1], eye[2]);
       fluid.record(frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, eye[0], eye[1], eye[2]);
@@ -808,7 +1044,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       lined.record(frame, waves, cleared.waterline);
       over.record(frame, water);
       level.record(frame, surfaced, kept);
-      aloft.record(frame, airborne, kept);
+      aloft.record(frame, effects.heavy ? heavyAirborne : airborne, kept);
       aa.record(frame);
       glow.record(frame);
       adapted.record(frame);

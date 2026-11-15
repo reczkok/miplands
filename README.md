@@ -71,8 +71,13 @@ The GPU makes the world and the CPU runs the game.
   and lies on it, and a level turns to its coarser neighbour's look before it fades, so the two
   trade pixels that look alike. Near faces carry a screen-space bump and a roughness by kind.
 - The volume is read back after each fill, and `blocks.ts` answers `solid` from it and the edits.
-  A blast or a mound is one stamp, a bit for each cell of a box that the GPU lays over its volume
-  as the CPU does over its own; the levels' maps take the columns it changed.
+  Edits are rules kept in `bricks.ts`: bricks of 16 cells a side at fixed places in the world,
+  each cell holding what to make of the cell the land generated there, air, a tree's or anything
+  else, and a rule laid over a rule is one rule, so a place keeps no history. A brick lists the
+  rules it uses and gives each cell a few bits; a brick of one rule is the rule alone. A crater
+  open to the sky marks its columns as air from its top up. The GPU caches the bricks the volume
+  has held and lays them over each fill in one pass, as the CPU does over its own copy; the
+  levels' maps take the columns an edit changed.
 - `fluid.ts` holds water and lava over each of the volume's columns, 128 by 128, as depths that
   flow to the four neighbours by the difference of their surfaces, the water freely and the lava
   thickly with a yield, at a fixed step of 1/60 s in three kernels. A column keeps its slot as the

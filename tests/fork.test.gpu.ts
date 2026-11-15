@@ -18,7 +18,7 @@ it('draws the land with no editor, still and in flight', async () => {
   expect(Math.min(...loam.stats().faces)).toBeGreaterThan(5_000);
   expect(await lit()).toBeGreaterThan(0.08);
   const where = await loam.terrain.where.read();
-  expect([where.edits, where.patches, where.fresh, where.stamps]).toEqual([0, 0, 0, 0]);
+  expect(where.edits).toBe(0);
 
   loam.toggleFlight();
   const flight = loam.flight!;

@@ -185,58 +185,64 @@
   </head>
   <body>
     <canvas aria-label="Loam, a voxel world"></canvas>
-    <p id="readout" hidden></p>
-    <div id="crosshair" aria-hidden="true"></div>
-    <p id="start">Click to play</p>
-    <aside id="keys" class="open" aria-label="Controls">
-      <div class="rows" id="keys-rows">
-        <dl>
-          <dt><b>W</b><b>A</b><b>S</b><b>D</b></dt>
-          <dd>walk</dd>
-          <dt><b>Space</b></dt>
-          <dd>jump, wings in a fall</dd>
-          <dt><b>F</b></dt>
-          <dd>fly</dd>
-        </dl>
-        <dl>
-          <dt>left click</dt>
-          <dd>dig</dd>
-          <dt>right click</dt>
-          <dd>place</dd>
-          <dt><b>1</b>–<b>7</b></dt>
-          <dd>block</dd>
-        </dl>
-        <dl>
-          <dt><b>G</b></dt>
-          <dd>throw a charge</dd>
-          <dt><b>B</b></dt>
-          <dd>set a charge</dd>
-          <dt><b>Q</b></dt>
-          <dd>heap</dd>
-          <dt><b>R</b></dt>
-          <dd>spring</dd>
-          <dt><b>T</b></dt>
-          <dd>hour</dd>
-        </dl>
-        <dl>
-          <dt><b>C</b></dt>
-          <dd>free flight</dd>
-          <dt>wheel</dt>
-          <dd>its speed</dd>
-          <dt><b>Shift</b></dt>
-          <dd>faster</dd>
-          <dt><b>U</b></dt>
-          <dd>full size</dd>
-        </dl>
-        <dl>
-          <dt><b>K</b></dt>
-          <dd>leaves, for now</dd>
-        </dl>
-      </div>
-      <button type="button" aria-expanded="true" aria-controls="keys-rows"><b>H</b> keys</button>
-    </aside>
-    <p id="told" aria-live="polite"></p>
-    <div id="hotbar"></div>
+    <div id="hud">
+      <p id="readout" hidden></p>
+      <div id="crosshair" aria-hidden="true"></div>
+      <p id="start">Click to play</p>
+      <aside id="keys" class="open" aria-label="Controls">
+        <div class="rows" id="keys-rows">
+          <dl>
+            <dt><b>W</b><b>A</b><b>S</b><b>D</b></dt>
+            <dd>walk</dd>
+            <dt><b>Space</b></dt>
+            <dd>jump, wings in a fall</dd>
+            <dt><b>F</b></dt>
+            <dd>fly</dd>
+          </dl>
+          <dl>
+            <dt>left click</dt>
+            <dd>dig</dd>
+            <dt>right click</dt>
+            <dd>place</dd>
+            <dt><b>1</b>–<b>7</b></dt>
+            <dd>block</dd>
+          </dl>
+          <dl>
+            <dt><b>G</b></dt>
+            <dd>throw a charge</dd>
+            <dt><b>B</b></dt>
+            <dd>set a charge</dd>
+            <dt><b>M</b></dt>
+            <dd>throw a big charge</dd>
+            <dt><b>Q</b></dt>
+            <dd>heap</dd>
+            <dt><b>R</b></dt>
+            <dd>spring</dd>
+            <dt><b>T</b></dt>
+            <dd>hour</dd>
+          </dl>
+          <dl>
+            <dt><b>C</b></dt>
+            <dd>free flight</dd>
+            <dt>wheel</dt>
+            <dd>its speed</dd>
+            <dt><b>Shift</b></dt>
+            <dd>faster</dd>
+            <dt><b>U</b></dt>
+            <dd>full size</dd>
+            <dt><b>P</b></dt>
+            <dd>hide all this</dd>
+          </dl>
+          <dl>
+            <dt><b>K</b></dt>
+            <dd>leaves, for now</dd>
+          </dl>
+        </div>
+        <button type="button" aria-expanded="true" aria-controls="keys-rows"><b>H</b> keys</button>
+      </aside>
+      <p id="told" aria-live="polite"></p>
+      <div id="hotbar"></div>
+    </div>
     <script type="module" src="/src/index.ts"></script>
   </body>
 </html>

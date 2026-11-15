@@ -2,7 +2,7 @@ import { cameras, clock, environment, lighting, shading, tone, type Frame, type 
 import { d, std, tgpu, type StorageFlag, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
 import { Kind, SEA } from './cells.ts';
 import { COLORS, SNOW } from './land.ts';
-import type { Weather } from './sheet.ts';
+import { blastLight, frontAt, type Weather } from './sheet.ts';
 
 /** Seconds a whole day takes. */
 export const DAY = 720;
@@ -10,6 +10,8 @@ const LATITUDE = 0.75;
 const DECLINATION = 0.25;
 /** The sun's light above the air, and the full moon's. */
 const SUN = 6;
+/** The colour of the dust a big charge's shock front raises. */
+const DUSTED = d.vec3f(0.62, 0.55, 0.45);
 const MOON = 0.08;
 /** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
 const MOON_DISC = 6;
@@ -298,7 +300,11 @@ export function create(
     const ground = std.mix(material.color, SNOWFIELD, snowfield);
     const bounce = sunlit * (ground - BAKED_GROUND) * (std.mix(BOUNCE, 1, snowfield) * below * material.occlusion);
     const warmth = warmthAt(point.position + point.normal * 0.5) * material.occlusion;
-    return environment.ambient(material, point) + material.color * (bounce + warmth);
+    // A big charge's burst lights everything round it for a moment, and its shock front raises a
+    // band of dust off the land as it runs out, lit by the sun and the sky
+    const burst = blastLight(held.$.blast, point.position, point.normal);
+    const dust = DUSTED * (frontAt(held.$.front, point.position) * (std.max(shading.towardsSun().y, 0) * air.sunIntensity * 0.6 + 0.1));
+    return environment.ambient(material, point) + material.color * (bounce + warmth + burst) + dust;
   };
 
   const light = lighting.create(root, {

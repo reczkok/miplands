@@ -906,7 +906,7 @@ export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
 /** The trees' colours, by `Kind` from leaf, then bark. */
 const LEAVES = tgpu.const(d.arrayOf(d.vec3f, 5), [
   d.vec3f(0.042, 0.112, 0.024),
-  d.vec3f(0.024, 0.082, 0.042),
+  d.vec3f(0.02, 0.072, 0.03),
   d.vec3f(0.095, 0.165, 0.035),
   d.vec3f(0.19, 0.11, 0.03),
   d.vec3f(0.055, 0.036, 0.022),
@@ -976,15 +976,68 @@ export const trunkBase = (spacing: number) => {
 };
 
 /**
+ * A big blast's footprint in bands, in its reaches out from the burst once its edge is broken:
+ * bare ash with nothing standing, then charred ground under bare trunks, then out to 1 a wide
+ * scorched fringe where crowns thin, most burnt bare, the rest turned.
+ */
+export const BURNT = { bare: 0.22, charred: 0.45 };
+/** Heat's colours out from a burst: grey ash, charcoal, scorched earth and browned turf. */
+const ASHEN = d.vec3f(0.18, 0.175, 0.165);
+const CHARCOAL = d.vec3f(0.05, 0.046, 0.042);
+const SCORCHED = d.vec3f(0.085, 0.066, 0.05);
+const BROWNED = d.vec3f(0.085, 0.072, 0.056);
+/**
+ * How far into a big blast's footprint a point `height` cells high lies, in its reaches, under 1
+ * inside it: from `blast`, the reach at which it lies from the nearest burst, the way from that
+ * burst and the blast's seed. Broad lobes, two or three a blast, push its outline out and in; past
+ * the bowl streaks running out from the burst break each band's edges by up to a band, and a
+ * slope that falls away from the burst, which the heat met edge-on, keeps greener. Filtered to
+ * cells `spacing` wide.
+ */
+export const burntOf = (blast: d.v4f, xz: d.v2f, height: number, spacing: number) => {
+  'use gpu';
+  const way = blast.yz;
+  const lobed = blast.x / (1 + 0.6 * perlin2d.sample(way * 0.7 + blast.w * 7.31));
+  if (lobed >= 1.5) return lobed;
+  const streaks = perlin2d.sample(way * 14 + lobed * 0.6 + 4.1) * 0.6 + perlin2d.sample(way * 37 + lobed * 1.2 + 9.7) * 0.4 * kept(13, spacing);
+  const fields = perlin2d.sample((xz + SEED) / 60 + 3.9);
+  const broken = std.smoothstep(0, 0.45, lobed);
+  const streaked = lobed + 0.04 * fields + broken * 0.6 * streaks;
+  // Past where the lee could bring a point back in, nothing it does shows: the land ahead goes unread
+  if (streaked - 0.3 * broken >= 1.15) return streaked;
+  const ahead = groundAt(xz + way * 8, d.f32(spacing)).height;
+  const lee = std.clamp((height - ahead) / 8, -1, 1);
+  return streaked + broken * 0.3 * lee;
+};
+
+/** The colour of ground a big blast burnt to `burnt` reaches out, as `burntOf` gives it, over its own `color`: each band fades into the next. */
+const heatOf = (burnt: number, color: d.v3f) => {
+  'use gpu';
+  let heat = std.mix(ASHEN, CHARCOAL, std.smoothstep(0.1, BURNT.bare * 1.3, burnt));
+  heat = std.mix(heat, SCORCHED, std.smoothstep(BURNT.bare * 0.9, BURNT.charred * 1.1, burnt));
+  heat = std.mix(heat, BROWNED, std.smoothstep(BURNT.charred * 0.9, 0.95, burnt));
+  return std.mix(heat, color, std.smoothstep(0.75, 1.1, burnt));
+};
+
+/**
  * The column of a level's cell, `spacing` columns wide from `cell`, packed: its height, surface
  * kind, dryness and tree; and its look's colour. Up to a grove's spacing a cell holds the tree
  * whose trunk stands in it; a wider cell rises to the crowns as often as crowns cover the ground
- * under it, and takes their colour.
+ * under it, and takes their colour. `blast` is where the cell lies in the nearest big blast's
+ * footprint, as `burntOf` takes it: in its bands the ground burns to ash, under bare trunks, or
+ * browns under thinned, turned crowns.
  */
-export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
+export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing, blast) => {
   'use gpu';
   const centre = d.vec2f(cell) + d.f32(spacing) * 0.5;
   const ground = groundAt(centre, d.f32(spacing));
+  const burnt = burntOf(blast, centre, ground.height, d.f32(spacing));
+  // How hot it burnt, from 1 at the charred ground out to 0 past the fringe; in the fringe how
+  // many trees stand, and how many of those burnt bare, the rest turned
+  const scorch = std.smoothstep(1, BURNT.charred, burnt);
+  const fringe = burnt >= BURNT.charred && burnt < 1;
+  const standing = std.select(d.f32(1), 1 - 0.5 * scorch, fringe);
+  const barren = std.select(d.f32(0), std.mix(0.65, 0.95, scorch), fringe);
   const grove = groveOf(std.bitShiftRight(cell + std.intdiv(spacing, 2), 3));
   let height = d.u32(ground.height);
   let kind = ground.kind;
@@ -996,27 +1049,41 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32], Cell)((cell, spacing) => {
     height += d.u32(ground.pond);
     tree = d.u32(ground.pond) << POND_SHIFT;
   } else if (spacing > GROVE) {
-    if (kind === Kind.grass && grove.roll < densityOf(ground.forest, centre) * CROWN) {
+    if (kind === Kind.grass && burnt >= BURNT.charred && grove.roll < densityOf(ground.forest, centre) * CROWN * standing * (1 - barren)) {
       const tree = zoned(grove, ground.height, ground.forest);
       height += tree.tall + 1;
-      kind = tree.leaf;
+      kind = std.select(tree.leaf, d.u32(Kind.rust), fringe);
     }
   } else if (std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
-    if (under.kind === Kind.grass && grove.roll < densityOf(under.forest, d.vec2f(grove.trunk))) {
+    const growing = densityOf(under.forest, d.vec2f(grove.trunk)) * standing;
+    if (under.kind === Kind.grass && burnt >= BURNT.bare && grove.roll < growing) {
       const grown = zoned(grove, under.height, under.forest);
       const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
-      const leaf = std.select(grown.leaf - Kind.fir + 1, d.u32(0), grown.leaf === Kind.leaf);
+      const turned = std.select(grown.leaf, d.u32(Kind.rust), fringe);
+      const leaf = std.select(turned - Kind.fir + 1, d.u32(0), turned === Kind.leaf);
       tree = (grown.tall - 3) | (leaf << 3) | (offset.x << 5) | (offset.y << 7) | (rise << 9);
+      // A tree whose crown burnt off stands bare on the ash at its foot
+      if (grove.roll < growing * barren) kind = Kind.ash;
     }
   }
-  const canopy = std.select(densityOf(ground.forest, centre) * CROWN, d.f32(1), kind !== ground.kind);
-  let color = groundColorOf(kind, ground.dry, ground.forest, ground.height, centre, d.f32(spacing));
+  const crowned = leafy(kind);
+  if (ground.pond === 0 && burnt < BURNT.charred) kind = Kind.ash;
+  // The fringe's turf dries, and burns off to soil but for patches, fewer nearer in
+  else if (ground.pond === 0 && fringe && kind === Kind.grass && perlin2d.sample((centre + SEED) / 9 + 6.3) * 0.5 + 0.5 < 0.15 + scorch * 0.75) kind = Kind.soil;
+  const dry = std.max(ground.dry, scorch);
+  // The far land paints woods wherever the canopy reaches, so the woods fray out into the fringe
+  // and the burnt land has none, its crowns standing alone; on ash the canopy is the share its
+  // bare trunks stand over, which darken it from afar as they would; so on the fringe's soil
+  let canopy = std.select(densityOf(ground.forest, centre) * CROWN, d.f32(1), crowned) * std.smoothstep(0.7, 1.1, burnt);
+  if ((kind === Kind.ash || kind === Kind.soil) && burnt >= BURNT.bare && burnt < 1) canopy = densityOf(ground.forest, centre) * standing;
+  let color = groundColorOf(kind, dry, ground.forest, ground.height, centre, d.f32(spacing));
   // A far wood keeps its stand's colour, toned as its trees are, over a floor dark as their shade
   if (leafy(kind)) color = treeColorOf(kind, d.vec2f(std.bitShiftRight(grove.trunk, d.vec2u(3))));
   if (kind === Kind.grass || kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
+  if (burnt < 1.1 && !crowned && ground.pond === 0) color = heatOf(burnt, color);
   return Cell({
-    column: height | (kind << KIND_SHIFT) | (d.u32(ground.dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
+    column: height | (kind << KIND_SHIFT) | (d.u32(dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
     look: std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(color)), canopy)),
   });
 });
@@ -1081,8 +1148,8 @@ export const dryOf = tgpu.fn([d.u32], d.f32)((column) => {
 
 /** A box of a tree's shape, from its foot. */
 export const Part = d.struct({ low: d.vec3i, size: d.vec3i });
-/** How many boxes a tree's shape is made of, the trunk first. */
-export const SHAPE_BOXES = 6;
+/** How many boxes a tree's shape is made of, the trunk first: enough for the tallest fir's plates and spike. */
+export const SHAPE_BOXES = 8;
 /** Which way a tree's second lobe leans, rolled for its grove from its trunk's column: one of four. */
 export const turnOf = (trunk: d.v2i) => {
   'use gpu';
@@ -1163,7 +1230,7 @@ export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, tr
 
 /**
  * Box `n` of a tree of `leaf`, `tall` and `turn`, an empty one past its last: a fir's trunk, then
- * a box a plate, the last holding what plates remain and the spike; a broadleaf's or birch's
+ * a box a plate as the volume grows them, then the spike; a broadleaf's or birch's
  * trunk, then its crown's hull: a narrow box, a cross of two at its widest, and a narrow box over
  * them.
  */
@@ -1175,13 +1242,10 @@ export const shapeBox = (leaf: number, tall: number, turn: number, n: number) =>
     const plates = radius + 1;
     const top = PLATE_BASE + 2 * radius;
     const k = d.i32(n) - 1;
-    const merged = n === SHAPE_BOXES - 1 && plates + 1 > SHAPE_BOXES - 1;
     if (n === 0) part = Part({ low: d.vec3i(0, 0, 0), size: d.vec3i(1, top + 1, 1) });
     if (n >= 1 && k < plates) {
-      // What merges tapers: half the lowest merged plate's radius
-      const r = std.select(plateRadius(radius, k), plateRadius(radius, k) >> 1, merged);
-      const y = PLATE_BASE + 2 * k;
-      part = Part({ low: d.vec3i(-r, y, -r), size: d.vec3i(2 * r + 1, std.select(1, top + 3 - y, merged), 2 * r + 1) });
+      const r = plateRadius(radius, k);
+      part = Part({ low: d.vec3i(-r, PLATE_BASE + 2 * k, -r), size: d.vec3i(2 * r + 1, 1, 2 * r + 1) });
     }
     if (k === plates) part = Part({ low: d.vec3i(0, top + 1, 0), size: d.vec3i(1, 2, 1) });
     return part;
@@ -1199,6 +1263,36 @@ export const shapeBox = (leaf: number, tall: number, turn: number, n: number) =>
   if (n === 2) part = Part({ low: d.vec3i(across.x, low, narrowZ.x), size: d.vec3i(across.y, high - low, narrowZ.y) });
   if (n === 3) part = Part({ low: d.vec3i(narrowX.x, low, along.x), size: d.vec3i(narrowX.y, high - low, along.y) });
   if (n === 4) part = Part({ low: d.vec3i(narrowX.x, high, narrowZ.x), size: d.vec3i(narrowX.y, up.x + up.y - high, narrowZ.y) });
+  return part;
+};
+/**
+ * Box `n` of a grove's tree as the coarsest ring that draws trees takes it, an empty one past its
+ * last: a broadleaf's or birch's trunk, then its crown's hull, as wide as its widest box; a fir's
+ * plates in two tiers from the ground, each as wide as its middle plate, the upper to the spike.
+ */
+export const groveBox = (leaf: number, tall: number, turn: number, n: number) => {
+  'use gpu';
+  let part = Part({ low: d.vec3i(), size: d.vec3i() });
+  if (leaf === Kind.fir) {
+    const radius = firRadius(tall);
+    const plates = radius + 1;
+    const split = plates >> 1;
+    const middle = PLATE_BASE + 2 * split;
+    const r = plateRadius(radius, std.select(split + ((plates - split) >> 1), split >> 1, n === 0));
+    if (n === 0) part = Part({ low: d.vec3i(-r, 0, -r), size: d.vec3i(2 * r + 1, middle, 2 * r + 1) });
+    if (n === 1) part = Part({ low: d.vec3i(-r, middle, -r), size: d.vec3i(2 * r + 1, PLATE_BASE + 2 * radius + 3 - middle, 2 * r + 1) });
+    return part;
+  }
+  let low = d.vec3i(64);
+  let high = d.vec3i(-64);
+  for (let k = d.u32(1); k < SHAPE_BOXES; k++) {
+    const box = shapeBox(leaf, tall, turn, k);
+    if (box.size.y <= 0) continue;
+    low = std.min(low, box.low);
+    high = std.max(high, box.low + box.size);
+  }
+  if (n === 0) part = shapeBox(leaf, tall, turn, 0);
+  if (n === 1) part = Part({ low, size: high - low });
   return part;
 };
 /** The tree of a packed column. */
