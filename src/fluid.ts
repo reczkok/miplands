@@ -5,7 +5,7 @@ import { sequence } from './blasts.ts';
 import { FALL } from './falls.ts';
 import { placeOf, SIDE, tileKey } from './bricks.ts';
 import { SEA, VOLUME } from './cells.ts';
-import { heightOf, LEVEL, stillOf, volcanoNear } from './land.ts';
+import { heightOf, LEVEL, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
 import { AWAKE, MARGIN, RESTS, SPAN, type Terrain } from './terrain.ts';
 /** The sim's step, how hard a difference of surfaces drives a flow, and how much of a flow lasts a step. */
 export const STEP = 1 / 60;
@@ -191,6 +191,8 @@ const Events = d.struct({ written: d.atomic(d.u32), items: d.arrayOf(d.vec4i, RI
 const Pour = d.struct({ at: d.vec2i, reach: d.f32, water: d.f32, lava: d.f32, hot: d.u32 });
 const Pours = d.struct({ count: d.u32, items: d.arrayOf(Pour, POURS) });
 
+/** The columns at the window's edge over which its water's drift fades to the far water's none. */
+const EDGE_RUNS = 8;
 const SIDES = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(1, 0), d.vec2i(-1, 0), d.vec2i(0, 1), d.vec2i(0, -1)]);
 
 /** The flow along a side of `flows`, by the side's index in `SIDES`. */
@@ -331,6 +333,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const grounds = terrain.grounds.as('readonly');
   const map = terrain.maps.as('readonly');
   const stills = terrain.stills.as('readonly');
+  const words = terrain.waters.as('readonly');
   const pool = terrain.pools.as('mutable');
   const tiled = root.createUniform(Tiles);
   const storing = root.createUniform(Stored);
@@ -947,6 +950,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    * About a corner where four columns meet, the highest surface of the fluid over those that hold
    * it, so water spills over a step's lip rather than dipping under it, their mean depth, water's
    * drift and churn or lava's heat, and how many hold it; surfaces over `under` are left out.
+   * Past the window's edge the far water, as level 0 lays it, counts towards the highest and how
+   * many, so the window's edge meets the far water's tops.
    */
   const aroundCorner = (corner: d.v2i, lava: boolean, under: number) => {
     'use gpu';
@@ -954,10 +959,18 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     let sums = d.vec4f();
     let melt = d.f32(0);
     let wet = d.f32(0);
+    let past = d.f32(0);
     for (let n = 0; n < 4; n++) {
       const column = corner - d.vec2i(n & 1, n >> 1);
       const local = column - cornerOf();
-      if (!within(local)) continue;
+      if (!within(local)) {
+        const word = words.$[mapped(local)];
+        if (!lava && wetOf(word) && surfaceOf(word) <= under) {
+          top = std.max(top, surfaceOf(word));
+          past += 1;
+        }
+        continue;
+      }
       const there = held.$[slotOf(column)];
       const amount = std.select(there.water, there.lava, lava);
       const surface = groundAt(local) + there.lava + std.select(there.water, d.f32(0), lava);
@@ -969,7 +982,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
     }
     const mean = 1 / std.max(wet, 1);
-    return Around({ top, deep: sums.x * mean, churn: sums.y * mean, drift: sums.zw * mean, melt: melt * mean, wet });
+    return Around({ top, deep: sums.x * mean, churn: sums.y * mean, drift: sums.zw * mean, melt: melt * mean, wet: wet + past });
   };
 
   /** The corner of the quad over a column the fluid covers, and whether it covers it. */
@@ -998,12 +1011,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }
     const world = d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y));
     const view = cameras.current.$;
+    // The far water past the window's edge runs nowhere: the drift, with its white water and carried
+    // ripples, fades out over the outermost columns so the two meet without a line
+    const local = corner.xy - cornerOf();
+    const edge = std.min(std.min(local.x, local.y), std.min(VOLUME - local.x, VOLUME - local.y));
     return Wave({
       position: view.viewProjection * d.vec4f(world, 1),
       near: world - view.position,
       normal: d.vec3f(heights.y - heights.x, 2, heights.w - heights.z),
       deep: here.deep,
-      drift: here.drift,
+      drift: here.drift * std.saturate(d.f32(edge) / EDGE_RUNS),
       churn: here.churn,
     });
   };

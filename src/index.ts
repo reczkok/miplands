@@ -2,6 +2,7 @@ import * as web from '@typegpu/kit/web';
 import { PATTERNS } from './faces.ts';
 import type * as flightOf from './flight.ts';
 import { createScene, UPSCALE } from './scene.ts';
+import * as sessionOf from './session.ts';
 import * as uiOf from './ui.ts';
 
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight'];
@@ -18,6 +19,21 @@ const FLIGHT: Record<string, flightOf.Held> = {
   ShiftRight: 'fast',
 };
 
+/** The keys that act on the world or the view, as the session records them. */
+const ACTS: Record<string, sessionOf.Act> = {
+  KeyF: 'toggleFlying',
+  KeyC: 'toggleFlight',
+  KeyT: 'skip',
+  KeyG: 'throwCharge',
+  KeyB: 'setCharge',
+  KeyM: 'throwBig',
+  KeyQ: 'raise',
+  KeyR: 'spring',
+  KeyU: 'toggleUpscale',
+  KeyV: 'toggleSmooth',
+  KeyL: 'toggleLevels',
+};
+
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
@@ -30,7 +46,8 @@ const profiling = query.has('profile');
 /** How many times smaller per side the world is drawn than shown: full size while profiling, so timings hold. */
 let upscale = profiling ? 1 : UPSCALE;
 const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
-readout.hidden = !profiling && !query.has('stats');
+const stats = profiling || query.has('stats');
+readout.hidden = !stats;
 /** When each part of the load ended, in milliseconds since the navigation. */
 const load = { script: performance.now(), scene: 0, world: 0, mirror: 0 };
 
@@ -59,6 +76,9 @@ const DAWN = 6;
 let days = 1;
 let dawned = Number.NaN;
 let wisps = 0;
+/** The session's record, which `O` starts and stops, and what the readout says of it until when. */
+let session: ReturnType<typeof sessionOf.create> | undefined;
+let said = { words: '', until: 0 };
 
 web.host(
   createScene,
@@ -71,6 +91,10 @@ web.host(
     attach(stage) {
       const { scene } = stage;
       load.scene = performance.now();
+      const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
+      session = recorder;
+      // With `?debug`, the stage and the session's record on `window`, for scripts that drive or replay a session
+      if (query.has('debug')) Object.assign(window, { loam: stage, loamSession: recorder });
       if (profiling && watching && timing) {
         Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
       }
@@ -85,8 +109,13 @@ web.host(
         (event) => {
           if (!locked()) void canvas.requestPointerLock();
           else if (scene.flight) return;
-          else if (event.button === 0) scene.dig();
-          else if (event.button === 2) scene.place();
+          else if (event.button === 0) {
+            recorder.act('dig');
+            scene.dig();
+          } else if (event.button === 2) {
+            recorder.act('place');
+            scene.place();
+          }
         },
         listen,
       );
@@ -118,6 +147,7 @@ web.host(
         (event) => {
           if (event.code === 'KeyH' && !event.repeat) ui.keys();
           if (event.code === 'KeyP' && !event.repeat) ui.bare();
+          if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
           if (!locked()) return;
           const way = FLIGHT[event.code];
           if (scene.flight && way) {
@@ -129,6 +159,8 @@ web.host(
             scene.player.keys.add(event.code);
           }
           if (event.repeat) return;
+          const act = ACTS[event.code];
+          if (act) recorder.act(act);
           if (event.code === 'KeyF') scene.player.toggleFlying();
           if (event.code === 'KeyC') {
             scene.player.keys.clear();
@@ -145,6 +177,7 @@ web.host(
           if (event.code === 'KeyR') scene.spring();
           const kind = Number(event.key);
           if (kind >= 1 && kind <= 7) {
+            recorder.act('select', kind);
             scene.select(kind);
             ui.select(kind);
           }
@@ -201,7 +234,18 @@ web.host(
         void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
       }
       if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
+      if (session!.on) {
+        const stopped = session!.frame(frame);
+        if (stopped) said = { words: stopped, until: performance.now() + 8000 };
+      } else session!.now = frame;
       if (frame.index % 15 !== 0) return;
+      const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
+      const note = performance.now() < said.until ? `${said.words} · ` : '';
+      readout.hidden = !stats && !recording && !note;
+      if (!stats) {
+        readout.textContent = `${recording}${note}`.slice(0, -3);
+        return;
+      }
 
       const { compiled, cpu, faces, lost } = scene.stats();
       const { flight } = scene;
@@ -215,7 +259,7 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${recording}${note}${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;
     },
