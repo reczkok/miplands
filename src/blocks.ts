@@ -99,6 +99,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   let cornerZ = 0;
   let floor = 0;
   let stale = false;
+  /** Whether the next volume from the GPU is taken whole, the bricks laid over all of it, as after bricks were put back. */
+  let renew = false;
   /** Each column's top as `ground` found it, or -1 until it is asked for again. */
   const tops = new Int16Array(VOLUME * VOLUME).fill(-1);
 
@@ -310,6 +312,25 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       );
     },
 
+    /**
+     * Puts back bricks as they were, each a place in bricks and a copy of the brick there or
+     * undefined for none, as an undo does. The GPU lays them at once; the volume here takes the
+     * cells from the next volume the GPU copies out, which `then` should ask for.
+     */
+    restore(kept: Iterable<readonly [bx: number, by: number, bz: number, brick: bricksOf.Brick | undefined]>) {
+      for (const [bx, by, bz, brick] of kept) {
+        bricks.replace(bx, by, bz, brick);
+        const chunk = chunkKey(bx * SIDE, bz * SIDE);
+        raised.set(chunk, Math.max(raised.get(chunk) ?? 0, (by + 1) * SIDE));
+      }
+      renew = true;
+      stale = true;
+      landed = true;
+    },
+
+    /** A copy of the brick of rules at a place in bricks, or undefined where none is laid. */
+    brickAt: (bx: number, by: number, bz: number) => bricksOf.copyOf(bricks.brick(bx, by, bz)),
+
     /** Runs the shapes' steps waiting for as long as `budget` milliseconds, or until none is left. */
     work(budget = Number.POSITIVE_INFINITY) {
       const began = performance.now();
@@ -329,9 +350,10 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     adopt(generated: Uint8Array, x: number, y: number, z: number) {
       adopted++;
       const [dx, dy, dz] = [x - cornerX, y - floor, z - cornerZ];
-      const held = voxels !== undefined && Math.abs(dx) < VOLUME && Math.abs(dy) < STOREYS && Math.abs(dz) < VOLUME;
+      const held = !renew && voxels !== undefined && Math.abs(dx) < VOLUME && Math.abs(dy) < STOREYS && Math.abs(dz) < VOLUME;
       // A column's top stays known while the floor does, for the columns both volumes hold
       const kept = held && dy === 0 ? tops.slice() : undefined;
+      renew = false;
       tops.fill(-1);
       if (held) {
         const [from, to] = [Math.max(0, dx), Math.min(VOLUME, VOLUME + dx)];

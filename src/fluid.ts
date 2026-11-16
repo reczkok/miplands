@@ -949,7 +949,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /**
    * About a corner where four columns meet, the highest surface of the fluid over those that hold
    * it, so water spills over a step's lip rather than dipping under it, their mean depth, water's
-   * drift and churn or lava's heat, and how many hold it; surfaces over `under` are left out.
+   * drift and churn or lava's heat, and how many hold it. Water standing over `under` is left
+   * out unless `under` less a fall's height, the water about the corner's own surface, stands over
+   * its ground: water over a ledge is a fall's lip, a slope down one body of water is not.
    * Past the window's edge the far water, as level 0 lays it, counts towards the highest and how
    * many, so the window's edge meets the far water's tops.
    */
@@ -974,7 +976,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const there = held.$[slotOf(column)];
       const amount = std.select(there.water, there.lava, lava);
       const surface = groundAt(local) + there.lava + std.select(there.water, d.f32(0), lava);
-      if (amount > WET && surface <= under) {
+      if (amount > WET && (surface <= under || (!lava && under - FALL > groundAt(local) + there.lava))) {
         top = std.max(top, surface);
         sums += d.vec4f(amount, there.churn, there.drift);
         melt += there.melt;

@@ -155,6 +155,10 @@ function settle(brick: Brick) {
   } else repack(brick, width, (old) => moved[first[old]!]!);
 }
 
+/** A copy of a brick, which laying never changes, or undefined for none. */
+export const copyOf = (brick: Brick | undefined): Brick | undefined =>
+  brick && { width: brick.width, palette: [...brick.palette], words: brick.words.slice(), version: 0 };
+
 const REACH = 1 << 16;
 /** A tile's key from its place in bricks along x and z. */
 export const tileKey = (bx: number, bz: number) => (bx + REACH) * 2 * REACH + bz + REACH;
@@ -230,6 +234,13 @@ export function create() {
     lay,
     tile: (bx: number, bz: number) => tiles.get(tileKey(bx, bz)),
     brick: (bx: number, by: number, bz: number) => tiles.get(tileKey(bx, bz))?.bricks[by],
+
+    /** Puts a copy of `brick` at a place in place of the brick there, or takes that one away. */
+    replace(bx: number, by: number, bz: number, brick: Brick | undefined) {
+      const tile = touch(bx, bz);
+      if (brick) tile.bricks[by] = copyOf(brick);
+      else delete tile.bricks[by];
+    },
 
     /** The rule a cell's brick holds for it, without the column's opening. */
     ruleAt(x: number, y: number, z: number) {

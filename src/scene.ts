@@ -21,6 +21,7 @@ import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
 import * as bodiesOf from './bodies.ts';
+import * as brushesOf from './brushes.ts';
 import * as creaturesOf from './creatures.ts';
 import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
@@ -280,6 +281,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   const bodies = bodiesOf.create(root, creatures, lamps);
   const wisps = wispsOf.create(root, terrain.surfaceAt);
+  const brushes = brushesOf.create(root, {
+    blocks,
+    landAt: (x, z) => terrain.landAt(x, z),
+    kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
+    waterAt: (x, z) => fluid.depthsAt(x, z)?.water,
+    clear: (x, y, z) => player.overlaps(x, y, z),
+    refused,
+    changed: putOutTaken,
+    // The volume here follows the bricks put back from a volume the GPU copies out anew
+    restored: () => {
+      terrain.refill(1);
+      putOutTaken();
+    },
+  });
   const birds = birdsOf.create(root, air);
 
   const aa = taa.create(root, {
@@ -368,6 +383,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
   const overlay = passes.create(root, surface).pipe(view.inject());
   const rushing = [overlay.add(effects.overlay)];
+  const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
   const still = [shadow.add(faces.caster)];
   const moving = [shadow.add(bodies.renderer)];
@@ -398,6 +414,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   player.position.splice(0, 3, ...SPAWN.position);
   player.face(SPAWN.yaw, SPAWN.pitch);
   let selected: number = Kind.soil;
+  /** Whether the water and the hour stand still, and a frame with no time passing for what stands still. */
+  const frozen = { water: false, hour: false };
+  const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
   let levels = false;
   /** The frames TAA has blended, as the levels' dither counts them. */
   let blended = 0;
@@ -466,10 +485,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const kind = blocks.get(Math.floor(at[0]! + dx * radius), Math.floor(at[1]! + dy * radius), Math.floor(at[2]! + dz * radius));
       if (kind !== Kind.air) kinds.add(kind);
     }
-    blocks.stamp(blastsOf.crater(at, radius, ++blasted), () => {
-      // Lamps the blast took go out
-      for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
-    });
+    blocks.stamp(blastsOf.crater(at, radius, ++blasted), putOutTaken);
     effects.blast(at, radius, [...kinds]);
     // Hot rock bleeds lava into the hole
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
@@ -509,7 +525,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     carving++;
     blocks.stamp(shaped, ([bowl]) => {
       carving--;
-      for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
+      putOutTaken();
       bowls.push(bowl!);
       sweeps.push(sweep(bowl!));
     });
@@ -714,6 +730,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
   }
 
+  /** Puts out the lamps whose cells a shape took. */
+  function putOutTaken() {
+    for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
+  }
+
   /** Whether the water store is too full for the player to change the land, telling them so. */
   function refused() {
     if (terrain.roomy) return false;
@@ -758,6 +779,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     day,
     wisps,
     put,
+    /** Brush mode's tools, which index.ts drives. */
+    brushes,
+    /** Whether the water and the hour stand still. */
+    frozen: frozen as Readonly<typeof frozen>,
+    /** Stops the water where it is, or lets it run again; says whether it stands still. */
+    freezeWater() {
+      return (frozen.water = !frozen.water);
+    },
+    /** Stops the hour, or lets it run again; says whether it stands still. */
+    freezeHour() {
+      return (frozen.hour = !frozen.hour);
+    },
     /** Blasts a crater at a point at once, as a charge bursting there does. */
     blast: explode,
 
@@ -998,6 +1031,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       ahead[0] = eye[0] + dx;
       ahead[1] = eye[1] + dy;
       ahead[2] = eye[2] + dz;
+      if (brushes.on) brushes.show(eye, [dx, dy, dz], surface.width, surface.height);
       const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
       const near = nearFor(clearance);
       mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
@@ -1016,7 +1050,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       effects.trail(eye, gliding ? velocity : calm, player.surge);
       birds.update(frame.dt, eye[0], eye[2]);
       effects.record(frame, player.position, day.dark);
-      day.update(frame);
+      day.update(frozen.hour ? paused(frame) : frame);
       if (Math.abs(day.night - keyed) > 0.01) {
         keyed = day.night;
         adapted.settings.patch({ key: 0.18 - 0.15 * keyed, highest: 24 - 21 * keyed });
@@ -1044,7 +1078,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
       if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
       const { stale, moved, wet } = terrain.record(frame, eye[0], eye[1], eye[2]);
-      fluid.record(frame, told, player.position[0]!, player.position[2]!);
+      fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, eye[0], eye[1], eye[2]);
       sprays.record(frame);
       sea.record(frame, wet);
@@ -1083,7 +1117,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       glow.record(frame);
       adapted.record(frame);
       final.record(frame, surface.view(frame));
-      overlay.record(frame, rushing, kept);
+      overlay.record(frame, brushes.on ? ringed : rushing, kept);
       cpu += (performance.now() - began - cpu) * 0.05;
     },
 

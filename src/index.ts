@@ -32,6 +32,9 @@ const ACTS: Record<string, sessionOf.Act> = {
   KeyU: 'toggleUpscale',
   KeyV: 'toggleSmooth',
   KeyL: 'toggleLevels',
+  KeyN: 'freezeWater',
+  KeyJ: 'freezeHour',
+  Tab: 'toggleBrushes',
 };
 
 const canvas = document.querySelector('canvas')!;
@@ -104,11 +107,19 @@ web.host(
       const listen = { signal: abort.signal };
       const locked = () => document.pointerLockElement === canvas;
 
+      const { brushes } = scene;
+      const lift = () => {
+        if (!brushes.stroking) return;
+        recorder.act('lift');
+        brushes.lift();
+      };
       canvas.addEventListener(
         'mousedown',
         (event) => {
           if (!locked()) void canvas.requestPointerLock();
-          else if (scene.flight) return;
+          else if (brushes.on) {
+            if (event.button === 0 || event.button === 2) brushes.press(event.button === 2);
+          } else if (scene.flight) return;
           else if (event.button === 0) {
             recorder.act('dig');
             scene.dig();
@@ -119,6 +130,7 @@ web.host(
         },
         listen,
       );
+      document.addEventListener('mouseup', lift, listen);
       canvas.addEventListener('contextmenu', (event) => event.preventDefault(), listen);
       document.addEventListener(
         'mousemove',
@@ -136,6 +148,12 @@ web.host(
       canvas.addEventListener(
         'wheel',
         (event) => {
+          if (brushes.on) {
+            event.preventDefault();
+            // Shift turns the wheel sideways on some systems
+            brushes.turn(event.deltaY || event.deltaX, event.shiftKey ? 'strength' : 'radius');
+            return;
+          }
           if (!scene.flight) return;
           event.preventDefault();
           scene.flight.goal.distance *= Math.exp(event.deltaY * 0.001);
@@ -149,6 +167,7 @@ web.host(
           if (event.code === 'KeyP' && !event.repeat) ui.bare();
           if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
           if (!locked()) return;
+          if (event.code === 'Tab') event.preventDefault();
           const way = FLIGHT[event.code];
           if (scene.flight && way) {
             event.preventDefault();
@@ -175,6 +194,22 @@ web.host(
           if (event.code === 'KeyM') scene.throwBig();
           if (event.code === 'KeyQ') scene.raise();
           if (event.code === 'KeyR') scene.spring();
+          if (event.code === 'KeyN') ui.tell(scene.freezeWater() ? 'Water still' : 'Water runs');
+          if (event.code === 'KeyJ') ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs');
+          if (event.code === 'Tab') {
+            lift();
+            ui.tell(brushes.toggle() ? 'Brushes' : 'Brushes off');
+          }
+          if (brushes.on && event.code === 'KeyX') {
+            lift();
+            ui.tell(brushes.cycle());
+          }
+          if (brushes.on && event.code === 'KeyZ') {
+            lift();
+            const redo = event.shiftKey;
+            recorder.act(redo ? 'redo' : 'undo');
+            if (!(redo ? brushes.redo() : brushes.undo())) ui.tell(redo ? 'Nothing to redo' : 'Nothing to undo');
+          }
           const kind = Number(event.key);
           if (kind >= 1 && kind <= 7) {
             recorder.act('select', kind);
@@ -196,6 +231,7 @@ web.host(
       window.addEventListener(
         'blur',
         () => {
+          lift();
           scene.player.keys.clear();
           scene.flight?.release();
         },
@@ -204,6 +240,7 @@ web.host(
       document.addEventListener(
         'pointerlockchange',
         () => {
+          lift();
           scene.player.keys.clear();
           scene.flight?.release();
           ui.playing(locked());
@@ -234,6 +271,13 @@ web.host(
         void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
       }
       if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
+      const { brushes } = scene;
+      if (brushes.on) {
+        for (const tick of brushes.ticks(frame.dt, scene.selected)) {
+          session!.act('brush', undefined, tick);
+          brushes.apply(tick);
+        }
+      }
       if (session!.on) {
         const stopped = session!.frame(frame);
         if (stopped) said = { words: stopped, until: performance.now() + 8000 };
@@ -241,9 +285,13 @@ web.host(
       if (frame.index % 15 !== 0) return;
       const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
       const note = performance.now() < said.until ? `${said.words} · ` : '';
-      readout.hidden = !stats && !recording && !note;
+      const { frozen } = scene;
+      const editing = brushes.on
+        ? `${brushes.describe()}${frozen.water ? ' · ❄ water' : ''}${frozen.hour ? ' · ❄ hour' : ''} · `
+        : `${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
+      readout.hidden = !stats && !recording && !note && !editing;
       if (!stats) {
-        readout.textContent = `${recording}${note}`.slice(0, -3);
+        readout.textContent = `${recording}${note}${editing}`.slice(0, -3);
         return;
       }
 
@@ -259,7 +307,7 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${recording}${note}${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${recording}${note}${editing}${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;
     },

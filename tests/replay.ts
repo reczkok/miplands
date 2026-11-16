@@ -77,6 +77,17 @@ function perform(loam: Loam, done: Done) {
       if (done.act === 'toggleFlight') loam.toggleFlight();
       else loam.player.toggleFlying();
       break;
+    case 'toggleBrushes':
+      loam.brushes.toggle();
+      break;
+    case 'brush':
+      loam.brushes.apply(done.brush!);
+      break;
+    case 'lift':
+    case 'undo':
+    case 'redo':
+      loam.brushes[done.act]();
+      break;
     default:
       loam[done.act]();
   }

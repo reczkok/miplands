@@ -1,4 +1,5 @@
 import type { Frame } from '@typegpu/kit';
+import type { Tick } from './brushes.ts';
 import { facing } from './player.ts';
 import { SPAWN, type Loam } from './scene.ts';
 
@@ -36,7 +37,11 @@ export const FIELDS = [
 export const LONGEST = 600;
 const ROOM = LONGEST * 240;
 
-/** The acts on the world `scene.ts` offers, and the toggles that change the picture, by the name of the scene's method that does each. */
+/**
+ * The acts on the world `scene.ts` offers, and the toggles that change the picture, by the name of
+ * the scene's method that does each; brush mode's by the name of its own: a tick of a stroke, the
+ * stroke's end, undo and redo.
+ */
 export type Act =
   | 'dig'
   | 'place'
@@ -51,7 +56,14 @@ export type Act =
   | 'toggleFlying'
   | 'toggleUpscale'
   | 'toggleSmooth'
-  | 'toggleLevels';
+  | 'toggleLevels'
+  | 'freezeWater'
+  | 'freezeHour'
+  | 'toggleBrushes'
+  | 'brush'
+  | 'lift'
+  | 'undo'
+  | 'redo';
 
 /** An act with the frame's time and the state it was done from: a replay puts the state back and calls the same method. */
 export interface Done {
@@ -62,6 +74,8 @@ export interface Done {
   /** Whether a recording ran when it was done. */
   recorded: boolean;
   kind?: number;
+  /** A brush's tick, which a replay applies as it is, at its own target. */
+  brush?: Tick;
   hour: number;
   selected: number;
   player: { position: number[]; eye: number[]; yaw: number; pitch: number; velocity: number[]; flying: boolean; gliding: boolean };
@@ -124,7 +138,7 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
     now: { time: 0, index: 0 } as Pick<Frame, 'time' | 'index'>,
 
     /** Notes an act just before the scene does it. */
-    act(act: Act, kind?: number) {
+    act(act: Act, kind?: number, brush?: Tick) {
       const { player, flight, day } = scene;
       const { aim } = player;
       done.push({
@@ -133,6 +147,7 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
         frame: this.now.index,
         recorded: this.on,
         kind,
+        brush,
         hour: round(day.hour),
         selected: scene.selected,
         player: {

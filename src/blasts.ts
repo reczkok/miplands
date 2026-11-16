@@ -23,7 +23,7 @@ export function sequence(seed: number) {
 }
 
 /** A number from 0 to 1 for a cell, the same each time for the same seed. */
-function cellNoise(x: number, y: number, z: number, seed: number) {
+export function cellNoise(x: number, y: number, z: number, seed: number) {
   let h = Math.imul(x, 0x27d4eb2d) ^ Math.imul(y, 0x165667b1) ^ Math.imul(z, 0x9e3779b1) ^ seed;
   h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
   h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);

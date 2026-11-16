@@ -195,7 +195,8 @@ const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firs
 
 /**
  * Creates the falls: on each face between two columns of the window where the higher's water
- * stands more than `FALL` over the lower's surface and crosses to it, a sheet from its lip to the
+ * stands more than `FALL` over the lower's surface, the lower's surface stands no higher than the
+ * higher's ground and the water crosses to it, a sheet from its lip to the
  * lower surface, arcing out with body, and the foam where it lands, into the waterline the sea shades.
  */
 export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
@@ -219,8 +220,9 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const falling = tops.x > tops.y;
     const lip = std.max(tops.x, tops.y);
     const foot = std.min(tops.x, tops.y);
-    // A thin fall drains its lip to a film, so what crosses tells a fall rather than what stands there
-    if (lip - foot <= FALL) return d.vec4f();
+    // A thin fall drains its lip to a film, so what crosses tells a fall rather than what stands there;
+    // where the lower water stands over the higher's ground the two are one body, sloping, not falling
+    if (lip - foot <= FALL || foot > std.select(there.x, here.x, falling)) return d.vec4f();
     const outs = fluid.outAt(std.select(column + step, column, falling));
     // The water the higher sends across: towards + from this column, towards - from that one
     const flux = std.select(std.select(outs.w, outs.z, falling), std.select(outs.y, outs.x, falling), onX);

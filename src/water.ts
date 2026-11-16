@@ -21,6 +21,13 @@ const FRONTS = 0.5;
 const CARRIES = 1.2;
 /** A surface this steep falls, white in streaks this many cells across that run down this fast. */
 const FALLS = { from: 0.8, to: 0.5, across: 0.45, runs: 1.6 };
+/**
+ * Far water joins a higher neighbour as one body only while the neighbour stands less than this
+ * many cells a cell over it: a far level's ground under a cell that straddles a cliff lies at the
+ * cliff's foot, so the test against that ground alone would join water across the cliff.
+ */
+const JOINS = 2;
+
 /** Water churned this hard, by water falling into it, is white with foam. */
 const CHURNING = [0.3, 2.5] as const;
 
@@ -259,16 +266,19 @@ export function create(
   };
   /**
    * About a corner of a level's cells, as the window's corners take it: the highest surface of the
-   * cells about it that hold water no higher than `under`, their mean depth, and how many they are.
+   * cells about it that hold water no higher than `under`, or that are one body with the water a
+   * fall's height under it, standing over their ground, their mean depth, and how many they are.
    */
   const aroundAt = (level: number, corner: d.v2i, under: number) => {
     'use gpu';
+    const spacing = d.f32(d.i32(1) << d.u32(level));
+    const own = under - FALL * spacing;
     let top = d.f32(-1e9);
     let deep = d.f32(0);
     let wet = d.f32(0);
     for (let n = 0; n < 4; n++) {
       const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
-      if (held.x > -1e8 && held.x <= under) {
+      if (held.x > -1e8 && (held.x <= under || (own > held.x - held.y && held.x - own < JOINS * spacing))) {
         top = std.max(top, held.x);
         deep += held.y;
         wet += 1;
@@ -278,15 +288,17 @@ export function create(
   };
   /**
    * The height the tops about a corner of a level's cells meet at, as the window's corners do: the
-   * highest surface about it but those a fall's height over `own`, which a fall joins instead.
+   * highest surface about it but those a fall's height over `own` whose ground `own` does not
+   * stand over, which a fall joins instead.
    */
   const cornerAt = (level: number, corner: d.v2i, own: number) => {
     'use gpu';
-    const under = own + FALL * d.f32(d.i32(1) << d.u32(level));
+    const spacing = d.f32(d.i32(1) << d.u32(level));
+    const under = own + FALL * spacing;
     let top = own;
     for (let n = 0; n < 4; n++) {
-      const surface = surfaceIn(level, corner - d.vec2i(n & 1, n >> 1));
-      if (surface <= under) top = std.max(top, surface);
+      const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
+      if (held.x <= under || (own > held.x - held.y && held.x - own < JOINS * spacing)) top = std.max(top, held.x);
     }
     return top;
   };
@@ -812,7 +824,9 @@ export function create(
     const edge = origin + d.vec2f(std.select(first, last, quad.x > 0.5)) * spacing;
     if (std.dot(view.position.xz - edge, facing) <= 0) return nowhere;
     const height = std.mix(std.mix(bottoms.x, bottoms.y, quad.x), std.mix(tops.x, tops.y, quad.x), quad.y);
-    const world = d.vec3f(edge.x, height, edge.y);
+    // A hundredth of a cell inside the box, so the face the land draws on the cell's edge holds the pixel
+    const inside = edge - facing * (spacing * 0.01);
+    const world = d.vec3f(inside.x, height, inside.y);
     return Top({ position: view.viewProjection * d.vec4f(world, 1), near: world - view.position, level, normal: d.vec3f(facing.x, 0, facing.y), deep: -1, facing });
   };
 
