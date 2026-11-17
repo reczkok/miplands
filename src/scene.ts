@@ -182,6 +182,8 @@ export interface Options {
   readonly coverage?: boolean;
   /** How many times smaller per side the world is drawn than TAA resolves it, 1 or `UPSCALE`. Default 1. */
   readonly upscale?: number;
+  /** How many edited tiles the editor's pool holds at once, for tests. Default the editor's. */
+  readonly pooled?: number;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -209,17 +211,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   /**
    * Whether a point is in water: in the window, under the water a column holds and over its ground,
-   * the top of its highest solid cell, so a cave under a lake is air; out of it, in the sea.
+   * the stretch the water lies on, so a cave under a lake is air and a deck over one is dry; out of
+   * it, in the sea.
    */
   const wet = (x: number, y: number, z: number) => {
     const depths = fluid.depthsAt(x, z);
     if (!depths) return blocks.wet(x, y, z);
-    const ground = blocks.ground(Math.floor(x), Math.floor(z));
+    const ground = depths.ground ?? blocks.ground(Math.floor(x), Math.floor(z));
     return depths.water > fluidOf.WET && y >= ground && y < ground + depths.lava + depths.water;
   };
   const player = playerOf.create({ solid: blocks.solid, wet, updraft });
   let editor: ReturnType<typeof editorOf.create> | undefined;
-  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing)));
+  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })));
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
@@ -1081,7 +1084,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, eye[0], eye[1], eye[2]);
       sprays.record(frame);
-      sea.record(frame, wet);
+      sea.record(frame, wet, moved);
       let bodiesNear = false;
       for (let i = 0; i < creatures.actors.length && !bodiesNear; i++) {
         const actor = creatures.actors[i]!;

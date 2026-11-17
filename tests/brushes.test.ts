@@ -16,7 +16,7 @@ it('raises a column a cell only as its fractional top crosses the cell’s middl
     return cells.sort((a, b) => a[0] - b[0]);
   });
   expect(marked).toEqual([[], [[9, Kind.soil, 0], [10, Kind.grass, 0]], [], []]);
-  expect(columns.at(0, 0)).toMatchObject({ height: 11, cells: 11 });
+  expect(columns.at(0, 0, 9)).toMatchObject({ height: 11, cells: 11 });
   expect(met).toBe(1);
 });
 

@@ -150,7 +150,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
    */
   const sunAt = (position: d.v3f) => {
     'use gpu';
-    const land = horizon.sunlit(position).x;
+    const land = horizon.airlit(position);
     const off = std.abs(position.xz - cameras.current.$.position.xz);
     if (std.max(off.x, off.y) > RECEIVE) return land;
     const set = d.i32(sun.$.later) * CASCADES;

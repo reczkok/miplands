@@ -1,9 +1,11 @@
+import { d, std, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
 import { Kind, SEA, VOLUME } from '../src/cells.ts';
 import * as blastsOf from '../src/blasts.ts';
 import { LEVEL } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
+import { MARGIN, SPAN } from '../src/terrain.ts';
 import { farFaults, wordsOf } from './far.ts';
 import { stage } from './shoot.ts';
 
@@ -99,6 +101,97 @@ it('keeps a cave dug under the lake dry: the player falls through its air, as on
   expect(loam.player.position[1]).toBeCloseTo(bed - 9, 1);
   shot.destroy();
 }, 120_000);
+
+/**
+ * A roof seven wide whose top stands four over the sea, on a post at each corner, over lake water
+ * at least four deep ahead of the player: its middle column, the columns under it with their
+ * floors, and those a cell past it too.
+ */
+function roofOverLake(loam: Loam) {
+  const { ahead, dx, dz } = shoreAhead(loam);
+  const [x0, , z0] = loam.player.position;
+  let [x, z] = [0, 0];
+  for (let past = ahead; past < ahead + 40; past++) {
+    [x, z] = [Math.floor(x0! + dx * past), Math.floor(z0! + dz * past)];
+    if (loam.blocks.ground(x, z) <= SEA - 4) break;
+  }
+  const post = (i: number, j: number) => Math.abs(i) === 3 && Math.abs(j) === 3;
+  const around: [number, number][] = [];
+  for (let j = -4; j <= 4; j++) for (let i = -4; i <= 4; i++) if (!post(i, j)) around.push([x + i, z + j]);
+  const under = around.filter(([cx, cz]) => Math.abs(cx - x) <= 3 && Math.abs(cz - z) <= 3);
+  const floors = under.map(([cx, cz]) => loam.blocks.ground(cx, cz));
+  for (let j = -3; j <= 3; j++) for (let i = -3; i <= 3; i++) loam.put(x + i, SEA + 3, z + j, Kind.stone);
+  for (const [i, j] of [[-3, -3], [3, -3], [-3, 3], [3, 3]] as const) {
+    for (let y = loam.blocks.ground(x + i, z + j); y < SEA + 3; y++) loam.put(x + i, y, z + j, Kind.stone);
+  }
+  return { x, z, around, under, floors };
+}
+
+it('keeps the lake under a roof on posts on its floor and level with the water past it, near, far and awake', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { x, z, around, under, floors } = roofOverLake(loam);
+  await shot.run(120);
+
+  const origin = loam.terrain.origins[0]!;
+  const grounds = await loam.terrain.grounds.read();
+  const groundOf = (cx: number, cz: number) => grounds[(cz - origin.y - MARGIN) * VOLUME + cx - origin.x - MARGIN]!;
+  expect(under.map(([cx, cz]) => groundOf(cx, cz)), 'the bed under the roof is the lake floor').toEqual(floors);
+  const surfaces = around.map(([cx, cz]) => groundOf(cx, cz) + (loam.fluid.depthsAt(cx, cz)?.water ?? 0));
+  expect(Math.max(...surfaces) - Math.min(...surfaces), 'one surface under the roof and past its edges, so no fall crosses them').toBeLessThan(0.05);
+
+  // Past the window, in level 0's map: its water lies on the floor too, not on the roof
+  loam.player.position[0] = x - 96;
+  await shot.run(60);
+  const { root } = shot;
+  const far = loam.terrain.origins[0]!;
+  const cells = root.createReadonly(d.arrayOf(d.u32, under.length), under.map(([cx, cz]) => (cz - far.y) * SPAN + cx - far.x));
+  const held = root.createMutable(d.arrayOf(d.f32, under.length));
+  const read = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= under.length) return;
+      const cell = loam.sea.heldIn(cells.$[id.x]!);
+      held.$[id.x] = std.select(d.f32(-1), cell.ground, cell.wet);
+    }),
+  });
+  read.dispatchWorkgroups(1);
+  expect(Array.from(await held.read()), 'the far bed under the roof is the lake floor').toEqual(floors);
+
+  // Far enough that the window lets the roof's tile go, then woken: its awake bed is the floor too
+  const [bx, bz] = [x >> 4, z >> 4];
+  loam.player.position[0] = x - 300;
+  await shot.run(60);
+  const index = loam.fluid.wake(bx, bz);
+  expect(index).toBeGreaterThanOrEqual(0);
+  await shot.run(4);
+  const beds = await loam.terrain.beds.read();
+  const tiled = under.flatMap(([cx, cz], k) => (cx >> 4 === bx && cz >> 4 === bz ? [[beds[index * 256 + (cz & 15) * 16 + (cx & 15)], floors[k]]] : []));
+  expect(tiled.length).toBeGreaterThan(9);
+  expect(tiled.map(([bed]) => bed), 'the awake bed under the roof is the lake floor').toEqual(tiled.map(([, floor]) => floor));
+  shot.destroy();
+}, 300_000);
+
+it('keeps the player dry standing on a roof over a lake and swimming in the water under it', async () => {
+  const shot = await landed();
+  const { loam } = shot;
+  const { player } = loam;
+  const { x, z, under, floors } = roofOverLake(loam);
+  await shot.run(120);
+  const floor = floors[under.findIndex(([cx, cz]) => cx === x && cz === z)]!;
+  const surface = floor + (loam.fluid.depthsAt(x, z)?.water ?? 0);
+  expect(surface - floor, 'water under the roof').toBeGreaterThan(3);
+
+  player.position.splice(0, 3, x + 0.5, SEA + 4, z + 0.5);
+  await shot.run(30);
+  expect(player.swimming, 'dry on the roof').toBe(false);
+  expect(player.position[1], 'standing on the roof').toBeCloseTo(SEA + 4, 3);
+
+  player.position.splice(0, 3, x + 0.5, surface - 1, z + 0.5);
+  await shot.run(30);
+  expect(player.swimming, 'swimming in the water under the roof').toBe(true);
+  shot.destroy();
+}, 300_000);
 
 it('floods a trench dug from the shore and sets lava poured into it to glass', async () => {
   const shot = await landed();

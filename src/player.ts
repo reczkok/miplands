@@ -74,6 +74,8 @@ export function create(world: World) {
   let pushX = 0;
   let pushZ = 0;
   let gliding = false;
+  /** Whether the body was in water at its last step. */
+  let swimming = false;
   /** The body's course while it glides, in cells a second. */
   const velocity: [number, number, number] = [0, 0, 0];
   let spaceWas = false;
@@ -117,10 +119,11 @@ export function create(world: World) {
       position[2] += alongZ * FLY * dt;
       position[1] = Math.min(position[1], CEILING);
       rising = 0;
+      swimming = false;
       return;
     }
 
-    const swimming = world.wet(position[0], position[1] + 0.6, position[2]);
+    swimming = world.wet(position[0], position[1] + 0.6, position[2]);
     // Space in a fall opens the wings; again, closes them
     const space = keys.has('Space');
     const tapped = space && !spaceWas;
@@ -301,6 +304,10 @@ export function create(world: World) {
     /** Whether the wings are open. */
     get gliding() {
       return gliding;
+    },
+    /** Whether the body swam at its last step. */
+    get swimming() {
+      return swimming;
     },
     /** The course on open wings, in cells a second. */
     velocity,

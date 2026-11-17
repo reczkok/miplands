@@ -6,7 +6,7 @@ import { FALL } from './falls.ts';
 import { placeOf, SIDE, tileKey } from './bricks.ts';
 import { SEA, VOLUME } from './cells.ts';
 import { heightOf, LEVEL, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
-import { AWAKE, MARGIN, RESTS, SPAN, type Terrain } from './terrain.ts';
+import { AWAKE, MARGIN, RESTS, SPAN, WATERS, type Terrain } from './terrain.ts';
 /** The sim's step, how hard a difference of surfaces drives a flow, and how much of a flow lasts a step. */
 export const STEP = 1 / 60;
 const PULL = 30;
@@ -102,8 +102,10 @@ const Stored = d.struct({ count: d.u32, tiles: d.arrayOf(d.vec4i, TILES * TILES)
 /**
  * What lies past an awake tile's side, or past the window's edge, besides another awake tile by
  * its index: the window, a tile no one touched, which holds the generator's water and gives the
- * sea's, or a touched tile asleep, a wall.
+ * sea's, or a touched tile asleep, a wall. A tile woken and waiting for its bed holds the flows
+ * across its faces as they stand, and no water crosses them until it steps.
  */
+const WAITING = 0xfffffffc;
 const WINDOW = 0xfffffffd;
 const UNTOUCHED = 0xfffffffe;
 const ASLEEP = SHUT;
@@ -325,7 +327,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const depth = depths.as('mutable');
   /**
    * The columns about a column, its corner first, read back every frame, so the CPU knows where
-   * the player swims without waiting for the window's: the corner, then each column's depths.
+   * the player swims without waiting for the window's: the corner, then each column's water, lava,
+   * heat and the ground its water lies on.
    */
   const probeAt = root.createUniform(d.vec2i);
   const probes = root.createBuffer(d.arrayOf(d.vec4f, PROBED * PROBED + 1)).$usage('storage');
@@ -333,7 +336,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const grounds = terrain.grounds.as('readonly');
   const map = terrain.maps.as('readonly');
   const stills = terrain.stills.as('readonly');
-  const words = terrain.waters.as('readonly');
   const pool = terrain.pools.as('mutable');
   const tiled = root.createUniform(Tiles);
   const storing = root.createUniform(Stored);
@@ -580,15 +582,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }),
   });
 
-  /** Copies the depths of the columns about the probed column for the CPU to read back. */
+  /** Copies the depths and grounds of the columns about the probed column for the CPU to read back. */
   const probe = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [PROBED, PROBED], in: { id: d.builtin.localInvocationId } })(({ id }) => {
       'use gpu';
       const corner = probeAt.$ - d.i32(PROBED / 2);
       if (id.x === 0 && id.y === 0) probed.$[0] = d.vec4f(d.vec2f(corner), 0, 0);
       const column = corner + d.vec2i(id.xy);
-      const inside = within(column - cornerOf());
-      probed.$[1 + id.y * PROBED + id.x] = std.select(d.vec4f(-1, 0, 0, 0), depth.$[slotOf(column)], inside);
+      const local = column - cornerOf();
+      const at = 1 + id.y * PROBED + id.x;
+      if (within(local)) probed.$[at] = d.vec4f(depth.$[slotOf(column)].xyz, groundAt(local));
+      else probed.$[at] = d.vec4f(-1, 0, 0, 0);
     }),
   });
 
@@ -614,6 +618,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       // else holds still, a wall to the window's water and lava, which a head across it wakes
       let fed = d.vec4f();
       let open = d.vec4f();
+      let waits = d.vec4f();
       let wakes = d.u32(0);
       const top = ground + here.lava + here.water;
       const own = std.bitShiftRight(thread.zw, d.vec2u(4));
@@ -630,6 +635,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           if (past.x < AWAKE) {
             falls += mask * (top - bed.$[past.x * COLUMNS + at] - pool.$[past.y * COLUMNS + at]);
             open += mask;
+          } else if (past.x === WAITING) {
+            waits += mask;
           } else if (past.x === UNTOUCHED && ringSea.$[n] !== 0) {
             fed += mask;
             open += mask;
@@ -667,7 +674,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       const lavaOut = std.max(here.lavaOut * LAVA_KEEPS + slides * (STEP * PULL * pull), d.vec4f());
       // No column gives more than it holds, nor lava its film; the sea gives as much as is drawn
-      cell.$[slot].waterOut = waterOut * std.min(1, here.water / std.max(std.dot(waterOut, d.vec4f(STEP)), 1e-6)) + std.min(flows, d.vec4f()) * fed;
+      cell.$[slot].waterOut = waterOut * std.min(1, here.water / std.max(std.dot(waterOut, d.vec4f(STEP)), 1e-6)) + std.min(flows, d.vec4f()) * fed + here.waterOut * waits;
       cell.$[slot].lavaOut = lavaOut * std.min(1, std.max(here.lava - film, 0) / std.max(std.dot(lavaOut, d.vec4f(STEP)), 1e-6));
       cell.$[slot].melted = here.melt;
       cell.$[slot].top = top;
@@ -708,6 +715,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         if (!within(thread.zw + SIDES.$[side])) {
           const past = ringed.$.codes[ringAt(thread.xy + SIDES.$[side])];
           if (past.x < AWAKE) water += STEP * along(flowed.$[past.x * COLUMNS + inTile(thread.xy + SIDES.$[side])], side ^ 1);
+          // The flow held across a waiting tile's face stays here
+          if (past.x === WAITING) water += STEP * along(here.waterOut, side);
           continue;
         }
         // A neighbour's flow towards this column runs along the opposite side; flows and tops are
@@ -832,6 +841,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       let falls = d.vec4f();
       let fed = d.vec4f();
       let open = d.vec4f();
+      let waits = d.vec4f();
       let marks = d.u32(0);
       for (let side = 0; side < 4; side++) {
         const mask = d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3));
@@ -847,6 +857,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           const there = held.$[slotOf(beside)];
           falls += mask * (top - groundAt(beside - cornerOf()) - there.lava - there.water);
           open += mask;
+        } else if (past === WAITING) {
+          waits += mask;
         } else {
           const edge = rim.$[wid.x * 4 * SIDE + d.u32(side) * SIDE + d.u32(std.select(local.x, local.y, side < 2))];
           if (past === UNTOUCHED && ((seas >>> d.u32(side)) & 1) !== 0) {
@@ -868,9 +880,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           }
         }
       }
-      const flows = (flowed.$[wid.x * COLUMNS + lid] * KEEPS + falls * (STEP * PULL)) * open;
+      const was = flowed.$[wid.x * COLUMNS + lid];
+      const flows = (was * KEEPS + falls * (STEP * PULL)) * open;
       const out = std.max(flows, d.vec4f());
-      const flux = out * std.min(1, water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6)) + std.min(flows, d.vec4f()) * fed;
+      const flux = out * std.min(1, water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6)) + std.min(flows, d.vec4f()) * fed + was * waits;
       flowed.$[wid.x * COLUMNS + lid] = d.vec4f(flux);
       const fastest = std.max(std.max(std.abs(flux.x), std.abs(flux.y)), std.max(std.abs(flux.z), std.abs(flux.w)));
       if (fastest > FLUX) marks |= FLOWING;
@@ -901,6 +914,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const inside = next.x >= 0 && next.y >= 0 && next.x < SIDE && next.y < SIDE;
         const past = std.select(me.sides[side], wid.x, inside);
         if (past < AWAKE) water += STEP * along(flowed.$[past * COLUMNS + acrossOf(local, side)], side ^ 1);
+        // The flow held across a waiting tile's face stays here
+        else if (past === WAITING) water += STEP * along(flowed.$[wid.x * COLUMNS + lid], side);
         else if (past === WINDOW) {
           const inflow = along(held.$[slotOf(column + SIDES.$[side])].waterOut, side ^ 1);
           water += STEP * inflow;
@@ -966,7 +981,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const column = corner - d.vec2i(n & 1, n >> 1);
       const local = column - cornerOf();
       if (!within(local)) {
-        const word = words.$[mapped(local)];
+        const word = map.$[WATERS + mapped(local)];
         if (!lava && wetOf(word) && surfaceOf(word) <= under) {
           top = std.max(top, surfaceOf(word));
           past += 1;
@@ -1191,6 +1206,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     generations[index]!++;
     awakeOf.set(key, index);
     terrain.bed(bx, bz, index);
+    farChanged = true;
     stats.woken++;
     return index;
   };
@@ -1199,7 +1215,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     terrain.unbed(bx, bz, index);
     awakeOf.delete(awakeKeys[index]!);
     awakeKeys[index] = -1;
-    if (ready[index]) farChanged = true;
+    farChanged = true;
     ready[index] = 0;
     generations[index]!++;
   };
@@ -1207,7 +1223,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const pastOf = (bx: number, bz: number): [number, number] => {
     if (inWindow(bx, bz)) return [WINDOW, SHUT];
     const index = awakeOf.get(tileKey(bx, bz));
-    if (index !== undefined && ready[index]) return [index, farTiles[index]!.slot];
+    if (index !== undefined) return ready[index] ? [index, farTiles[index]!.slot] : [WAITING, SHUT];
     const slot = terrain.poolOf(bx, bz);
     if (slot >= 0) return [ASLEEP, slot];
     return [terrain.touched(bx, bz) ? ASLEEP : UNTOUCHED, SHUT];
@@ -1388,9 +1404,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     /** Wakes the tile at `bx, bz` past the window: its water runs from the next frame on, until it is quiet for a second. */
     wake,
 
-    /** The awake tiles stepping, each one's tile and slot. */
+    /** The awake tiles stepping, each one's tile, slot and awake index. */
+    awakeSlots: () => farTiles.flatMap((tile, index) => (tile.slot === SHUT ? [] : [[tile.tile.x, tile.tile.y, tile.slot, index] as const])),
 
-    awakeSlots: () => farTiles.filter((tile) => tile.slot !== SHUT).map((tile) => [tile.tile.x, tile.tile.y, tile.slot] as const),
+    /** Each awake tile's flows, as the window's columns keep theirs, 16 × 16 a tile by its awake index. */
+    farFlows,
 
     /**
      * The tiles given their own water so far and those refused it with the pools full; those woken,
@@ -1437,7 +1455,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
 
     /**
      * The water and lava over a world column as last read back, in cells deep, and the lava's
-     * heat, or undefined outside the window and before the first read.
+     * heat, or undefined outside the window and before the first read. About the probed column it
+     * also gives the ground they lie on, the top of the stretch under them, not a roof over them.
      */
     depthsAt(x: number, z: number) {
       const origin = terrain.origins[0]!;
@@ -1447,7 +1466,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const [px, pz] = [cx - near[0]!, cz - near[1]!];
         const at = 4 + (pz * PROBED + px) * 4;
         if (px >= 0 && pz >= 0 && px < PROBED && pz < PROBED && near[at]! >= 0) {
-          return { water: near[at]!, lava: near[at + 1]!, melt: near[at + 2]! };
+          return { water: near[at]!, lava: near[at + 1]!, melt: near[at + 2]!, ground: near[at + 3] };
         }
       }
       if (!read || lx < 0 || lz < 0 || lx >= VOLUME || lz >= VOLUME) return undefined;
@@ -1491,6 +1510,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         farTiles[index]!.fresh = handed[index] ? HANDED : FRESH;
         farChanged = true;
       }
+      // A tile whose bed was refused, the pools full, sleeps again, so that no face holds for it
+      for (const index of awakeOf.values()) if (!ready[index] && !terrain.bedding(index)) sleep(index);
       // As the window moves, the tiles leaving give their water and flows to their slots and wake,
       // and those coming in take theirs, and an awake tile's flows; bed work for a tile the window
       // takes is cancelled with its entry

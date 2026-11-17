@@ -295,7 +295,7 @@ web.host(
         return;
       }
 
-      const { compiled, cpu, faces, lost } = scene.stats();
+      const { compiled, cpu, faces, lost, cache } = scene.stats();
       const { flight } = scene;
       const [x, y, z] = (flight?.position ?? scene.player.position).map((along) => along.toFixed(0));
       const total = faces.reduce((sum, count) => sum + count, 0);
@@ -308,7 +308,8 @@ web.host(
           : '';
       readout.textContent =
         `${recording}${note}${editing}${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
-        `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''} · ` +
+        `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
+        `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;
     },
 

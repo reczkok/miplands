@@ -2,6 +2,7 @@ import { cameras, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
 import { DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, VOLUME } from './cells.ts';
+import { bottomOf, create as createRuns, type Store, topOf, wordsFor } from './runs.ts';
 import { ALPINE, bareSlopeAt, GROVE, columnAt, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
 /** Tiles whose water the GPU keeps: 8 MiB, and as much again for their water at rest. */
@@ -16,6 +17,10 @@ export const AWAKE = 512;
 export const LEVELS = 8;
 /** Cells along a level's side. */
 export const SPAN = 256;
+/** Where the maps buffer holds each map cell's water word, as `land.waterWord` packs it, after the levels' words. */
+export const WATERS = LEVELS * SPAN * SPAN;
+/** Where the maps buffer holds each map cell's handle to its run list, after the water words. */
+export const HANDLES = WATERS + LEVELS * SPAN * SPAN;
 /** Cells of level 0 on each side of the volume. */
 export const MARGIN = (SPAN - VOLUME) / 2;
 /** A level follows the eye in steps of this many of its cells, so every border stays on a grove. */
@@ -37,8 +42,24 @@ const ROW = VOLUME / 4;
 const SHELTER = VOLUME / 2;
 const RISE = 4;
 const LAYERS = STOREYS / RISE;
-/** How far out, in columns, the shelter field looks for what hides the sky, in eight directions. */
-const LOOKS = tgpu.const(d.arrayOf(d.f32, 4), [2, 4, 7, 12]);
+/** How far out, in columns, a point's air looks for what hides the sky, in eight directions. */
+export const LOOKS = tgpu.const(d.arrayOf(d.f32, 4), [2, 4, 7, 12]);
+/**
+ * The sky one look `far` columns out hides from air at height `eye`, by the rock there: `cover`'s
+ * highest top under the eye, its lowest bottom over it (1e4 for none) and its top. A top hides
+ * the cosine-weighted sky under it, the square of its sine; a stretch over the eye, its band.
+ */
+export const hiddenBy = (cover: d.v3f, eye: number, far: number) => {
+  'use gpu';
+  const over = std.max(d.vec3f(cover.x, cover.z, cover.y) - eye, d.vec3f());
+  const hidden = (over * over) / (over * over + far * far);
+  return std.max(hidden.x, std.select(d.f32(0), hidden.y - hidden.z, cover.y < 1e4));
+};
+/** The sky rock `rise` over the eye hides one way, reaching `reach` columns out that way. */
+export const overhead = (reach: number, rise: number) => {
+  'use gpu';
+  return (reach * reach) / (reach * reach + rise * rise);
+};
 /**
  * Points this near the eye, by the largest of their three ways, read the field, easing to the
  * land's look over the last 8 cells: the volume's centre strays 12 cells from the eye, so the
@@ -96,7 +117,8 @@ export interface Editing {
   readonly where: TgpuUniform<typeof Where>;
   readonly cells: TgpuMutable<typeof Volume>;
   readonly map: TgpuMutable<d.WgslArray<d.U32>>;
-  readonly water: TgpuMutable<d.WgslArray<d.U32>>;
+  /** Each map cell's look, which the editor writes for the cells it lays runs over. */
+  readonly looks: TgpuMutable<d.WgslArray<d.Vec2u>>;
   readonly pools: TgpuMutable<d.WgslArray<d.F32>>;
   readonly volume: TgpuBuffer<typeof Volume>;
   readonly blastedAt: (xz: d.v2f) => d.v4f;
@@ -104,6 +126,8 @@ export interface Editing {
   readonly beds: TgpuMutable<d.WgslArray<d.F32>>;
   readonly rims: TgpuMutable<d.WgslArray<d.Vec2f>>;
   readonly seas: TgpuMutable<d.WgslArray<d.U32>>;
+  /** The run lists of edited columns, each map cell's from its handle in the store's first words. */
+  readonly store: Store;
 }
 /** What an editor puts into the volume and maps this frame, for the terrain's `Where`. */
 export interface Edits {
@@ -125,6 +149,8 @@ export interface Edits {
 export interface Editor {
   /** Takes the volume as filled when last copied into the CPU's world. */
   take(): void;
+  /** Whether any land was ever edited, so map cells may hold run lists. */
+  readonly listing: boolean;
   /** Whether the land was edited since the last call. */
   changed(): boolean;
   /**
@@ -278,7 +304,10 @@ export const grownFrom = (have: number, at: d.v2i, y: number, trunk: d.v2i, unde
  * around the eye, filled by kernels from `land` and patched with the player's edits.
  */
 export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
-  const maps = root.createBuffer(d.arrayOf(d.u32, LEVELS * SPAN * SPAN)).$usage('storage');
+  // The maps hold the water words after the levels' words, then the run lists of edited columns,
+  // a handle for each map cell first, 0 where the cell is its column alone, so a stage reading
+  // them binds one buffer
+  const maps = root.createBuffer(d.arrayOf(d.u32, wordsFor(HANDLES, LEVELS * SPAN * SPAN))).$usage('storage');
   /** Each map cell's look, as `land.packLook` packs it. */
   const looks = root.createBuffer(d.arrayOf(d.vec2u, LEVELS * SPAN * SPAN)).$usage('storage');
   /**
@@ -288,12 +317,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   const bases = root.createBuffer(d.arrayOf(d.u32, SPAN * SPAN)).$usage('storage');
   const base = bases.as('mutable');
   const unedited = bases.as('readonly');
-  /**
-   * Each map cell's water word, as `land.waterWord` packs it: the generator's still water as a
-   * level fills, then what the touched tiles hold over it, laid by the editor.
-   */
-  const waters = root.createBuffer(d.arrayOf(d.u32, LEVELS * SPAN * SPAN)).$usage('storage');
-  const water = waters.as('mutable');
   /** Level 0's still water as generated, its top as `land.columnAt` gives it, which the window takes where no tile holds water. */
   const stills = root.createBuffer(d.arrayOf(d.u32, SPAN * SPAN)).$usage('storage');
   const still = stills.as('mutable');
@@ -334,6 +357,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     return nearest;
   };
   const map = maps.as('mutable');
+  const store = createRuns(root, maps, map, HANDLES, LEVELS * SPAN * SPAN);
   const look = looks.as('mutable');
   const cells = volume.as('mutable');
   /**
@@ -356,6 +380,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     return std.any(std.lt(at, kept.xy)) || std.any(std.ge(at, kept.zw));
   };
 
+  /** A column's neighbour by x then z, clamped at the map's edge. */
+  const neighbour = (column: d.v2u, n: number) => {
+    'use gpu';
+    const side = d.vec2i(std.select(d.i32(0), 2 * (n & 1) - 1, n < 2), std.select(2 * (n & 1) - 1, d.i32(0), n < 2));
+    return std.clamp(d.vec2i(column) + side, d.vec2i(), d.vec2i(SPAN - 1));
+  };
+
   const fillMaps = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [8, 8],
@@ -363,13 +394,24 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     })(({ id }) => {
       'use gpu';
       if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
-      if (!fills(id.z, id.xy)) return;
+      // A kept column beside one that fills lies in the scratch too, as generated, so shaping
+      // reads every neighbour without the edits, as a whole fill does
+      const fresh = fills(id.z, id.xy);
+      let beside = false;
+      for (let n = 0; n < 4; n++) beside = beside || fills(id.z, d.vec2u(neighbour(id.xy, n)));
+      if (!fresh && !beside) return;
       const spacing = d.i32(1) << id.z;
       const cell = where.$.levels[id.z].xy + d.vec2i(id.xy) * spacing;
       const filled = columnAt(cell, spacing, blastedAt(d.vec2f(cell) + d.f32(spacing) * 0.5));
       filling.$[(id.z * SPAN + id.y) * SPAN + id.x] = filled.column;
+      if (!fresh) return;
+      const handle = HANDLES + (id.z * SPAN + id.y) * SPAN + id.x;
+      if (map.$[handle] !== 0) {
+        store.give(map.$[handle]);
+        map.$[handle] = 0;
+      }
       look.$[(id.z * SPAN + id.y) * SPAN + id.x] = d.vec2u(filled.look, 0);
-      water.$[(id.z * SPAN + id.y) * SPAN + id.x] = stillWord(filled.still);
+      map.$[WATERS + (id.z * SPAN + id.y) * SPAN + id.x] = stillWord(filled.still);
       if (id.z === 0) still.$[id.y * SPAN + id.x] = filled.still;
     }),
   });
@@ -389,8 +431,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       if (!fills(id.z, id.xy)) return;
       const at = (id.z * SPAN + id.y) * SPAN + id.x;
       const spacing = d.i32(1) << id.z;
-      // A column filled this frame is read as filled, from the scratch; any other is a map word
-      // this dispatch does not write
       const column = unshaped.$[at];
       let kind = kindOf(column);
       const top = heightOf(column);
@@ -398,12 +438,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       const around = d.vec4i();
       let drop = d.i32(0);
       for (let n = 0; n < 4; n++) {
-        const side = d.vec2i(std.select(d.i32(0), 2 * (n & 1) - 1, n < 2), std.select(2 * (n & 1) - 1, d.i32(0), n < 2));
-        const cell = std.clamp(d.vec2i(id.xy) + side, d.vec2i(), d.vec2i(SPAN - 1));
+        const cell = neighbour(id.xy, n);
         const near = d.u32((d.i32(id.z) * SPAN + cell.y) * SPAN + cell.x);
-        let beside = d.u32(0);
-        if (fills(id.z, d.vec2u(cell))) beside = unshaped.$[near];
-        else beside = map.$[near];
+        const beside = unshaped.$[near];
         around[n] = heightOf(beside);
         if (!leafy(kindOf(beside))) drop = std.max(drop, std.abs(heightOf(beside) - top));
       }
@@ -419,6 +456,27 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       }
       look.$[at] = packLook(lookOf(first, kind, top, around, d.f32(spacing)));
       if (id.z === 0) base.$[at] = shaped;
+    }),
+  });
+
+  /** For each level, how far its cells move along x and y as it scrolls, and whether it does. */
+  const leaving = root.createUniform(d.arrayOf(d.vec4i, LEVELS));
+  const leavingWords = new Int32Array(LEVELS * 4);
+  /** Gives back the run lists of the cells a scroll moves off their level's map. */
+  const release = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [8, 8],
+      in: { id: d.builtin.globalInvocationId },
+    })(({ id }) => {
+      'use gpu';
+      if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
+      const shift = leaving.$[id.z];
+      if (shift.z === 0) return;
+      const to = d.vec2i(id.xy) - shift.xy;
+      if (std.all(std.ge(to, d.vec2i())) && std.all(std.lt(to, d.vec2i(SPAN)))) return;
+      const at = (id.z * SPAN + id.y) * SPAN + id.x;
+      store.give(map.$[HANDLES + at]);
+      map.$[HANDLES + at] = 0;
     }),
   });
 
@@ -493,20 +551,28 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       'use gpu';
       if (id.x >= VOLUME || id.y >= VOLUME) return;
       const floor = where.$.floor;
+      const column = map.$[(id.y + MARGIN) * SPAN + id.x + MARGIN];
+      // The ground is the top of the stretch that holds the generated ground's top cell, or the
+      // highest top under that cell where it is dug out: a roof or a deck over it is a stretch of its own
+      const generated = std.max(heightOf(unedited.$[(id.y + MARGIN) * SPAN + id.x + MARGIN]) - 1 - floor, 0);
       let top = d.i32(0);
       let crown = d.i32(0);
       let ground = d.i32(-1);
+      let stretch = d.i32(-1);
       for (let y = d.i32(STOREYS - 1); y >= 0; y--) {
         const kind = voxelAt(d.vec3i(d.i32(id.x), y, d.i32(id.y)));
-        if (kind === Kind.air) continue;
-        if (top === 0 && !leafy(kind)) top = floor + y + 1;
-        if (top === 0 && crown === 0) crown = floor + y + 1;
-        if (!treeKind(kind)) {
-          ground = floor + y + 1;
+        if (kind !== Kind.air && top === 0 && !leafy(kind)) top = floor + y + 1;
+        if (kind !== Kind.air && top === 0 && crown === 0) crown = floor + y + 1;
+        if (kind === Kind.air || treeKind(kind)) {
+          stretch = -1;
+          continue;
+        }
+        if (stretch < 0) stretch = y;
+        if (y <= generated) {
+          ground = floor + stretch + 1;
           break;
         }
       }
-      const column = map.$[(id.y + MARGIN) * SPAN + id.x + MARGIN];
       if (ground < 0) ground = std.min(heightOf(column), floor);
       if (ground === floor + STOREYS) {
         ground = std.max(ground, heightOf(column));
@@ -518,9 +584,33 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   });
 
   /**
+   * The rock a volume column holds against a point of air at height `eye`: the highest top of the
+   * stretches that start under the eye, the bottom of the lowest one over it, 1e4 for none, and
+   * its roof. A column without stretches is solid to its roof, its trees too.
+   */
+  const coverAt = (at: d.v2i, eye: number) => {
+    'use gpu';
+    const listed = map.$[HANDLES + d.u32(at.y + MARGIN) * SPAN + d.u32(at.x + MARGIN)];
+    const roofed = d.f32(roof.$[at.y * VOLUME + at.x].x);
+    if (listed === 0) return d.vec3f(roofed, 1e4, roofed);
+    let wall = d.f32(0);
+    let lid = d.f32(1e4);
+    const count = map.$[listed] & 0xffff;
+    for (let i = d.u32(1); i <= count; i++) {
+      const run = map.$[listed + i];
+      const bottom = d.f32(bottomOf(run));
+      if (bottom < eye) wall = std.max(wall, d.f32(topOf(run)));
+      else lid = std.min(lid, bottom);
+    }
+    return d.vec3f(std.select(wall, roofed, lid >= 1e4), lid, roofed);
+  };
+
+  /**
    * Fills the shelter field from the roofs: a texel sees the sky over the horizon each of eight
-   * ways, as rock and leaves raise it, less what stands over it. A texel inside rock stands for
-   * the air over it, so a surface between two texels reads its own air from both.
+   * ways, as rock and leaves raise it, less what stands over it. Rock hanging over the texel hides
+   * the sky from overhead down to where it ends each way, or the last look it reaches; hanging
+   * beside it, the band it spans. A texel inside rock stands for the air over it, so a surface
+   * between two texels reads its own air from both.
    */
   const shelter = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -536,36 +626,48 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
         if (kind === Kind.air || leafy(kind)) break;
       }
       const eye = d.f32(where.$.floor + y) + 0.5;
+      const own = coverAt(column, eye);
+      const hung = own.y < 1e4;
       let open = d.f32(0);
       for (let way = 0; way < 8; way++) {
         const angle = (d.f32(way) * Math.PI) / 4;
         const toward = d.vec2f(std.cos(angle), std.sin(angle));
         let rock = d.f32(0);
         let leaves = d.f32(0);
+        let covered = hung;
+        let reach = d.f32(1);
         for (let step = 0; step < 4; step++) {
           const far = LOOKS.$[step];
           const at = std.clamp(column + d.vec2i(std.round(toward * far)), d.vec2i(), d.vec2i(VOLUME - 1));
-          const over = std.max(d.vec2f(roof.$[at.y * VOLUME + at.x]) - eye, d.vec2f());
-          // The cosine-weighted sky a horizon this high hides: the square of its sine
-          const hidden = (over * over) / (over * over + far * far);
-          rock = std.max(rock, hidden.x);
-          leaves = std.max(leaves, hidden.y);
+          const cover = coverAt(at, eye);
+          rock = std.max(rock, hiddenBy(cover, eye, far));
+          const crown = std.max(d.f32(roof.$[at.y * VOLUME + at.x].y) - eye, 0);
+          leaves = std.max(leaves, (crown * crown) / (crown * crown + far * far));
+          if (covered && cover.y < 1e4) reach = far;
+          else covered = false;
         }
+        if (hung) rock = std.max(rock, overhead(reach, own.y - eye));
         open += (1 - rock) * (1 - LEAVES * leaves);
       }
       open /= 8;
       const over = roof.$[column.y * VOLUME + column.x];
-      if (d.f32(over.x) > eye) open *= ROOFED;
-      else if (d.f32(over.y) > eye) open *= 1 - LEAVES;
+      if (!hung && d.f32(over.x) > eye) open *= ROOFED;
+      else if (d.f32(over.y) > std.max(eye, d.f32(over.x))) open *= 1 - LEAVES;
       std.textureStore(sheltering.$, id, d.vec4f(open, 0, 0, 1));
     }),
   });
 
+  /** How much a point reads the shelter field rather than its own sky, from 1 near the eye to 0. */
+  const fieldIn = (point: d.v3f) => {
+    'use gpu';
+    const off = std.abs(point - cameras.current.$.position);
+    return std.saturate((SHELTERED - std.max(std.max(off.x, off.y), off.z)) / 8);
+  };
+
   /** How much of the sky a point near the eye sees, from 0 to 1, easing to `outside` further out. */
   const shelterAt = (point: d.v3f, outside: number) => {
     'use gpu';
-    const off = std.abs(point - cameras.current.$.position);
-    const inside = std.saturate((SHELTERED - std.max(std.max(off.x, off.y), off.z)) / 8);
+    const inside = fieldIn(point);
     if (inside <= 0) return outside;
     const local = point.xz - d.vec2f(where.$.levels[0].xy + MARGIN);
     // A texel stands for the cell at its corner, the first of its two columns and four cells up
@@ -574,12 +676,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
 
-  const editor = edit?.({ where, cells, map, water, pools: pools.as('mutable'), volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable') });
+  const editor = edit?.({ where, cells, map, looks: look, pools: pools.as('mutable'), volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store });
   const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0 };
 
   // Every level's columns, for the CPU to know the lay of the land out to the farthest
   const far = readback.create(root, maps, {
     bytes: true,
+    size: WATERS * 4,
     decode: (bytes) => new Uint32Array(bytes.slice(0)),
   });
   let farColumns: Uint32Array | undefined;
@@ -642,6 +745,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
    */
   function scroll(frame: Frame, moved: number, whole: number) {
     const raw = root.unwrap(frame.encoder);
+    const shifts: [level: number, shift: number][] = [];
     for (let level = 0; level < LEVELS; level++) {
       if (((moved >> level) & 1) === 0) continue;
       const was = filled[level]!;
@@ -659,25 +763,39 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
         keep.x = keep.y = keep.z = keep.w = 0;
         continue;
       }
+      shifts.push([level, dz * SPAN + dx]);
+      leavingWords.set([dx, dz, 1, 0], level * 4);
+    }
+    // The run lists of the cells a move takes off a map go back to the store first
+    if (shifts.length && editor?.listing) {
+      leaving.write(leavingWords);
+      const pass = frame.encoder.beginComputePass();
+      release.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
+      pass.end();
+    }
+    leavingWords.fill(0);
+    for (const [level, shift] of shifts) {
       // Row-major: one shifted copy moves every column, and those that wrap to the next row lie
       // in the columns filled again
-      const shift = dz * SPAN + dx;
       const count = SPAN * SPAN - Math.abs(shift);
-      for (const [buffer, size, at] of level === 0 ? SCROLLED_0 : SCROLLED) {
-        const start = level * SPAN * SPAN * size;
+      for (const [buffer, size, at, from] of level === 0 ? SCROLLED_0 : SCROLLED) {
+        const start = from + level * SPAN * SPAN * size;
         const gpu = root.unwrap(buffer);
         raw.copyBufferToBuffer(gpu, start, between, at, SPAN * SPAN * size);
         raw.copyBufferToBuffer(between, at + Math.max(shift, 0) * size, gpu, start + Math.max(-shift, 0) * size, count * size);
       }
+      // The handles the copy leaves where it did not write still name blocks their columns took along
+      if (editor?.listing) raw.clearBuffer(root.unwrap(maps), (HANDLES + level * SPAN * SPAN + (shift > 0 ? count : 0)) * 4, Math.abs(shift) * 4);
     }
   }
-  /** What a level's scroll copies: a buffer, its bytes a column and where it waits in the scratch; level 0 adds its base. */
+  /** What a level's scroll copies: a buffer, its bytes a column, where it waits in the scratch and where level 0 starts; level 0 adds its base. */
   const SCROLLED = [
-    [maps, 4, 0],
-    [looks, 8, SPAN * SPAN * 4],
-    [waters, 4, 0],
+    [maps, 4, 0, 0],
+    [maps, 4, 0, HANDLES * 4],
+    [looks, 8, SPAN * SPAN * 4, 0],
+    [maps, 4, 0, WATERS * 4],
   ] as const;
-  const SCROLLED_0 = [...SCROLLED, [bases, 4, 0], [stills, 4, 0]] as const;
+  const SCROLLED_0 = [...SCROLLED, [bases, 4, 0, 0], [stills, 4, 0, 0]] as const;
 
   /** Moves the levels whose centre the eye has left, and returns a bit for each that moved. */
   function follow(x: number, z: number) {
@@ -716,8 +834,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
 
   return {
     maps,
+    /** The run lists of edited columns: each map cell's handle in the first words, as `runs.ts` lays them out. */
     looks,
-    waters,
     stills,
     pools,
     beds,
@@ -728,6 +846,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     origins,
     voxelAt,
     shelterAt,
+    fieldIn,
     /** Each volume column's ground under any tree, by its place in the volume. */
     grounds,
 
@@ -899,10 +1018,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     },
 
     initAsync: () =>
-      Promise.all([...[fillMaps, shape, fillVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
+      Promise.all([...[fillMaps, shape, release, fillVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
 
     destroy() {
-      for (const made of [maps, looks, waters, stills, pools, beds, rims, seas, bases, scratch, volume, roofs, grounds, shelters, far]) made.destroy();
+      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, volume, roofs, grounds, shelters, far]) made.destroy();
       editor?.destroy();
     },
   };

@@ -76,7 +76,7 @@ it('lays bricks of every width, of rules past a palette and an opening over the 
   const root = await gpuRoot();
   const blocks = blocksOf.create();
   let editor!: ReturnType<typeof editorOf.create>;
-  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, 8192)));
+  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { size: 8192 })));
   await terrain.initAsync();
   const eye = [4096 + 8, 220, -2048 + 8];
   const loop = frames.create(root, (frame) => {
@@ -157,7 +157,11 @@ async function edited(eye: number[], pooled?: number) {
   let terrain!: terrainOf.Terrain;
   const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
   let editor!: ReturnType<typeof editorOf.create>;
-  terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, undefined, pooled)));
+  let store!: terrainOf.Editing['store'];
+  terrain = terrainOf.create(root, (editing) => {
+    store = editing.store;
+    return (editor = editorOf.create(root, blocks, editing, { pooled }));
+  });
   await terrain.initAsync();
   const loop = frames.create(root, (frame) => {
     blocks.work();
@@ -175,21 +179,30 @@ async function edited(eye: number[], pooled?: number) {
     for (let n = 0; n < 200 && (!blocks.ready || blocks.working); n++) await run(1);
     await run(after);
   };
-  /** Each level's map now, read at a column: undefined where the level does not hold it. */
+  /** Each level's map now, read at a column: undefined where the level does not hold it; `runs` gives the bottom and top of each run its cell there lists. */
   const maps = async () => {
     const words = await wordsOf(root, terrain.maps as TgpuBuffer<never>);
     const origins = terrain.origins.map((origin) => [origin.x, origin.y] as const);
-    return (level: number, x: number, z: number) => {
+    const indexOf = (level: number, x: number, z: number) => {
       const [cx, cz] = [Math.floor((x - origins[level]![0]) / 2 ** level), Math.floor((z - origins[level]![1]) / 2 ** level)];
-      return cx < 0 || cz < 0 || cx >= SPAN || cz >= SPAN ? undefined : words[(level * SPAN + cz) * SPAN + cx]!;
+      return cx < 0 || cz < 0 || cx >= SPAN || cz >= SPAN ? undefined : (level * SPAN + cz) * SPAN + cx;
     };
+    const read = (level: number, x: number, z: number) => {
+      const at = indexOf(level, x, z);
+      return at === undefined ? undefined : words[at]!;
+    };
+    const runs = (level: number, x: number, z: number) => {
+      const block = words[terrainOf.HANDLES + indexOf(level, x, z)!]!;
+      return Array.from(words.subarray(block + 1, block + 1 + (block && words[block]! & 0xffff)), (run) => [run & 0x7ff, (run >>> 11) & 0x7ff]);
+    };
+    return Object.assign(read, { runs, listed: (level: number, x: number, z: number) => runs(level, x, z).length > 0 });
   };
   const destroy = () => {
     loop.destroy();
     terrain.destroy();
     root.destroy();
   };
-  return { blocks, terrain, editor: () => editor, run, settle, maps, destroy };
+  return { blocks, terrain, editor: () => editor, store: () => store, run, settle, maps, destroy };
 }
 
 /** A flat plain at height 207 and 208, and a big crater's place on it. */
@@ -340,7 +353,56 @@ it('derives the tiles a small pool dropped again to the same maps', async () => 
   }
 }, 120_000);
 
-it('lays the wider levels from the edited columns under each cell as their mean, sunk or risen', async () => {
+it("lays a tile whose runs found no room in a slot just given to it as generated, never as the slot's last tile", async () => {
+  const [x, z] = PLAIN;
+  const eye = [x, 220, z];
+  const at = await edited(eye, 1);
+  await at.settle();
+  // Floating blocks over one tile fill the one slot with their lists
+  const gaps = [-4, 0, 4].flatMap((dz) => [-4, 0, 4].map((dx) => [dx, dz] as const));
+  for (const [dx, dz] of gaps) at.blocks.set(x + dx, at.blocks.ground(x + dx, z + dz) + 4, z + dz, Kind.stone);
+  await at.settle();
+  const maps = await at.maps();
+  expect(gaps.every(([dx, dz]) => maps.listed(0, x + dx, z + dz))).toBe(true);
+  // Far enough off that no lay there gives a block back, with room for four lists, floating blocks
+  // elsewhere in another tile take the slot and find too little
+  const bx = x + 640;
+  eye[0] = bx;
+  await at.settle(30);
+  const before = await at.maps();
+  at.store().heap.write({ tops: Array.from({ length: 10 }, (_, c) => (c === 0 ? 4 : 0)), freed: 0, failed: 0, lost: 0 });
+  const own = gaps.map(([dx, dz]) => [dx + 2, dz + 2] as const);
+  for (const [dx, dz] of own) at.blocks.set(bx + dx, at.blocks.ground(bx + dx, z + dz) + 4, z + dz, Kind.stone);
+  await at.settle();
+  const after = await at.maps();
+  const moved = [...gaps, ...own].filter(([dx, dz]) => after(0, bx + dx, z + dz) !== before(0, bx + dx, z + dz) || after.listed(0, bx + dx, z + dz));
+  expect(moved).toEqual([]);
+  // The four blocks it took come back, and so do the lists the slot held
+  const heap = await at.store().heap.read();
+  expect([heap.tops[0], heap.failed]).toEqual([4 + gaps.length, gaps.length - 4]);
+  at.destroy();
+}, 120_000);
+
+it('keeps the gap in a wider cell where at least half its columns hold it, and closes it where fewer do', async () => {
+  const [x, z] = PLAIN;
+  const at = await edited([x, 220, z]);
+  await at.settle();
+  const origin = at.terrain.origins[4]!;
+  const [cx, cz] = [x - ((x - origin.x) & 15), z - ((z - origin.y) & 15)];
+  // A floating slab over half of one cell of level 4, and over one column fewer of the next
+  const slab = (left: number, columns: number) => {
+    for (let n = 0; n < columns; n++) at.blocks.set(left + (n & 7), 215, cz + (n >> 3), Kind.stone);
+  };
+  slab(cx, 128);
+  slab(cx + 16, 127);
+  await at.settle();
+  const maps = await at.maps();
+  expect(maps.runs(4, cx, cz)[1]).toEqual([215, 216]);
+  expect(maps.runs(4, cx + 16, cz)).toEqual([[0, maps(4, cx + 16, cz)! & HEIGHT_MASK]]);
+  at.destroy();
+}, 120_000);
+
+it('lays the wider levels from the edited columns under each cell as their mean, sunk or risen, where none has a gap', async () => {
   const at = await edited([PLAIN[0], 220, PLAIN[1]]);
   await at.settle();
   const before = await at.maps();
@@ -387,6 +449,8 @@ it('lays the wider levels from the edited columns under each cell as their mean,
       for (let x = PLAIN[0] - 64; x < PLAIN[0] + 64; x += side) {
         const [x0, z0] = [Math.floor(x / side) * side, Math.floor(z / side) * side];
         if (after(0, x0, z0) === undefined || after(0, x0 + side - 1, z0 + side - 1) === undefined) continue;
+        // A cell over a column with a gap, as the blast leaves under its rim, takes its runs' vote
+        if (Array.from({ length: side * side }, (_, k) => after.listed(0, x0 + (k % side), z0 + Math.floor(k / side))).some(Boolean)) continue;
         if ((after(level, x0, z0)! & 0xffff) !== expected(level, x0, z0)) count++;
       }
     }

@@ -85,13 +85,14 @@ export interface Column {
  * it; from then on only the stroke moves its top, a fraction of a cell at a time, and it holds a
  * cell more or less as its top crosses a cell's middle.
  */
-export function columnsOf(meet: (x: number, z: number) => Column | undefined) {
+export function columnsOf(meet: (x: number, z: number, y: number) => Column | undefined) {
   const met = new Map<number, Column | null>();
   return {
-    at(x: number, z: number) {
+    /** The column at `x, z`, met the first time on its stretch by height `y`, the cell the tick aimed at. */
+    at(x: number, z: number, y: number) {
       const key = (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
       let column = met.get(key);
-      if (column === undefined) met.set(key, (column = meet(x, z) ?? null));
+      if (column === undefined) met.set(key, (column = meet(x, z, y) ?? null));
       return column ?? undefined;
     },
     /** Moves a column's top to `height`, and returns the cells it held before. */
@@ -177,7 +178,7 @@ function reshape(tick: Tick, stroke: Stroke, to: (column: Column, x: number, z: 
   for (let z = target.z - reach; z <= target.z + reach; z++) {
     for (let x = target.x - reach; x <= target.x + reach; x++) {
       const share = falloff(Math.hypot(x - target.x, z - target.z) / radius);
-      const column = share > 0 ? stroke.columns.at(x, z) : undefined;
+      const column = share > 0 ? stroke.columns.at(x, z, target.y) : undefined;
       if (column) goals.push([x, z, column, to(column, x, z, share)]);
     }
   }
@@ -239,7 +240,7 @@ const smooth: Brush = {
       let [sum, count] = [0, 0];
       for (let dz = -near; dz <= near; dz++) {
         for (let dx = -near; dx <= near; dx++) {
-          const other = stroke.columns.at(x + dx, z + dz);
+          const other = stroke.columns.at(x + dx, z + dz, tick.target.y);
           if (!other) continue;
           sum += other.height;
           count++;
@@ -284,14 +285,18 @@ export function create(root: TgpuRoot, land: Land) {
   let stroke: Stroke | undefined;
   let due = 0;
 
-  /** The top of a column: the volume's ground where it holds the column, else the maps'. */
-  const topAt = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : land.landAt(x, z));
+  /**
+   * The top of a column's stretch by height `y`: in the volume, of the stretch that holds `y`, else
+   * the highest under it, so a ring aimed under a deck lies on the floor and one on the deck on the
+   * deck; past it, the maps' highest top.
+   */
+  const topAt = (x: number, z: number, y: number) => (blocks.holds(x, z) ? blocks.groundNear(x, z, y) : land.landAt(x, z));
   const solid = (x: number, y: number, z: number) =>
     blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (land.landAt(x, z) ?? Number.NEGATIVE_INFINITY);
 
-  /** A column as a stroke first meets it: its top and the kinds there, where the volume holds it, else from the maps. */
-  function meet(x: number, z: number): Column | undefined {
-    const height = topAt(x, z);
+  /** A column as a stroke first meets it by height `y`: its stretch's top and the kinds there, where the volume holds it, else from the maps. */
+  function meet(x: number, z: number, y: number): Column | undefined {
+    const height = topAt(x, z, y);
     if (height === undefined) return undefined;
     if (!blocks.holds(x, z)) {
       const kind = land.kindAt(x, z) ?? Kind.soil;
@@ -326,12 +331,12 @@ export function create(root: TgpuRoot, land: Land) {
     }
   }
 
-  /** Lays a loop of points around a centre: on the ground under it, or flat at the centre's height. */
-  function loop(first: number, x: number, y: number | undefined, z: number, reach: number) {
+  /** Lays a loop of points around a centre: on the ground by height `near` under it, or flat at the centre's height `y`. */
+  function loop(first: number, x: number, y: number | undefined, z: number, reach: number, near: number) {
     for (let n = 0; n < POINTS; n++) {
       const turn = (n / POINTS) * Math.PI * 2;
       const [px, pz] = [x + Math.cos(turn) * reach, z + Math.sin(turn) * reach];
-      const py = y ?? topAt(Math.floor(px), Math.floor(pz));
+      const py = y ?? topAt(Math.floor(px), Math.floor(pz), near);
       const point = points[first + n]!;
       point.x = px;
       point.y = (py ?? 0) + 0.06;
@@ -428,8 +433,8 @@ export function create(root: TgpuRoot, land: Land) {
       aim(eye, along);
       const [x, y, z] = [target.x + 0.5, target.y + 0.5, target.z + 0.5];
       if (target.found) {
-        loop(0, x, undefined, z, radius);
-        loop(POINTS, x + target.nx * 0.5, y + target.ny * 0.5, z + target.nz * 0.5, 0.4);
+        loop(0, x, undefined, z, radius, target.y);
+        loop(POINTS, x + target.nx * 0.5, y + target.ny * 0.5, z + target.nz * 0.5, 0.4, target.y);
       } else for (const point of points) point.w = 0;
       shown.size = d.vec4f(width, height, Math.max(3, width / 640), 0);
       shown.color = held?.inverse ? d.vec4f(1, 0.55, 0.35, 1) : d.vec4f(0.95, 0.97, 1, 1);
@@ -498,7 +503,7 @@ export function create(root: TgpuRoot, land: Land) {
       const named = (kind: number | undefined) => Object.keys(Kind).find((name) => Kind[name as keyof typeof Kind] === kind) ?? '?';
       const brush = `${BRUSHES[chosen]!.name} r ${radius.toFixed(1)} s ${strength.toFixed(2)}`;
       if (!target.found) return `${brush} · no land in reach`;
-      const column = meet(x, z);
+      const column = meet(x, z, target.y);
       const water = land.waterAt(x, z);
       return `${brush} · column ${x}, ${z}: ground ${column?.cells ?? '?'}, ${named(column?.top)}${water ? `, water ${water.toFixed(2)}` : ''}${blocks.holds(x, z) ? '' : ' (maps)'}`;
     },

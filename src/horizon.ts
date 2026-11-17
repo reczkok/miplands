@@ -1,8 +1,9 @@
 import { type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { CEILING } from './cells.ts';
-import { heightOf } from './land.ts';
-import { LEVELS, octaveOf, SPAN, type Terrain } from './terrain.ts';
+import { heightOf, surfaceOf, wetOf } from './land.ts';
+import { bottomOf, topOf } from './runs.ts';
+import { HANDLES, LEVELS, octaveOf, SPAN, WATERS, type Terrain } from './terrain.ts';
 
 /** How far towards the sun a column looks for land that shades it, in cells. */
 const LOOK = 16000;
@@ -26,6 +27,14 @@ const TRAVEL = 5.6e-4;
 const JUMP = 0.01;
 /** The sun's disc is this wide, in radians: a shadow's edge softens with its caster's distance. */
 const DISC = 0.0093;
+/**
+ * Under a column's own floating stretches its points are lit or shaded in slices this many cells
+ * deep, `SLICES` of them down from the highest stretch's bottom, and below them by the bands
+ * alone; a stretch reaches towards the sun over at most `REACHES` of the level's columns.
+ */
+const SLICE = 3;
+const SLICES = 21;
+const REACHES = 32;
 
 const Aim = d.struct({
   /** The way towards the sun over the land, and how fast its rays climb per cell across. */
@@ -38,8 +47,26 @@ const Aim = d.struct({
   origins: d.arrayOf(d.vec4i, LEVELS),
 });
 
-/** A column's casters: the height and distance of the one that shades it most, all and far. */
-const Casters = d.arrayOf(d.vec4f, LEVELS * SPAN * SPAN);
+/**
+ * A column's casters, from every caster and from those past the cascades' reach. The land, the
+ * stretches from the ground up: the top and distance of the one that shades the column most, the
+ * tops packed low then high. A floating stretch: the one that covers the column's top best, its
+ * top, bottom and how far the ray runs under or through it, in 11, 11 and 10 bits, 0 for none,
+ * and the distance where the ray meets it. The roof: the bottom of the column's own highest
+ * stretch over a gap in 11 bits, 0 for none, then a bit for each slice under it whose sun ray
+ * climbs into one of the column's own stretches before that ends towards the sun.
+ */
+const Column = d.struct({
+  tops: d.u32,
+  all: d.f32,
+  far: d.f32,
+  roof: d.u32,
+  allBand: d.u32,
+  allAt: d.f32,
+  farBand: d.u32,
+  farAt: d.f32,
+});
+const Casters = d.arrayOf(Column, LEVELS * SPAN * SPAN);
 
 /**
  * Creates the land's horizon towards the sun: for each column of each level, the land that shades
@@ -81,8 +108,57 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
       const spacing = d.f32(d.i32(1) << id.z);
       const from = d.vec2f(aim.$.origins[level].xy) + (d.vec2f(id.xy) + 0.5) * spacing;
       const climb = std.max(aim.$.climb, 0.004);
+      const own = indexOf(level, d.vec2i(id.xy));
+      const word = map.$[WATERS + own];
+      const top = d.f32(heightOf(map.$[own]));
+      // The column's top, or its water's where that stands higher, at the height its points are read at
+      const shown = std.select(top, std.max(top, surfaceOf(word)), wetOf(word)) + spacing * 0.5;
+      const listed = map.$[HANDLES + own];
+      let roof = d.u32(0);
+      if (listed !== 0) {
+        const count = map.$[listed] & 0xffff;
+        if (count > 1) {
+          const highest = d.f32(bottomOf(map.$[listed + count]));
+          let shaded = d.u32(0);
+          for (let i = d.u32(2); i <= count; i++) {
+            const bottom = d.f32(bottomOf(map.$[listed + i]));
+            const top = d.f32(topOf(map.$[listed + i]));
+            // How far towards the sun the stretch runs on, through the columns that hold it or land up to it
+            let reach = spacing * 0.5;
+            for (let k = 1; k <= REACHES; k++) {
+              const cell = cellOf(level, from + aim.$.way * (d.f32(k) * spacing));
+              if (!inside(cell)) break;
+              const there = indexOf(level, cell);
+              const block = map.$[HANDLES + there];
+              let meets = d.f32(heightOf(map.$[there])) > bottom;
+              if (block !== 0) {
+                meets = false;
+                const runs = map.$[block] & 0xffff;
+                for (let j = d.u32(1); j <= runs; j++) {
+                  const run = map.$[block + j];
+                  if (d.f32(bottomOf(run)) < top && d.f32(topOf(run)) > bottom) meets = true;
+                }
+              }
+              if (!meets) break;
+              reach = (d.f32(k) + 0.5) * spacing;
+            }
+            for (let slice = d.u32(0); slice < SLICES; slice++) {
+              const height = highest - SLICE * (d.f32(slice) + 0.5);
+              if (height < bottom && bottom - height <= reach * climb) shaded |= d.u32(1) << slice;
+            }
+          }
+          roof = d.u32(highest) | (shaded << 11);
+        }
+      }
       let all = d.vec2f(-1e4, 0);
       let far = d.vec2f(-1e4, 0);
+      let allBand = d.u32(0);
+      let allAt = d.f32(0);
+      let allFit = d.f32(-1e9);
+      let farBand = d.u32(0);
+      let farAt = d.f32(0);
+      let farFit = d.f32(-1e9);
+      let last = d.vec3f(0, 0, -1);
       let reading = level;
       let along = spacing;
       for (let n = 0; n < STEPS; n++) {
@@ -94,59 +170,147 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
           cell = cellOf(reading, at);
         }
         if (!inside(cell) || along > LOOK) break;
-        const top = d.f32(heightOf(map.$[indexOf(reading, cell)]));
-        const shade = top - along * climb;
-        if (shade > all.x - all.y * climb) all = d.vec2f(top, along);
-        if (along >= aim.$.near && shade > far.x - far.y * climb) far = d.vec2f(top, along);
+        const index = indexOf(reading, cell);
+        const step = std.max(d.f32(d.i32(1) << d.u32(reading)), along * STRIDE);
+        const block = map.$[HANDLES + index];
+        // The land is the stretch from the ground; each stretch over a gap shades a band of heights
+        let land = d.f32(heightOf(map.$[index]));
+        // The stretch over a gap the last step crossed best, its bottom, top and where the ray met it
+        let crossed = d.vec3f(0, 0, -1);
+        if (block !== 0) {
+          land = d.f32(topOf(map.$[block + 1]));
+          const count = map.$[block] & 0xffff;
+          let best = d.f32(-1e9);
+          for (let i = d.u32(2); i <= count; i++) {
+            const run = map.$[block + i];
+            const bottom = d.f32(bottomOf(run));
+            const top = d.f32(topOf(run));
+            // A stretch that meets the one the last step crossed is the same piece, met where that one was
+            const start = std.select(along, last.z, last.z >= 0 && bottom <= last.y && top >= last.x);
+            // How far inside the band the column's top lies, as the ray crosses the piece up to this step's end
+            const fit = std.min(shown - (bottom - (along + step) * climb), top - start * climb - shown);
+            const band = d.u32(top) | (d.u32(bottom) << 11) | (d.u32(std.min(std.ceil(along + step - start), 1023)) << 22);
+            if (fit > best) {
+              best = fit;
+              crossed = d.vec3f(bottom, top, start);
+            }
+            if (fit > allFit) {
+              allFit = fit;
+              allBand = band;
+              allAt = start;
+            }
+            if (along >= aim.$.near && fit > farFit) {
+              farFit = fit;
+              farBand = band;
+              farAt = start;
+            }
+          }
+        }
+        last = std.copy(crossed);
+        const shade = land - along * climb;
+        if (shade > all.x - all.y * climb) all = d.vec2f(land, along);
+        if (along >= aim.$.near && shade > far.x - far.y * climb) far = d.vec2f(land, along);
         // Nothing farther can rise over the shade found past the cascades' reach
         if (along >= aim.$.near && CEILING - along * climb < far.x - far.y * climb) break;
-        along += std.max(d.f32(d.i32(1) << d.u32(reading)), along * STRIDE);
+        along += step;
       }
-      written.$[indexOf(level, d.vec2i(id.xy))] = d.vec4f(all, far);
+      written.$[own] = Column({
+        tops: d.u32(std.max(all.x, 0)) | (d.u32(std.max(far.x, 0)) << 16),
+        all: all.y,
+        far: far.y,
+        roof,
+        allBand,
+        allAt,
+        farBand,
+        farAt,
+      });
     }),
   });
 
   /**
-   * The share of sunlight past the land in one level, read between its four nearest columns: from
-   * every caster, then from those past the cascades' reach alone.
+   * How much of a point at `height` a floating stretch's band covers, from its top and bottom as the
+   * ray crosses it from `at` cells off over the length the band packs; none where the band is 0.
    */
-  const litIn = (level: number, position: d.v3f) => {
+  const coverOf = (band: number, at: number, height: number, climb: number, spacing: number) => {
+    'use gpu';
+    if (band === 0) return d.f32(0);
+    const soft = at * DISC + spacing * 0.5;
+    const top = d.f32(band & 0x7ff) - at * climb;
+    const bottom = d.f32((band >>> 11) & 0x7ff) - (at + d.f32(band >>> 22)) * climb;
+    return std.smoothstep(-soft, soft, height - bottom) * std.smoothstep(-soft, soft, top - height);
+  };
+
+  /**
+   * The share of sunlight past the land in one level, read between its four nearest columns: from
+   * every caster, then from those past the cascades' reach alone. The land shades what lies under
+   * its shade, a floating stretch's band what lies within it when `banded`, and a column's own
+   * floating stretches what lies under them where the sun's ray climbs into them.
+   */
+  const litIn = (level: number, position: d.v3f, banded: boolean) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
     const corner = (position.xz - d.vec2f(aim.$.origins[level].xy)) / spacing - 0.5;
     const base = d.vec2i(std.floor(corner));
     const blend = std.fract(corner);
     const climb = std.max(aim.$.climb, 0.004);
+    const height = position.y + spacing * 0.5;
     let lit = d.vec2f(0);
     for (const z of tgpu.unroll([0, 1])) {
       for (const x of tgpu.unroll([0, 1])) {
         const cell = std.clamp(base + d.vec2i(x, z), d.vec2i(0), d.vec2i(SPAN - 1));
-        const found = read.$[indexOf(level, cell)];
-        const distance = d.vec2f(found.y, found.w);
+        const at = indexOf(level, cell);
+        const tops = read.$[at].tops;
+        const distance = d.vec2f(read.$[at].all, read.$[at].far);
         // A level's own step and the sun's disc soften the edge of a far caster's shadow
         const soft = distance * DISC + spacing * 0.5;
-        const above = position.y + spacing * 0.5 - (d.vec2f(found.x, found.z) - distance * climb);
-        const share = std.smoothstep(std.neg(soft), soft, above);
+        const above = height - (d.vec2f(d.f32(tops & 0xffff), d.f32(tops >>> 16)) - distance * climb);
+        let share = std.smoothstep(std.neg(soft), soft, above);
+        // Casters that shade one point take the darker of their shares, as one shadow
+        if (banded) {
+          share.x = std.min(share.x, 1 - coverOf(read.$[at].allBand, read.$[at].allAt, height, climb, spacing));
+          share.y = std.min(share.y, 1 - coverOf(read.$[at].farBand, read.$[at].farAt, height, climb, spacing));
+        }
+        // Under the column's own floating stretches, the slice the point lies in says whether its sun ray meets them
+        const roof = read.$[at].roof;
+        const highest = d.f32(roof & 0x7ff);
+        const slice = d.u32(std.max((highest - position.y) / SLICE, 0));
+        if (position.y < highest && slice < SLICES && ((roof >>> (11 + slice)) & 1) !== 0) share.x = 0;
         lit += share * (std.select(1 - blend.x, blend.x, x === 1) * std.select(1 - blend.y, blend.y, z === 1));
       }
     }
     return lit;
   };
 
-  /**
-   * The share of sunlight that the land lets reach a point, from every caster and from those past
-   * the cascades' reach alone. The level read is chosen by the point's distance from the eye and
-   * blended into the next over the outer part of each, so it moves with the eye and never steps
-   * when a level does.
-   */
-  const sunlit = (position: d.v3f) => {
+  /** The share of sunlight through the levels about a point, chosen by its distance from the eye and blended into the next over the outer part of each. */
+  const litAt = (position: d.v3f, banded: boolean) => {
     'use gpu';
     const octave = octaveOf(position);
     const level = std.clamp(d.i32(std.floor(octave)), 0, LEVELS - 1);
-    const lit = litIn(level, position);
+    const lit = litIn(level, position, banded);
     const edge = std.saturate((octave - d.f32(level) - 0.7) / 0.3);
     if (edge <= 0 || level === LEVELS - 1) return lit;
-    return std.mix(lit, litIn(level + 1, position), edge);
+    return std.mix(lit, litIn(level + 1, position, banded), edge);
+  };
+
+  /**
+   * The share of sunlight that the land and its floating stretches let reach a point of a
+   * surface, from every caster and from those past the cascades' reach alone. The level read is
+   * chosen by the point's distance from the eye and blended into the next over the outer part of
+   * each, so it moves with the eye and never steps when a level does.
+   */
+  const sunlit = (position: d.v3f) => {
+    'use gpu';
+    return litAt(position, true);
+  };
+
+  /**
+   * The share of sunlight that the land lets reach a point of the air, from every caster: the
+   * bands of floating stretches, which a column keeps for its top, are left out, and a column's
+   * own floating stretches still shade the air under them as they shade its points.
+   */
+  const airlit = (position: d.v3f) => {
+    'use gpu';
+    return litAt(position, false).x;
   };
 
   const levels = (1 << LEVELS) - 1;
@@ -161,6 +325,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
 
   return {
     sunlit,
+    airlit,
 
     /**
      * Traces the levels the land filled again, on the next frame that fills none or when one fills

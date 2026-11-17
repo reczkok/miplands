@@ -237,6 +237,31 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     return tops[at]!;
   }
 
+  /**
+   * The top surface of the stretch of a column that holds height `y`, else of the highest stretch
+   * under it, else of the lowest over it, under any tree as `ground` finds tops: a deck over the
+   * column is its own stretch, apart from the ground under it.
+   */
+  function groundNear(x: number, z: number, y: number) {
+    if (!voxels || !inside(x - cornerX, z - cornerZ)) return 0;
+    const at = x - cornerX + VOLUME * (z - cornerZ);
+    let top = -1;
+    let over = -1;
+    for (let cy = floor + STOREYS - 1; cy >= floor; cy--) {
+      const cell = voxels[at + VOLUME * VOLUME * (cy - floor)]!;
+      if (cell === Kind.air || grownAt(cell, x, cy, z)) {
+        if (top >= 0) over = top;
+        top = -1;
+        continue;
+      }
+      if (top < 0) top = cy + 1;
+      if (cy <= y) return settled(x, z, top);
+    }
+    // The lowest stretch reaches on under the volume's floor
+    if (top >= 0) return settled(x, z, top);
+    return settled(x, z, over);
+  }
+
   /** Forgets the tops of the volume's columns from `x0, z0` up to `x1, z1`, for `ground` to find again. */
   function forget(x0: number, z0: number, x1: number, z1: number) {
     for (let z = Math.max(z0, cornerZ); z < Math.min(z1, cornerZ + VOLUME); z++) {
@@ -247,6 +272,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   return {
     get,
     ground,
+    groundNear,
     /** The land's height at any column, as the levels' maps were last read. */
     top: landAt,
     /** How many volumes the blocks took from the GPU, which a change to says the volume moved. */

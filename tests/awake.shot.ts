@@ -2,11 +2,11 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
 import { SEA, VOLUME } from '../src/cells.ts';
-import { APART, FADE, FADING } from '../src/faces.ts';
+import { APART, FADE, FADING, QUARTERED } from '../src/faces.ts';
 import { LEVEL } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import { FAR, FOV, nearFor, SPAWN } from '../src/scene.ts';
-import { LEVELS, MARGIN, SPAN } from '../src/terrain.ts';
+import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';
 import { depthsOf, savePng, stage } from './shoot.ts';
 
 const NOTES = 'shots/awake.txt';
@@ -57,7 +57,9 @@ async function linesOf(root: Shot['root'], texture: GPUTexture) {
  * The picture's holes and coarsened shores past the window, with the `side` of each band where
  * two levels trade pixels filling it alone, so each pixel's land is drawn from a level known here.
  * A hole: that level holds water over the point drawn, which lies under its surface, and no water
- * was drawn there. A coarsened shore: it holds none there but a finer level does; it is wide where
+ * was drawn there. Where the level's land stands in blocks on whole cells, the point must also lie
+ * over its own cell's ground: under it, it is on the wall the cell shows its lower neighbour, as a
+ * ray grazing a step between cells meets it. A coarsened shore: it holds none there but a finer level does; it is wide where
  * it holds none within one of its cells either.
  */
 async function judge(shot: Shot, side: 'finer' | 'coarser') {
@@ -66,7 +68,8 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
   const depth = root.unwrap(loam.screen.textures.depth)!;
   const lineTexture = root.unwrap(loam.screen.textures.waterline)!;
   const nearestTexture = root.unwrap(loam.screen.textures.nearest)!;
-  const [depths, nearests, lines, waters, pixels] = await Promise.all([depthsOf(root, depth), depthsOf(root, nearestTexture), linesOf(root, lineTexture), terrain.waters.read(), shot.pixels()]);
+  const [depths, nearests, lines, maps, pixels] = await Promise.all([depthsOf(root, depth), depthsOf(root, nearestTexture), linesOf(root, lineTexture), terrain.maps.read(), shot.pixels()]);
+  const waters = maps.slice(WATERS);
   const eye = loam.player.eye;
   const near = nearFor(eye[1]! - (terrain.heightAt(eye[0]!, eye[2]!) ?? eye[1]!));
   const ahead = facing(loam.player.yaw, loam.player.pitch);
@@ -84,6 +87,11 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
   const wetOver = (level: number, x: number, z: number, y: number, slack: number) => {
     const cell = cellOf(level, x, z);
     return cell >= 0 && (waters[cell]! & 3) !== 0 && y < (waters[cell]! >>> 10) / 1024 - slack;
+  };
+  /** Whether a point lies over its cell's ground where the level's land stands in blocks on whole cells, or anywhere coarser. */
+  const overGround = (level: number, x: number, z: number, y: number, slack: number) => {
+    const cell = cellOf(level, x, z);
+    return level >= QUARTERED || cell < 0 || y >= (maps[cell]! & 0x7ff) - slack;
   };
   const wetNear = (level: number, x: number, z: number) => {
     const side = 1 << level;
@@ -130,7 +138,9 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
       const faded = Math.min(Math.max((reach / 2 ** octave - FADE) / FADING, 0), 1);
       level = octave + ((side === 'finer' ? faded >= 1 : faded > 0) ? 1 : 0);
     }
-    if (wetOver(level, bx, bz, by, slack)) {
+    // The depth's error along the ray, upright
+    const upright = (slack * Math.abs(ray[1]!)) / Math.hypot(...ray);
+    if (wetOver(level, bx, bz, by, slack) && overGround(level, bx, bz, by, upright)) {
       found.holes++;
       marked.set([255, 0, 0, 255], at * 4);
       if (found.holes % 53 === 1 && found.samples.length < 10) {

@@ -1,6 +1,6 @@
 import { HEIGHT_MASK, VOLUME } from '../src/cells.ts';
 import { LEVEL } from '../src/land.ts';
-import { LEVELS, MARGIN, SPAN } from '../src/terrain.ts';
+import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';
 import type { stage } from './shoot.ts';
 
 type Shot = Awaited<ReturnType<typeof stage>>;
@@ -8,7 +8,7 @@ type Shot = Awaited<ReturnType<typeof stage>>;
 /** Each level's water words and where its map stood when they were read. */
 export async function wordsOf(shot: Shot) {
   const { terrain } = shot.loam;
-  return { waters: await terrain.waters.read(), origins: terrain.origins.map((origin) => [origin.x, origin.y]) };
+  return { waters: (await terrain.maps.read()).slice(WATERS), origins: terrain.origins.map((origin) => [origin.x, origin.y]) };
 }
 
 /**
@@ -23,7 +23,8 @@ export async function wordsOf(shot: Shot) {
  */
 export async function farFaults(shot: Shot, was?: Awaited<ReturnType<typeof wordsOf>>) {
   const { terrain, fluid } = shot.loam;
-  const [cells, waters, maps] = await Promise.all([fluid.cells.read(), terrain.waters.read(), terrain.maps.read()]);
+  const [cells, maps] = await Promise.all([fluid.cells.read(), terrain.maps.read()]);
+  const waters = maps.slice(WATERS);
   const window = [terrain.origins[0]!.x + MARGIN, terrain.origins[0]!.y + MARGIN];
   const depth = new Float32Array(VOLUME * VOLUME);
   for (const cell of cells) {

@@ -2,10 +2,10 @@ import { expect, it } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
 import { Mode } from '../src/bricks.ts';
 import type { Shape } from '../src/blocks.ts';
-import { Kind } from '../src/cells.ts';
+import { Kind, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN } from '../src/scene.ts';
-import { AWAKE, RESTS, SPAN } from '../src/terrain.ts';
+import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain.ts';
 import { stage } from './shoot.ts';
 
 // The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
@@ -70,7 +70,7 @@ async function ledger(shot: Shot, [x, z]: readonly [number, number], reach: numb
 /** The mean surface of the wet cells of level 2 within 44 cells of a point. */
 async function surfaceNear(shot: Shot, [x, z]: readonly [number, number]) {
   const { terrain } = shot.loam;
-  const waters = await terrain.waters.read();
+  const waters = (await terrain.maps.read()).slice(WATERS);
   const origin = terrain.origins[2]!;
   let [wet, sum] = [0, 0];
   for (let cz = 0; cz < SPAN; cz++) {
@@ -265,3 +265,122 @@ it('§5 §7: serves the waiting tiles nearest first, and a spring left behind wh
   expect(await ledger(shot, lost, 20), 'it poured nothing').toBe(0);
   shot.destroy();
 }, 900_000);
+
+/**
+ * Fills a crater across the window's +x edge from a pour `from` cells past it, moves the window a
+ * tile back and holds the beds of the tiles it leaves for `WAIT` frames, then lets them in. Each
+ * frame from the one before the move: the crater's water wherever it is held, the water of the
+ * tiles left, and the flows towards them across their faces from the tiles past them and from the
+ * window, each summed.
+ */
+async function release(from: number) {
+  const WAIT = 5;
+  const shot = await flying();
+  const { loam } = shot;
+  const { terrain, fluid } = loam;
+  await standAt(shot, PLAIN, 40);
+  const tiles = VOLUME / 16;
+  const cornerOf = () => [(terrain.origins[0]!.x + MARGIN) / 16, (terrain.origins[0]!.y + MARGIN) / 16] as const;
+  const [cx, cz] = cornerOf();
+  const edge = (cx + tiles) * 16;
+  const mid = (cz + tiles / 2) * 16 + 8;
+  loam.blocks.stamp(blastsOf.crater([edge, await groundAt(shot, [edge, mid]), mid], 24, 1, blastsOf.HEAVY));
+  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  await shot.run(240);
+  expect(fluid.pour(edge + from, mid, { water: 200, reach: 1.5, seconds: 4 })).toBe(true);
+  await shot.run(4 * 60 + 10);
+  // The beds of the tiles woken from here on come in only when let, and wait until then
+  const bedded = Object.getOwnPropertyDescriptor(terrain, 'bedded')!.get!;
+  const bedding = terrain.bedding;
+  const late = new Map<number, number>();
+  let holding = true;
+  terrain.bedding = (index) => bedding(index) || late.has(index);
+  Object.defineProperty(terrain, 'bedded', {
+    configurable: true,
+    get: () => {
+      for (const [index, key] of bedded.call(terrain) as [number, number][]) late.set(index, key);
+      if (holding) return [];
+      const all = [...late];
+      late.clear();
+      return all;
+    },
+  });
+  const rows = [-3, -2, -1, 0, 1, 2, 3].map((dz) => cz + tiles / 2 + dz);
+  const mod = (a: number) => ((a % VOLUME) + VOLUME) % VOLUME;
+  const measure = async () => {
+    const [pools, cells, flows] = await Promise.all([terrain.pools.read(), fluid.cells.read(), fluid.farFlows.read()]);
+    const [wx, wz] = cornerOf();
+    const awake = new Map(fluid.awakeSlots().map(([tx, tz, , index]) => [`${tx},${tz}`, index]));
+    const cellAt = (x: number, z: number) => {
+      const cell = cells[mod(z) * VOLUME + mod(x)]!;
+      return cell.owner.x === x && cell.owner.y === z ? cell : undefined;
+    };
+    let [water, left, past, window] = [0, 0, 0, 0];
+    for (const tz of rows) {
+      for (let tx = cx + tiles - 3; tx <= cx + tiles + 2; tx++) {
+        const inside = tx >= wx && tz >= wz && tx < wx + tiles && tz < wz + tiles;
+        const slot = terrain.claimedOf(tx, tz);
+        for (let lid = 0; lid < 256; lid++) {
+          const depth = inside ? cellAt(tx * 16 + (lid % 16), tz * 16 + Math.floor(lid / 16))!.water : slot >= 0 ? pools[slot * 256 + lid]! : 0;
+          water += depth;
+          if (tx === cx + tiles - 1) left += depth;
+        }
+      }
+      const index = awake.get(`${cx + tiles},${tz}`);
+      for (let z = 0; z < 16; z++) {
+        if (index !== undefined) past += flows[index * 256 + z * 16]!.y;
+        window += cellAt(edge - 17, tz * 16 + z)?.waterOut.x ?? 0;
+      }
+    }
+    return { corner: [wx, wz], water, left, past, window, stepping: rows.map((tz) => awake.has(`${cx + tiles - 1},${tz}`)) };
+  };
+  // The water its shore's films lose a frame, drying, before the window moves
+  const still = [await measure()];
+  for (let n = 0; n < 4; n++) {
+    await shot.run(1);
+    still.push(await measure());
+  }
+  const dries = (still.at(-1)!.water - still[0]!.water) / 4;
+  let [before, after] = [still.at(-1)!, still.at(-1)!];
+  for (let n = 0; n < 64 && after.corner[0] === cx; n++) {
+    loam.player.position[0]! -= 1;
+    await shot.run(1);
+    [before, after] = [after, await measure()];
+  }
+  expect(after.corner, 'the window moved a tile back from the crater').toEqual([cx - 1, cz]);
+  const waits = [after];
+  for (let n = 1; n < WAIT; n++) {
+    await shot.run(1);
+    waits.push(await measure());
+  }
+  holding = false;
+  const stepped = [];
+  for (let n = 0; n < 4; n++) {
+    await shot.run(1);
+    stepped.push(await measure());
+  }
+  shot.destroy();
+  return { dries, before, waits, stepped };
+}
+
+it('holds the flows across the tiles the window leaves while they wait for their beds, and moves no water across them', async () => {
+  // Poured past the edge the water runs into the window across the tiles past them; poured in the
+  // window, out of it across the window's columns
+  for (const [from, flow] of [[12, 'past'], [-20, 'window']] as const) {
+    const { dries, before, waits, stepped } = await release(from);
+    expect(before[flow], `${flow}: the water runs towards the tiles left`).toBeGreaterThan(1);
+    waits.forEach((wait, n) => {
+      expect(wait.stepping, `${flow}: the tiles left wait for their beds ${n} frames on`).toEqual(wait.stepping.map(() => false));
+      expect([wait.past, wait.window], `${flow}: the flows towards them held ${n} frames on`).toEqual([before.past, before.window]);
+      expect(wait.left, `${flow}: their water held ${n} frames on`).toBe(waits[0]!.left);
+    });
+    // Across the move, the wait and the first steps the crater loses only what its films dry, a
+    // frame's flow across the faces being some 8 cells
+    [before, ...waits, ...stepped].slice(1).forEach((frame, n, frames) => {
+      const lost = (n ? frames[n - 1]! : before).water - frame.water;
+      expect(Math.abs(lost + dries), `${flow}: the crater's water ${n} frames after the move, ${lost} lost against ${-dries} drying`).toBeLessThan(0.05);
+    });
+    expect(stepped[0]!.stepping.some(Boolean), `${flow}: they step once their beds are in`).toBe(true);
+    expect(Math.abs(stepped[0]![flow] / before[flow] - 1), `${flow}: the flow towards them as they step, ${stepped[0]![flow]} against ${before[flow]}`).toBeLessThan(0.05);
+  }
+}, 600_000);
