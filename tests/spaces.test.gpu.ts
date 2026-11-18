@@ -1,0 +1,228 @@
+import { expect, it } from 'vitest';
+import { Mode } from '../src/blocks.ts';
+import { Kind, VOLUME } from '../src/cells.ts';
+import { stage } from './shoot.ts';
+
+const mod = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
+
+it('keeps the water a shaft shares with three rooms off it, step by step', async () => {
+  const shot = await stage(160, 90);
+  const { loam } = shot;
+  for (let n = 0; n < 40 && !loam.blocks.ready; n++) await shot.run(1);
+  await shot.run(2);
+  const [x, z] = [Math.floor(loam.player.position[0]!) + 6, Math.floor(loam.player.position[2]!) + 12];
+  // A block of stone seven across and five deep on the land, its top 22 over its highest ground
+  let [low, high] = [Infinity, -Infinity];
+  for (let i = 0; i < 7; i++) {
+    for (let k = 0; k < 5; k++) {
+      low = Math.min(low, loam.blocks.ground(x + i, z + k));
+      high = Math.max(high, loam.blocks.ground(x + i, z + k));
+    }
+  }
+  const floor = high;
+  for (let y = low; y < floor + 22; y++) for (let i = 0; i < 7; i++) for (let k = 0; k < 5; k++) loam.put(x + i, y, z + k, Kind.stone);
+  // A shaft down its second column to its floor, and three rooms off it, each three tall
+  for (let y = floor; y < floor + 22; y++) loam.put(x + 1, y, z + 2, Kind.air);
+  const rooms = [3, 9, 15];
+  for (const over of rooms) {
+    for (let y = floor + over; y < floor + over + 3; y++) for (let i = 2; i < 6; i++) for (let k = 1; k < 4; k++) loam.put(x + i, y, z + k, Kind.air);
+  }
+  await shot.run(30);
+
+  const columns = Array.from({ length: 35 }, (_, n) => [x + (n % 7), z + Math.floor(n / 7)] as const);
+  const read = () => loam.fluid.cells.read();
+  /** The water the block's columns hold in all their spaces, and the top of the shaft's. */
+  const held = async () => {
+    const { columns: cells, spaces } = await read();
+    let total = 0;
+    for (const [cx, cz] of columns) {
+      const cell = cells[mod(cz) * VOLUME + mod(cx)]!;
+      expect([cell.owner.x, cell.owner.y]).toEqual([cx, cz]);
+      total += cell.water;
+      for (let k = 0; k < cell.shelves >>> 17; k++) total += spaces[(cell.shelves & 0x1ffff) + k]!.water;
+    }
+    return { total, shaft: floor + cells[mod(z + 2) * VOLUME + mod(x + 1)]!.water };
+  };
+
+  // The shaft stands nearly full, and each room a little: the rooms off a room column are its spaces
+  const all = await read();
+  const shaft = all.columns[mod(z + 2) * VOLUME + mod(x + 1)]!;
+  shaft.water = 21;
+  let wetted = 0;
+  for (let i = 2; i < 6; i++) {
+    for (let k = 1; k < 4; k++) {
+      const cell = all.columns[mod(z + k) * VOLUME + mod(x + i)]!;
+      const spaces = Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!);
+      for (const [n, over] of rooms.entries()) {
+        const water = [1, 0.5, 0.3][n]!;
+        const space = spaces.find((space) => space.floor === floor + over);
+        if (space) space.water = water;
+        else if (cell.water === 0) cell.water = water;
+        else continue;
+        wetted++;
+      }
+    }
+  }
+  expect(wetted).toBe(36);
+  loam.fluid.cells.write(all);
+
+  // While the shaft stands over the highest room's floor, no space empties to a film that dries
+  const start = await held();
+  let [worst, frames, end] = [0, 0, start];
+  while (frames < 60 && end.shaft > floor + rooms[2]! + 0.3) {
+    await shot.run(1);
+    end = await held();
+    worst = Math.max(worst, Math.abs(end.total - start.total));
+    frames++;
+  }
+  expect(frames).toBeGreaterThan(10);
+  expect(start.shaft - end.shaft).toBeGreaterThan(1);
+  expect(worst / start.total).toBeLessThan(1e-5);
+  shot.destroy();
+}, 300_000);
+
+it('lists no spaces past what a half of them holds, keeping every space and its water, and refuses edits', async () => {
+  const shot = await stage(160, 90);
+  const { loam } = shot;
+  for (let n = 0; n < 40 && !loam.blocks.ready; n++) await shot.run(1);
+  await shot.run(2);
+  const [px, pz] = [Math.floor(loam.player.position[0]!), Math.floor(loam.player.position[2]!)];
+  // A basin five across off to the side: a deck with a rim one cell high
+  const [bx, bz] = [px - 52, pz - 2];
+  const deck = loam.blocks.ground(bx + 2, bz + 2) + 8;
+  for (let i = 0; i < 5; i++) {
+    for (let k = 0; k < 5; k++) {
+      loam.put(bx + i, deck, bz + k, Kind.stone);
+      if (i === 0 || k === 0 || i === 4 || k === 4) loam.put(bx + i, deck + 1, bz + k, Kind.stone);
+    }
+  }
+  await shot.run(30);
+  const inner = Array.from({ length: 9 }, (_, n) => [bx + 1 + (n % 3), bz + 1 + Math.floor(n / 3)] as const);
+  /** Each inner column's water in the ground's space and in the basin's. */
+  const basin = async () => {
+    const { columns, spaces } = await loam.fluid.cells.read();
+    return inner.map(([cx, cz]) => {
+      const cell = columns[mod(cz) * VOLUME + mod(cx)]!;
+      const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1);
+      return [cell.water, shelf?.water ?? -1] as const;
+    });
+  };
+  const all = await loam.fluid.cells.read();
+  for (const [cx, cz] of inner) {
+    const cell = all.columns[mod(cz) * VOLUME + mod(cx)]!;
+    const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1)!;
+    shelf.water = 0.5;
+  }
+  loam.fluid.cells.write(all);
+  await shot.run(20);
+  const before = await basin();
+  for (const [ground, held] of before) {
+    expect(ground).toBe(0);
+    expect(held).toBeCloseTo(0.5, 3);
+  }
+  expect(loam.fluid.roomy).toBe(true);
+
+  // Sixteen sheets of stone a cell apart over 88 by 96 columns ask for more spaces than a half holds
+  const [x0, z0, y0] = [px - 40, pz - 48, loam.blocks.ground(px, pz) + 6];
+  const size = [88, 31, 96] as const;
+  const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32));
+  for (let y = 0; y < size[1]; y += 2) {
+    for (let k = 0; k < size[2]; k++) {
+      for (let i = 0; i < size[0]; i++) {
+        const bit = i + size[0] * (k + size[2] * y);
+        bits[bit >> 5]! |= 1 << (bit & 31);
+      }
+    }
+  }
+  const sheets = (kind: number) => loam.blocks.stamp([{ min: [x0, y0, z0], size, kind, mode: Mode.all, bits }]);
+  sheets(Kind.stone);
+  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  await shot.run(30);
+  expect(loam.fluid.roomy).toBe(false);
+  const { columns } = await loam.fluid.cells.read();
+  expect(columns[mod(pz) * VOLUME + mod(px)]!.shelves >>> 17).toBe(0);
+  expect(await basin()).toEqual(before);
+
+  // Taken away again, the spaces fit and the basin's water stands where it stood
+  sheets(Kind.air);
+  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  await shot.run(30);
+  expect(loam.fluid.roomy).toBe(true);
+  for (const [[ground, held], [, was]] of (await basin()).map((now, n) => [now, before[n]!] as const)) {
+    expect(ground).toBe(0);
+    expect(held).toBeCloseTo(was, 3);
+  }
+  shot.destroy();
+}, 300_000);
+
+it('keeps the water standing on a deck as the window leaves it and comes back', async () => {
+  const shot = await stage(160, 90);
+  const { loam } = shot;
+  loam.player.toggleFlying();
+  for (let n = 0; n < 40 && !loam.blocks.ready; n++) await shot.run(1);
+  await shot.run(2);
+  const [px, py, pz] = loam.player.position.map(Math.floor) as [number, number, number];
+  // A deck seven across eight over the land beside the eye, with a rim a cell high
+  const [bx, bz] = [px + 6, pz + 6];
+  let high = -Infinity;
+  for (let i = 0; i < 7; i++) for (let k = 0; k < 7; k++) high = Math.max(high, loam.blocks.ground(bx + i, bz + k));
+  const deck = high + 8;
+  for (let i = 0; i < 7; i++) {
+    for (let k = 0; k < 7; k++) {
+      loam.put(bx + i, deck, bz + k, Kind.stone);
+      if (i === 0 || k === 0 || i === 6 || k === 6) loam.put(bx + i, deck + 1, bz + k, Kind.stone);
+    }
+  }
+  await shot.run(30);
+  const inner = Array.from({ length: 25 }, (_, n) => [bx + 1 + (n % 5), bz + 1 + Math.floor(n / 5)] as const);
+  const all = await loam.fluid.cells.read();
+  for (const [cx, cz] of inner) {
+    const cell = all.columns[mod(cz) * VOLUME + mod(cx)]!;
+    Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1)!.water = 0.5;
+  }
+  loam.fluid.cells.write(all);
+  await shot.run(20);
+
+  /** The deck's water: in the window's spaces over it, or in its tiles' records past the window. */
+  const onDeck = async () => {
+    const { columns, spaces } = await loam.fluid.cells.read();
+    const { words } = await loam.terrain.pools.read();
+    const bits = new Uint32Array(1);
+    const float = new Float32Array(bits.buffer);
+    let [near, far] = [0, 0];
+    for (const [cx, cz] of inner) {
+      const cell = columns[mod(cz) * VOLUME + mod(cx)]!;
+      if (cell.owner.x === cx && cell.owner.y === cz) {
+        for (let n = 0; n < cell.shelves >>> 17; n++) {
+          const space = spaces[(cell.shelves & 0x1ffff) + n]!;
+          if (space.floor === deck + 1) near += space.water;
+        }
+        continue;
+      }
+      const block = words[loam.terrain.claimedOf(Math.floor(cx / 16), Math.floor(cz / 16))]!;
+      const entry = words[block + 1 + (cz & 15) * 16 + (cx & 15)]!;
+      for (let k = 0; k < ((entry >>> 12) & 0x3f); k++) {
+        const record = block + 1 + 256 + ((entry & 0xfff) + k) * 12;
+        if ((words[record]! & 0xffff) !== deck + 1) continue;
+        bits[0] = words[record + 1]!;
+        far += float[0]!;
+      }
+    }
+    return { near, far };
+  };
+  const before = await onDeck();
+  expect(before.near).toBeCloseTo(12.5, 3);
+
+  // Out of the window the deck's tiles hold its water in their records, and back in, its columns
+  loam.player.position.splice(0, 3, px + 200, py, pz);
+  await shot.run(90);
+  const away = await onDeck();
+  loam.player.position.splice(0, 3, px, py, pz);
+  await shot.run(90);
+  const back = await onDeck();
+  expect(away.near).toBe(0);
+  expect(away.far).toBeCloseTo(12.5, 2);
+  expect(back.far).toBe(0);
+  expect(back.near).toBeCloseTo(12.5, 2);
+  shot.destroy();
+}, 300_000);

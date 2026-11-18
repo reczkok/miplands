@@ -2,13 +2,34 @@ import { cameras, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
 import { DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, VOLUME } from './cells.ts';
-import { bottomOf, create as createRuns, type Store, topOf, wordsFor } from './runs.ts';
+import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
 import { ALPINE, bareSlopeAt, GROVE, columnAt, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
 /** Tiles whose water the GPU keeps: 8 MiB, and as much again for their water at rest. */
 export const POOLS = 8192;
 /** Where in the pools each slot's water at rest lies, as the generator left it, `RESTS` words past its water. */
 export const RESTS = POOLS * 256;
+/** The ceiling of a space nothing roofs. */
+export const SKY = 1e6;
+/**
+ * A slot's records of the spaces of its tile's columns other than the ground's, in a block of the
+ * pools' store: its header, then a word a column, its first record, how many it has and the
+ * ceiling of its ground's space, then the records, `RECORD` words each.
+ */
+const RECORDED = { blocks: [0, 0, 0, 0, 0, 0, 0, 1024, 512, 256, 128, 96, 64], freeable: POOLS };
+export const RECORD = 12;
+/** The most spaces over its ground's a column's records hold, and so the most a map cell's wet list holds. */
+export const SHELVES = 0x3f;
+/**
+ * The water of the tiles that hold their own: a depth a column, 16 × 16 columns a slot, x
+ * fastest, then from `RESTS` on each slot's water at rest; then the store of the slots' records,
+ * a slot's block from its first words, and its counters.
+ */
+export const Pools = d.struct({
+  depths: d.arrayOf(d.f32, 2 * RESTS),
+  heap: heapOf(RECORDED.blocks.length),
+  words: d.arrayOf(d.u32, wordsFor(0, POOLS, RECORDED)),
+});
 /** Slots kept free for the water an edit already made goes on to move: past them, edits are refused. */
 export const RESERVED = 512;
 /** Tiles past the window whose water runs at once, at most. */
@@ -19,8 +40,14 @@ export const LEVELS = 8;
 export const SPAN = 256;
 /** Where the maps buffer holds each map cell's water word, as `land.waterWord` packs it, after the levels' words. */
 export const WATERS = LEVELS * SPAN * SPAN;
-/** Where the maps buffer holds each map cell's handle to its run list, after the water words. */
-export const HANDLES = WATERS + LEVELS * SPAN * SPAN;
+/**
+ * Where the maps buffer holds each map cell's handle to the list of the water in its spaces over
+ * its ground's, after the water words: two words a space, its floor and its surface's bits, from
+ * the lowest up.
+ */
+export const WETS = WATERS + LEVELS * SPAN * SPAN;
+/** Where the maps buffer holds each map cell's handle to its run list, after the wet lists' handles. */
+export const HANDLES = WETS + LEVELS * SPAN * SPAN;
 /** Cells of level 0 on each side of the volume. */
 export const MARGIN = (SPAN - VOLUME) / 2;
 /** A level follows the eye in steps of this many of its cells, so every border stays on a grove. */
@@ -119,7 +146,9 @@ export interface Editing {
   readonly map: TgpuMutable<d.WgslArray<d.U32>>;
   /** Each map cell's look, which the editor writes for the cells it lays runs over. */
   readonly looks: TgpuMutable<d.WgslArray<d.Vec2u>>;
-  readonly pools: TgpuMutable<d.WgslArray<d.F32>>;
+  readonly pools: TgpuMutable<typeof Pools>;
+  /** The slots' records in the pools. */
+  readonly records: Records;
   readonly volume: TgpuBuffer<typeof Volume>;
   readonly blastedAt: (xz: d.v2f) => d.v4f;
   /** Each awake tile's columns' heights by its index, and the land past its four sides: see `Terrain.beds` and `Terrain.rims`. */
@@ -214,7 +243,7 @@ export interface Editor {
 }
 
 /** Whether a kind is a tree's: its trunk, bark or leaves. */
-const treeKind = (kind: number) => {
+export const treeKind = (kind: number) => {
   'use gpu';
   return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
 };
@@ -299,6 +328,69 @@ export const grownFrom = (have: number, at: d.v2i, y: number, trunk: d.v2i, unde
   return have;
 };
 
+/** Reads and writes the slots' records in `pool`, which `store` allocates. */
+function recordsOver(pool: TgpuMutable<typeof Pools>, store: Runs) {
+  /** The block of a slot's records, 0 where it has none. */
+  const blockOf = (slot: number) => {
+    'use gpu';
+    return pool.$.words[slot];
+  };
+  /** A column's entry in its slot's block of records, `at` columns into its tile: none, its ground's space roofed by nothing, where the slot has no block. */
+  const entryOf = (block: number, at: number) => {
+    'use gpu';
+    if (block === 0) return d.u32(0xfff << 18);
+    return pool.$.words[block + 1 + at];
+  };
+  /** Of a column's entry: the word its first record starts at, how many it has and the ceiling of its ground's space. */
+  const firstIn = (block: number, entry: number) => {
+    'use gpu';
+    return block + 1 + SIDE * SIDE + (entry & 0xfff) * RECORD;
+  };
+  const countIn = (entry: number) => {
+    'use gpu';
+    return (entry >>> 12) & SHELVES;
+  };
+  const roofIn = (entry: number) => {
+    'use gpu';
+    const ceiling = entry >>> 18;
+    return std.select(d.f32(ceiling), d.f32(SKY), ceiling === 0xfff);
+  };
+  /** Of a record by its first word: its floor and ceiling, and an f32 member by its place, 1 its water, 2 its top as the flows were set, 3 its share of what comes in. */
+  const floorOf = (record: number) => {
+    'use gpu';
+    return d.f32(pool.$.words[record] & 0xffff);
+  };
+  const ceilingOf = (record: number) => {
+    'use gpu';
+    const ceiling = pool.$.words[record] >>> 16;
+    return std.select(d.f32(ceiling), d.f32(SKY), ceiling === 0xffff);
+  };
+  const valueOf = (record: number, member: number) => {
+    'use gpu';
+    return std.bitcastU32toF32(pool.$.words[record + d.u32(member)]);
+  };
+  const setValue = (record: number, member: number, value: number) => {
+    'use gpu';
+    pool.$.words[record + d.u32(member)] = std.bitcastF32toU32(d.f32(value));
+  };
+  /** A record's flows out, as `out` 4 proposes them or `kept` 8 as they crossed. */
+  const flowsOf = (record: number, member: number) => {
+    'use gpu';
+    const at = record + d.u32(member);
+    return std.bitcastU32toF32(d.vec4u(pool.$.words[at], pool.$.words[at + 1], pool.$.words[at + 2], pool.$.words[at + 3]));
+  };
+  const setFlows = (record: number, member: number, flows: d.v4f) => {
+    'use gpu';
+    const bits = std.bitcastF32toU32(flows);
+    const at = record + d.u32(member);
+    for (let n = d.u32(0); n < 4; n++) pool.$.words[at + n] = bits[n];
+  };
+  /** The slots' records: blocks by slot, entries, records' members and the store that allocates them. */
+
+  return { store, blockOf, entryOf, firstIn, countIn, roofIn, floorOf, ceilingOf, valueOf, setValue, flowsOf, setFlows };
+}
+export type Records = ReturnType<typeof recordsOver>;
+
 /**
  * Creates the terrain's data: a map of packed columns per clipmap level and a volume of voxels
  * around the eye, filled by kernels from `land` and patched with the player's edits.
@@ -320,11 +412,22 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   /** Level 0's still water as generated, its top as `land.columnAt` gives it, which the window takes where no tile holds water. */
   const stills = root.createBuffer(d.arrayOf(d.u32, SPAN * SPAN)).$usage('storage');
   const still = stills.as('mutable');
-  /**
-   * The water of the tiles that hold their own, a depth a column, 16 × 16 columns a slot, x
-   * fastest, then from `RESTS` on each slot's water at rest.
-   */
-  const pools = root.createBuffer(d.arrayOf(d.f32, 2 * RESTS)).$usage('storage');
+  const pools = root.createBuffer(Pools).$usage('storage');
+  const pool = pools.as('mutable');
+  const RECORDS_AT = 2 * RESTS * 4;
+  const recordWords = tgpu.mutableAccessor(Pools.propTypes.words, () => pool.$.words);
+  const records = createRuns(root, pools, recordWords, 0, POOLS, {
+    ...RECORDED,
+    counters: {
+      get $() {
+        return pool.$.heap;
+      },
+    },
+    heap: RECORDS_AT,
+    words: RECORDS_AT + (RECORDED.blocks.length + 3) * 4,
+  });
+
+  const recorded = recordsOver(pool, records);
   /** Each awake tile's columns' heights, 16 × 16 a tile by its index, x fastest. */
   const beds = root.createBuffer(d.arrayOf(d.f32, AWAKE * SIDE * SIDE)).$usage('storage');
   /**
@@ -405,11 +508,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       const filled = columnAt(cell, spacing, blastedAt(d.vec2f(cell) + d.f32(spacing) * 0.5));
       filling.$[(id.z * SPAN + id.y) * SPAN + id.x] = filled.column;
       if (!fresh) return;
-      const handle = HANDLES + (id.z * SPAN + id.y) * SPAN + id.x;
-      if (map.$[handle] !== 0) {
-        store.give(map.$[handle]);
-        map.$[handle] = 0;
-      }
+      const at = (id.z * SPAN + id.y) * SPAN + id.x;
+      store.give(map.$[HANDLES + at]);
+      map.$[HANDLES + at] = 0;
+      store.give(map.$[WETS + at]);
+      map.$[WETS + at] = 0;
       look.$[(id.z * SPAN + id.y) * SPAN + id.x] = d.vec2u(filled.look, 0);
       map.$[WATERS + (id.z * SPAN + id.y) * SPAN + id.x] = stillWord(filled.still);
       if (id.z === 0) still.$[id.y * SPAN + id.x] = filled.still;
@@ -462,7 +565,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   /** For each level, how far its cells move along x and y as it scrolls, and whether it does. */
   const leaving = root.createUniform(d.arrayOf(d.vec4i, LEVELS));
   const leavingWords = new Int32Array(LEVELS * 4);
-  /** Gives back the run lists of the cells a scroll moves off their level's map. */
+  /** Gives back the run lists and wet lists of the cells a scroll moves off their level's map. */
   const release = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [8, 8],
@@ -477,6 +580,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       const at = (id.z * SPAN + id.y) * SPAN + id.x;
       store.give(map.$[HANDLES + at]);
       map.$[HANDLES + at] = 0;
+      store.give(map.$[WETS + at]);
+      map.$[WETS + at] = 0;
     }),
   });
 
@@ -676,7 +781,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
 
-  const editor = edit?.({ where, cells, map, looks: look, pools: pools.as('mutable'), volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store });
+  const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store });
   const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0 };
 
   // Every level's columns, for the CPU to know the lay of the land out to the farthest
@@ -706,6 +811,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
   const redone = Array.from({ length: LEVELS }, () => d.vec4i());
   /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
   let forced = 0;
+  /** How many times the grounds were raised, which the water's spaces follow. */
+  let raised = 0;
 
   /**
    * The highest land under the volume's columns, by level 2's map, with a tree and a cell's
@@ -785,7 +892,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
         raw.copyBufferToBuffer(between, at + Math.max(shift, 0) * size, gpu, start + Math.max(-shift, 0) * size, count * size);
       }
       // The handles the copy leaves where it did not write still name blocks their columns took along
-      if (editor?.listing) raw.clearBuffer(root.unwrap(maps), (HANDLES + level * SPAN * SPAN + (shift > 0 ? count : 0)) * 4, Math.abs(shift) * 4);
+      if (editor?.listing) {
+        for (const handles of [HANDLES, WETS]) raw.clearBuffer(root.unwrap(maps), (handles + level * SPAN * SPAN + (shift > 0 ? count : 0)) * 4, Math.abs(shift) * 4);
+      }
     }
   }
   /** What a level's scroll copies: a buffer, its bytes a column, where it waits in the scratch and where level 0 starts; level 0 adds its base. */
@@ -794,6 +903,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     [maps, 4, 0, HANDLES * 4],
     [looks, 8, SPAN * SPAN * 4, 0],
     [maps, 4, 0, WATERS * 4],
+    [maps, 4, 0, WETS * 4],
   ] as const;
   const SCROLLED_0 = [...SCROLLED, [bases, 4, 0, 0], [stills, 4, 0, 0]] as const;
 
@@ -838,6 +948,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     looks,
     stills,
     pools,
+    records: recorded,
     beds,
     rims,
     seas,
@@ -849,6 +960,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     fieldIn,
     /** Each volume column's ground under any tree, by its place in the volume. */
     grounds,
+    /** How many frames raised the grounds so far: the volume filled again or was edited. */
+    get raised() {
+      return raised;
+    },
 
     /**
      * Records what this frame changes: maps and voxels for the levels that followed the eye, then
@@ -897,6 +1012,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
       editor?.apply(pass, counts);
       if (shifted || counts.edits || counts.refill) {
         raise.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
+        raised++;
         shelter.with(pass).dispatchWorkgroups(SHELTER / 4, SHELTER / 4, LAYERS / 4);
       }
       pass.end();

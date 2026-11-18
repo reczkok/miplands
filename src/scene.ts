@@ -369,7 +369,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let split = false;
   const nearestOf = faces.nearestDepth.map((drawing) => nearest.add(drawing));
   const fading = [fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
-  const waves = [boxed.add(fluid.water), boxed.add(falls.bodies), boxed.add(sea.tops)];
+  const waves = [boxed.add(fluid.water), boxed.add(fluid.shelves), boxed.add(sea.tops)];
   const coverage = options.coverage && {
     nearest: passes.create(root, screen, { probeMin: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
     counted: passes.create(root, screen, { probeSum: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
@@ -379,8 +379,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     counted: faces.coverage.counted.map((drawing) => coverage.counted.add(drawing)),
   };
   const water = over.add(sea.drawing);
-  const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(sea.topsDepth)];
-  const airborne = effects.drawings.map((drawing) => aloft.add(drawing));
+  const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), ...effects.drawings.map((drawing) => aloft.add(drawing))];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -740,7 +740,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
   /** Whether the water store is too full for the player to change the land, telling them so. */
   function refused() {
-    if (terrain.roomy) return false;
+    if (terrain.roomy && fluid.roomy) return false;
     options.tell?.('The water store is full: the land takes no more changes');
     return true;
   }
@@ -865,7 +865,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     spring() {
       if (refused()) return;
       const { aim } = player;
-      if (aim.found) fluid.pour(aim.x + aim.nx, aim.z + aim.nz, { water: SPRING.rate, reach: SPRING.reach, seconds: SPRING.seconds });
+      if (aim.found) fluid.pour(aim.x + aim.nx, aim.z + aim.nz, { water: SPRING.rate, reach: SPRING.reach, seconds: SPRING.seconds, y: aim.y + aim.ny + 0.5 });
     },
 
     /** Puts the selected kind against the side the player aims at. */

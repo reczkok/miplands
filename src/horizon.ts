@@ -34,6 +34,8 @@ const DISC = 0.0093;
  */
 const SLICE = 3;
 const SLICES = 21;
+/** A column's tops carry this bit when it holds a floating stretch's band or a roof. */
+const HELD = 1 << 15;
 const REACHES = 32;
 
 const Aim = d.struct({
@@ -50,7 +52,7 @@ const Aim = d.struct({
 /**
  * A column's casters, from every caster and from those past the cascades' reach. The land, the
  * stretches from the ground up: the top and distance of the one that shades the column most, the
- * tops packed low then high. A floating stretch: the one that covers the column's top best, its
+ * tops packed low then high, the low with `HELD` when a band or a roof follows. A floating stretch: the one that covers the column's top best, its
  * top, bottom and how far the ray runs under or through it, in 11, 11 and 10 bits, 0 for none,
  * and the distance where the ray meets it. The roof: the bottom of the column's own highest
  * stretch over a gap in 11 bits, 0 for none, then a bit for each slice under it whose sun ray
@@ -215,7 +217,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         along += step;
       }
       written.$[own] = Column({
-        tops: d.u32(std.max(all.x, 0)) | (d.u32(std.max(far.x, 0)) << 16),
+        tops: d.u32(std.max(all.x, 0)) | (d.u32(std.max(far.x, 0)) << 16) | std.select(d.u32(0), d.u32(HELD), (allBand | farBand | roof) !== 0),
         all: all.y,
         far: far.y,
         roof,
@@ -263,18 +265,20 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         const distance = d.vec2f(read.$[at].all, read.$[at].far);
         // A level's own step and the sun's disc soften the edge of a far caster's shadow
         const soft = distance * DISC + spacing * 0.5;
-        const above = height - (d.vec2f(d.f32(tops & 0xffff), d.f32(tops >>> 16)) - distance * climb);
+        const above = height - (d.vec2f(d.f32(tops & (HELD - 1)), d.f32(tops >>> 16)) - distance * climb);
         let share = std.smoothstep(std.neg(soft), soft, above);
-        // Casters that shade one point take the darker of their shares, as one shadow
-        if (banded) {
-          share.x = std.min(share.x, 1 - coverOf(read.$[at].allBand, read.$[at].allAt, height, climb, spacing));
-          share.y = std.min(share.y, 1 - coverOf(read.$[at].farBand, read.$[at].farAt, height, climb, spacing));
+        if ((tops & HELD) !== 0) {
+          // Casters that shade one point take the darker of their shares, as one shadow
+          if (banded) {
+            share.x = std.min(share.x, 1 - coverOf(read.$[at].allBand, read.$[at].allAt, height, climb, spacing));
+            share.y = std.min(share.y, 1 - coverOf(read.$[at].farBand, read.$[at].farAt, height, climb, spacing));
+          }
+          // Under the column's own floating stretches, the slice the point lies in says whether its sun ray meets them
+          const roof = read.$[at].roof;
+          const highest = d.f32(roof & 0x7ff);
+          const slice = d.u32(std.max((highest - position.y) / SLICE, 0));
+          if (position.y < highest && slice < SLICES && ((roof >>> (11 + slice)) & 1) !== 0) share.x = 0;
         }
-        // Under the column's own floating stretches, the slice the point lies in says whether its sun ray meets them
-        const roof = read.$[at].roof;
-        const highest = d.f32(roof & 0x7ff);
-        const slice = d.u32(std.max((highest - position.y) / SLICE, 0));
-        if (position.y < highest && slice < SLICES && ((roof >>> (11 + slice)) & 1) !== 0) share.x = 0;
         lit += share * (std.select(1 - blend.x, blend.x, x === 1) * std.select(1 - blend.y, blend.y, z === 1));
       }
     }

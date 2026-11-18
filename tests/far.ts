@@ -23,7 +23,7 @@ export async function wordsOf(shot: Shot) {
  */
 export async function farFaults(shot: Shot, was?: Awaited<ReturnType<typeof wordsOf>>) {
   const { terrain, fluid } = shot.loam;
-  const [cells, maps] = await Promise.all([fluid.cells.read(), terrain.maps.read()]);
+  const [cells, maps] = await Promise.all([fluid.cells.read().then((all) => all.columns), terrain.maps.read()]);
   const waters = maps.slice(WATERS);
   const window = [terrain.origins[0]!.x + MARGIN, terrain.origins[0]!.y + MARGIN];
   const depth = new Float32Array(VOLUME * VOLUME);

@@ -26,7 +26,7 @@ it('keeps the lake about a crater at its shore', async () => {
   const side = [-ahead[2]!, ahead[0]!];
   const read = async () => {
     const water = new Map<number, number>();
-    for (const cell of await loam.fluid.cells.read()) water.set(key(cell.owner.x, cell.owner.y), cell.water);
+    for (const cell of (await loam.fluid.cells.read()).columns) water.set(key(cell.owner.x, cell.owner.y), cell.water);
     return water;
   };
   const go = async (x: number, z: number) => {

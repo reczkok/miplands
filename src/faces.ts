@@ -944,7 +944,8 @@ export function create(
       lake = std.max(lake, surfaceOf(word));
       near = std.min(near, std.length(d.vec2f(std.max(std.max(cell * 2 - half, half - cell * 2 - 2), d.vec2i()))));
     }
-    if (lake < 0) return d.vec2f(ground, wet);
+    // Land standing over the lake, a roof or a deck over it, keeps its own height
+    if (lake < 0 || y > lake + 1) return d.vec2f(ground, wet);
     // Through the shore the land runs from under the lake to over it with the wet, and the land's
     // own rise and fall comes back away from the shore, so the land's crossing of the surface is a
     // line wherever it falls in a quarter. The bank holds over the lake for a half cell around its

@@ -5,7 +5,7 @@ import type { Shape } from '../src/blocks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN } from '../src/scene.ts';
-import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain.ts';
+import { AWAKE, MARGIN, RECORD, RESTS, SPAN, WATERS } from '../src/terrain.ts';
 import { stage } from './shoot.ts';
 
 // The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
@@ -56,7 +56,7 @@ const clockOf = (shot: Shot) => {
 /** Over the slots of the tiles within `reach` of a point: their water less their rest. */
 async function ledger(shot: Shot, [x, z]: readonly [number, number], reach: number) {
   const { terrain } = shot.loam;
-  const pools = await terrain.pools.read();
+  const pools = (await terrain.pools.read()).depths;
   let sum = 0;
   for (let tz = Math.floor((z - reach) / 16); tz <= Math.floor((z + reach) / 16); tz++) {
     for (let tx = Math.floor((x - reach) / 16); tx <= Math.floor((x + reach) / 16); tx++) {
@@ -176,7 +176,7 @@ async function trench(wall: boolean) {
   loam.blocks.stamp([row(P, d, bank - 3, start, floor, roof, Kind.air, Mode.all)]);
   for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
   await shot.run(1800);
-  const pools = await loam.terrain.pools.read();
+  const pools = (await loam.terrain.pools.read()).depths;
   const over = [0, 1, 2, 3].map((t) => {
     const [tx, tz] = tileAt(start + 16 * t + 8);
     const slot = loam.terrain.claimedOf(tx, tz);
@@ -308,7 +308,28 @@ async function release(from: number) {
   const rows = [-3, -2, -1, 0, 1, 2, 3].map((dz) => cz + tiles / 2 + dz);
   const mod = (a: number) => ((a % VOLUME) + VOLUME) % VOLUME;
   const measure = async () => {
-    const [pools, cells, flows] = await Promise.all([terrain.pools.read(), fluid.cells.read(), fluid.farFlows.read()]);
+    const [held, all, flows] = await Promise.all([terrain.pools.read(), fluid.cells.read(), fluid.farFlows.read()]);
+    const [pools, cells] = [held.depths, all.columns];
+    const f32 = new Float32Array(1);
+    const u32 = new Uint32Array(f32.buffer);
+    // The water of a tile's column in its other spaces: its slot's records'
+    const recorded = (slot: number, lid: number) => {
+      const block = held.words[slot]!;
+      if (!block) return 0;
+      const entry = held.words[block + 1 + lid]!;
+      const first = block + 1 + 256 + (entry & 0xfff) * RECORD;
+      let sum = 0;
+      for (let n = 0; n < ((entry >>> 12) & 0x3f); n++) {
+        u32[0] = held.words[first + n * RECORD + 1]!;
+        sum += f32[0]!;
+      }
+      return sum;
+    };
+    const shelved = (cell: (typeof cells)[number]) => {
+      let sum = 0;
+      for (let k = 0; k < cell.shelves >>> 17; k++) sum += all.spaces[(cell.shelves & 0x1ffff) + k]!.water;
+      return sum;
+    };
     const [wx, wz] = cornerOf();
     const awake = new Map(fluid.awakeSlots().map(([tx, tz, , index]) => [`${tx},${tz}`, index]));
     const cellAt = (x: number, z: number) => {
@@ -321,7 +342,8 @@ async function release(from: number) {
         const inside = tx >= wx && tz >= wz && tx < wx + tiles && tz < wz + tiles;
         const slot = terrain.claimedOf(tx, tz);
         for (let lid = 0; lid < 256; lid++) {
-          const depth = inside ? cellAt(tx * 16 + (lid % 16), tz * 16 + Math.floor(lid / 16))!.water : slot >= 0 ? pools[slot * 256 + lid]! : 0;
+          const cell = inside ? cellAt(tx * 16 + (lid % 16), tz * 16 + Math.floor(lid / 16))! : undefined;
+          const depth = cell ? cell.water + shelved(cell) : slot >= 0 ? pools[slot * 256 + lid]! + recorded(slot, lid) : 0;
           water += depth;
           if (tx === cx + tiles - 1) left += depth;
         }

@@ -19,7 +19,7 @@ async function landed() {
 
 /** The water and lava of each world column in a box, read from the GPU. */
 async function fluidIn(loam: Loam, x0: number, z0: number, x1: number, z1: number) {
-  const cells = await loam.fluid.cells.read();
+  const cells = (await loam.fluid.cells.read()).columns;
   const columns: { x: number; z: number; water: number; lava: number }[] = [];
   for (let z = z0; z < z1; z++) {
     for (let x = x0; x < x1; x++) {

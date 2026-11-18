@@ -12,7 +12,7 @@ type Shot = Awaited<ReturnType<typeof stage>>;
 
 /** The water the window holds within `reach` of a point, on its side towards `ahead` and away from it. */
 async function waterNear(shot: Shot, at: readonly [number, number], reach: number, ahead: readonly number[]) {
-  const cells = await shot.loam.fluid.cells.read();
+  const cells = (await shot.loam.fluid.cells.read()).columns;
   let [front, back] = [0, 0];
   for (let z = Math.floor(at[1] - reach); z <= at[1] + reach; z++) {
     for (let x = Math.floor(at[0] - reach); x <= at[0] + reach; x++) {
