@@ -20,14 +20,12 @@ it('draws the land with no editor, still and in flight', async () => {
   const where = await loam.terrain.where.read();
   expect(where.edits).toBe(0);
 
-  loam.toggleFlight();
-  const flight = loam.flight!;
-  for (let n = 0; n < 20 && !flight.land(); n++) await shot.run(1);
-  const [x, , z] = flight.position;
-  flight.hold('forward', true);
-  flight.hold('fast', true);
+  const { player } = loam;
+  player.toggleFlying();
+  const [x, , z] = player.position;
+  player.keys.add('KeyW').add('AltLeft');
   await shot.run(60);
-  expect(Math.hypot(flight.position[0]! - x!, flight.position[2]! - z!)).toBeGreaterThan(100);
+  expect(Math.hypot(player.position[0] - x, player.position[2] - z)).toBeGreaterThan(100);
   expect(Math.min(...loam.stats().faces)).toBeGreaterThan(5_000);
   expect(await lit()).toBeGreaterThan(0.08);
   shot.destroy();

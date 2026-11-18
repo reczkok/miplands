@@ -20,9 +20,10 @@ const CARRIES = 1.2;
 /** A surface this steep falls, white in streaks this many cells across that run down this fast. */
 const FALLS = { from: 0.8, to: 0.5, across: 0.45, runs: 1.6 };
 /**
- * Far water joins a higher neighbour as one body only while the neighbour stands less than this
- * many cells a cell over it: a far level's ground under a cell that straddles a cliff lies at the
- * cliff's foot, so the test against that ground alone would join water across the cliff.
+ * Far water past level 0 joins a higher neighbour as one body only while the neighbour stands less
+ * than this many cells a cell over it: a coarser level's ground under a cell that straddles a cliff
+ * lies at the cliff's foot, so the test against that ground alone would join water across the
+ * cliff. A cell of level 0 is one column, its ground its own, so it joins as the window's do.
  */
 const JOINS = 2;
 
@@ -384,7 +385,7 @@ export function create(
     let wet = d.f32(0);
     for (let n = 0; n < 4; n++) {
       const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
-      if (held.x > -1e8 && (held.x <= under || (own > held.x - held.y && held.x - own < JOINS * spacing))) {
+      if (held.x > -1e8 && (held.x <= under || (own > held.x - held.y && (level === 0 || held.x - own < JOINS * spacing)))) {
         top = std.max(top, held.x);
         deep += held.y;
         wet += 1;
@@ -404,7 +405,7 @@ export function create(
     let top = own;
     for (let n = 0; n < 4; n++) {
       const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
-      if (held.x <= under || (own > held.x - held.y && held.x - own < JOINS * spacing)) top = std.max(top, held.x);
+      if (held.x <= under || (own > held.x - held.y && (level === 0 || held.x - own < JOINS * spacing))) top = std.max(top, held.x);
     }
     return top;
   };

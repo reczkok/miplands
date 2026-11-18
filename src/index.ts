@@ -1,28 +1,14 @@
 import * as web from '@typegpu/kit/web';
 import { PATTERNS } from './faces.ts';
-import type * as flightOf from './flight.ts';
 import { createScene, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as uiOf from './ui.ts';
 
-const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight'];
-/** The free flight's keys, by the way each flies. */
-const FLIGHT: Record<string, flightOf.Held> = {
-  KeyW: 'forward',
-  KeyS: 'back',
-  KeyA: 'left',
-  KeyD: 'right',
-  Space: 'up',
-  KeyE: 'up',
-  KeyQ: 'down',
-  ShiftLeft: 'fast',
-  ShiftRight: 'fast',
-};
+const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'];
 
 /** The keys that act on the world or the view, as the session records them. */
 const ACTS: Record<string, sessionOf.Act> = {
   KeyF: 'toggleFlying',
-  KeyC: 'toggleFlight',
   KeyT: 'skip',
   KeyG: 'throwCharge',
   KeyB: 'setCharge',
@@ -82,6 +68,8 @@ let wisps = 0;
 /** The session's record, which `O` starts and stops, and what the readout says of it until when. */
 let session: ReturnType<typeof sessionOf.create> | undefined;
 let said = { words: '', until: 0 };
+/** Flight's speed as last shown, which the readout shows for a while after it changes or flight begins. */
+let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
@@ -119,8 +107,7 @@ web.host(
           if (!locked()) void canvas.requestPointerLock();
           else if (brushes.on) {
             if (event.button === 0 || event.button === 2) brushes.press(event.button === 2);
-          } else if (scene.flight) return;
-          else if (event.button === 0) {
+          } else if (event.button === 0) {
             recorder.act('dig');
             scene.dig();
           } else if (event.button === 2) {
@@ -135,13 +122,7 @@ web.host(
       document.addEventListener(
         'mousemove',
         (event) => {
-          if (!locked()) return;
-          const { flight } = scene;
-          if (!flight) scene.player.turn(event.movementX, event.movementY);
-          else {
-            flight.goal.yaw -= event.movementX * 0.002;
-            flight.goal.pitch += event.movementY * 0.002;
-          }
+          if (locked()) scene.player.turn(event.movementX, event.movementY);
         },
         listen,
       );
@@ -154,9 +135,9 @@ web.host(
             brushes.turn(event.deltaY || event.deltaX, event.shiftKey ? 'strength' : 'radius');
             return;
           }
-          if (!scene.flight) return;
+          if (!scene.player.flying) return;
           event.preventDefault();
-          scene.flight.goal.distance *= Math.exp(event.deltaY * 0.001);
+          scene.player.scroll(event.deltaY);
         },
         { ...listen, passive: false },
       );
@@ -168,12 +149,7 @@ web.host(
           if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
           if (!locked()) return;
           if (event.code === 'Tab') event.preventDefault();
-          const way = FLIGHT[event.code];
-          if (scene.flight && way) {
-            event.preventDefault();
-            scene.flight.hold(way, true);
-            return;
-          } else if (MOVES.includes(event.code)) {
+          if (MOVES.includes(event.code)) {
             event.preventDefault();
             scene.player.keys.add(event.code);
           }
@@ -181,10 +157,6 @@ web.host(
           const act = ACTS[event.code];
           if (act) recorder.act(act);
           if (event.code === 'KeyF') scene.player.toggleFlying();
-          if (event.code === 'KeyC') {
-            scene.player.keys.clear();
-            ui.tell(scene.toggleFlight() ? 'Free flight' : 'Player');
-          }
           if (event.code === 'KeyT') scene.day.skip();
           if (event.code === 'KeyL') scene.toggleLevels();
           if (event.code === 'KeyV') ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off');
@@ -223,8 +195,6 @@ web.host(
         'keyup',
         (event) => {
           scene.player.keys.delete(event.code);
-          const way = FLIGHT[event.code];
-          if (way) scene.flight?.hold(way, false);
         },
         listen,
       );
@@ -233,7 +203,6 @@ web.host(
         () => {
           lift();
           scene.player.keys.clear();
-          scene.flight?.release();
         },
         listen,
       );
@@ -242,7 +211,6 @@ web.host(
         () => {
           lift();
           scene.player.keys.clear();
-          scene.flight?.release();
           ui.playing(locked());
         },
         listen,
@@ -283,21 +251,24 @@ web.host(
         if (stopped) said = { words: stopped, until: performance.now() + 8000 };
       } else session!.now = frame;
       if (frame.index % 15 !== 0) return;
+      const { player } = scene;
+      const speed = player.flying ? Math.round(player.speed) : 0;
+      if (speed !== flown.speed) flown = { speed, until: performance.now() + 2500 };
+      const flight = speed > 0 && (stats || performance.now() < flown.until) ? `${speed} cells/s · ` : '';
       const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
       const note = performance.now() < said.until ? `${said.words} · ` : '';
       const { frozen } = scene;
       const editing = brushes.on
         ? `${brushes.describe()}${frozen.water ? ' · ❄ water' : ''}${frozen.hour ? ' · ❄ hour' : ''} · `
         : `${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
-      readout.hidden = !stats && !recording && !note && !editing;
+      readout.hidden = !stats && !recording && !note && !editing && !flight;
       if (!stats) {
-        readout.textContent = `${recording}${note}${editing}`.slice(0, -3);
+        readout.textContent = `${recording}${note}${flight}${editing}`.slice(0, -3);
         return;
       }
 
       const { compiled, cpu, faces, lost, cache } = scene.stats();
-      const { flight } = scene;
-      const [x, y, z] = (flight?.position ?? scene.player.position).map((along) => along.toFixed(0));
+      const [x, y, z] = player.position.map((along) => along.toFixed(0));
       const total = faces.reduce((sum, count) => sum + count, 0);
       const dropped = lost.reduce((sum, count) => sum + count, 0);
       const loaded =
@@ -307,7 +278,7 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${recording}${note}${editing}${x}, ${y}, ${z}${flight ? ` · ${Math.round(flight.speed)} cells/s` : ''} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
         `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU${loaded}`;

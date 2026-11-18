@@ -7,6 +7,13 @@ export interface World {
   wet(x: number, y: number, z: number): boolean;
   /** How fast the air rises at a point, in cells a second. */
   updraft?(x: number, y: number, z: number): number;
+  /**
+   * The height of the land, its trees or the sea under a point, as far as it is known, or
+   * undefined where nothing is: fast flight keeps over it.
+   */
+  surface?(x: number, z: number): number | undefined;
+  /** Whether a cell holds what fast flight cannot pass: the land and what was built, not its trees. Default `solid`. */
+  firm?(x: number, y: number, z: number): boolean;
 }
 
 /** How far the player reaches to dig and place, in cells. */
@@ -19,7 +26,38 @@ const LOW = 0.6;
 const LOW_EYE = LOW / 2;
 const WALK = 4.5;
 const SWIM = 2;
+/**
+ * Flight's speed, in cells a second: `FLY` at first; each notch of the wheel multiplies it by
+ * `NOTCH` or divides it, from `NOTCHES[0]` to `NOTCHES[1]` notches away, and a held fast key by `FAST`.
+ */
 const FLY = 45;
+const NOTCH = 1.25;
+const NOTCHES = [-13, 19] as const;
+const FAST = 5;
+const FASTER = ['AltLeft', 'AltRight'];
+/** The seconds flight takes to reach the speed it is held to, or to stop. */
+const EASE = 0.1;
+/**
+ * The wheel's deltaY: input after a frame without it steps the speed at once, as a mouse wheel's
+ * notches come; input that goes on frame after frame, a trackpad's scroll or fling or a pinch,
+ * steps once more every `RUN`.
+ */
+const RUN = 300;
+/**
+ * Flight faster than `SKIMS[0]` keeps over the land, fully `CLEAR` cells over it from `SKIMS[1]`:
+ * it reads the land between the middles of columns `COLUMN` wide, looks `AHEAD` seconds along its
+ * course and climbs `SLOPE` cells a cell towards the land it nears, and steps up to `HOP` cells
+ * over what it meets.
+ */
+const SKIMS = [60, 180] as const;
+const CLEAR = 2;
+const COLUMN = 4;
+const AHEAD = 0.5;
+const SLOPE = 0.6;
+const HOP = 2;
+/** The farthest fast flight looks ahead, in cells, and the most cells it climbs at once out of land that arrived around it. */
+const SIGHT = 1024;
+const OUT = 512;
 /** Flight climbs and dives up to `CLIMB` times faster the longer it is held, fully after `RAMP` seconds. */
 const CLIMB = 4;
 /** The highest the eye may fly or glide, well under the high cloud. */
@@ -76,7 +114,7 @@ export function create(world: World) {
   let gliding = false;
   /** Whether the body was in water at its last step. */
   let swimming = false;
-  /** The body's course while it glides, in cells a second. */
+  /** The body's course while it glides or flies, in cells a second. */
   const velocity: [number, number, number] = [0, 0, 0];
   let spaceWas = false;
   /** How fast the view turns, smoothed, for the camera to bank with, and the turn since the last update. */
@@ -89,15 +127,35 @@ export function create(world: World) {
   let surge = 0;
   /** How long flight has climbed or dived without a pause, as a share of `RAMP`. */
   let climbing = 0;
+  /** Notches flight's speed is stepped from `FLY`. */
+  let notches = 0;
+  /**
+   * The wheel's deltaY since the last frame; the way it turned last frame, 1 slower and -1 faster,
+   * or 0 if it did not; and its deltaY since the last step.
+   */
+  let scrolled = 0;
+  let wheeling = 0;
+  let wheeled = 0;
+  /** The course flight is held to, and how fast its course turns to it, in cells a second each second. */
+  const wanted: [number, number, number] = [0, 0, 0];
+  let pace = 0;
+  /** The height fast flight keeps over this frame, from `floorOf`. */
+  let floor = Number.NEGATIVE_INFINITY;
 
   const held = (code: string) => Number(keys.has(code));
+  /** What the body cannot pass: fast flight passes through trees. */
+  let walls = world.solid;
+  /** The speed flight is held to, in cells a second. */
+  const flightSpeed = () => FLY * NOTCH ** notches * (FASTER.some((code) => keys.has(code)) ? FAST : 1);
+  /** How fully flight at a speed keeps over the land, from 0 to 1. */
+  const skimming = (speed: number) => Math.min(1, Math.max(0, (speed - SKIMS[0]) / (SKIMS[1] - SKIMS[0])));
 
   function blocked(height = tall) {
     const [px, py, pz] = position;
     for (let x = Math.floor(px - RADIUS); x <= Math.floor(px + RADIUS); x++) {
       for (let y = Math.floor(py); y <= Math.floor(py + height - 1e-5); y++) {
         for (let z = Math.floor(pz - RADIUS); z <= Math.floor(pz + RADIUS); z++) {
-          if (world.solid(x, y, z)) return true;
+          if (walls(x, y, z)) return true;
         }
       }
     }
@@ -112,12 +170,7 @@ export function create(world: World) {
     const alongX = right * Math.cos(yaw) - forward * Math.sin(yaw);
     const alongZ = -right * Math.sin(yaw) - forward * Math.cos(yaw);
     if (flying) {
-      position[0] += alongX * FLY * dt;
-      const vertical = held('Space') - Math.max(held('ShiftLeft'), held('ShiftRight'));
-      climbing = vertical === 0 ? 0 : Math.min(1, climbing + dt / RAMP);
-      position[1] += vertical * FLY * (1 + (CLIMB - 1) * climbing) * dt;
-      position[2] += alongZ * FLY * dt;
-      position[1] = Math.min(position[1], CEILING);
+      fly(dt, alongX / Math.max(1, Math.hypot(forward, right)), alongZ / Math.max(1, Math.hypot(forward, right)));
       rising = 0;
       swimming = false;
       return;
@@ -161,6 +214,110 @@ export function create(world: World) {
     }
   }
 
+  /**
+   * One step of flight: the course turns to the held one within `EASE`, and the body moves along
+   * it, cell by cell so it meets what lies in its way. Fast, it passes through trees, rises towards
+   * the height it keeps over the land as fast as it flies, unless a roof holds it, steps over what
+   * it meets, and climbs out of land that arrived around it; slow, it flies out of such land freely.
+   */
+  function fly(dt: number, alongX: number, alongZ: number) {
+    const speed = flightSpeed();
+    const fast = skimming(speed) > 0;
+    walls = fast ? (world.firm ?? world.solid) : world.solid;
+    const vertical = held('Space') - Math.max(held('ShiftLeft'), held('ShiftRight'));
+    climbing = vertical === 0 ? 0 : Math.min(1, climbing + dt / RAMP);
+    const [was0, was1, was2] = wanted;
+    wanted[0] = alongX * speed;
+    wanted[1] = vertical * speed * (1 + (CLIMB - 1) * climbing);
+    wanted[2] = alongZ * speed;
+    if (Math.hypot(wanted[0] - was0, wanted[1] - was1, wanted[2] - was2) > 1e-6 * speed) {
+      pace = Math.max(Math.hypot(...wanted), Math.hypot(...velocity)) / EASE;
+    }
+    const off = [wanted[0] - velocity[0], wanted[1] - velocity[1], wanted[2] - velocity[2]];
+    const reach = Math.min(1, (pace * dt) / Math.max(Math.hypot(...off), 1e-9));
+    for (let axis = 0; axis < 3; axis++) velocity[axis]! += off[axis]! * reach;
+
+    const move = [velocity[0] * dt, velocity[1] * dt, velocity[2] * dt];
+    const lift = Math.min(floor - position[1], speed * dt);
+    if (lift > move[1]! && !roofed(floor)) move[1] = lift;
+    if (fast) for (let up = 0; up < OUT && blocked(); up++) position[1] = Math.floor(position[1]) + 1 + 1e-3;
+    if (blocked()) for (let axis = 0; axis < 3; axis++) position[axis]! += move[axis]!;
+    else {
+      const hop = fast ? HOP : 0;
+      const pieces = Math.ceil(Math.max(Math.abs(move[0]!), Math.abs(move[1]!), Math.abs(move[2]!)));
+      const piece = move.map((along) => along / Math.max(1, pieces));
+      for (let n = 0; n < pieces; n++) {
+        const stopped = travel(piece, hop);
+        stopped.forEach((met, axis) => {
+          if (met) velocity[axis] = piece[axis] = 0;
+        });
+      }
+    }
+    position[1] = Math.min(position[1], CEILING);
+    walls = world.solid;
+  }
+
+  /** Whether a filled cell lies over the body, under `height`: under a roof flight keeps no height over the land. */
+  function roofed(height: number) {
+    const [x, y, z] = position.map(Math.floor) as [number, number, number];
+    for (let over = y + 1; over < Math.min(height, y + 64); over++) if (walls(x, over, z)) return true;
+    return false;
+  }
+
+  /** The land, its trees or the sea under a point, between the middles of the four columns around it. */
+  function surfaceAt(x: number, z: number) {
+    const surface = world.surface!;
+    const u = (x - COLUMN / 2) / COLUMN;
+    const v = (z - COLUMN / 2) / COLUMN;
+    const x0 = Math.floor(u);
+    const z0 = Math.floor(v);
+    const fx = u - x0;
+    const fz = v - z0;
+    const a = surface((x0 + 0.5) * COLUMN, (z0 + 0.5) * COLUMN);
+    const b = surface((x0 + 1.5) * COLUMN, (z0 + 0.5) * COLUMN);
+    const c = surface((x0 + 0.5) * COLUMN, (z0 + 1.5) * COLUMN);
+    const e = surface((x0 + 1.5) * COLUMN, (z0 + 1.5) * COLUMN);
+    if (a === undefined || b === undefined || c === undefined || e === undefined) return surface(x, z);
+    return (a + (b - a) * fx) * (1 - fz) + (c + (e - c) * fx) * fz;
+  }
+
+  /**
+   * The height flight at its speed keeps over: `CLEAR` over the land under it and the land it
+   * nears along its course within `AHEAD` seconds, at most `SIGHT` cells, less `SLOPE` a cell away,
+   * read a column apart; none when slow.
+   */
+  function floorOf(speed: number) {
+    const skims = skimming(speed);
+    if (skims === 0 || !world.surface) return Number.NEGATIVE_INFINITY;
+    const [x, , z] = position;
+    let top = surfaceAt(x, z) ?? Number.NEGATIVE_INFINITY;
+    const level = Math.hypot(velocity[0], velocity[2]);
+    const sight = Math.min(level * AHEAD, SIGHT);
+    for (let away = COLUMN; away <= sight; away += COLUMN) {
+      const ahead = surfaceAt(x + (velocity[0] / level) * away, z + (velocity[2] / level) * away);
+      if (ahead !== undefined) top = Math.max(top, ahead - away * SLOPE);
+    }
+    return top + CLEAR * skims;
+  }
+
+  /** Steps flight's speed by the wheel's turn since the last frame. */
+  function wheel() {
+    const way = Math.sign(scrolled);
+    if (way !== 0 && way === wheeling) {
+      wheeled += Math.abs(scrolled);
+      scrolled = 0;
+      if (wheeled < RUN) return;
+      wheeled %= RUN;
+    } else {
+      // A new turn of the wheel, or a turn back, steps at once
+      wheeling = way;
+      wheeled = 0;
+      scrolled = 0;
+      if (way === 0) return;
+    }
+    notches = Math.min(Math.max(notches - way, NOTCHES[0]), NOTCHES[1]);
+  }
+
   const eyeHeight = () => (tall === HEIGHT ? EYE : LOW_EYE) + rise;
 
   /**
@@ -188,14 +345,18 @@ export function create(world: World) {
     position[1] = lying;
   }
 
-  /** Moves the body by `move`, axis by axis, up to what it meets. Returns the axes it met on. */
-  function travel(move: number[]) {
+  /**
+   * Moves the body by `move`, axis by axis, up to what it meets, or across it up to `hop` cells
+   * higher. Returns the axes it met on.
+   */
+  function travel(move: number[], hop = 0) {
     const stopped = [false, false, false];
     for (const axis of [0, 1, 2] as const) {
       const from = position[axis];
       position[axis] = from + move[axis]!;
       if (axis === 1) grounded = false;
       if (!blocked()) continue;
+      if (axis !== 1 && hopped(hop)) continue;
       // Up to the obstacle: the farthest share of the move that stays clear
       let clear = 0;
       let stuck = 1;
@@ -209,6 +370,17 @@ export function create(world: World) {
       stopped[axis] = true;
     }
     return stopped;
+  }
+
+  /** Lifts the body onto the top of the cell it meets, or up to `hop` cells, where there it is clear; says whether it is. */
+  function hopped(hop: number) {
+    const from = position[1];
+    for (let up = 1; up <= hop; up++) {
+      position[1] = Math.floor(from) + up + 1e-3;
+      if (!blocked()) return true;
+    }
+    position[1] = from;
+    return false;
   }
 
   /**
@@ -301,6 +473,14 @@ export function create(world: World) {
     get flying() {
       return flying;
     },
+    /** The speed flight is held to, in cells a second. */
+    get speed() {
+      return flightSpeed();
+    },
+    /** Steps flight's speed by a wheel's or a pinch's deltaY at the next update: down slower, up faster. */
+    scroll(deltaY: number) {
+      scrolled += deltaY;
+    },
     /** Whether the wings are open. */
     get gliding() {
       return gliding;
@@ -309,7 +489,7 @@ export function create(world: World) {
     get swimming() {
       return swimming;
     },
-    /** The course on open wings, in cells a second. */
+    /** The course on open wings or in flight, in cells a second. */
     velocity,
     /** How fast the view turns, in radians a second, smoothed. */
     get turning() {
@@ -352,6 +532,8 @@ export function create(world: World) {
       flying = !flying;
       gliding = false;
       rising = 0;
+      velocity.fill(0);
+      wanted.fill(0);
     },
 
     /** Throws the body sideways at a speed, and up. */
@@ -372,6 +554,8 @@ export function create(world: World) {
       position[2] - RADIUS < z + 1,
 
     update(dt: number) {
+      wheel();
+      floor = flying ? floorOf(flightSpeed()) : Number.NEGATIVE_INFINITY;
       for (let left = Math.min(dt, 0.1); left > 1e-6; left -= STEP) {
         settle();
         step(Math.min(left, STEP));

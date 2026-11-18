@@ -12,10 +12,17 @@ export interface Session {
   fields: typeof FIELDS;
   frames: number;
   path: number[];
-  acts: Done[];
+  acts: FreedDone[];
 }
 
-export type Row = Record<(typeof FIELDS)[number], number>;
+/**
+ * Files from before flight was one also carry a free flight, a view apart from the player, in
+ * their frames and acts; a replay flies the player there instead.
+ */
+type Freed = { flight?: number; flightYaw?: number; flightPitch?: number };
+type FreedDone = Omit<Done, 'act'> & { act: Done['act'] | 'toggleFlight'; flight?: { position: number[]; yaw: number; pitch: number } | null };
+
+export type Row = Record<(typeof FIELDS)[number], number> & Freed;
 
 /** What a replay drives: the scene, and a frame run at the time so far, which then moves on by `dt`. */
 export interface Driver {
@@ -29,17 +36,20 @@ export function rowsOf(session: Session): Row[] {
   return Array.from({ length: session.frames }, (_, n) => Object.fromEntries(session.fields.map((field, k) => [field, session.path[n * width + k]!])) as Row);
 }
 
+/** Flies the player with its eye at a free flight's, whose pitch is down positive. */
+function flyAt(loam: Loam, eye: readonly number[], yaw: number, pitch: number) {
+  const { player } = loam;
+  if (!player.flying) player.toggleFlying();
+  player.position.splice(0, 3, eye[0]!, eye[1]! - player.eyeHeight, eye[2]!);
+  player.face(yaw, -pitch);
+}
+
 /** Puts the view and the player where an act was done from. */
-function standAt(loam: Loam, done: Done) {
+function standAt(loam: Loam, done: FreedDone) {
   loam.player.position.splice(0, 3, ...done.player.position);
   loam.player.face(done.player.yaw, done.player.pitch);
   if (done.player.flying !== loam.player.flying) loam.player.toggleFlying();
-  if (!!done.flight !== !!loam.flight) loam.toggleFlight();
-  if (done.flight && loam.flight) {
-    loam.flight.position.splice(0, 3, ...done.flight.position);
-    loam.flight.goal.yaw = done.flight.yaw;
-    loam.flight.goal.pitch = done.flight.pitch;
-  }
+  if (done.flight) flyAt(loam, done.flight.position, done.flight.yaw, done.flight.pitch);
   if (done.selected !== loam.selected) loam.select(done.selected);
 }
 
@@ -48,18 +58,12 @@ function standOn(loam: Loam, row: Row) {
   loam.player.position.splice(0, 3, row.playerX, row.playerY, row.playerZ);
   loam.player.face(row.playerYaw, row.playerPitch);
   if (!!row.flying !== loam.player.flying) loam.player.toggleFlying();
-  if (!!row.flight !== !!loam.flight) loam.toggleFlight();
-  const { flight } = loam;
-  if (flight) {
-    flight.position.splice(0, 3, row.eyeX, row.eyeY, row.eyeZ);
-    flight.goal.yaw = row.flightYaw;
-    flight.goal.pitch = row.flightPitch;
-  }
+  if (row.flight) flyAt(loam, [row.eyeX, row.eyeY, row.eyeZ], row.flightYaw!, row.flightPitch!);
   loam.day.hour = row.hour;
 }
 
 /** Does an act as the page did, from where it was done; says how its aim compares with the recorded one. */
-function perform(loam: Loam, done: Done) {
+function perform(loam: Loam, done: FreedDone) {
   standAt(loam, done);
   const { aim } = loam.player;
   const same = aim.found === done.aim.found && aim.x === done.aim.x && aim.y === done.aim.y && aim.z === done.aim.z;
@@ -70,12 +74,15 @@ function perform(loam: Loam, done: Done) {
     case 'skip':
       loam.day.skip();
       break;
-    case 'toggleFlight':
     case 'toggleFlying':
-      // The frames carry the flight and the flying themselves
+      // The frames carry the flying themselves
+      if (!done.recorded) loam.player.toggleFlying();
+      break;
+    case 'toggleFlight':
+      // Into a free flight the player flies from where it looks; out of one it stands where it stood
       if (done.recorded) break;
-      if (done.act === 'toggleFlight') loam.toggleFlight();
-      else loam.player.toggleFlying();
+      if (done.flight) standAt(loam, { ...done, flight: null });
+      else if (!loam.player.flying) loam.player.toggleFlying();
       break;
     case 'toggleBrushes':
       loam.brushes.toggle();

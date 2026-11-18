@@ -237,6 +237,14 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     return tops[at]!;
   }
 
+  /** The top of a column's highest filled cell, trees and all; out of the volume, the land's height. */
+  function roof(x: number, z: number) {
+    if (!voxels || !inside(x - cornerX, z - cornerZ)) return landAt(x, z);
+    const at = x - cornerX + VOLUME * (z - cornerZ);
+    for (let y = floor + STOREYS - 1; y >= floor; y--) if (voxels[at + VOLUME * VOLUME * (y - floor)] !== Kind.air) return settled(x, z, y + 1);
+    return settled(x, z, -1);
+  }
+
   /**
    * The top surface of the stretch of a column that holds height `y`, else of the highest stretch
    * under it, else of the lowest over it, under any tree as `ground` finds tops: a deck over the
@@ -273,6 +281,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     get,
     ground,
     groundNear,
+    roof,
     /** The land's height at any column, as the levels' maps were last read. */
     top: landAt,
     /** How many volumes the blocks took from the GPU, which a change to says the volume moved. */

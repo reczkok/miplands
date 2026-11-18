@@ -73,23 +73,22 @@ it('creates nothing and waits on nothing while it flies fast over new land', asy
   // the eye is placed over the land by hand
   const [x, , z] = loam.player.position.map(Math.floor) as [number, number, number];
   loam.blocks.adopt(new Uint8Array(VOLUME * VOLUME * STOREYS), x - VOLUME / 2, 0, z - VOLUME / 2);
-  loam.toggleFlight();
-  const flight = loam.flight!;
-  flight.position[1] = 120;
-  flight.hold('forward', true);
-  flight.hold('fast', true);
+  const { player } = loam;
+  player.toggleFlying();
+  player.position[1] = 120;
+  player.keys.add('KeyW').add('AltLeft');
   // Each particle system makes its spawn's bind group at its first burst, which comes at random
   // in play: burst all five once
-  const at = [flight.position[0], 120, flight.position[2]];
+  const at = [player.position[0], 120, player.position[2]];
   loam.effects.blast(at, 4, [Kind.stone]);
   loam.effects.steam(at);
   loam.effects.caught(at, at, [1, 0, 0]);
   run(30);
   const counts = log.counts();
   const { pipelines, blocking } = log;
-  const [fromX, , fromZ] = flight.position;
+  const [fromX, , fromZ] = player.position;
   run(150);
-  expect(Math.hypot(flight.position[0] - fromX, flight.position[2] - fromZ)).toBeGreaterThan(400);
+  expect(Math.hypot(player.position[0] - fromX, player.position[2] - fromZ)).toBeGreaterThan(400);
   expect(log.counts()).toEqual(counts);
   expect([log.pipelines, log.blocking]).toEqual([pipelines, blocking]);
   loam.destroy();

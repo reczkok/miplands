@@ -45,7 +45,6 @@ import * as waterOf from './water.ts';
 import * as wispsOf from './wisps.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
-import * as flightOf from './flight.ts';
 
 
 export const FOV = 1.05;
@@ -220,7 +219,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const ground = depths.ground ?? blocks.ground(Math.floor(x), Math.floor(z));
     return depths.water > fluidOf.WET && y >= ground && y < ground + depths.lava + depths.water;
   };
-  const player = playerOf.create({ solid: blocks.solid, wet, updraft });
+  /** The cells, and out of the volume the land up to its height as the levels' maps were last read. */
+  const solid = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY));
+  // Fast flight keeps over the land's trees in the volume and the land or the sea past it
+  const skimmed = (x: number, z: number) => {
+    const [cx, cz] = [Math.floor(x), Math.floor(z)];
+    const mapped = terrain.heightAt(x, z);
+    return blocks.holds(cx, cz) ? Math.max(blocks.roof(cx, cz) ?? 0, mapped ?? 0) : mapped;
+  };
+  const player = playerOf.create({ solid, wet, updraft, surface: skimmed, firm: (x, y, z) => solid(x, y, z) && !grown(blocks.get(x, y, z)) });
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })));
   const shown = root.createUniform(facesOf.Shown);
@@ -441,8 +448,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const cleared = { hdr: { clear: ['hdr'] }, probeMin: { clear: ['probeMin'] }, probeSum: { clear: ['probeSum'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
   let roll = 0;
-  /** The free flight the view takes while it is on, the player held where it stood. */
-  let flight: flightOf.Flight | undefined;
   /** The blasts' flashes still fading, and how hard the view shakes. */
   const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number; fades: number; intensity: number; heat?: boolean }[] = [];
   let shake = 0;
@@ -456,7 +461,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** The big blasts' footprints burnt into the land, oldest first. */
   const burns: terrainOf.Burn[] = [];
   const shining = { blast: d.vec4f(), front: d.vec4f() };
-  /** How hard a big burst's ring shakes the view, on the player or in free flight. */
+  /** How hard a big burst's ring shakes the view. */
   let quake = 0;
   /** Big craters' bowls, and the sweeps for trees left adrift over them, a step at a time. */
   const bowls: blocksOf.Shape[] = [];
@@ -467,7 +472,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let poolsIn = 0;
   // Out of the volume a charge lands on the land's height
   const blasts = blastsOf.create(
-    { solid: (x, y, z) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY)) },
+    { solid },
     (at, radius, charge) => (charge.big ? burstBig(at, charge) : explode(at, radius)),
   );
 
@@ -824,15 +829,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     /**
-     * Throws a big charge along the view, or drops it from the free flight's eye along its view:
-     * it bursts as it lands from high, or burns long enough to get clear.
+     * Throws a big charge along the view, carried on with the wings' course: it bursts as it lands
+     * from high, or burns long enough to get clear.
      */
     throwBig() {
       if (refused()) return;
-      const from = flight ? flight.position : player.eye;
-      const direction = flight ? playerOf.facing(flight.yaw, -flight.pitch) : playerOf.facing(player.yaw, player.pitch);
-      const carried = flight || !player.gliding ? calm : player.velocity;
-      const charge = blasts.heave(from, direction, carried, BIG.radius);
+      const charge = blasts.heave(player.eye, playerOf.facing(player.yaw, player.pitch), player.gliding ? player.velocity : calm, BIG.radius);
       shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
     },
 
@@ -880,23 +882,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     toggleLevels() {
       levels = !levels;
       shown.patch({ levels: levels ? 1 : 0 });
-    },
-
-    /** The free flight while the view takes it. */
-    get flight() {
-      return flight;
-    },
-
-    /** Takes the view off the player into a free flight from where it looks, or back; says which. */
-    toggleFlight() {
-      const [x, y, z] = player.eye;
-      flight = flight
-        ? undefined
-        : flightOf.create(
-            { x, z, lift: y - (terrain.surfaceAt(x, z)?.height ?? y), yaw: player.yaw, pitch: -player.pitch },
-            (x, z) => terrain.heightAt(x, z),
-          );
-      return flight !== undefined;
     },
 
     /** Draws the world at full size or `UPSCALE` times smaller per side, and says how many times smaller. */
@@ -952,8 +937,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         sea.beds.replace({ depth: screen.textures.depth, land: screen.textures.hdr, nearest: screen.textures.nearest });
         faces.nearest.replace({ nearest: screen.textures.nearest });
       }
-      // The free flight needs only the terrain's read-back land, not the blocks
-      if (flight?.land()) flight.update(frame.dt);
+      // Flight needs only the terrain's read-back land, not the blocks
+      if (!blocks.ready && player.flying) player.update(frame.dt);
       if (blocks.ready) {
         if (!started) {
           const [x, , z] = player.position.map(Math.floor) as [number, number, number];
@@ -961,7 +946,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           creatures.scatter();
         }
         started = true;
-        if (!flight) player.update(frame.dt);
+        player.update(frame.dt);
         creatures.daylight(day.dark);
         creatures.update(frame.dt);
         blasts.update(frame.dt);
@@ -999,30 +984,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
       // On open wings the view widens with speed and banks into turns
       const { gliding, velocity } = player;
-      // A blast shakes the view, hard at first and dying fast; a big one's ring, in free flight too
+      // A blast shakes the view, hard at first and dying fast, and a big one's ring
       shake *= Math.exp(-SHAKE.dies * frame.dt);
       quake *= Math.exp(-SHAKE.dies * 0.6 * frame.dt);
       const jolt = shake * shake * SHAKE.reach;
       const t = frame.time;
       const rocked = quake * quake * SHAKE.reach * 2.5;
-      if (flight?.land()) for (let n = 0; n < 3; n++) eye[n] = flight.position[n]! + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
-      else {
-        const height = player.eyeHeight;
-        for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? height : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
-      }
+      for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? player.eyeHeight : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
       const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
       const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
       const kick = player.surge * (gliding ? KICK[0] : KICK[1]);
       fov += (FOV + RUSH * rush + kick - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
       const bank = gliding ? Math.max(-BANKED, Math.min(BANKED, -player.turning * BANK)) : 0;
       roll += (bank - roll) * (1 - Math.exp(-4 * frame.dt));
-      if (flight) {
-        fov = FOV;
-        roll = 0;
-      }
       // As `playerOf.facing`, with no array
-      const yaw = flight ? flight.yaw : player.yaw;
-      const pitch = flight ? -flight.pitch : player.pitch;
+      const { yaw, pitch } = player;
       const dx = -Math.sin(yaw) * Math.cos(pitch);
       const dy = Math.sin(pitch);
       const dz = -Math.cos(yaw) * Math.cos(pitch);

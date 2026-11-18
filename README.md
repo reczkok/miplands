@@ -8,7 +8,7 @@ blast, water and lava that flow, wings to glide on, and Cinderknolls that wake a
 
 Click the picture to take the mouse. The controls show once as play starts, then fade; during play
 the screen holds only a crosshair and the hotbar of blocks, which dims while the choice rests. `W` `A` `S` `D` walk where you look, `Space` jumps or swims up,
-`F` flies (`Space` up, `Shift` down).
+`F` flies (`Space` up, `Shift` down); in flight the wheel or a pinch sets the speed and `Alt` flies five times faster.
 `Space` in a fall opens wings: look down to dive and gain speed, look up to trade it for height,
 and too slow a climb stalls. Landing or another `Space` folds them. Wind rises up the slopes that
 face it, sunny rock and ash send up warm columns that birds circle by day, and a lamp warms a
