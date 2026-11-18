@@ -585,6 +585,35 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     }),
   });
 
+  /** A word of four cells of the volume as generated: `id` names the word in its row, its row and its storey. */
+  const generatedWord = (id: d.v3u) => {
+    'use gpu';
+    const corner = where.$.levels[0].xy + MARGIN;
+    const first = d.vec2i(d.i32(id.x * 4), d.i32(id.y));
+    const y = where.$.floor + d.i32(id.z);
+    let word = d.u32(0);
+    for (let k = 0; k < 4; k++) {
+      const at = first + d.vec2i(k, 0);
+      const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
+      const top = heightOf(column);
+      if (y < top) word |= groundKind(kindOf(column), top - 1 - y) << d.u32(k * 8);
+    }
+    const groves = grovesNear(corner + first);
+    for (let n = 0; n < 4; n++) {
+      const trunk = trunkOf((groves.xy + d.vec2i(n & 1, n >> 1) * groves.zw) * GROVE) - corner;
+      const under = unedited.$[d.u32((trunk.y + MARGIN) * SPAN + trunk.x + MARGIN)];
+      if (treeOf(under).tall === 0) continue;
+      for (let k = 0; k < 4; k++) {
+        const at = first + d.vec2i(k, 0);
+        const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
+        if (y < heightOf(column)) continue;
+        const kind = grownFrom((word >>> d.u32(k * 8)) & 0xff, at + corner, y, trunk + corner, under);
+        word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (kind << d.u32(k * 8));
+      }
+    }
+    return word;
+  };
+
   const fillVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 8, 8],
@@ -592,33 +621,36 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     })(({ id }) => {
       'use gpu';
       if (id.x >= ROW || id.y >= VOLUME || id.z >= STOREYS) return;
-      const corner = where.$.levels[0].xy + MARGIN;
-      const first = d.vec2i(d.i32(id.x * 4), d.i32(id.y));
-      const y = where.$.floor + d.i32(id.z);
-      let word = d.u32(0);
-      for (let k = 0; k < 4; k++) {
-        const at = first + d.vec2i(k, 0);
-        const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
-        const top = heightOf(column);
-        if (y < top) word |= groundKind(kindOf(column), top - 1 - y) << d.u32(k * 8);
-      }
-      const groves = grovesNear(corner + first);
-      for (let n = 0; n < 4; n++) {
-        const trunk = trunkOf((groves.xy + d.vec2i(n & 1, n >> 1) * groves.zw) * GROVE) - corner;
-        const under = unedited.$[d.u32((trunk.y + MARGIN) * SPAN + trunk.x + MARGIN)];
-        if (treeOf(under).tall === 0) continue;
-        for (let k = 0; k < 4; k++) {
-          const at = first + d.vec2i(k, 0);
-          const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
-          if (y < heightOf(column)) continue;
-          const kind = grownFrom((word >>> d.u32(k * 8)) & 0xff, at + corner, y, trunk + corner, under);
-          word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (kind << d.u32(k * 8));
-        }
-      }
-      cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = word;
-      if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(corner, where.$.floor, 0);
+      cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = generatedWord(id);
+      if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(where.$.levels[0].xy + MARGIN, where.$.floor, 0);
     }),
   });
+
+  /**
+   * The volume's cells as last generated, before the bricks, so a move of level 0 that keeps the
+   * floor takes the cells it keeps from here and generates only the slab it uncovered.
+   */
+  const generated = root.createBuffer(d.arrayOf(d.u32, (VOLUME * VOLUME * STOREYS) / 4)).$usage('storage');
+  const generatedBefore = generated.as('readonly');
+  /** How far the volume moved since it was generated, in words along x and rows along z. */
+  const slide = root.createUniform(d.vec2i);
+  const scrollVolume = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [4, 8, 8],
+      in: { id: d.builtin.globalInvocationId },
+    })(({ id }) => {
+      'use gpu';
+      if (id.x >= ROW || id.y >= VOLUME || id.z >= STOREYS) return;
+      const from = d.vec2i(id.xy) + slide.$;
+      let word = d.u32(0);
+      if (from.x >= 0 && from.y >= 0 && from.x < ROW && from.y < VOLUME) word = generatedBefore.$[d.u32(from.x) + ROW * (d.u32(from.y) + VOLUME * id.z)];
+      else word = generatedWord(id);
+      cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = word;
+      if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(where.$.levels[0].xy + MARGIN, where.$.floor, 0);
+    }),
+  });
+  /** Where the volume's corner and floor stood when it was last generated, x, z and floor. */
+  const generatedAt = [Number.NaN, Number.NaN, Number.NaN];
 
   const voxels = volume.as('readonly');
   /** The kind of a cell of the volume, from its corner and floor. */
@@ -1002,12 +1034,19 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
         shape.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
       }
       if (shifted || counts.refill) {
-        fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
-        if (shifted && editor) {
-          pass.end();
-          editor.copy(frame);
-          pass = frame.encoder.beginComputePass();
-        }
+        // A move that keeps the floor and the land as generated slides the cells it keeps
+        const [x, z] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
+        const [dx, dz] = [x - generatedAt[0]!, z - generatedAt[1]!];
+        const slid = floor === generatedAt[2] && (whole & 1) === 0 && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME;
+        if (slid) {
+          slide.write(d.vec2i(dx / 4, dz));
+          scrollVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
+        } else fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
+        pass.end();
+        if (!slid || dx !== 0 || dz !== 0) root.unwrap(frame.encoder).copyBufferToBuffer(root.unwrap(volume), 16, root.unwrap(generated), 0, VOLUME * VOLUME * STOREYS);
+        generatedAt.splice(0, 3, x, z, floor);
+        if (shifted) editor?.copy(frame);
+        pass = frame.encoder.beginComputePass();
       }
       editor?.apply(pass, counts);
       if (shifted || counts.edits || counts.refill) {
@@ -1134,10 +1173,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor) {
     },
 
     initAsync: () =>
-      Promise.all([...[fillMaps, shape, release, fillVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
+      Promise.all([...[fillMaps, shape, release, fillVolume, scrollVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
 
     destroy() {
-      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, volume, roofs, grounds, shelters, far]) made.destroy();
+      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, volume, generated, roofs, grounds, shelters, far]) made.destroy();
       editor?.destroy();
     },
   };

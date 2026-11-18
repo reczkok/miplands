@@ -374,7 +374,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const without = [...parts.keys(), -1].map((left) => parts.flatMap((part, n) => (n === left ? [] : part.drawn)));
   let omitted = parts.length;
   let split = false;
-  const nearestOf = faces.nearestDepth.map((drawing) => nearest.add(drawing));
+  const nearestOf = [nearest.add(faces.nearestDepth[0]), nearest.add(faces.nearestDepth[1])];
   const fading = [fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
   const waves = [boxed.add(fluid.water), boxed.add(fluid.shelves), boxed.add(sea.tops)];
   const coverage = options.coverage && {
@@ -382,8 +382,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     counted: passes.create(root, screen, { probeSum: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
   };
   const covered = coverage && {
-    nearest: faces.coverage.nearest.map((drawing) => coverage.nearest.add(drawing)),
-    counted: faces.coverage.counted.map((drawing) => coverage.counted.add(drawing)),
+    nearest: [coverage.nearest.add(faces.coverage.nearest[0]), coverage.nearest.add(faces.coverage.nearest[1])],
+    counted: [coverage.counted.add(faces.coverage.counted[0]), coverage.counted.add(faces.coverage.counted[1])],
   };
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
@@ -1058,7 +1058,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
       const { stale, moved, wet } = terrain.record(frame, eye[0], eye[1], eye[2]);
       fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
-      faces.record(frame, stale, eye[0], eye[1], eye[2]);
+      faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
       sprays.record(frame);
       sea.record(frame, wet, moved);
       let bodiesNear = false;

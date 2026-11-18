@@ -114,14 +114,14 @@ export function create(faces: Faces, terrain: Terrain) {
     const nothing = Fringe({ position: NOWHERE, world: d.vec3f(), color: d.vec3f(), normal: d.vec3f(0, 1, 0), u: d.vec3f(), v: d.vec3f(), tile: d.vec2f(), local: d.vec2f(), size: d.vec2f(1), ranks: d.vec3f(), height: 0, top: 0, other0: d.vec4f(), other1: d.vec4f(), other2: d.vec4f(), meets: d.vec3f(), trunk: d.vec2f() });
     const coarse = instanceIndex >= GROVES[0] * GROVES[0];
     const shell = std.intdiv(vertexIndex, 18);
-    // The coarser level draws a tree as its crown's hull, one box
-    if (coarse && shell > 0) return nothing;
     const level = std.select(d.u32(0), d.u32(1), coarse);
     const spacing = d.i32(1) << level;
     const n = std.select(instanceIndex, instanceIndex - GROVES[0] * GROVES[0], coarse);
     const across = std.select(d.u32(GROVES[0]), d.u32(GROVES[1]), coarse);
     const origin = where.$.levels[level].xy;
     const square = std.bitShiftRight(origin, d.vec2u(3)) + d.vec2i(d.i32(n % across), d.i32(std.intdiv(n, across)));
+    // A grove wholly past where the fringe goes reads no land
+    if (std.distance((d.vec2f(square) + 0.5) * GROVE, view.position.xz) > GONE[1] + GROVE) return nothing;
     const trunk = trunkOf(square * GROVE);
     // The coarser level leaves the finer one's square to it
     const fine = trunk - where.$.levels[0].xy;
@@ -137,16 +137,11 @@ export function create(faces: Faces, terrain: Terrain) {
     const shown = std.smoothstep(NEAR[0], NEAR[1], away) * (1 - std.smoothstep(GONE[0], GONE[1], away));
     if (shown <= 0) return nothing;
 
-    // The box, as the level draws it: the crown's boxes on the finer level, its hull on the coarser
+    // The box, as both levels draw it: one of the crown's boxes
     const turn = turnOf(foot.xz);
     const crown = crownOf(tree.leaf, tree.tall, turn);
     const up = spanOf(crown.centre.y, crown.high);
-    let part = shapeBox(tree.leaf, tree.tall, turn, shell + 1);
-    if (coarse) {
-      const wide = spanOf(crown.centre.x, crown.wide);
-      const deep = spanOf(crown.centre.z, crown.wide);
-      part = Part({ low: d.vec3i(wide.x, up.x, deep.x), size: d.vec3i(wide.y, up.y, deep.y) });
-    }
+    const part = shapeBox(tree.leaf, tree.tall, turn, shell + 1);
     if (part.size.y <= 0) return nothing;
 
     // Of a box's two faces on an axis, only the one on the eye's side can face it
@@ -157,7 +152,7 @@ export function create(faces: Faces, terrain: Terrain) {
     const positive = std.dot(view.position - boxLow, d.vec3f(AXES.$[axis])) > depth * 0.5;
     const side = axis * 2 + std.select(d.u32(0), d.u32(1), positive);
     // A narrow box's face under or over the crown's wide middle lies inside it
-    if (!coarse && axis === 1 && ((shell === 0 && positive) || (shell === 3 && !positive))) return nothing;
+    if (axis === 1 && ((shell === 0 && positive) || (shell === 3 && !positive))) return nothing;
     const normal = d.vec3f(AXES.$[axis]) * std.select(d.f32(-1), d.f32(1), positive);
     const u = AXES.$[(axis + 1) % 3];
     const v = AXES.$[(axis + 2) % 3];
@@ -177,14 +172,9 @@ export function create(faces: Faces, terrain: Terrain) {
     const offset = d.vec2f(randf.sample(), randf.sample()) * 8;
     const corner0 = d.vec2f(std.dot(boxLow, d.vec3f(u)), std.dot(boxLow, d.vec3f(v)));
     const level0 = std.dot(boxLow, d.vec3f(AXES.$[axis])) + std.select(d.f32(0), depth, positive);
-    let meet0 = Meet({ rect: d.vec4f(), meets: MEETS.apart });
-    let meet1 = Meet({ rect: d.vec4f(), meets: MEETS.apart });
-    let meet2 = Meet({ rect: d.vec4f(), meets: MEETS.apart });
-    if (!coarse) {
-      meet0 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 1) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 1) % BOXES);
-      meet1 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 2) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 2) % BOXES);
-      meet2 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 3) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 3) % BOXES);
-    }
+    const meet0 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 1) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 1) % BOXES);
+    const meet1 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 2) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 2) % BOXES);
+    const meet2 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 3) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 3) % BOXES);
     return Fringe({
       position: view.viewProjection * d.vec4f(world, 1),
       world,
@@ -271,11 +261,8 @@ export function create(faces: Faces, terrain: Terrain) {
       pixelOf,
       color: passes.shaded,
       primitive: { topology: 'triangle-list', cullMode: 'none' },
-      // The finer level's groves with their crowns' boxes, then the coarser's with one hull each
-      draw: (pass) => {
-        pass.draw(BOXES * 18, GROVES[0] * GROVES[0]);
-        pass.draw(18, GROVES[1] * GROVES[1], 0, GROVES[0] * GROVES[0]);
-      },
+      // The finer level's groves, then the coarser's, each with its crown's boxes as the rings draw them
+      draw: (pass) => pass.draw(BOXES * 18, GROVES[0] * GROVES[0] + GROVES[1] * GROVES[1]),
     }),
   };
 }

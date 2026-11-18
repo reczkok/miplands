@@ -36,6 +36,8 @@ const SLICE = 3;
 const SLICES = 21;
 /** A column's tops carry this bit when it holds a floating stretch's band or a roof. */
 const HELD = 1 << 15;
+/** A caster's top is kept in sixteenths of a cell, so a shadow's edge moves on as the sun turns rather than stepping a cell. */
+const PARTS = 16;
 const REACHES = 32;
 
 const Aim = d.struct({
@@ -52,7 +54,7 @@ const Aim = d.struct({
 /**
  * A column's casters, from every caster and from those past the cascades' reach. The land, the
  * stretches from the ground up: the top and distance of the one that shades the column most, the
- * tops packed low then high, the low with `HELD` when a band or a roof follows. A floating stretch: the one that covers the column's top best, its
+ * tops packed low then high in sixteenths of a cell, the low with `HELD` when a band or a roof follows. A floating stretch: the one that covers the column's top best, its
  * top, bottom and how far the ray runs under or through it, in 11, 11 and 10 bits, 0 for none,
  * and the distance where the ray meets it. The roof: the bottom of the column's own highest
  * stretch over a gap in 11 bits, 0 for none, then a bit for each slice under it whose sun ray
@@ -96,6 +98,30 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   const indexOf = (level: number, cell: d.v2i) => {
     'use gpu';
     return d.u32((level * SPAN + cell.y) * SPAN + cell.x);
+  };
+
+  /** The top of a level's column's ground stretch: its height, or its first stretch's top where it holds stretches. */
+  const groundOf = (index: number) => {
+    'use gpu';
+    const block = map.$[HANDLES + index];
+    return std.select(d.f32(heightOf(map.$[index])), d.f32(topOf(map.$[block + 1])), block !== 0);
+  };
+  /**
+   * The land's height at `at` in a level, between its four nearest columns, so a step's caster
+   * rises and falls smoothly as the sun turns its ray across the columns.
+   */
+  const groundAt = (level: number, at: d.v2f) => {
+    'use gpu';
+    const corner = (at - d.vec2f(terrain.where.$.levels[level].xy)) / d.f32(d.i32(1) << d.u32(level)) - 0.5;
+    const base = d.vec2i(std.floor(corner));
+    const blend = std.fract(corner);
+    const low = d.vec2i(0);
+    const high = d.vec2i(SPAN - 1);
+    const near = groundOf(indexOf(level, std.clamp(base, low, high)));
+    const across = groundOf(indexOf(level, std.clamp(base + d.vec2i(1, 0), low, high)));
+    const ahead = groundOf(indexOf(level, std.clamp(base + d.vec2i(0, 1), low, high)));
+    const far = groundOf(indexOf(level, std.clamp(base + d.vec2i(1, 1), low, high)));
+    return std.mix(std.mix(near, across, blend.x), std.mix(ahead, far, blend.x), blend.y);
   };
 
   const trace = root.createComputePipeline({
@@ -176,11 +202,10 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         const step = std.max(d.f32(d.i32(1) << d.u32(reading)), along * STRIDE);
         const block = map.$[HANDLES + index];
         // The land is the stretch from the ground; each stretch over a gap shades a band of heights
-        let land = d.f32(heightOf(map.$[index]));
+        const land = groundAt(reading, at);
         // The stretch over a gap the last step crossed best, its bottom, top and where the ray met it
         let crossed = d.vec3f(0, 0, -1);
         if (block !== 0) {
-          land = d.f32(topOf(map.$[block + 1]));
           const count = map.$[block] & 0xffff;
           let best = d.f32(-1e9);
           for (let i = d.u32(2); i <= count; i++) {
@@ -217,7 +242,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         along += step;
       }
       written.$[own] = Column({
-        tops: d.u32(std.max(all.x, 0)) | (d.u32(std.max(far.x, 0)) << 16) | std.select(d.u32(0), d.u32(HELD), (allBand | farBand | roof) !== 0),
+        tops: d.u32(std.min(std.max(all.x, 0) * PARTS, HELD - 1)) | (d.u32(std.min(std.max(far.x, 0) * PARTS, 0xffff)) << 16) | std.select(d.u32(0), d.u32(HELD), (allBand | farBand | roof) !== 0),
         all: all.y,
         far: far.y,
         roof,
@@ -265,7 +290,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         const distance = d.vec2f(read.$[at].all, read.$[at].far);
         // A level's own step and the sun's disc soften the edge of a far caster's shadow
         const soft = distance * DISC + spacing * 0.5;
-        const above = height - (d.vec2f(d.f32(tops & (HELD - 1)), d.f32(tops >>> 16)) - distance * climb);
+        const above = height - (d.vec2f(d.f32(tops & (HELD - 1)), d.f32(tops >>> 16)) / PARTS - distance * climb);
         let share = std.smoothstep(std.neg(soft), soft, above);
         if ((tops & HELD) !== 0) {
           // Casters that shade one point take the darker of their shares, as one shadow

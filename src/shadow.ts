@@ -180,6 +180,8 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
    */
   const REDRAWN = Array.from({ length: MOVING }, (_, n) => (n % 2) * CASCADES + Math.floor(n / 2));
   let redrawn = REDRAWN.length - 1;
+  /** Where `fit` would place each still layer; a layer waits there for its turn to draw, keeping its old square. */
+  const wanted = Array.from({ length: MOVING }, () => ({ x: Number.NaN, y: 0, z: 0, half: 0 }));
   /** The uniform's bytes: each layer's clip space and texel, then the fade and the later set. */
   const words = new Float32Array(d.sizeOf(Sun) / 4);
   const flags = new Uint32Array(words.buffer);
@@ -245,11 +247,17 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       const x = Math.round(slice.x / grid) * grid;
       const y = Math.round(slice.y / grid) * grid;
       const z = Math.round(slice.z / grid) * grid;
-      const at = placed[set * CASCADES + k]!;
-      if (at.half !== half || at.x !== x || at.y !== y || at.z !== z) place(set * CASCADES + k, aim, x, y, z, half);
+      const layer = set * CASCADES + k;
+      Object.assign(wanted[layer]!, { x, y, z, half });
+      if (Number.isNaN(placed[layer]!.x)) place(layer, aim, x, y, z, half);
     }
     return true;
   }
+  /** Whether a still layer stands where `fit` would place it. */
+  const fitted = (layer: number) => {
+    const [at, want] = [placed[layer]!, wanted[layer]!];
+    return at.half === want.half && at.x === want.x && at.y === want.y && at.z === want.z;
+  };
 
   return {
     sunlit,
@@ -302,15 +310,22 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         if (rebuilt || edited || slid) at.outdated = true;
       }
       if (settled && (rebuilt || edited)) redrawn = REDRAWN.length - 1;
-      for (let n = 1; n <= REDRAWN.length; n++) {
-        const layer = REDRAWN[(redrawn + n) % REDRAWN.length]!;
-        if (!placed[layer]!.outdated || placed[layer]!.stale) continue;
-        placed[layer]!.stale = true;
-        redrawn = (redrawn + n) % REDRAWN.length;
-        break;
+
+      const fits = fit(0) && fit(1);
+      // One still layer draws a frame, in turn: one the view moved off, placed anew, or one outdated
+      if (fits && !placed.some((at, layer) => layer < MOVING && at.stale)) {
+        for (let n = 1; n <= REDRAWN.length; n++) {
+          const layer = REDRAWN[(redrawn + n) % REDRAWN.length]!;
+          const at = placed[layer]!;
+          if (fitted(layer) && !at.outdated) continue;
+          if (fitted(layer)) at.stale = true;
+          else place(layer, aims[Math.floor(layer / CASCADES)]!, wanted[layer]!.x, wanted[layer]!.y, wanted[layer]!.z, wanted[layer]!.half);
+          redrawn = (redrawn + n) % REDRAWN.length;
+          break;
+        }
       }
 
-      if (fit(0) && fit(1)) {
+      if (fits) {
         // The bodies cast along the later aim, so their shadows turn with the land's
         const aim = aims[later]!;
         const texel = (2 * AROUND) / SIZE;

@@ -11,7 +11,7 @@ import {
   type Frame,
 } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { d, std, tgpu, type Configurable, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME } from './cells.ts';
 import { REACH as BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
@@ -362,8 +362,25 @@ const Corner = d.struct({
 });
 const Seen = d.struct({ color: d.vec4f });
 const Box = d.struct({ low: d.vec3f, extent: d.vec3f, cell: d.f32 });
-/** The groups of the rings' faces in view: those clear of the fades, and those in them. */
-const [CLEAR, FADES] = [0, 1];
+/**
+ * The groups of the rings' faces in view: those clear of the fades, and those in them, each
+ * again `RICHER` on for the faces near stretches or a lake.
+ */
+const [CLEAR, FADES, RICHER] = [0, 1, 2];
+/**
+ * Whether a drawing of faces reads the columns' stretches and the lakes around its corners. A
+ * vertex shader that holds those lookups runs slower everywhere, even where they find nothing, so
+ * the faces away from stretches and lakes draw from the same definition with this false, which
+ * compiles the lookups to what they find there.
+ */
+const RICH = tgpu.slot(true);
+/** Fills a drawing of faces that never stands near stretches or lakes. */
+const plainly = () => (cfg: Configurable) => cfg.with(RICH, false);
+/** Cells a side of the tiles the rings' faces are classed by, and how many tiles a side a level's map holds. */
+const TILE = 4;
+const TILES = SPAN / TILE;
+/** How many tiles each way a tile's stretches and lakes reach the faces they class. */
+const SPREAD = 2;
 /**
  * Layers of patterns: one for each kind up to bark, the grass side in place of air, then the
  * trunk's ends. Ash and clay borrow stone's and sand's.
@@ -399,6 +416,9 @@ export function create(
   const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
   const list = root.createBuffer(d.arrayOf(Face, LISTED)).$usage('storage');
   const draws = root.createBuffer(d.arrayOf(Draw, REGIONS)).$usage('storage', 'indirect');
+  // A word a tile of each level's map: whether it holds stretches or a lake's cell, then whether one within `SPREAD` tiles does
+  const marks = root.createBuffer(d.arrayOf(d.u32, LEVELS * TILES * TILES)).$usage('storage');
+  const spread = root.createBuffer(d.arrayOf(d.u32, LEVELS * TILES * TILES)).$usage('storage');
   const stale = root.createUniform(d.u32);
   /** The regions drawn, a bit each: a ring the eye stands too high over to see is left out. */
   const drawn = root.createUniform(d.u32, (1 << REGIONS) - 1);
@@ -409,6 +429,9 @@ export function create(
     decode: (bytes) => new Uint32Array(bytes.slice(0)),
   });
   const faces = list.as('mutable');
+  const marked = marks.as('mutable');
+  const near = spread.as('mutable');
+  const nearRead = spread.as('readonly');
   const counts = draws.as('mutable');
   const listed = list.as('readonly');
   const map = terrain.maps.as('readonly');
@@ -464,10 +487,16 @@ export function create(
   };
 
   /** The block of runs a cell of `level`'s map holds, or 0 where its column is its top alone. */
-  const blockAt = (level: number, cell: d.v2i) => {
+  const handleAt = (level: number, cell: d.v2i) => {
     'use gpu';
     const held = std.clamp(cell, d.vec2i(), d.vec2i(SPAN - 1));
     return map.$[HANDLES + (d.u32(level) * SPAN + d.u32(held.y)) * SPAN + d.u32(held.x)];
+  };
+  /** The block a ring's face shapes by, 0 where `RICH` is off, as the faces away from stretches need none. */
+  const blockAt = (level: number, cell: d.v2i) => {
+    'use gpu';
+    if (!RICH.$) return d.u32(0);
+    return handleAt(level, cell);
   };
   /** How many runs a cell's column holds, from its block or, where it has none, its top. */
   const countIn = (block: number, top: number) => {
@@ -493,7 +522,8 @@ export function create(
    */
   const coverIn = (level: number, cell: d.v2i, eye: number) => {
     'use gpu';
-    const block = blockAt(level, cell);
+    // Read whatever `RICH` is: the volume's roofed faces see the sky through it
+    const block = handleAt(level, cell);
     const column = columnAt(level, cell);
     const top = d.f32(heightOf(column));
     if (block === 0) return d.vec3f(top, 1e4, top);
@@ -885,6 +915,41 @@ export function create(
     }),
   });
 
+  /** Marks each tile of each level's map that holds a column of stretches or a lake's cell. */
+  const markTiles = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [8, 8, 1],
+      in: { id: d.builtin.globalInvocationId },
+    })(({ id }) => {
+      'use gpu';
+      if (id.x >= TILES || id.y >= TILES || id.z >= LEVELS) return;
+      let held = d.u32(0);
+      for (let n = d.u32(0); n < TILE * TILE; n++) {
+        const at = (id.z * SPAN + id.y * TILE + std.intdiv(n, TILE)) * SPAN + id.x * TILE + (n % TILE);
+        if (map.$[HANDLES + at] !== 0 || (map.$[WATERS + at] & 3) === Water.pool) held = 1;
+      }
+      marked.$[(id.z * TILES + id.y) * TILES + id.x] = held;
+    }),
+  });
+  /** Spreads the marks `SPREAD` tiles each way, as far as a face's corners look from its tile. */
+  const spreadTiles = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [8, 8, 1],
+      in: { id: d.builtin.globalInvocationId },
+    })(({ id }) => {
+      'use gpu';
+      if (id.x >= TILES || id.y >= TILES || id.z >= LEVELS) return;
+      let held = d.u32(0);
+      for (let z = -SPREAD; z <= SPREAD; z++) {
+        for (let x = -SPREAD; x <= SPREAD; x++) {
+          const tile = std.clamp(d.vec2i(id.xy) + d.vec2i(x, z), d.vec2i(), d.vec2i(TILES - 1));
+          held = held | marked.$[(id.z * TILES + d.u32(tile.y)) * TILES + d.u32(tile.x)];
+        }
+      }
+      near.$[(id.z * TILES + id.y) * TILES + id.x] = held;
+    }),
+  });
+
   /** The land at a corner of `level`'s cells, `corner` half cells from its origin, as the land there stands at about `y`: the mean of the cells around it that rise or fall gently from there. */
   const cornerGround = (level: number, corner: d.v2i, y: number) => {
     'use gpu';
@@ -933,6 +998,7 @@ export function create(
     ground /= d.f32((1 + odd.x) * (1 + odd.y));
     // A corner no lake's cell touches lies a cell or more from every lake
     if (wet === 0 && odd.x + odd.y === 0) return d.vec2f(ground, wet);
+    if (!RICH.$) return d.vec2f(ground, wet);
     // The highest lake within two half cells, and how far the nearest of its cells lies, in half cells
     let lake = d.f32(-1);
     let near = d.f32(2);
@@ -1161,12 +1227,23 @@ export function create(
   const fadingOf = (i: number) => {
     'use gpu';
     const index = STARTS[1]! + i;
-    const region = regionOf(listed.$[index].shade);
+    const face = listed.$[index];
+    const region = regionOf(face.shade);
     const box = boxOf(index);
     const reach = reachesOf(box);
     const fadesOut = region < REGIONS - 1 && reach.y > FADE * box.cell;
     const comesIn = std.select(reach.x * 2 < (FADE + FADING) * box.cell, reach.z < HANDOVER[1], region === 1);
-    return std.select(d.u32(CLEAR), d.u32(FADES), fadesOut || comesIn);
+    // Near stretches or a lake, at its level or the coarser one it slides and turns to, a face's
+    // corners read them; a hung face stands on stretches
+    let rich = (face.shape & (HUNG << DIRECTION_SHIFT)) !== 0;
+    const level = d.i32(region) - 1;
+    for (let l = level; l < std.min(level + 2, LEVELS); l++) {
+      for (let end = 0; end < 2; end++) {
+        const tile = std.clamp(std.bitShiftRight(cellUnder(l, box.low.xz + box.extent.xz * d.f32(end)), d.vec2u(2)), d.vec2i(), d.vec2i(TILES - 1));
+        if (nearRead.$[(d.u32(l) * TILES + d.u32(tile.y)) * TILES + d.u32(tile.x)] !== 0) rich = true;
+      }
+    }
+    return std.select(d.u32(CLEAR), d.u32(FADES), fadesOut || comesIn) + std.select(d.u32(0), d.u32(RICHER), rich);
   };
   /**
    * The rings' faces the eye may see, listed again every frame by whether they fade: placing a
@@ -1176,7 +1253,7 @@ export function create(
     capacity: LISTED - STARTS[1]!,
     alive: tgpu.fn([d.u32], d.bool)(listedInView).pipe(eye.inject()),
     group: tgpu.fn([d.u32], d.u32)(fadingOf).pipe(eye.inject()),
-    draws: [{ vertexCount: 4 }, { vertexCount: 4 }],
+    draws: [{ vertexCount: 4 }, { vertexCount: 4 }, { vertexCount: 4 }, { vertexCount: 4 }],
     label: 'rings in view',
   });
   /** The corners of a ring's face in view, one face to an instance, as a strip of two triangles. */
@@ -1184,13 +1261,18 @@ export function create(
     'use gpu';
     return d.vec2f(d.f32(vertexIndex & 1), d.f32(vertexIndex >>> 1));
   };
+  /** The group of the rings' faces in view a drawing of `group` draws, as `RICH` fills it. */
+  const classOf = (group: number) => {
+    'use gpu';
+    return d.u32(group) + std.select(d.u32(0), d.u32(RICHER), RICH.$);
+  };
   const clearAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    return cornerAt(STARTS[1]! + inView.slot(CLEAR, instanceIndex), stripOf(vertexIndex));
+    return cornerAt(STARTS[1]! + inView.slot(classOf(CLEAR), instanceIndex), stripOf(vertexIndex));
   };
   const fadingAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    const corner = cornerAt(STARTS[1]! + inView.slot(FADES, instanceIndex), stripOf(vertexIndex));
+    const corner = cornerAt(STARTS[1]! + inView.slot(classOf(FADES), instanceIndex), stripOf(vertexIndex));
     corner.position.z *= 1 - d.f32(regionOf(corner.shade)) * PUSH;
     return corner;
   };
@@ -1827,6 +1909,34 @@ export function create(
   const drawRegions = (first: number, end: number) => (pass: TgpuRenderCommands) => {
     for (let region = first; region < end; region++) pass.drawIndirect(draws, region * DRAW);
   };
+  /**
+   * A drawing of the rings' faces in view of `group`, as two pipelines from its one definition:
+   * one draws the faces away from stretches and lakes with `RICH` false, the other the rest.
+   */
+  const classed = <P>(drawing: Omit<passes.Drawing<typeof Corner, P>, 'draw'>, group: number): passes.Compound<P, d.Infer<typeof Corner>> => ({
+    build(into) {
+      const [plain, rich] = [false, true].map((full) =>
+        into.add({
+          ...drawing,
+          inject: () => (cfg: Configurable) => (drawing.inject?.()(cfg) ?? cfg).with(RICH, full),
+          draw: (pass: TgpuRenderCommands) => inView.draw(pass, group + (full ? RICHER : 0)),
+        } as passes.Drawing<typeof Corner, P>),
+      ) as [passes.Drawn, passes.Drawn];
+      return {
+        draw(pass) {
+          plain.draw(pass);
+          rich.draw(pass);
+        },
+        initAsync: async () => {
+          await Promise.all([plain.initAsync(), rich.initAsync()]);
+        },
+        destroy() {
+          plain.destroy();
+          rich.destroy();
+        },
+      };
+    },
+  });
   const primitive = { cullMode: 'back' } as const;
   const strip = { topology: 'triangle-strip', cullMode: 'back' } as const;
 
@@ -1877,6 +1987,7 @@ export function create(
       pixelOf,
       color: passes.shaded,
       primitive,
+      inject: plainly,
       draw: drawRegions(0, 1),
     }),
     /** The nearest depth of the land where levels fade, which the passes that fade read. */
@@ -1890,17 +2001,20 @@ export function create(
         at: volumeAt(true),
         invariant: true,
         primitive,
+        inject: plainly,
         draw: drawRegions(0, 1),
       }),
-      passes.drawing({
-        label: 'nearest fading depth',
-        Vertex: Corner,
-        at: fadingAt,
-        invariant: true,
-        primitive: strip,
-        draw: (pass) => inView.draw(pass, FADES),
-      }),
-    ],
+      classed(
+        {
+          label: 'nearest fading depth',
+          Vertex: Corner,
+          at: fadingAt,
+          invariant: true,
+          primitive: strip,
+        },
+        FADES,
+      ),
+    ] as const,
     /**
      * The volume's faces out where it gives way to level 0's ring, as the rings' fading faces
      * draw: their depth, then their colour where it stands.
@@ -1912,6 +2026,7 @@ export function create(
       cutout: volumeDropped,
       invariant: true,
       primitive,
+      inject: plainly,
       draw: drawRegions(0, 1),
     }),
     handover: passes.drawing({
@@ -1924,18 +2039,21 @@ export function create(
       invariant: true,
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
       primitive,
+      inject: plainly,
       draw: drawRegions(0, 1),
     }),
     /** The rings' faces in view that stand clear of where their levels fade. */
-    rings: passes.drawing({
-      label: 'rings',
-      Vertex: Corner,
-      at: clearAt,
-      pixelOf,
-      color: passes.shaded,
-      primitive: strip,
-      draw: (pass) => inView.draw(pass, CLEAR),
-    }),
+    rings: classed(
+      {
+        label: 'rings',
+        Vertex: Corner,
+        at: clearAt,
+        pixelOf,
+        color: passes.shaded,
+        primitive: strip,
+      },
+      CLEAR,
+    ),
     /**
      * The rings' faces in view where their levels fade from each into the next, in two drawings:
      * first the depth of the pixels each keeps, then their colour where that depth stands, so no
@@ -1943,26 +2061,30 @@ export function create(
      * pass drops nothing itself: `equal` passes only the kept depth, and `PUSH` keeps two levels'
      * level land from sharing it.
      */
-    fadingDepth: passes.drawing({
-      label: 'fading ring depth',
-      Vertex: Corner,
-      at: fadingAt,
-      cutout: ringDropped,
-      invariant: true,
-      primitive: strip,
-      draw: (pass) => inView.draw(pass, FADES),
-    }),
-    fading: passes.drawing({
-      label: 'fading rings',
-      Vertex: Corner,
-      at: fadingAt,
-      pixelOf,
-      color: passes.shaded,
-      invariant: true,
-      depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
-      primitive: strip,
-      draw: (pass) => inView.draw(pass, FADES),
-    }),
+    fadingDepth: classed(
+      {
+        label: 'fading ring depth',
+        Vertex: Corner,
+        at: fadingAt,
+        cutout: ringDropped,
+        invariant: true,
+        primitive: strip,
+      },
+      FADES,
+    ),
+    fading: classed(
+      {
+        label: 'fading rings',
+        Vertex: Corner,
+        at: fadingAt,
+        pixelOf,
+        color: passes.shaded,
+        invariant: true,
+        depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
+        primitive: strip,
+      },
+      FADES,
+    ),
     /**
      * For the coverage test, drawn after the scene over its depth. `nearest` keeps, as the largest
      * `1 / distance`, the fading land at or behind each pixel's depth in red and the part of it a
@@ -1971,22 +2093,24 @@ export function create(
      */
     coverage: {
       nearest: [
-        passes.drawing({
-          label: 'coverage, nearest fading rings',
-          Vertex: Corner,
-          at: fadingAt,
-          pixelOf: (corner: d.Infer<typeof Corner>) => {
-            'use gpu';
-            const near = std.select(d.f32(0), 1 / std.length(corner.near), fadingIn(ringFade(corner)));
-            return Seen({ color: d.vec4f(near, std.select(d.f32(0), near, !ringDropped(corner)), 0, 0) });
+        classed(
+          {
+            label: 'coverage, nearest fading rings',
+            Vertex: Corner,
+            at: fadingAt,
+            pixelOf: (corner: d.Infer<typeof Corner>) => {
+              'use gpu';
+              const near = std.select(d.f32(0), 1 / std.length(corner.near), fadingIn(ringFade(corner)));
+              return Seen({ color: d.vec4f(near, std.select(d.f32(0), near, !ringDropped(corner)), 0, 0) });
+            },
+            color: passes.shaded,
+            blend: { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } },
+            invariant: true,
+            depthStencil: { depthWriteEnabled: false, depthCompare: 'less-equal' },
+            primitive: strip,
           },
-          color: passes.shaded,
-          blend: { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } },
-          invariant: true,
-          depthStencil: { depthWriteEnabled: false, depthCompare: 'less-equal' },
-          primitive: strip,
-          draw: (pass) => inView.draw(pass, FADES),
-        }),
+          FADES,
+        ),
         passes.drawing({
           label: 'coverage, nearest hand-over',
           Vertex: Corner,
@@ -2001,25 +2125,28 @@ export function create(
           invariant: true,
           depthStencil: { depthWriteEnabled: false, depthCompare: 'less-equal' },
           primitive,
+          inject: plainly,
           draw: drawRegions(0, 1),
         }),
-      ],
+      ] as const,
       counted: [
-        passes.drawing({
-          label: 'coverage, fading rings drawn',
-          Vertex: Corner,
-          at: fadingAt,
-          pixelOf: () => {
-            'use gpu';
-            return Seen({ color: d.vec4f(1, 0, 0, 0) });
+        classed(
+          {
+            label: 'coverage, fading rings drawn',
+            Vertex: Corner,
+            at: fadingAt,
+            pixelOf: () => {
+              'use gpu';
+              return Seen({ color: d.vec4f(1, 0, 0, 0) });
+            },
+            color: passes.shaded,
+            blend: { color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' } },
+            invariant: true,
+            depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
+            primitive: strip,
           },
-          color: passes.shaded,
-          blend: { color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' } },
-          invariant: true,
-          depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
-          primitive: strip,
-          draw: (pass) => inView.draw(pass, FADES),
-        }),
+          FADES,
+        ),
         passes.drawing({
           label: 'coverage, hand-over drawn',
           Vertex: Corner,
@@ -2034,9 +2161,10 @@ export function create(
           invariant: true,
           depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
           primitive,
+          inject: plainly,
           draw: drawRegions(0, 1),
         }),
-      ],
+      ] as const,
     },
     /** The near regions alone, for the sun's shadow. */
     caster: passes.drawing({
@@ -2056,9 +2184,11 @@ export function create(
     /**
      * Lists the faces of the regions `regions` has a bit for, after the terrain's own passes, and
      * every frame the rings' faces in view, leaving out a ring the eye at `x, y, z` stands higher
-     * over than where it has faded out, over all its land that could be that near.
+     * over than where it has faded out, over all its land that could be that near. The tiles near
+     * stretches and lakes are marked again where a ring's maps or water words changed, as `wet`
+     * has a bit for each ring whose water changed.
      */
-    record(frame: Frame, regions: number, x: number, y: number, z: number) {
+    record(frame: Frame, regions: number, wet: number, x: number, y: number, z: number) {
       if (regions !== 0) stale.write(regions);
       let shown = (1 << REGIONS) - 1;
       for (let region = 1; region < REGIONS - 1; region++) {
@@ -2074,6 +2204,10 @@ export function create(
       const pass = frame.encoder.beginComputePass();
       if (regions & 1) listVolume.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8, STOREYS / 4);
       if (regions >> 1) listRings.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
+      if ((regions | wet) >> 1) {
+        markTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
+        spreadTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
+      }
       inView.compact(pass);
       pass.end();
       if (regions === 0) return;
@@ -2081,10 +2215,10 @@ export function create(
       counted.capture(frame);
     },
 
-    initAsync: () => Promise.all([listVolume.initAsync(), listRings.initAsync(), inView.initAsync()]),
+    initAsync: () => Promise.all([listVolume.initAsync(), listRings.initAsync(), markTiles.initAsync(), spreadTiles.initAsync(), inView.initAsync()]),
 
     destroy() {
-      for (const made of [list, draws, counted, texture, inView]) made.destroy();
+      for (const made of [list, draws, marks, spread, counted, texture, inView]) made.destroy();
     },
   };
 }
