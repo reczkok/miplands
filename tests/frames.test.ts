@@ -27,9 +27,9 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
     loam.put(x, 60, z, Kind.lamp);
   };
 
-  // A mesh pool compiles its own kernel as each shape goes in, while loading: the Cinderknolls'
-  // box, the wisps' core and ring, and the birds' box; and noise's 2D gradients fill their cache
-  expect(log.blocking).toBe(5);
+  // A mesh pool compiles its own kernel as each shape goes in, while loading: the stilts' box and
+  // ring, the wisps' core and ring, and the birds' box; and noise's 2D gradients fill their cache
+  expect(log.blocking).toBe(6);
   run(4);
   // A readback makes each of its staging buffers at its first copy into it, so three rebuilds
   // go by before the mirror's and the face counts' rings are whole. The first night makes one
@@ -50,7 +50,7 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   loam.day.skip();
   expect(run(30)).toBeGreaterThan(steady);
   expect(log.counts()).toEqual(before);
-  expect(log.blocking).toBe(5);
+  expect(log.blocking).toBe(6);
   loam.destroy();
 });
 

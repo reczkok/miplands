@@ -21,8 +21,8 @@ import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
 import * as bodiesOf from './bodies.ts';
+import * as stiltsOf from './stilts.ts';
 import * as brushesOf from './brushes.ts';
-import * as creaturesOf from './creatures.ts';
 import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
@@ -53,6 +53,8 @@ const RUSH = 0.3;
 const RUSHING = [12, 55] as const;
 /** How much wider the view kicks out as a caught wisp's surge starts, on wings and on foot. */
 const KICK = [0.34, 0.12] as const;
+/** How much harder the wind streaks past the eye at the start of a caught wisp's surge: a gust, not a rush. */
+const SURGE_GUST = 0.25;
 /** How far the camera banks for each radian a second the view turns on open wings, and at most. */
 const BANK = 0.14;
 const BANKED = 0.4;
@@ -99,14 +101,10 @@ const SHAKE = { reach: 0.35, dies: 5 };
 const MOUND = 2.6;
 /** Where, in radii from a burst, the cells lie whose kinds its chips show. */
 const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0, -0.2, 0.4], [0, -0.2, -0.4]] as const;
-/** The crater a Cinderknoll's burst leaves. */
-const KNOLL_CRATER = 2.6;
 /** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
 const SPRING = { rate: 6, reach: 1, seconds: 20 };
 /** Spray off the churn where falls land, as puffs a second from water churned this hard, within this far of the eye. */
 const SPRAY = { rate: 5, full: 3, near: 90 };
-/** Embers a Cinderknoll's vents breathe out, a second at its night glow, from this high over its feet. */
-const EMBERS = { rate: 6, height: 1.3 };
 /** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
 const POOL_LIGHT = { count: 3, intensity: 260, full: 120, reach: 14, height: 4, every: 0.25 };
 /** A blast into a volcano's hot rock lets lava well up from its floor, in cells a second, for a while. */
@@ -126,7 +124,6 @@ const TREE_TALL = 24;
 const PIECE = 4000;
 /** Whether a kind is a tree's: its wood, leaves or a kind of tree's crown or bark. */
 const grown = (kind: number) => kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
-const KNOLLS = 5;
 /**
  * Where the player starts, on the south shore of a lake, and the way they face: across the water to
  * a range of mountains, the low sun to their left. They stand on the ground there once it is known.
@@ -286,10 +283,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const sprays = spraysOf.create(root, faces, terrain, time, view);
   const fringes = fringesOf.create(faces, terrain);
   const effects = effectsOf.create(root, view);
-  const creatures = creaturesOf.create(blocks, player, KNOLLS, flare, Math.random, (x, y, z) =>
-    effects.chip(Math.floor(x), Math.floor(y) - 1, Math.floor(z), blocks.get(Math.floor(x), Math.floor(y) - 1, Math.floor(z))),
+  const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: (x, z) => fluid.depthsAt(x, z)?.water }, (x, y, z, size) =>
+    bodies.ripple(x, y, z, size),
   );
-  const bodies = bodiesOf.create(root, creatures, lamps);
+  const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain.surfaceAt);
   const brushes = brushesOf.create(root, {
     blocks,
@@ -387,7 +384,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), ...effects.drawings.map((drawing) => aloft.add(drawing))];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing))];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -475,12 +472,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { solid },
     (at, radius, charge) => (charge.big ? burstBig(at, charge) : explode(at, radius)),
   );
-
-  /** A Cinderknoll flaring where it stands: a burst carves a crater of its own. */
-  function flare(x: number, y: number, z: number, burst: boolean) {
-    effects.spark(x, y, z, burst);
-    if (burst) explode([x, y - 0.6, z], KNOLL_CRATER);
-  }
 
   /**
    * A blast at a point: the crater it carves and the rock it scorches, the chips, dust and
@@ -688,14 +679,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
   }
 
-  /** Lets embers rise from the vents of each Cinderknoll that glows, more the brighter it glows. */
-  function smoulder(dt: number) {
-    creatures.actors.forEach((actor, i) => {
-      if (!creatures.shown(i) || Math.random() > dt * EMBERS.rate * creatures.glow(i) * 2) return;
-      effects.ember([actor.x, actor.y + EMBERS.height - actor.sunk, actor.z]);
-    });
-  }
-
   /**
    * Sets the glass lava leaves where it met water and the rock it cools into, and burns what grows
    * where hot lava ran.
@@ -778,7 +761,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     blocks,
     /** The scene's targets, for tests that read the picture before TAA. */
     screen,
-    creatures,
+    stilts,
     terrain,
     fluid,
     sea,
@@ -810,13 +793,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       selected = kind;
     },
 
-    /** Strikes the Cinderknoll the player aims at, or digs out the cell behind it. */
+    /** Digs out the cell the player aims at. */
     dig() {
       if (refused()) return;
       const { aim } = player;
-      const direction = playerOf.facing(player.yaw, player.pitch);
-      const knoll = creatures.aimed(player.eye, direction, playerOf.REACH);
-      if (knoll >= 0) return creatures.hit(knoll);
       if (!aim.found) return;
       effects.chip(aim.x, aim.y, aim.z, blocks.get(aim.x, aim.y, aim.z));
       put(aim.x, aim.y, aim.z, Kind.air);
@@ -943,12 +923,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         if (!started) {
           const [x, , z] = player.position.map(Math.floor) as [number, number, number];
           player.position[1] = blocks.ground(x, z);
-          creatures.scatter();
         }
         started = true;
         player.update(frame.dt);
-        creatures.daylight(day.dark);
-        creatures.update(frame.dt);
         blasts.update(frame.dt);
         for (const charge of blasts.burning) {
           if (!charge.big) effects.fizz(charge.position);
@@ -969,8 +946,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           flashes.splice(n, 1);
         }
       }
-      bodies.update(frame.dt);
-      smoulder(frame.dt);
+      stilts.daylight(day.dark);
+      stilts.update(frame.dt, player.eye);
+      bodies.update(frame.dt, player.eye);
       const caught = wisps.update(frame.dt, player.position);
       if (caught) {
         player.boost();
@@ -1024,8 +1002,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       showing.depths[1] = (-near * FAR) / (FAR - near);
       shown.patch(showing);
 
-      for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + player.surge);
-      effects.wind(eye, gliding ? gust : calm);
+      for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + SURGE_GUST * player.surge);
+      effects.wind(eye, gliding ? gust : calm, skimmed);
       effects.trail(eye, gliding ? velocity : calm, player.surge);
       birds.update(frame.dt, eye[0], eye[2]);
       effects.record(frame, player.position, day.dark);
@@ -1061,11 +1039,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
       sprays.record(frame);
       sea.record(frame, wet, moved);
-      let bodiesNear = false;
-      for (let i = 0; i < creatures.actors.length && !bodiesNear; i++) {
-        const actor = creatures.actors[i]!;
-        bodiesNear = creatures.shown(i) && Math.hypot(actor.x - eye[0], actor.z - eye[2]) < shadowOf.AROUND * 1.5;
-      }
+      const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
       const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
       sheet.record(frame, eye, frame.time);
       shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0, (stale & 0b111) !== 0);

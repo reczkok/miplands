@@ -442,7 +442,7 @@ export function create(
     get hour() {
       return hour;
     },
-    /** Whether the sun is down, when the Cinderknolls wake and the fireflies come out. */
+    /** Whether the sun is down, when the stilts fold down and the fireflies come out. */
     get dark() {
       return sunAt(hour).y < -0.02;
     },

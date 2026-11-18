@@ -3,7 +3,6 @@ import * as blastsOf from '../src/blasts.ts';
 import * as blocksOf from '../src/blocks.ts';
 import { applied, compose, Mode, ruleOf } from '../src/bricks.ts';
 import { Kind, SEA, STOREYS, VOLUME, woody } from '../src/cells.ts';
-import * as creaturesOf from '../src/creatures.ts';
 import * as playerOf from '../src/player.ts';
 
 /** A field of soil under `floor` with `walls` on it and a sea up to `sea`, open to edits. */
@@ -19,8 +18,6 @@ function field(floor = 10, walls = (_x: number, _y: number, _z: number) => false
       y < sea && get(Math.floor(x), Math.floor(y), Math.floor(z)) === Kind.air,
   };
 }
-
-const seeded = (seed = 7) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 
 function standing(world: playerOf.World, x: number, y: number, z: number) {
   const player = playerOf.create(world);
@@ -400,97 +397,5 @@ describe('a blast', () => {
     blocks.adopt(land(), 0, 0, 0);
     expect(blocks.get(64, SEA + 4, 64)).toBe(Kind.air);
     expect(blocks.get(64, SEA + 5, 64)).toBe(Kind.sand);
-  });
-});
-
-describe('a Cinderknoll', () => {
-  function night(far = 6.5) {
-    const world = field();
-    world.set(3, 9, 0, Kind.stone);
-    const prey = { position: [0.5, 10, 0.5], shove: vi.fn() };
-    const flare = vi.fn();
-    const knolls = creaturesOf.create(world, prey, 1, flare, seeded());
-    Object.assign(knolls.actors[0]!, { x: far, y: 10, z: 0.5 });
-    const { Knoll, runner } = knolls;
-    /** Steps until the actor is in `state`, and returns the states it went through. */
-    const until = (state: number, seconds = 12) => {
-      const seen = [runner.state(0)];
-      for (let n = 0; n < seconds * 60 && runner.state(0) !== state; n++) {
-        knolls.update(1 / 60);
-        if (runner.state(0) !== seen.at(-1)) seen.push(runner.state(0));
-      }
-      return seen;
-    };
-    return { world, prey, flare, knolls, Knoll, runner, until };
-  }
-
-  it('waddles over the ground a little each frame, never jumping', () => {
-    const { knolls, Knoll, runner } = night(12.5);
-    knolls.daylight(true);
-    const actor = knolls.actors[0]!;
-    let [x, y, z] = [actor.x, actor.y, actor.z];
-    let most = 0;
-    let walked = 0;
-    for (let n = 0; n < 600 && runner.state(0) !== Knoll.fuse; n++) {
-      knolls.update(1 / 60);
-      most = Math.max(most, Math.hypot(actor.x - x, actor.y - y, actor.z - z));
-      walked += Math.hypot(actor.x - x, actor.z - z);
-      [x, y, z] = [actor.x, actor.y, actor.z];
-    }
-    expect(walked).toBeGreaterThan(4);
-    expect(most).toBeLessThan(0.08);
-  });
-
-  it('rests by day, stalks the player at dusk and bursts beside them', () => {
-    const { prey, flare, knolls, Knoll, runner, until } = night();
-    for (let n = 0; n < 120; n++) knolls.update(1 / 60);
-    expect(runner.state(0)).toBe(Knoll.rest);
-
-    knolls.daylight(true);
-    const seen = until(Knoll.gone);
-    expect(seen.slice(0, 5)).toEqual([Knoll.rest, Knoll.wake, Knoll.idle, Knoll.notice, Knoll.stalk]);
-    expect(seen.slice(-3)).toEqual([Knoll.fuse, Knoll.burst, Knoll.gone]);
-    expect(knolls.bursts).toBe(1);
-    expect(flare).toHaveBeenCalledWith(expect.any(Number), 10.4, expect.closeTo(0.5), true);
-
-    expect(Math.abs(knolls.actors[0]!.x - 0.5)).toBeLessThan(2.5);
-    expect(prey.shove.mock.calls[0]![0]).toBeCloseTo(-9);
-    expect(knolls.shown(0)).toBe(false);
-  });
-
-  it('calms down when the player backs away from its fuse', () => {
-    const { prey, knolls, Knoll, runner, until } = night();
-    knolls.daylight(true);
-    until(Knoll.fuse);
-    expect(runner.state(0)).toBe(Knoll.fuse);
-    for (let n = 0; n < 6; n++) knolls.update(1 / 60);
-    expect(knolls.glow(0)).toBeGreaterThan(1);
-
-    prey.position[0] = -6;
-    for (let n = 0; n < 150; n++) knolls.update(1 / 60);
-    expect(knolls.bursts).toBe(0);
-    expect(runner.state(0)).not.toBe(Knoll.fuse);
-  });
-
-  it('pops under two hits, harming nothing, and comes back far away', () => {
-    const { world, prey, flare, knolls, Knoll, runner, until } = night(2.5);
-    expect(knolls.aimed([0.5, 10.4, 0.5], [1, 0, 0], 5)).toBe(0);
-    knolls.hit(0);
-    knolls.update(1 / 60);
-    expect(runner.state(0)).toBe(Knoll.stunned);
-    knolls.hit(0);
-    knolls.update(1 / 60);
-    expect(runner.state(0)).toBe(Knoll.popped);
-    expect(knolls.aimed([0.5, 10.4, 0.5], [1, 0, 0], 8)).toBe(-1);
-    until(Knoll.gone);
-    expect(flare).toHaveBeenCalledWith(expect.any(Number), 10.4, 0.5, false);
-    expect(knolls.aimed([0.5, 10.4, 0.5], [1, 0, 0], 8)).toBe(-1);
-    expect(world.get(4, 9, 0)).toBe(Kind.soil);
-    expect(prey.shove).not.toHaveBeenCalled();
-
-    until(Knoll.rest);
-    const { x, z } = knolls.actors[0]!;
-    expect(Math.hypot(x - 0.5, z - 0.5)).toBeGreaterThan(11);
-    expect(knolls.shown(0)).toBe(true);
   });
 });

@@ -219,8 +219,6 @@ export const VIEWS: View[] = [
       loam.put(ax, at, az, Kind.wood);
       loam.put(ax, at + 1, az, Kind.lamp);
       loam.put(ax - 4, loam.blocks.ground(ax - 4, az + 5), az + 5, Kind.lamp);
-      const knoll = loam.creatures.actors[0]!;
-      Object.assign(knoll, { x: ax + 1.5, y: loam.blocks.ground(ax + 1, az + 2), z: az + 2.5 });
     },
   },
   {
@@ -303,39 +301,6 @@ export const VIEWS: View[] = [
   { name: 'valley-shadow', hour: 18.05, lift: 120, yaw: 2.6, pitch: -0.3 },
   // Long shadows of trees over the meadow, where the first cascade gives way to the second
   { name: 'cascade-edge', hour: 17.3, lift: 6, yaw: SPAWN.yaw + 0.6, pitch: -0.3, crop: [0.5, 0.47] },
-  {
-    name: 'knoll-day',
-    hour: 15,
-    lift: 0,
-    pitch: -0.3,
-    at: [HOME_X + 30, HOME_Z + 4],
-    before: (loam, x, _y, z) => knollsAhead(loam, x, z, [3.4, 1.4]),
-    wait: 0.5,
-    crop: [0.68, 0.68],
-  },
-  {
-    name: 'knoll-night',
-    hour: 22.5,
-    lift: 0,
-    pitch: -0.32,
-    before(loam, x, _y, z) {
-      knollsAhead(loam, x, z, [2.6, 0.4]);
-      loam.day.hour = 22.5;
-    },
-    wait: 2.3,
-  },
-  // The Cinderknolls about the meadow by night, seen from a way off
-  {
-    name: 'knolls-night',
-    hour: 22.5,
-    lift: 2,
-    pitch: -0.12,
-    before(loam, x, _y, z) {
-      knollsAhead(loam, x, z, [14, -4], [19, 5], [25, -9], [31, 3]);
-      loam.day.hour = 22.5;
-    },
-    wait: 2.3,
-  },
   // Light shafts through the trees towards the setting sun
   { name: 'shafts', hour: 17.6, lift: 1, yaw: SUNWARD, pitch: Math.asin(SUN.y) * 0.7, wait: 0.5 },
   // Standing in the grass, looking straight down and half way down
@@ -347,14 +312,4 @@ export const VIEWS: View[] = [
 /** Puts the eye where a standing player's would be `lift` over ground at `ground`, whatever the body's height. */
 export function hover(player: Player, ground: number, lift: number) {
   player.position[1] = ground + lift + EYE - (player.eye[1] - player.position[1]);
-}
-
-/** Puts each Cinderknoll on the ground at a spot `ahead` cells along the view and `side` across it, those without one far off. */
-export function knollsAhead(loam: Loam, x: number, z: number, ...spots: [ahead: number, side: number][]) {
-  const [dx, , dz] = facing(loam.player.yaw, 0);
-  loam.creatures.actors.forEach((knoll, n) => {
-    const [ahead, side] = spots[n] ?? [0, 400 + n * 3];
-    const [at, bt] = [Math.floor(x + dx * ahead - dz * side) + 0.5, Math.floor(z + dz * ahead + dx * side) + 0.5];
-    Object.assign(knoll, { x: at, y: loam.blocks.ground(Math.floor(at), Math.floor(bt)), z: bt, angle: Math.atan2(-dz, -dx), heading: Math.atan2(-dz, -dx) });
-  });
 }

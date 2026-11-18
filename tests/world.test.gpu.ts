@@ -592,7 +592,7 @@ it('shows sparks over the water', async () => {
   await shot.run(20);
   const sparked = async (on: boolean) => {
     for (let n = 0; n < 6; n++) {
-      if (on) loam.effects.spark(lake[0], SEA + 2, lake[1], true);
+      if (on) loam.effects.blast([lake[0], SEA + 2, lake[1]], 1, []);
       await shot.run(1);
     }
     return shot.pixels();

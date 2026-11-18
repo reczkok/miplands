@@ -101,7 +101,7 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
       saved: stamp.toISOString(),
       stopped: why,
       notes: [
-        'The terrain is the same on every load: it has no seed. Math.random moves sprays, embers and the Cinderknolls only.',
+        'The terrain is the same on every load: it has no seed. Math.random moves sprays, embers and the stilts only.',
         'acts holds every act since the page loaded, before the recording too; each carries the state it was done from.',
         'Time always runs: the hour moves on by each frame’s dt.',
       ],

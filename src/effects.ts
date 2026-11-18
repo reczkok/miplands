@@ -13,22 +13,39 @@ const MOTES = 5;
 /** Wind streaks a second, per cell a second of speed past `STREAKING`. */
 const STREAKING = 16;
 const GUSTS = 7;
+/** The box ahead of the eye the streaks start in. */
+const GUSTED = [9, 6, 9] as const;
 
-/** A thin streak along a particle's velocity, as long as a fifth of a second of it. */
+/**
+ * A streak's half width as seen from its distance, in radians: about half a pixel to two of a
+ * picture 1,440 tall. Within `NEARING` cells of the eye it fades out, before the near plane cuts it.
+ */
+const THIN = 0.0004;
+const THICK = 0.0016;
+const NEARING = [0.6, 2.5] as const;
+
+/**
+ * A thin streak along a particle's velocity, as long as a fifth of a second of it: a ribbon
+ * turned about its line to face the eye, `size` wide within `THIN` and `THICK`.
+ */
 const streak = (particle: particles.Particle, corner: d.v2f) => {
   'use gpu';
   const along = particle.velocity * 0.2;
-  const across = std.cross(particle.velocity, cameras.forwardOf(cameras.current.$));
-  const side = across * ((particle.size * 0.5) / std.max(std.length(across), 1e-4));
+  const ray = particle.position - cameras.current.$.position;
+  const away = std.length(ray);
+  const across = std.cross(particle.velocity, ray);
+  const half = std.clamp(particle.size * 0.5, away * THIN, away * THICK);
+  const side = across * (half / std.max(std.length(across), 1e-6));
   return particle.position + along * corner.y + side * corner.x;
 };
 
-/** Faint air, brightest along a streak's middle. */
+/** Faint air, brightest along a streak's middle, fading out as it nears the eye. */
 const air = (particle: particles.Particle, local: d.v2f) => {
   'use gpu';
   const life = std.sin((particle.age / particle.life) * 3.1416);
   const edge = (1 - local.x * local.x) * (1 - local.y * local.y);
-  return d.vec4f(particle.color.xyz * (edge * life * particle.color.w), 0);
+  const near = std.smoothstep(NEARING[0], NEARING[1], std.distance(particle.position, cameras.current.$.position));
+  return d.vec4f(particle.color.xyz * (edge * life * near * particle.color.w), 0);
 };
 
 /** A square chip of a block, lit as the block was. */
@@ -97,7 +114,7 @@ const wander = (particle: particles.Particle, dt: number, _slot: number) => {
 };
 
 /**
- * Creates the small moving things: chips that fly from a dug block, sparks from a Cinderknoll,
+ * Creates the small moving things: chips that fly from a dug block, sparks,
  * and fireflies around the player at night.
  */
 export function create(root: TgpuRoot, view: cameras.CustomCamera) {
@@ -163,7 +180,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const gustSpeed: [number, number, number] = [0, 0, 0];
   const gusts = winds.stream(0, {
     position: gustAt,
-    area: [9, 6, 9],
+    area: GUSTED,
     velocity: gustSpeed,
     color: [0.4, 0.43, 0.46, 1],
     size: 0.05,
@@ -227,9 +244,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
     /**
      * Blows streaks of wind past an eye moving at `velocity`, ahead of it along its course, once
-     * it is fast enough to feel the air.
+     * it is fast enough to feel the air, all over the land as `landAt` gives its height there: the
+     * streaks draw over the finished picture, so one in the land would show on it.
      */
-    wind(eye: readonly number[], velocity: readonly number[]) {
+    wind(eye: readonly number[], velocity: readonly number[], landAt: (x: number, z: number) => number | undefined) {
       const speed = Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!);
       gusts.rate = Math.max(0, speed - STREAKING) * GUSTS;
       const ahead = 0.3;
@@ -237,6 +255,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         gustAt[axis] = eye[axis]! + velocity[axis]! * ahead;
         gustSpeed[axis] = -velocity[axis]! * 0.2;
       }
+      if (gusts.rate > 0) gustAt[1] = Math.max(gustAt[1], (landAt(gustAt[0], gustAt[2]) ?? -Infinity) + GUSTED[1] / 2);
     },
 
     /**
@@ -255,7 +274,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const speed = Math.max(Math.hypot(...course), 1);
       const along = course.map((v) => (v / speed) * 50);
       winds.burst({
-        count: 80,
+        count: 30,
         position: [eye[0]! + along[0]! * 0.25, eye[1]! + along[1]! * 0.25, eye[2]! + along[2]! * 0.25],
         area: [7, 5, 7],
         velocity: [-along[0]!, -along[1]!, -along[2]!],
@@ -317,11 +336,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       vapours.burst({ count: 1, position: [at[0]!, at[1]! + 0.3, at[2]!], area: [0.5, 0.2, 0.5], velocity: [0, 1.2, 0], scatter: 2.2, color: [0.85, 0.9, 0.92, 0.18 + 0.22 * strength], size: 0.6 + 0.6 * strength, life: 2.4 });
     },
 
-    /** An ember breathed out at a point, drifting up as it cools. */
-    ember(at: readonly number[]) {
-      glints.burst({ count: 1, position: [at[0]!, at[1]!, at[2]!], area: [0.35, 0.1, 0.35], velocity: [0, 2.4, 0], scatter: 0.7, color: [4, 1.5, 0.3, 1], size: 0.07, life: 1.6 });
-    },
-
     /** A fuse burning at a point: a spark or two a frame, or a bright spray of them on a big charge. */
     fizz(at: readonly number[], big = false) {
       if (big) glints.burst({ count: 6, position: [at[0]!, at[1]! + 0.6, at[2]!], scatter: 5, color: [14, 6, 1.4, 1], size: 0.32, life: 0.45 });
@@ -341,18 +355,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     plume(at: readonly number[], scale: number, radius: number, heightAt: (x: number, z: number) => number | undefined) {
       heavyUntil = Math.max(heavyUntil, clockTime + plumeOf.lastsOf(scale) + 1);
       plumes.burst(at, scale, radius, heightAt);
-    },
-
-    /** Scatters sparks from a point: many for a burst, a few for a pop. */
-    spark(x: number, y: number, z: number, burst: boolean) {
-      glints.burst({
-        count: burst ? 110 : 24,
-        position: [x, y, z],
-        scatter: burst ? 9 : 4,
-        color: [5, 1.9, 0.35, 1],
-        size: burst ? 0.3 : 0.18,
-        life: burst ? 1.1 : 0.6,
-      });
     },
 
     /** Steps the particles by the frame's time, with fireflies around a point while it is night. */

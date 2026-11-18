@@ -5,7 +5,7 @@ import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { HOURS } from '../src/sky.ts';
 import { badPixels, marked, pixelsOf, savePng, stage } from './shoot.ts';
-import { hover, knollsAhead } from '../src/views.ts';
+import { hover } from '../src/views.ts';
 
 /** A fullscreen browser on a 16-inch MacBook Pro at two device pixels to a CSS pixel. */
 const [WIDTH, HEIGHT] = [3456, 2234];
@@ -67,7 +67,7 @@ async function skyPixels(shot: Awaited<ReturnType<typeof stage>>) {
 }
 
 /**
- * The speckle check: close to the land, the grass, a wall, a pit and a Cinderknoll, still and on
+ * The speckle check: close to the land, the grass, a wall and a pit, still and on
  * the move, at a fullscreen high-density display's size, counts on each frame the pixels far
  * brighter than all their neighbours, and in the picture TAA reads, those not finite or burning
  * past a thousand. `DIFF=1` saves the worst frame with speckles in red and hot pixels in green.
@@ -80,7 +80,6 @@ it('finds no speckles up close', async () => {
     { name: 'down', hour: GOLDEN, pitch: -1.55 },
     { name: 'down-noon', hour: NOON, pitch: -1.55 },
     { name: 'wall', hour: NOON, pitch: -0.1, before: (loam, x, y, z) => wallAhead(loam, x, y, z, 2) },
-    { name: 'knoll', hour: GOLDEN, pitch: -0.3, before: (loam, x, _y, z) => knollsAhead(loam, x, z, [2.2, 0]) },
     { name: 'pit', hour: NOON, pitch: -0.9, before: (loam, x, y, z) => pitAhead(loam, x, y, z, 1) },
     { name: 'walk-grass', hour: GOLDEN, pitch: -0.5, keys: ['KeyW'], turn: [6, 0] },
     { name: 'strafe-wall', hour: NOON, pitch: -0.2, before: (loam, x, y, z) => wallAhead(loam, x, y, z, 2), keys: ['KeyD'], turn: [-4, 1] },
