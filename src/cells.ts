@@ -1,7 +1,12 @@
 /** Whether a kind is a tree's: its wood, bark or leaves. */
 export const woody = (kind: number) => {
   'use gpu';
-  return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
+  return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark) || barky(kind) || kind === Kind.frond;
+};
+/** Whether a kind is a recipe tree's bark, which wraps its wood on every side, its ends too. */
+export const barky = (kind: number) => {
+  'use gpu';
+  return kind >= Kind.oakBark && kind <= Kind.palmBark;
 };
 /** The sea's surface: a column lower than this stands in water. */
 export const SEA = 40;
@@ -37,6 +42,14 @@ export const Kind = {
   glass: 15,
   /** The rough dark rock lava cools into. */
   basalt: 16,
+  /** A recipe oak's grey-brown bark. */
+  oakBark: 18,
+  /** A jungle giant's pale grey bark. */
+  giantBark: 19,
+  /** A palm's ringed tan bark. */
+  palmBark: 20,
+  /** A palm's fronds: a lighter, yellower green than a fir's. */
+  frond: 21,
 } as const;
 
 /**

@@ -75,6 +75,17 @@ const TURN = 2.4;
 export const STALL = 8;
 const DRAG = 0.015;
 const DRAG_SQUARED = 0.0026;
+/**
+ * A stoop: held, `TUCKED` folds the wings over `TUCKS` seconds. Tucked, they turn the course at
+ * `TUCK_TURN` of `TURN` and drag at `TUCK_DRAG` of open wings', which holds a straight stoop near
+ * 150. The speed so stored drags as little after the wings open, the softening fading over
+ * `CARRIES` seconds.
+ */
+const TUCKED = ['ShiftLeft', 'ShiftRight'];
+const TUCKS = 0.15;
+const TUCK_TURN = 1 / 3;
+const TUCK_DRAG = 1 / 3;
+const CARRIES = 2;
 /** The speed wings open with when the body falls slower. */
 const OPENING = 9;
 /**
@@ -125,6 +136,9 @@ export function create(world: World) {
   let rise = 0;
   /** What is left of a wisp's surge, from 1 as it is caught. */
   let surge = 0;
+  /** How far the wings are tucked, from 0 to 1, and how much of a stoop's soft drag is left. */
+  let tuck = 0;
+  let carried = 0;
   /** How long flight has climbed or dived without a pause, as a share of `RAMP`. */
   let climbing = 0;
   /** Notches flight's speed is stepped from `FLY`. */
@@ -164,6 +178,7 @@ export function create(world: World) {
 
   function step(dt: number) {
     surge *= Math.exp(-dt / FADES);
+    if (!gliding) tuck = carried = 0;
     const forward = held('KeyW') - held('KeyS');
     const right = held('KeyD') - held('KeyA');
     // W follows the view; D steps to its right
@@ -194,6 +209,8 @@ export function create(world: World) {
       velocity.splice(0, 3, dx * ahead, rising, dz * ahead);
     }
     if (gliding) {
+      tuck += ((TUCKED.some((code) => keys.has(code)) ? 1 : 0) - tuck) * (1 - Math.exp(-dt / TUCKS));
+      carried = Math.max(tuck, carried * Math.exp(-dt / CARRIES));
       glide(dt);
       if (swimming) gliding = false;
       return;
@@ -398,7 +415,7 @@ export function create(world: World) {
       const apart = Math.acos(cos);
       // Below stall speed the wings bite less, and the body drops
       const authority = Math.min(1, (speed / STALL) ** 2);
-      const turn = Math.min(apart, TURN * authority * dt);
+      const turn = Math.min(apart, TURN * (1 - (1 - TUCK_TURN) * tuck) * authority * dt);
       if (apart > 1e-5) {
         // Turn the course within the plane it shares with the view
         const sin = Math.sin(apart);
@@ -406,7 +423,10 @@ export function create(world: World) {
         const b = Math.sin(turn) / sin;
         for (let axis = 0; axis < 3; axis++) velocity[axis] = (course[axis]! * a + want[axis]! * b) * speed;
       }
-      const slowed = Math.max(0, speed - (DRAG * speed + DRAG_SQUARED * speed * speed) * dt) / speed;
+      let drag = DRAG * speed + DRAG_SQUARED * speed * speed;
+      // A stoop's tucked wings drag less
+      if (carried > 0) drag *= 1 - carried * (1 - TUCK_DRAG);
+      const slowed = Math.max(0, speed - drag * dt) / speed;
       for (let axis = 0; axis < 3; axis++) velocity[axis]! *= slowed;
     }
     // The wings fly through the air, and rising air carries them up with it, as far as the ceiling
@@ -498,6 +518,10 @@ export function create(world: World) {
     /** What is left of a caught wisp's surge, from 1 down. */
     get surge() {
       return surge;
+    },
+    /** How far the wings are tucked into a stoop, from 0 to 1. */
+    get tuck() {
+      return tuck;
     },
 
     /** A caught wisp: a kick along the view on open wings, a sprint and a higher jump on foot. */

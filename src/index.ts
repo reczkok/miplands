@@ -73,7 +73,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { blocks, upscale, tell: (words: string) => ui.tell(words) },
+  { blocks, upscale, bench: query.get('bench'), trees: query.get('trees'), tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],

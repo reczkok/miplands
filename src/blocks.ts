@@ -408,6 +408,11 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       for (const box of held ? outside(now, was) : [now]) layBricks(box);
     },
 
+    /** Takes the next volume the GPU copies out whole, the bricks laid over it, as after the land generated anew where the volume stands. */
+    renew() {
+      renew = true;
+    },
+
     /** Whether an edit was made since the last call. */
     changed() {
       const was = stale;

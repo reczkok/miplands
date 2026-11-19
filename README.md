@@ -10,7 +10,8 @@ Click the picture to take the mouse. The controls show once as play starts, then
 the screen holds only a crosshair and the hotbar of blocks, which dims while the choice rests. `W` `A` `S` `D` walk where you look, `Space` jumps or swims up,
 `F` flies (`Space` up, `Shift` down); in flight the wheel or a pinch sets the speed and `Alt` flies five times faster.
 `Space` in a fall opens wings: look down to dive and gain speed, look up to trade it for height,
-and too slow a climb stalls. Landing or another `Space` folds them. Wind rises up the slopes that
+and too slow a climb stalls. Held on wings, `Shift` tucks them into a stoop that turns slowly and falls
+faster, and the speed carries once they open. Landing or another `Space` folds them. Wind rises up the slopes that
 face it, sunny rock and ash send up warm columns that birds circle by day, and a lamp warms a
 column 110 cells high, and lava a stronger one; gliding through any of them lifts you. Wisps hang along the glide routes:
 over ridge crests, low enough to reach on foot, down canyons and over volcanoes and mesas. Catching

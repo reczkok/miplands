@@ -2,9 +2,9 @@ import { readback } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { type Blocks } from './blocks.ts';
 import { applied, type Brick, IDENTITY, LEAVE, placeOf, SIDE, type Tile, tileKey } from './bricks.ts';
-import { CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { barky, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
 import { WET } from './fluid.ts';
-import { columnAt, GROVE, groundColorOf, heightOf, kindOf, LEVEL, leafy, lookOf, packLook, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
+import { columnAt, GROVE, groundColorOf, heightOf, kindOf, LEVEL, leafy, lookOf, packLook, recipeTrees, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
 
@@ -125,7 +125,9 @@ export function create(
   editing: Editing,
   { size = CACHE, pooled = POOL }: EditorOptions = {},
 ): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused' | 'lost', number>> } {
-  const { where, cells, map, looks, pools, records, volume, blastedAt, beds, rims, seas: seaTiles, store } = editing;
+  const { where, cells, map, looks, pools, records, volume, blastedAt, beds, rims, seas: seaTiles, store, recipes } = editing;
+  // The map's own fills read whether it grows recipe trees
+  const grower = root.with(recipeTrees, recipes.world);
   const edits = root.createBuffer(d.arrayOf(Edit, EDITS)).$usage('storage');
   const cache = root.createBuffer(d.arrayOf(d.u32, size)).$usage('storage');
   const tables = root.createBuffer(Table).$usage('storage');
@@ -170,7 +172,7 @@ export function create(
     return (cached.$[opening + (at >>> 1)] >>> ((at & 1) * 16)) & 0xffff;
   };
 
-  const applyEdits = root.createComputePipeline({
+  const applyEdits = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [64],
       in: { id: d.builtin.globalInvocationId },
@@ -186,7 +188,7 @@ export function create(
    * Lays the bricks' rules over the volume as filled: a thread to each word of four cells, which
    * opens a column to the sky from its opening's height and then takes its cell's rule.
    */
-  const applyBricks = root.createComputePipeline({
+  const applyBricks = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 8, 8],
       in: { id: d.builtin.globalInvocationId },
@@ -228,8 +230,20 @@ export function create(
 
   const region = tgpu.workgroupVar(d.arrayOf(d.u32, AROUND * AROUND));
   const stills = tgpu.workgroupVar(d.arrayOf(d.u32, COLUMNS));
-  const trunks = tgpu.workgroupVar(d.arrayOf(d.vec2i, 16));
-  const unders = tgpu.workgroupVar(d.arrayOf(d.u32, 16));
+  /** The groves within two squares of a tile's, six by six, each in its slot by its square modulo six. */
+  const trunks = tgpu.workgroupVar(d.arrayOf(d.vec2i, 36));
+  const unders = tgpu.workgroupVar(d.arrayOf(d.u32, 36));
+  /** A grove's slot in `trunks` and `unders`, from its square. */
+  const groveSlot = (square: d.v2i) => {
+    'use gpu';
+    const at = ((square % 6) + 6) % 6;
+    return d.u32(at.y * 6 + at.x);
+  };
+  const recipeKindsAt = recipes.kindsAtWith((square) => {
+    'use gpu';
+    const slot = groveSlot(square);
+    return recipes.treeAt(trunks.$[slot], unders.$[slot]);
+  });
   /** Set where a column of the tile being derived found no block for its runs. */
   const refused = tgpu.workgroupVar(d.atomic(d.u32));
 
@@ -240,7 +254,7 @@ export function create(
    * the runs into `block`, `count` of them from the lowest up, unless it is 0; returns how many
    * there are, the highest's top and kind, and the lowest's bottom.
    */
-  const walk = (job: number, local: d.v2u, cell: d.v2i, ground: number, surface: number, open: number, near: d.v4i, groves: d.v2i, block: number, count: number) => {
+  const walk = (job: number, local: d.v2u, cell: d.v2i, ground: number, surface: number, open: number, near: d.v4i, block: number, count: number) => {
     'use gpu';
     let found = d.u32(0);
     let top = d.i32(0);
@@ -277,9 +291,12 @@ export function create(
           else if (((rule ^ (rule >>> 5)) & LEAVE) !== 0) {
             // The trees matter only to a rule that tells them from air
             for (let n = 0; n < 4; n++) {
-              const grove = near.xy + d.vec2i(n & 1, n >> 1) * near.zw - groves;
-              was = grownFrom(was, cell, y, trunks.$[grove.y * 4 + grove.x], unders.$[grove.y * 4 + grove.x]);
+              const grove = groveSlot(near.xy + d.vec2i(n & 1, n >> 1) * near.zw);
+              // A grove's tree that a world oak stands for grows nothing of its own
+              if (!recipes.replaces(unders.$[grove])) was = grownFrom(was, cell, y, trunks.$[grove], unders.$[grove]);
             }
+            const grown = recipeKindsAt(d.vec3i(cell.x, y, cell.y)).x;
+            if (grown !== 0 && (was === Kind.air || barky(grown))) was = grown;
           }
           if (y >= open) was = Kind.air;
           const made = applied(rule, was);
@@ -312,12 +329,12 @@ export function create(
 
   /**
    * Derives a tile's columns into its slot of the pool, a workgroup to a tile and a thread to a
-   * column: the land generated and shaped around the tile and the trees of the sixteen groves that
+   * column: the land generated and shaped around the tile and the trees of the 36 groves that
    * reach it, then each column walked down from its highest brick or its ground, through its
    * opening and its bricks' rules, to the first cell that is solid and not a tree the land grew.
    * A column keeps its height and kind there, its ground as generated, and whether they differ.
    */
-  const derive = root.createComputePipeline({
+  const derive = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
       in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -332,12 +349,17 @@ export function create(
         region.$[i] = made.x;
         if (std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SIDE)))) stills.$[d.u32(at.y * SIDE + at.x)] = made.y;
       }
-      const groves = std.bitShiftRight(corner, d.vec2u(3)) - 1;
-      if (lid < 16) {
-        const trunk = trunkOf((groves + d.vec2i(d.i32(lid & 3), d.i32(lid >>> 2))) * GROVE);
-        trunks.$[lid] = d.vec2i(trunk);
+      const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
+      if (lid < 36) {
+        const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
+        const trunk = trunkOf(square * GROVE);
+        const slot = groveSlot(square);
+        trunks.$[slot] = d.vec2i(trunk);
         const beside = d.vec4u(generated(trunk - d.vec2i(1, 0)).x, generated(trunk + d.vec2i(1, 0)).x, generated(trunk - d.vec2i(0, 1)).x, generated(trunk + d.vec2i(0, 1)).x);
-        unders.$[lid] = shapedFrom(generated(trunk).x, beside, trunk);
+        // A grove's tree that gives way to a recipe's grows nothing
+        let under = shapedFrom(generated(trunk).x, beside, trunk);
+        if (recipes.clears(trunk)) under = under & ((d.u32(1) << TREE_SHIFT) - 1);
+        unders.$[slot] = under;
       }
       std.workgroupBarrier();
       const local = d.vec2u(lid & (SIDE - 1), lid >>> 4);
@@ -353,7 +375,7 @@ export function create(
       let open = d.i32(CEILING);
       if (opening !== SHUT) open = d.i32(openFrom(opening, local.x + SIDE * local.y));
       const slot = deriving.$[job + 2] * COLUMNS + lid;
-      const counted = walk(job, local, cell, ground, surface, open, near, groves, d.u32(0), d.u32(0));
+      const counted = walk(job, local, cell, ground, surface, open, near, d.u32(0), d.u32(0));
       const count = d.u32(counted.x);
       const top = counted.y;
       const kind = d.u32(counted.z);
@@ -379,7 +401,7 @@ export function create(
       }
       store.give(derived.$[LISTS + slot]);
       derived.$[LISTS + slot] = block;
-      if (block !== 0) walk(job, local, cell, ground, surface, open, near, groves, block, count);
+      if (block !== 0) walk(job, local, cell, ground, surface, open, near, block, count);
       derived.$[slot] = std.select(d.u32(0), d.u32(EDITED), changed) | (pond << POND_SHIFT) | (d.u32(ground) << BASE_SHIFT) | (kind << KIND_SHIFT) | d.u32(top);
     }),
   });
@@ -547,7 +569,7 @@ export function create(
    * up rises to the tallest of them; any other is left as it is. Each carries the kind of the
    * edited column nearest its height, the tallest first, then the first by z and x.
    */
-  const lay = root.createComputePipeline({
+  const lay = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
       in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -814,7 +836,7 @@ export function create(
    * the water the generator left over the land as it was, a column's amount, which an edit leaves,
    * into all 256 depths of the tile's slot; a job with no awake index does only that.
    */
-  const bed = root.createComputePipeline({
+  const bed = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
       in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -980,7 +1002,7 @@ export function create(
    * band's top and kind. A cell whose columns are each one stretch from the bottom keeps what `lay`
    * gave it, and a job whose lists do not all find room changes nothing.
    */
-  const layRuns = root.createComputePipeline({
+  const layRuns = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
       in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -1134,7 +1156,7 @@ export function create(
   });
 
   /** Writes the looks of the cells `layRuns` laid runs over, once every cell of its jobs holds its word. */
-  const lookRuns = root.createComputePipeline({
+  const lookRuns = grower.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
       in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },

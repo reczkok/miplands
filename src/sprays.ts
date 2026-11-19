@@ -2,7 +2,7 @@ import { cameras, liveLists, passes, type Frame } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { STOREYS, VOLUME } from './cells.ts';
-import { AXES, directionOf, type Faces, HEIGHT_AT, KIND_AT, sidesOf, SPRAYED, sprayable, towards } from './faces.ts';
+import { AXES, directionOf, type Faces, grownLeaf, HEIGHT_AT, oakenLeaf, KIND_AT, leafTrunk, sidesOf, SPRAYED, sprayable, towards } from './faces.ts';
 import { GROVE, treeColorOf } from './land.ts';
 import { MARGIN, type Terrain } from './terrain.ts';
 import * as foliage from './foliage.ts';
@@ -21,6 +21,12 @@ const EDGED = 8;
 const COUNTS = [4, 8, 16, 32] as const;
 const TIERS = [56, 44, 32, 16] as const;
 const sizeFor = (count: number) => (32 / count) ** 0.45;
+/** A recipe tree's leaves thin and give way as a grove's would this many times as far off: its masses are big, their faces many. */
+const GROWN_THINS = 1.25;
+const thinsOf = (shape: number) => {
+  'use gpu';
+  return std.select(d.f32(1), GROWN_THINS, grownLeaf(shape));
+};
 /** The order leaves thin in: the last half of a group's go first, so the half that stays keeps edges and middle. */
 const ORDER = tgpu.const(d.arrayOf(d.u32, 32), [0, 2, 4, 6, 8, 9, 10, 11, 1, 3, 5, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
 /** A leaf's outline, across it from -1 to 1 and along it from 0 to 1, and its four triangles. */
@@ -50,6 +56,8 @@ const Leaf = d.struct({
   /** The sun on the leaf and through its crown, and the sky it sees: see `foliage`. */
   sun: d.vec2f,
   sky: d.f32,
+  /** 1 on a recipe tree's leaf, which the sunlit ground lights from under. */
+  grown: d.f32,
 });
 const Seen = d.struct({ color: d.vec4f });
 const NOWHERE = d.vec4f(0, 0, 2, 1);
@@ -76,6 +84,28 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     const centre = d.vec3f(d.f32(face.x), d.f32(face.shade >>> HEIGHT_AT), d.f32(face.z)) + d.vec3f(AXES.$[sides.x] + AXES.$[sides.y]) * 0.5;
     return centre - cameras.current.$.position;
   };
+  /**
+   * Whether a face looks into a pocket of its crown, a dent or a crevice between masses, whose air
+   * has three solid cells or more round it and ahead of it: its leaves would hide in there.
+   */
+  const pocketed = (i: number) => {
+    'use gpu';
+    const face = faces.volumeFace(i);
+    const direction = directionOf(face.shape);
+    const step = towards(direction);
+    const sides = sidesOf(direction);
+    const front = d.vec3i(face.x, d.i32(face.shade >>> HEIGHT_AT), face.z) - std.max(step, d.vec3i()) + step;
+    const u = AXES.$[sides.x];
+    const v = AXES.$[sides.y];
+    let solid = d.u32(0);
+    if (!openAt(front + u)) solid += 1;
+    if (!openAt(front - u)) solid += 1;
+    if (!openAt(front + v)) solid += 1;
+    if (!openAt(front - v)) solid += 1;
+    if (!openAt(front + step)) solid += 1;
+    if (!openAt(front + step * 2)) solid += 1;
+    return solid >= 3;
+  };
   const listedNear = (i: number) => {
     'use gpu';
     if (i >= faces.volumeCount()) return false;
@@ -83,12 +113,15 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     if (!sprayable(0, (face.shade >>> KIND_AT) & 31)) return false;
     const toward = fromEye(i);
     const away = std.length(toward);
-    return away < SPRAYED[0] && std.dot(toward, cameras.forwardOf(cameras.current.$)) > away * 0.55 - 1.5 && std.dot(d.vec3f(towards(directionOf(face.shape))), toward) < 1;
+    return away * thinsOf(face.shape) < SPRAYED[0] && std.dot(toward, cameras.forwardOf(cameras.current.$)) > away * 0.55 - 1.5 && std.dot(d.vec3f(towards(directionOf(face.shape))), toward) < 1 && !pocketed(i);
   };
   const groupOf = (i: number) => {
     'use gpu';
-    const away = std.length(fromEye(i));
-    return std.select(std.select(std.select(d.u32(0), d.u32(1), away < TIERS[0]), d.u32(2), away < TIERS[1]), d.u32(3), away < TIERS[2]);
+    const shape = faces.volumeFace(i).shape;
+    const away = std.length(fromEye(i)) * thinsOf(shape);
+    const group = std.select(std.select(std.select(d.u32(0), d.u32(1), away < TIERS[0]), d.u32(2), away < TIERS[1]), d.u32(3), away < TIERS[2]);
+    // A world oak's faces, whole woods of them, take half the leaves a face would, each larger
+    return std.select(group, std.max(group, 1) - 1, oakenLeaf(shape));
   };
   const near = liveLists.create(root, {
     capacity: CAPACITY,
@@ -160,7 +193,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
       }
     }
     const root = d.vec3f(least) + d.vec3f(u) * spot.x + d.vec3f(v) * spot.y - outward * 0.04;
-    const away = std.distance(root, view.position);
+    const away = std.distance(root, view.position) * thinsOf(face.shape);
     // The leaves give way one by one across the last stretch of their reach, each at its own distance
     const crossing = std.saturate((away - (SPRAYED[0] - SPRAYED[1])) / SPRAYED[1]);
     const fadeAt = std.mix(0.1, 0.9, randf.sample());
@@ -185,7 +218,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     // Each leaf cups a little across its middle
     const world = root + reach * (shape.y * length) + wide * (shape.x * width) + normal * (shape.x * shape.x * width * 0.25);
     if (scale <= 0) {
-      return Leaf({ position: NOWHERE, world, color: d.vec3f(), normal: outward, bend, outward, up: 0, side: 0, sun: d.vec2f(), sky: 0 });
+      return Leaf({ position: NOWHERE, world, color: d.vec3f(), normal: outward, bend, outward, up: 0, side: 0, sun: d.vec2f(), sky: 0, grown: 0 });
     }
 
     // Shaded by its place in the crown as the face under it is
@@ -195,7 +228,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     const upright = std.abs(outward.y) < 0.5;
     let height = (under + std.saturate(world.y - d.f32(least.y))) / (under + 1 + over);
     if (!upright) height = std.select(under / (under + 1 + over), (under + 1) / (under + 1 + over), outward.y > 0);
-    const way = foliage.crownWayOf(root, outward, height);
+    const way = foliage.crownWayAt(root, std.select(foliage.trunkNear(root.xz), leafTrunk(face.shape, root.xz), grownLeaf(face.shape)), outward, height);
     const color = foliage.leafColorOf(treeColorOf(kind, std.floor(d.vec2f(cell.xz) / GROVE)), randf.sample(), d.f32(1), d.f32(1));
     return Leaf({
       position: view.viewProjection * d.vec4f(world, 1),
@@ -208,6 +241,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
       side: shape.x,
       sun: foliage.sunOf(d.vec3f(cell) + 0.5, outward, (1 - height) * (under + 1 + over)),
       sky: foliage.skyOf(height, shelterAt(root + outward * 0.5, d.f32(1))),
+      grown: std.select(d.f32(0), d.f32(1), grownLeaf(face.shape)),
     });
   };
   };
@@ -215,7 +249,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
   const pixelOf = (leaf: d.Infer<typeof Leaf>) => {
     'use gpu';
     const color = leaf.color * foliage.ribOf(leaf.side, leaf.up);
-    return Seen({ color: d.vec4f(foliage.leafLit(color, leaf.world, std.normalize(leaf.normal), leaf.bend, leaf.sun, leaf.sky, foliage.WRAP), 1) });
+    return Seen({ color: d.vec4f(foliage.leafLit(color, leaf.world, std.normalize(leaf.normal), leaf.bend, leaf.sun, leaf.sky, foliage.WRAP) + foliage.groundLight(color, leaf.normal) * leaf.grown, 1) });
   };
 
   return {

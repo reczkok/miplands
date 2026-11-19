@@ -31,10 +31,11 @@ import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
 import * as pebblesOf from './pebbles.ts';
+import * as recipesOf from './recipes.ts';
 import * as spraysOf from './sprays.ts';
 import * as fringesOf from './fringes.ts';
 import * as highlightOf from './highlight.ts';
-import { Kind, NEAR } from './cells.ts';
+import { barky, Kind, NEAR, woody } from './cells.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
@@ -51,6 +52,8 @@ export const FOV = 1.05;
 /** How much wider the view grows at full gliding speed, and the speeds it widens between. */
 const RUSH = 0.3;
 const RUSHING = [12, 55] as const;
+/** How much narrower the view gets with the wings tucked into a stoop, in radians. */
+const TUCK_NARROWS = 0.16;
 /** How much wider the view kicks out as a caught wisp's surge starts, on wings and on foot. */
 const KICK = [0.34, 0.12] as const;
 /** How much harder the wind streaks past the eye at the start of a caught wisp's surge: a gust, not a rush. */
@@ -123,7 +126,7 @@ const NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0,
 const TREE_TALL = 24;
 const PIECE = 4000;
 /** Whether a kind is a tree's: its wood, leaves or a kind of tree's crown or bark. */
-const grown = (kind: number) => kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark);
+const grown = woody;
 /**
  * Where the player starts, on the south shore of a lake, and the way they face: across the water to
  * a range of mountains, the low sun to their left. They stand on the ground there once it is known.
@@ -180,6 +183,14 @@ export interface Options {
   readonly upscale?: number;
   /** How many edited tiles the editor's pool holds at once, for tests. Default the editor's. */
   readonly pooled?: number;
+  /** `trees` grows the recipe bench's three trees by the shore and starts the player before them. Default the world alone. */
+  readonly bench?: string | null;
+  /** `recipes` grows the world's broadleaf and amber groves as recipe oaks. Default the groves' own trees. */
+  readonly trees?: string | null;
+  /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
+  readonly aim?: boolean;
+  /** Leaves out the recipes' twigs and vines, their shadows or the leaves' sprays, for tests that cost them. Default none. */
+  readonly without?: readonly ('twigs' | 'twig shadows' | 'sprays' | 'wood fringes')[];
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -226,7 +237,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   const player = playerOf.create({ solid, wet, updraft, surface: skimmed, firm: (x, y, z) => solid(x, y, z) && !grown(blocks.get(x, y, z)) });
   let editor: ReturnType<typeof editorOf.create> | undefined;
-  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })));
+  const benched = options.bench === 'trees';
+  const left = new Set(options.without);
+  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : [], { world: options.trees === 'recipes' });
+  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
@@ -363,7 +377,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...sprays.drawings.map((drawing) => scene.add(drawing)), scene.add(fringes.drawing)] },
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(left.has('twigs') ? [] : [scene.add(faces.twigs), scene.add(faces.woodTwigs)]), ...(left.has('sprays') ? [] : sprays.drawings.map((drawing) => scene.add(drawing))), scene.add(fringes.drawing), ...(left.has('wood fringes') ? [] : [scene.add(fringes.woods)])] },
     { name: 'bodies', drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)] },
     { name: 'sky', drawn: [scene.add(day.background), scene.add(aimed.drawing)] },
   ];
@@ -392,7 +406,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const rushing = [overlay.add(effects.overlay)];
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
-  const still = [shadow.add(faces.caster)];
+  const still = [shadow.add(faces.caster), ...(left.has('twig shadows') ? [] : [shadow.add(faces.twigCaster), shadow.add(faces.woodTwigCaster)])];
   const moving = [shadow.add(bodies.renderer)];
 
   const glow = bloom.create(root, { source: aa, bright: glowing });
@@ -418,8 +432,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   await pipelines.compile([terrain, fluid, falls, sea, faces, sprays, shadow, sheet, day, effects, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
-  player.position.splice(0, 3, ...SPAWN.position);
-  player.face(SPAWN.yaw, SPAWN.pitch);
+  const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
+  player.position.splice(0, 3, ...spawn.position);
+  player.face(spawn.yaw, spawn.pitch);
   let selected: number = Kind.soil;
   /** Whether the water and the hour stand still, and a frame with no time passing for what stands still. */
   const frozen = { water: false, hour: false };
@@ -704,8 +719,32 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
   }
 
-  /** Takes away the tree a cell belongs to, as far as `FELLED` cells from it. */
+  /**
+   * Takes away the tree a cell belongs to: a recipe's tree whole, from its box over the ground its
+   * foot stands on, a grove's as far as `FELLED` cells from the cell.
+   */
   function fell(x: number, y: number, z: number) {
+    for (const row of recipes.rows) {
+      const [fx, fz] = [row.foot.x, row.foot.z];
+      if (x - fx < row.low.x || x - fx >= row.high.x || z - fz < row.low.z || z - fz >= row.high.z) continue;
+      const foot = blocks.ground(fx, fz);
+      if (y - foot < row.low.y || y - foot >= row.high.y) continue;
+      for (let cz = fz + row.low.z; cz < fz + row.high.z; cz++) {
+        for (let cx = fx + row.low.x; cx < fx + row.high.x; cx++) {
+          if (!blocks.holds(cx, cz)) continue;
+          for (let cy = foot + row.low.y; cy < foot + row.high.y; cy++) if (grown(blocks.get(cx, cy, cz))) put(cx, cy, cz, Kind.air);
+        }
+      }
+      return;
+    }
+    // A world recipe tree goes whole where it burns at its foot, from the next fill on: the tree
+    // whose trunk the bark round the cell, in its layer, stands on
+    if (barky(blocks.get(x, y, z)) && recipes.world) {
+      const [tx, tz] = boleAt(x, y, z);
+      terrain.fell(tx, tz);
+      blocks.renew();
+      return;
+    }
     const reached = new Set<string>([`${x},${y},${z}`]);
     const open = [[x, y, z]];
     for (let cell = open.pop(); cell; cell = open.pop()) {
@@ -719,6 +758,27 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         open.push([nx, ny, nz]);
       }
     }
+  }
+
+  /** The middle of the bark joined to the cell `x, y, z` in its layer, as far as `FELLED` cells from it: a bole's middle, its trunk. */
+  function boleAt(x: number, y: number, z: number) {
+    const reached = new Set<number>([64 * 128 + 64]);
+    const open = [[x, z]];
+    let [sx, sz, count] = [0, 0, 0];
+    for (let cell = open.pop(); cell; cell = open.pop()) {
+      const [cx, cz] = cell as [number, number];
+      sx += cx;
+      sz += cz;
+      count++;
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const [nx, nz] = [cx + dx, cz + dz];
+        const key = (nx - x + 64) * 128 + nz - z + 64;
+        if (reached.has(key) || Math.max(Math.abs(nx - x), Math.abs(nz - z)) > FELLED || !barky(blocks.get(nx, y, nz))) continue;
+        reached.add(key);
+        open.push([nx, nz]);
+      }
+    }
+    return [sx / count, sz / count] as const;
   }
 
   /** Puts out the lamps whose cells a shape took. */
@@ -955,7 +1015,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         const course = player.gliding ? player.velocity : playerOf.facing(player.yaw, 0).map((v) => v * 6);
         effects.caught(caught, player.eye, course);
       }
-      aimed.aim(player.aim);
+      aimed.aim(options.aim === false ? { ...player.aim, found: false } : player.aim);
       time.write(frame.time);
       // The levels' shared dither moves on with each frame TAA blends, and holds still without it
       if (aa.enabled) shown.patch({ frame: (blended = (blended + 1) % 64) });
@@ -972,7 +1032,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
       const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
       const kick = player.surge * (gliding ? KICK[0] : KICK[1]);
-      fov += (FOV + RUSH * rush + kick - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
+      fov += (FOV + RUSH * rush + kick - TUCK_NARROWS * player.tuck - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
       const bank = gliding ? Math.max(-BANKED, Math.min(BANKED, -player.turning * BANK)) : 0;
       roll += (bank - roll) * (1 - Math.exp(-4 * frame.dt));
       // As `playerOf.facing`, with no array
@@ -1037,7 +1097,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const { stale, moved, wet } = terrain.record(frame, eye[0], eye[1], eye[2]);
       fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
-      sprays.record(frame);
+      if (!left.has('sprays')) sprays.record(frame);
       sea.record(frame, wet, moved);
       const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
       const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
@@ -1075,7 +1135,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, sprays, faces, sea, falls, fluid, terrain, gradients]) {
+      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, sprays, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made.destroy();
       }
     },

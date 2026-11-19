@@ -151,6 +151,15 @@ export const overOf = (cell: d.v3f, top: number) => {
  * A leaf of colour `color` at `world`, lit as its crown: `way` the crown's way out there, `bend`
  * the leaf's own tilt from it, `sun` from `sunOf` and `sky` from `skyOf`. Fogged, ready to show.
  */
+/** The share of the sun the sunlit ground throws back up onto what faces it. */
+const BOUNCE = 0.14;
+/** The light the sunlit ground throws onto a surface of `color` turned `normal`, most onto the side facing down. */
+export const groundLight = (color: d.v3f, normal: d.v3f) => {
+  'use gpu';
+  const air = shading.settings();
+  return color * air.sunColor * (air.sunIntensity * std.max(shading.towardsSun().y, 0) * BOUNCE * (1 - std.normalize(normal).y) * 0.5);
+};
+
 export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun: d.v2f, sky: number, wrap: number) => {
   'use gpu';
   const toSun = shading.towardsSun();

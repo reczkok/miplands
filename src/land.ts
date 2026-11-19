@@ -34,11 +34,15 @@ export const COLORS = [
   d.vec3f(0.012, 0.016, 0.02),
   d.vec3f(0.028, 0.024, 0.022),
   d.vec3f(0.01, 0.05, 0.06),
+  d.vec3f(0.11, 0.085, 0.06),
+  d.vec3f(0.14, 0.13, 0.11),
+  d.vec3f(0.2, 0.145, 0.085),
+  d.vec3f(0.15, 0.25, 0.05),
 ];
 
 const PALETTE = tgpu.const(d.arrayOf(d.vec3f, COLORS.length), COLORS);
 /** How rough each kind's surface is, by `Kind`: snow and rock catch a low sun, turf and soil scatter it. */
-const ROUGHNESS = tgpu.const(d.arrayOf(d.f32, COLORS.length), [1, 0.9, 0.55, 0.8, 0.9, 0.6, 0.75, 0.7, 0.4, 0.75, 0.7, 0.7, 0.7, 0.65, 0.7, 0.12, 0.9, 0.05]);
+const ROUGHNESS = tgpu.const(d.arrayOf(d.f32, COLORS.length), [1, 0.9, 0.55, 0.8, 0.9, 0.6, 0.75, 0.7, 0.4, 0.75, 0.7, 0.7, 0.7, 0.65, 0.7, 0.12, 0.9, 0.05, 0.8, 0.75, 0.75, 0.7]);
 /** The roughness of a kind's surface. */
 export const roughnessOf = (kind: number) => {
   'use gpu';
@@ -174,7 +178,7 @@ export const mixLooks = (look: d.Infer<typeof Look>, other: d.Infer<typeof Look>
 const SEED = d.vec2f(1830, -2440);
 
 /** A point's land: its height, surface kind, dryness and woods, and the depth of a pond over it. */
-const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32, pond: d.f32 });
+const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32, pond: d.f32, lakes: d.f32, warm: d.f32 });
 /**
  * A map cell: its packed column, the first word of its look, and the top of the still water the
  * land holds over it, as `stillOf` reads it: the sea's, a pond's, or 0 for none.
@@ -837,6 +841,8 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     dry: std.saturate(dry * 0.8 + climbing + patchy * 0.3),
     forest: (0.02 + woods * (0.65 + clumps * 0.35) * valley) * treeline * std.select(d.f32(1), 0, pond > 0),
     pond,
+    lakes: country.z,
+    warm: std.max(country.x, country.z),
   });
 });
 
@@ -918,8 +924,108 @@ const zoned = (grove: d.Infer<typeof Grove>, height: number, forest: number) => 
 /** The column a grove's tree stands on, whether or not one grows there. */
 export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
   'use gpu';
-  return groveOf(std.bitShiftRight(xz, 3)).trunk;
+  // As `groveOf` draws it, without the draws after
+  const square = std.bitShiftRight(xz, d.vec2u(3));
+  randf.seed2(d.vec2f(square));
+  randf.sample();
+  randf.sample();
+  return square * GROVE + 1 + d.vec2i(d.vec2f(randf.sample(), randf.sample()) * 5.99);
 });
+
+/**
+ * Whether the map grows the world's recipe trees, as `?trees=recipes` asks: oaks for the
+ * broadleaves, giants in the lake district and palms on warm shores. Every pipeline that fills the
+ * map or reads what it grew fills it.
+ */
+export const recipeTrees = tgpu.slot(false);
+/**
+ * Where the map grows recipe trees, a tree's height in its column names its recipe instead: an oak
+ * of size 0, 1 or 2 from `OAK_TALL`, and of a broadleaf a small giant, a grown giant or a palm.
+ */
+export const OAK_TALL = 4;
+export const SMALL_GIANT_TALL = 7;
+export const GIANT_TALL = 8;
+export const PALM_TALL = 9;
+/** A square of this many columns may grow one giant; a giant clears the groves this far round it. */
+const GIANT_GRID = 32;
+const GIANT_CLEAR = 14;
+const GIANT_GROVES = GIANT_GRID / GROVE;
+/** Two grown giants stand at least this far apart: the later one gives way. */
+const GIANT_APART = 26;
+/** The share of warm shores' groves a palm stands in. */
+const PALMS = 0.45;
+/**
+ * How high far off a recipe tree's crown stands over its foot, as the library's templates stand on
+ * the mean: an oak in its three sizes by `zoned`'s height, a small giant, a grown one and a palm.
+ */
+const OAK_TOPS = [13, 16, 19] as const;
+const [SMALL_GIANT_TOP, GIANT_TOP, PALM_TOP] = [18, 37, 15];
+
+/**
+ * The giant that the square of `GIANT_GRID` columns `square` may grow: its trunk, one of its
+ * groves', and in z 1 where it grows, about a third of them, as the lake district allows.
+ */
+export const giantIn = (square: d.v2i) => {
+  'use gpu';
+  randf.seed2(d.vec2f(square) + 0.29);
+  const pick = d.vec2i(std.floor(d.vec2f(randf.sample(), randf.sample()) * 3.99));
+  const kept = randf.sample() < 0.34;
+  const trunk = trunkOf((square * GIANT_GROVES + pick) * GROVE);
+  return d.vec3i(trunk, std.select(d.i32(0), d.i32(1), kept));
+};
+/** Which of the four ways along the axes, as `WAYS` in the recipes order them, the land falls fastest from the column `trunk`: the way a palm leans. */
+export const downhillOf = (trunk: d.v2i) => {
+  'use gpu';
+  const at = d.vec2f(trunk) + 0.5;
+  const heights = d.vec4f(groundAt(at + d.vec2f(3, 0), 1).height, groundAt(at + d.vec2f(0, 3), 1).height, groundAt(at - d.vec2f(3, 0), 1).height, groundAt(at - d.vec2f(0, 3), 1).height);
+  let way = d.u32(0);
+  for (let k = d.u32(1); k < 4; k++) if (heights[k] < heights[way]) way = k;
+  return way;
+};
+/**
+ * Where the map grows recipe trees, what grows at the grove whose trunk is `trunk`, rolling `roll`,
+ * on the ground `under` its trunk: -1 nothing, 0 the grove's own tree, or a giant's or palm's tall. A warm shore grows palms alone; in the lake district a square's giant stands
+ * whatever its grove rolled, clears the groves round it, and the broadleaves past it grow as the
+ * smaller giants under it.
+ */
+const worldTreeOf = (trunk: d.v2i, roll: number, under: d.Infer<typeof Ground>) => {
+  'use gpu';
+  if (under.pond > 0) return d.i32(0);
+  if ((under.kind === Kind.sand || under.kind === Kind.grass) && under.height >= SEA && under.height < SEA + 6 && under.warm > 0.3) return std.select(d.i32(-1), d.i32(PALM_TALL), roll < PALMS);
+  if (under.kind !== Kind.grass || under.lakes < 0.5 || under.height >= SEA + 60) return d.i32(0);
+  const square = std.bitShiftRight(trunk, d.vec2u(5));
+  const own = giantIn(square);
+  let grown = own.z === 1 && std.all(std.eq(own.xy, trunk));
+  let cleared = false;
+  // The giants of the squares round it, where the lake district reaches them: a grown one gives way
+  // to one before it too near, and the rest clear the groves round them
+  for (let n = 0; n < 9; n++) {
+    const step = d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
+    const near = giantIn(square + step);
+    if (near.z !== 1 || std.all(std.eq(near.xy, trunk))) continue;
+    const far = std.distance(d.vec2f(near.xy), d.vec2f(trunk));
+    const yields = grown && n < 4 && far < GIANT_APART;
+    if (!yields && (grown || far >= GIANT_CLEAR)) continue;
+    if (countryOf(warped(d.vec2f(near.xy) + 0.5 + SEED)).z < 0.5) continue;
+    if (yields) grown = false;
+    if (far < GIANT_CLEAR) cleared = true;
+  }
+  if (grown) return d.i32(GIANT_TALL);
+  if (cleared) return d.i32(-1);
+  return d.i32(SMALL_GIANT_TALL);
+};
+/** How high far off the crown of a grove's tree `tree` stands over the ground, where `worldTreeOf` gave `world`: its own height, or its recipe tree's crown. */
+const farTopOf = (tree: d.Infer<typeof Grove>, world: number) => {
+  'use gpu';
+  let top = d.i32(tree.tall) + 1;
+  if (!recipeTrees.$ || (world === 0 && tree.leaf !== Kind.leaf && tree.leaf !== Kind.rust)) return top;
+  if (world < 0) top = 0;
+  else if (world === GIANT_TALL) top = GIANT_TOP;
+  else if (world === PALM_TALL) top = PALM_TOP;
+  else if (world === SMALL_GIANT_TALL && tree.leaf === Kind.leaf) top = SMALL_GIANT_TOP;
+  else if (tree.leaf === Kind.leaf || tree.leaf === Kind.rust) top = std.select(std.select(d.i32(OAK_TOPS[2]), d.i32(OAK_TOPS[1]), tree.tall <= 7), d.i32(OAK_TOPS[0]), tree.tall <= 5);
+  return top;
+};
 
 /** The trees' colours, by `Kind` from leaf, then bark. */
 const LEAVES = tgpu.const(d.arrayOf(d.vec3f, 5), [
@@ -938,7 +1044,7 @@ export const FLOOR = d.vec3f(0.03, 0.05, 0.02);
  */
 export const treeColorOf = (kind: number, square: d.v2f) => {
   'use gpu';
-  if (!(leafy(kind) || kind === Kind.wood)) return colorOf(kind);
+  if (!(leafy(kind) || kind === Kind.wood) || kind === Kind.frond) return colorOf(kind);
   randf.seed2(square + 0.5);
   const value = 1 + (randf.sample() - 0.5) * 0.24;
   const tone = perlin2d.sample((square * GROVE + SEED) / 160 + 7.7) * 0.12;
@@ -1066,16 +1172,31 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   // A pond lies over its bed, where no tree stands, and the sea over land under its surface
   const still = std.select(std.select(d.u32(0), d.u32(SEA), ground.height < SEA), d.u32(ground.height) + d.u32(ground.pond), ground.pond > 0);
   if (spacing > GROVE) {
-    if (kind === Kind.grass && burnt >= BURNT.charred && grove.roll < densityOf(ground.forest, centre) * CROWN * standing * (1 - barren)) {
+    let world = d.i32(0);
+    if (recipeTrees.$) world = worldTreeOf(grove.trunk, grove.roll, ground);
+    const crowns = grove.roll < densityOf(ground.forest, centre) * CROWN * standing * (1 - barren);
+    if (burnt >= BURNT.charred && world >= 0 && ((kind === Kind.grass && crowns) || world === PALM_TALL || world === GIANT_TALL)) {
       const tree = zoned(grove, ground.height, ground.forest);
-      height += tree.tall + 1;
-      kind = std.select(tree.leaf, d.u32(Kind.rust), fringe);
+      height += d.u32(farTopOf(tree, world));
+      kind = std.select(std.select(tree.leaf, d.u32(Kind.frond), world === PALM_TALL), d.u32(Kind.rust), fringe);
     }
   } else if (ground.pond === 0 && std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
     const under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
     const growing = densityOf(under.forest, d.vec2f(grove.trunk)) * standing;
-    if (under.kind === Kind.grass && burnt >= BURNT.bare && grove.roll < growing) {
-      const grown = zoned(grove, under.height, under.forest);
+    let world = d.i32(0);
+    if (recipeTrees.$) world = worldTreeOf(grove.trunk, grove.roll, under);
+    const grows = under.kind === Kind.grass && grove.roll < growing;
+    if (burnt >= BURNT.bare && world >= 0 && (grows || world === PALM_TALL || world === GIANT_TALL)) {
+      const zone = zoned(grove, under.height, under.forest);
+      let tall = zone.tall;
+      let crown = zone.leaf;
+      // A recipe tree's kind rides in a broadleaf's height
+      if (world === PALM_TALL || world === GIANT_TALL) {
+        tall = d.u32(world);
+        crown = Kind.leaf;
+      } else if (world === SMALL_GIANT_TALL && crown === Kind.leaf) tall = SMALL_GIANT_TALL;
+      else if (recipeTrees.$ && (crown === Kind.leaf || crown === Kind.rust)) tall = OAK_TALL + std.select(std.select(d.u32(2), d.u32(1), tall <= 7), d.u32(0), tall <= 5);
+      const grown = Grove({ trunk: zone.trunk, roll: zone.roll, tall, leaf: crown, pick: zone.pick, age: zone.age, grain: zone.grain });
       const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
       const turned = std.select(grown.leaf, d.u32(Kind.rust), fringe);
       const leaf = std.select(turned - Kind.fir + 1, d.u32(0), turned === Kind.leaf);
@@ -1198,7 +1319,7 @@ export const kindOf = tgpu.fn([d.u32], d.u32)((column) => {
 /** Whether a kind is leaves, which let some of the sky through. */
 export const leafy = (kind: number) => {
   'use gpu';
-  return kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.rust);
+  return kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.rust) || kind === Kind.frond;
 };
 
 /** How dry a packed column's grass is, from 0 to 1. */

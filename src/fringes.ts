@@ -2,9 +2,10 @@ import { cameras, passes } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std } from 'typegpu';
 import { Kind } from './cells.ts';
-import { AXES, cornerOf, type Faces } from './faces.ts';
+import { AXES, cornerOf, type Faces, HANDOVER } from './faces.ts';
 import { crownOf, GROVE, heightOf, kindOf, leafy, Part, shapeBox, spanOf, treeColorOf, treeOf, trunkBase, trunkOf, turnOf } from './land.ts';
 import { FAR, SPAN } from './leaftile.ts';
+import { Bounds, LAYERS } from './recipes.ts';
 import { SPAN as MAP, type Terrain } from './terrain.ts';
 import * as foliage from './foliage.ts';
 
@@ -58,8 +59,9 @@ const Fringe = d.struct({
  * What another box of the crown is to a face: apart; standing over the face's plane, so the face
  * there lies inside it or under it and shows nothing; or its face in the same plane, turned the
  * same way, the leaf going to the face it lies further inside, ties to the other box or to this one.
+ * A recipe cluster's face meets no other box, and says so as `grown`, apart from every box.
  */
-const MEETS = { apart: 0, over: 1, sharedTheirs: 2, sharedOurs: 3 } as const;
+const MEETS = { grown: -1, apart: 0, over: 1, sharedTheirs: 2, sharedOurs: 3 } as const;
 /** Where another box meets a face's plane, in the face's cells, and what it is to the face. */
 const Meet = d.struct({ rect: d.vec4f, meets: d.f32 });
 const Seen = d.struct({ color: d.vec4f });
@@ -106,12 +108,147 @@ const ownsLeaf = (rect: d.v4f, meets: number, middle: d.v2f, past: number) => {
  * from the levels' maps, a grove an instance, a box a shell, only the faces towards the eye.
  */
 export function create(faces: Faces, terrain: Terrain) {
-  const { where, shelterAt } = terrain;
+  const { where, shelterAt, recipes } = terrain;
+  const groves = GROVES[0] * GROVES[0] + GROVES[1] * GROVES[1];
+
+  const nowhere = () => {
+    'use gpu';
+    return Fringe({ position: NOWHERE, world: d.vec3f(), color: d.vec3f(), normal: d.vec3f(0, 1, 0), u: d.vec3f(), v: d.vec3f(), tile: d.vec2f(), local: d.vec2f(), size: d.vec2f(1), ranks: d.vec3f(), height: 0, top: 0, other0: d.vec4f(), other1: d.vec4f(), other2: d.vec4f(), meets: d.vec3f(), trunk: d.vec2f() });
+  };
+
+  /**
+   * The face of a crown's box from `low`, `size` wide, towards the eye on the vertex's axis: the
+   * crown's leaves from `base` to `crest` high, of `color`, turning out about `trunk`, their layout
+   * rolled from `seed`. A grove's box also meets its crown's other boxes, the `shell`th of them,
+   * from `foot`; a recipe cluster's boxes meet only in depth.
+   */
+  const faceOf = (vertexIndex: number, shell: number, boxLow: d.v3f, boxSize: d.v3f, away: number, shown: number, base: number, crest: number, color: d.v3f, trunk: d.v2f, seed: d.v2f, foot: d.v3i, leaf: number, tall: number, turn: number, grove: boolean) => {
+    'use gpu';
+    const view = cameras.current.$;
+    const nothing = nowhere();
+    // Of a box's two faces on an axis, only the one on the eye's side can face it
+    const axis = std.intdiv(vertexIndex % 18, 6);
+    const depth = std.dot(boxSize, d.vec3f(AXES.$[axis]));
+    const positive = std.dot(view.position - boxLow, d.vec3f(AXES.$[axis])) > depth * 0.5;
+    const side = axis * 2 + std.select(d.u32(0), d.u32(1), positive);
+    // A narrow box's face under or over the crown's wide middle lies inside it
+    if (grove && axis === 1 && ((shell === 0 && positive) || (shell === 3 && !positive))) return nothing;
+    const normal = d.vec3f(AXES.$[axis]) * std.select(d.f32(-1), d.f32(1), positive);
+    const u = AXES.$[(axis + 1) % 3];
+    const v = AXES.$[(axis + 2) % 3];
+    const plane = boxLow + d.vec3f(AXES.$[axis]) * std.select(d.f32(0), depth, positive) + normal * OFF;
+    // Only the faces towards the eye: those turned away or seen edge on show no leaves
+    const middle = plane + (boxSize - d.vec3f(AXES.$[axis]) * depth) * 0.5;
+    if (std.dot(normal, std.normalize(view.position - middle)) < 0.1) return nothing;
+
+    const size = d.vec2f(std.dot(boxSize, d.vec3f(u)), std.dot(boxSize, d.vec3f(v)));
+    const corner = cornerOf(vertexIndex);
+    const local = corner * (size + 2 * REACH) - REACH;
+    const world = plane + d.vec3f(u) * local.x + d.vec3f(v) * local.y;
+    const height = std.saturate((world.y - base) / std.max(crest - base, 1));
+    // One leaf layout a side of a crown, laid in the world, so faces in one plane show the same
+    // leaves and each leaf is drawn by one of them
+    randf.seed2(seed + d.vec2f(d.f32(side) * 0.13, 0.71));
+    const offset = d.vec2f(randf.sample(), randf.sample()) * 8;
+    const corner0 = d.vec2f(std.dot(boxLow, d.vec3f(u)), std.dot(boxLow, d.vec3f(v)));
+    const level0 = std.dot(boxLow, d.vec3f(AXES.$[axis])) + std.select(d.f32(0), depth, positive);
+    let meet0 = Meet({ rect: d.vec4f(), meets: MEETS.apart });
+    let meet1 = Meet({ rect: d.vec4f(), meets: MEETS.apart });
+    let meet2 = Meet({ rect: d.vec4f(), meets: MEETS.apart });
+    if (grove) {
+      meet0 = meetOf(shapeBox(leaf, tall, turn, ((shell + 1) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 1) % BOXES);
+      meet1 = meetOf(shapeBox(leaf, tall, turn, ((shell + 2) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 2) % BOXES);
+      meet2 = meetOf(shapeBox(leaf, tall, turn, ((shell + 3) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 3) % BOXES);
+    }
+    return Fringe({
+      position: view.viewProjection * d.vec4f(world, 1),
+      world,
+      color,
+      normal,
+      u: d.vec3f(u),
+      v: d.vec3f(v),
+      tile: (corner0 + local) / FAR + offset,
+      local,
+      size,
+      ranks: d.vec3f(
+        std.max(std.log2((away * 0.103) / FAR) + 0.3, 0),
+        shown,
+        std.abs(std.dot(normal, std.normalize(view.position - world))),
+      ),
+      height,
+      top: crest - world.y,
+      other0: meet0.rect,
+      other1: meet1.rect,
+      other2: meet2.rect,
+      // A recipe cluster's meet nothing, marked below 0, which the sunlit ground lights from under
+      meets: std.select(d.vec3f(MEETS.grown), d.vec3f(meet0.meets, meet1.meets, meet2.meets), grove),
+      trunk,
+    });
+  };
+
+  /** A recipe tree's leaf cluster, the `c`th: a blob's two cores or a box cluster's box, as the rings draw them. */
+  const clusterAt = (vertexIndex: number, c: number) => {
+    'use gpu';
+    const nothing = nowhere();
+    const shell = std.intdiv(vertexIndex, 18);
+    if (c >= d.u32(recipes.clusterCount)) return nothing;
+    const cluster = recipes.table.$.clusters[c];
+    if (cluster.kind !== Kind.leaf || shell >= LAYERS || (cluster.box === 1 && shell > 0)) return nothing;
+    const tree = recipes.table.$.trees[cluster.tree];
+    const centre = d.vec3f(tree.foot) + cluster.centre;
+    const away = std.distance(centre, cameras.current.$.position);
+    const shown = std.smoothstep(NEAR[0], NEAR[1], away) * (1 - std.smoothstep(GONE[0], GONE[1], away));
+    // A cluster the volume holds whole is a blob there, which buries a shell over its body
+    const off = std.abs(centre.xz - cameras.current.$.position.xz);
+    if (shown <= 0 || std.max(off.x, off.y) + std.max(cluster.half.x, cluster.half.z) < HANDOVER[0]) return nothing;
+    let bounds = recipes.layerOf(cluster, shell);
+    if (cluster.box === 1) bounds = Bounds({ low: cluster.centre - cluster.half, high: cluster.centre + cluster.half });
+    const cells = recipes.cellsOf(bounds.low, bounds.high);
+    if (std.any(std.le(cells.high, d.vec3f()))) return nothing;
+    const base = d.f32(tree.foot.y + tree.crown.x);
+    const crest = d.f32(tree.foot.y + tree.crown.y + 1);
+    const color = treeColorOf(cluster.kind, std.floor(d.vec2f(tree.foot.xz) / GROVE));
+    return faceOf(vertexIndex, shell, d.vec3f(tree.foot) + cells.low, cells.high, away, shown, base, crest, color, centre.xz, centre.xz + d.f32(c) * 0.37, tree.foot, d.u32(0), d.i32(0), d.u32(0), false);
+  };
+
+  /**
+   * A world oak's leaf cluster, of the trees `faces.woods` lists out to the fringe's reach, turned
+   * as its tree turns its template: its blob's layers, from the sprays to where the volume hands
+   * over, past which the rings' bodies stand alone.
+   */
+  const woodClusterAt = (vertexIndex: number, instanceIndex: number) => {
+    'use gpu';
+    const nothing = nowhere();
+    const shell = std.intdiv(vertexIndex, 18);
+    const t = faces.woods.woodOf(instanceIndex, true);
+    const wood = faces.woods.read.$.farTrees[t];
+    const word = d.u32(wood.w);
+    const template = recipes.table.$.templates[word & 0xff];
+    const c = instanceIndex - faces.woods.read.$.farFirst[t];
+    const cluster = recipes.table.$.clusters[template.clusters.x + c];
+    const leaf = (word >>> 11) & 0x1f;
+    if (cluster.kind !== Kind.leaf || shell >= LAYERS || (cluster.box === 1 && shell > 0)) return nothing;
+    const foot = d.vec3f(wood.xyz);
+    let bounds = recipes.layerOf(cluster, shell);
+    if (cluster.box === 1) bounds = Bounds({ low: cluster.centre - cluster.half, high: cluster.centre + cluster.half });
+    const turned = recipes.turnedBounds(bounds.low, bounds.high, (word >>> 8) & 7);
+    const centre = foot + (turned.low + turned.high) * 0.5;
+    const away = std.distance(centre, cameras.current.$.position);
+    const shown = std.smoothstep(NEAR[0], NEAR[1], away) * (1 - std.smoothstep(HANDOVER[0], HANDOVER[1], away));
+    if (shown <= 0) return nothing;
+    const cells = recipes.cellsOf(turned.low, turned.high);
+    if (std.any(std.le(cells.high, d.vec3f()))) return nothing;
+    const base = foot.y + d.f32(template.crown.x);
+    const crest = foot.y + d.f32(template.crown.y + 1);
+    const color = treeColorOf(leaf, std.floor(foot.xz / GROVE));
+    return faceOf(vertexIndex, shell, foot + cells.low, cells.high, away, shown, base, crest, color, centre.xz, centre.xz + d.f32(c) * 0.37, d.vec3i(wood.xyz), d.u32(0), d.i32(0), d.u32(0), false);
+  };
 
   const at = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
+    if (instanceIndex >= groves) return clusterAt(vertexIndex, instanceIndex - groves);
     const view = cameras.current.$;
-    const nothing = Fringe({ position: NOWHERE, world: d.vec3f(), color: d.vec3f(), normal: d.vec3f(0, 1, 0), u: d.vec3f(), v: d.vec3f(), tile: d.vec2f(), local: d.vec2f(), size: d.vec2f(1), ranks: d.vec3f(), height: 0, top: 0, other0: d.vec4f(), other1: d.vec4f(), other2: d.vec4f(), meets: d.vec3f(), trunk: d.vec2f() });
+    const nothing = nowhere();
     const coarse = instanceIndex >= GROVES[0] * GROVES[0];
     const shell = std.intdiv(vertexIndex, 18);
     const level = std.select(d.u32(0), d.u32(1), coarse);
@@ -130,7 +267,7 @@ export function create(faces: Faces, terrain: Terrain) {
     if (std.any(std.lt(cell, d.vec2i())) || std.any(std.ge(cell, d.vec2i(MAP)))) return nothing;
     const column = faces.ringColumn(level, cell);
     const tree = treeOf(column);
-    if (tree.tall === 0 || !leafy(tree.leaf) || tree.leaf === Kind.fir || kindOf(column) === Kind.ash) return nothing;
+    if (tree.tall === 0 || !leafy(tree.leaf) || tree.leaf === Kind.fir || kindOf(column) === Kind.ash || recipes.replaces(column)) return nothing;
     const low = origin + cell * spacing;
     const foot = d.vec3i(low.x + tree.offset.x + trunkBase(spacing), heightOf(column) + tree.rise, low.y + tree.offset.y + trunkBase(spacing));
     const away = std.distance(d.vec3f(foot), view.position);
@@ -144,60 +281,8 @@ export function create(faces: Faces, terrain: Terrain) {
     const part = shapeBox(tree.leaf, tree.tall, turn, shell + 1);
     if (part.size.y <= 0) return nothing;
 
-    // Of a box's two faces on an axis, only the one on the eye's side can face it
-    const axis = std.intdiv(vertexIndex % 18, 6);
-    const boxLow = d.vec3f(foot + part.low);
-    const boxSize = d.vec3f(part.size);
-    const depth = std.dot(boxSize, d.vec3f(AXES.$[axis]));
-    const positive = std.dot(view.position - boxLow, d.vec3f(AXES.$[axis])) > depth * 0.5;
-    const side = axis * 2 + std.select(d.u32(0), d.u32(1), positive);
-    // A narrow box's face under or over the crown's wide middle lies inside it
-    if (axis === 1 && ((shell === 0 && positive) || (shell === 3 && !positive))) return nothing;
-    const normal = d.vec3f(AXES.$[axis]) * std.select(d.f32(-1), d.f32(1), positive);
-    const u = AXES.$[(axis + 1) % 3];
-    const v = AXES.$[(axis + 2) % 3];
-    const plane = boxLow + d.vec3f(AXES.$[axis]) * std.select(d.f32(0), depth, positive) + normal * OFF;
-    // Only the faces towards the eye: those turned away or seen edge on show no leaves
-    const middle = plane + (boxSize - d.vec3f(AXES.$[axis]) * depth) * 0.5;
-    if (std.dot(normal, std.normalize(view.position - middle)) < 0.1) return nothing;
-
-    const size = d.vec2f(std.dot(boxSize, d.vec3f(u)), std.dot(boxSize, d.vec3f(v)));
-    const corner = cornerOf(vertexIndex);
-    const local = corner * (size + 2 * REACH) - REACH;
-    const world = plane + d.vec3f(u) * local.x + d.vec3f(v) * local.y;
-    const height = std.saturate((world.y - d.f32(foot.y + up.x)) / d.f32(std.max(up.y, 1)));
-    // One leaf layout a side of a crown, laid in the world, so faces in one plane show the same
-    // leaves and each leaf is drawn by one of them
-    randf.seed2(d.vec2f(trunk) + d.vec2f(d.f32(side) * 0.13, 0.71));
-    const offset = d.vec2f(randf.sample(), randf.sample()) * 8;
-    const corner0 = d.vec2f(std.dot(boxLow, d.vec3f(u)), std.dot(boxLow, d.vec3f(v)));
-    const level0 = std.dot(boxLow, d.vec3f(AXES.$[axis])) + std.select(d.f32(0), depth, positive);
-    const meet0 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 1) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 1) % BOXES);
-    const meet1 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 2) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 2) % BOXES);
-    const meet2 = meetOf(shapeBox(tree.leaf, tree.tall, turn, ((shell + 3) % BOXES) + 1), foot, axis, positive, level0, corner0, shell, (shell + 3) % BOXES);
-    return Fringe({
-      position: view.viewProjection * d.vec4f(world, 1),
-      world,
-      color: treeColorOf(tree.leaf, std.floor(d.vec2f(trunk) / GROVE)),
-      normal,
-      u: d.vec3f(u),
-      v: d.vec3f(v),
-      tile: (corner0 + local) / FAR + offset,
-      local,
-      size,
-      ranks: d.vec3f(
-        std.max(std.log2((away * 0.103) / FAR) + 0.3, 0),
-        shown,
-        std.abs(std.dot(normal, std.normalize(view.position - world))),
-      ),
-      height,
-      top: d.f32(foot.y + up.x + up.y) - world.y,
-      other0: meet0.rect,
-      other1: meet1.rect,
-      other2: meet2.rect,
-      meets: d.vec3f(meet0.meets, meet1.meets, meet2.meets),
-      trunk: d.vec2f(trunk) + 0.5,
-    });
+    const color = treeColorOf(tree.leaf, std.floor(d.vec2f(trunk) / GROVE));
+    return faceOf(vertexIndex, shell, d.vec3f(foot + part.low), d.vec3f(part.size), away, shown, d.f32(foot.y + up.x), d.f32(foot.y + up.x + up.y), color, d.vec2f(trunk) + 0.5, d.vec2f(trunk), foot, tree.leaf, tree.tall, turn, true);
   };
 
   /** Where on the face the middle of the leaf a texel shows lies, in cells. */
@@ -249,7 +334,7 @@ export function create(faces: Faces, terrain: Terrain) {
     const bend = (fringe.u * bulge.x + fringe.v * bulge.y) * 0.35;
     const color = foliage.leafColorOf(fringe.color, tile.y, d.f32(1), foliage.domeOf(tile, fringe.ranks.x));
     const sky = foliage.skyOf(fringe.height, shelterAt(fringe.world + fringe.normal * 0.5, d.f32(1)));
-    return Seen({ color: d.vec4f(foliage.leafLit(color, fringe.world, way, bend, foliage.sunOf(std.floor(fringe.world - fringe.normal * (OFF + 0.5)) + 0.5, fringe.normal, fringe.top), sky, foliage.WRAP), 1) });
+    return Seen({ color: d.vec4f(foliage.leafLit(color, fringe.world, way, bend, foliage.sunOf(std.floor(fringe.world - fringe.normal * (OFF + 0.5)) + 0.5, fringe.normal, fringe.top), sky, foliage.WRAP) + foliage.groundLight(color, way) * std.select(d.f32(0), d.f32(1), fringe.meets.x === MEETS.grown), 1) });
   };
 
   return {
@@ -261,8 +346,22 @@ export function create(faces: Faces, terrain: Terrain) {
       pixelOf,
       color: passes.shaded,
       primitive: { topology: 'triangle-list', cullMode: 'none' },
-      // The finer level's groves, then the coarser's, each with its crown's boxes as the rings draw them
-      draw: (pass) => pass.draw(BOXES * 18, GROVES[0] * GROVES[0] + GROVES[1] * GROVES[1]),
+      // The finer level's groves, then the coarser's, each with its crown's boxes as the rings draw them,
+      // then the recipes' clusters
+      draw: (pass) => pass.draw(BOXES * 18, groves + recipes.clusterCount),
+    }),
+    /** The world's recipe trees' clusters, as the fringe draws the bench's. */
+    woods: passes.drawing({
+      label: 'wood fringes',
+      Vertex: Fringe,
+      at: woodClusterAt,
+      cutout,
+      pixelOf,
+      color: passes.shaded,
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      draw: (pass) => {
+        if (recipes.world) pass.drawIndirect(faces.woods.fringeDraws);
+      },
     }),
   };
 }
