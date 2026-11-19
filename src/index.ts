@@ -1,6 +1,6 @@
 import * as web from '@typegpu/kit/web';
 import { PATTERNS } from './faces.ts';
-import { createScene, UPSCALE } from './scene.ts';
+import { createScene, type Options, QUALITY, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as uiOf from './ui.ts';
 
@@ -32,8 +32,11 @@ const query = new URLSearchParams(location.search);
  * parts in the views `measure.ts` names and resolves with the lines it measured.
  */
 const profiling = query.has('profile');
-/** How many times smaller per side the world is drawn than shown: full size while profiling, so timings hold. */
-let upscale = profiling ? 1 : UPSCALE;
+/** With `?quality=low`, `medium` or `max`: that graphics preset, drawn at its own size while profiling too. */
+const named = query.get('quality');
+const quality = named !== null && Object.hasOwn(QUALITY, named) ? QUALITY[named as keyof typeof QUALITY] : undefined;
+/** How many times smaller per side the world is drawn than shown: full size while profiling without a preset, so timings hold. */
+let upscale: number = quality?.upscale ?? (profiling ? 1 : UPSCALE);
 const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
 const stats = profiling || query.has('stats');
 readout.hidden = !stats;
@@ -73,7 +76,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { blocks, upscale, bench: query.get('bench'), trees: query.get('trees'), tell: (words: string) => ui.tell(words) },
+  { blocks, quality, upscale, bench: query.get('bench'), trees: query.get('trees'), without: query.get('without')?.split(',') as Options['without'], tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],

@@ -30,6 +30,8 @@ import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
+import { surfaceOf, wetOf } from './land.ts';
+import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
 import * as spraysOf from './sprays.ts';
@@ -115,6 +117,27 @@ const BLEEDS = { rate: 2.5, seconds: 10 };
 export const FAR = 40000;
 /** How many times per side TAA resolves the drawn world up when it is not drawn at full size. */
 export const UPSCALE = 1.5;
+
+/** What a graphics preset draws: the options of the same names, which, given, win field by field. */
+export interface Quality {
+  readonly upscale: number;
+  readonly smooth: boolean;
+  readonly without: Options['without'];
+}
+
+/** The fine detail the lower presets leave out of the same world: twigs, leaf cards and falling leaves. */
+const DETAIL = ['twigs', 'twig shadows', 'sprays', 'fringes', 'wood fringes', 'leaves'] as const;
+
+/**
+ * The graphics presets, each the same world in less detail. `max` draws everything at full size;
+ * `medium` draws it `UPSCALE` times smaller per side without `DETAIL`; `low` leaves out TAA too.
+ */
+export const QUALITY = {
+  low: { upscale: UPSCALE, smooth: false, without: DETAIL },
+  medium: { upscale: UPSCALE, smooth: true, without: DETAIL },
+  max: { upscale: 1, smooth: true, without: [] },
+} as const satisfies Record<string, Quality>;
+
 /** The cells of noise the drawn noise repeats over. */
 const GRADIENTS = 256;
 /** The milliseconds a frame gives the shapes waiting to go in, so a large crater takes a few frames, not one long one. */
@@ -166,6 +189,8 @@ const grade = (color: d.v3f, _uv: d.v2f) => {
 export interface Options {
   /** Tells the player something, as a line on the screen. Default nothing. */
   readonly tell?: (words: string) => void;
+  /** A graphics preset from `QUALITY`, whose fields the options of the same names override. Default today's: none of them set. */
+  readonly quality?: Quality;
   /** Smooths edges over time. Default true. */
   readonly smooth?: boolean;
   /** The blocks' patterns, the layers of `public/blocks.png`. Default plain faces. */
@@ -185,12 +210,15 @@ export interface Options {
   readonly pooled?: number;
   /** `trees` grows the recipe bench's three trees by the shore and starts the player before them. Default the world alone. */
   readonly bench?: string | null;
-  /** `recipes` grows the world's broadleaf and amber groves as recipe oaks. Default the groves' own trees. */
+  /** `stock` grows the world's broadleaf and amber groves as the groves' own trees, `recipes` as recipe oaks. Default recipes. */
   readonly trees?: string | null;
   /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
   readonly aim?: boolean;
-  /** Leaves out the recipes' twigs and vines, their shadows or the leaves' sprays, for tests that cost them. Default none. */
-  readonly without?: readonly ('twigs' | 'twig shadows' | 'sprays' | 'wood fringes')[];
+  /**
+   * Leaves out the recipes' twigs and vines, their shadows, the leaves' sprays, the groves' and the
+   * recipe trees' fringes or the falling leaves, to cost them or see the world without them. Default none.
+   */
+  readonly without?: readonly ('twigs' | 'twig shadows' | 'sprays' | 'fringes' | 'wood fringes' | 'leaves')[];
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -238,8 +266,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const player = playerOf.create({ solid, wet, updraft, surface: skimmed, firm: (x, y, z) => solid(x, y, z) && !grown(blocks.get(x, y, z)) });
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.bench === 'trees';
-  const left = new Set(options.without);
-  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : [], { world: options.trees === 'recipes' });
+  const { quality } = options;
+  const left = new Set(options.without ?? quality?.without);
+  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : [], { world: options.trees !== 'stock' });
   const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
@@ -247,7 +276,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const falls = fallsOf.create(root, fluid, time);
   const pixels = options.pixels ?? 2560 * 1440;
   /** How many times smaller per side the world is drawn than TAA resolves it. */
-  let upscale = options.upscale ?? 1;
+  let upscale = options.upscale ?? quality?.upscale ?? 1;
   const screen = targets.create(
     root,
     surface,
@@ -297,6 +326,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const sprays = spraysOf.create(root, faces, terrain, time, view);
   const fringes = fringesOf.create(faces, terrain);
   const effects = effectsOf.create(root, view);
+  // A falling leaf comes to rest on the ground under the trees, or on the water over it
+  const restAt = (column: d.v2i) => {
+    'use gpu';
+    const held = fluid.columnAt(column);
+    const word = faces.waterAt(0, column - terrain.where.$.levels[0].xy);
+    const still = std.select(d.f32(-1e4), surfaceOf(word), wetOf(word));
+    const flowing = std.select(d.f32(-1e4), held.x + held.y, held.y > 0.05);
+    const surface = std.max(still, flowing);
+    return d.vec2f(std.max(held.x, surface), std.select(d.f32(0), d.f32(1), surface > held.x));
+  };
+  const leaves = leavesOf.create(root, view, faces, terrain, time, restAt);
   const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: (x, z) => fluid.depthsAt(x, z)?.water }, (x, y, z, size) =>
     bodies.ripple(x, y, z, size),
   );
@@ -328,7 +368,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     // far shores, which otherwise change from frame to frame on a still view
     settings: { blend: 0.07, spread: 1.4 },
   });
-  let smooth = options.smooth !== false;
+  let smooth = options.smooth ?? quality?.smooth ?? true;
   aa.enable(smooth);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline, nearest: screen.textures.nearest });
   const sea = waterOf.create(root, land(), terrain, time, { mirrored: sheet.mirrored, over: sheetOf.layer(sheet).over }, fluid, shown, faces);
@@ -377,7 +417,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(left.has('twigs') ? [] : [scene.add(faces.twigs), scene.add(faces.woodTwigs)]), ...(left.has('sprays') ? [] : sprays.drawings.map((drawing) => scene.add(drawing))), scene.add(fringes.drawing), ...(left.has('wood fringes') ? [] : [scene.add(fringes.woods)])] },
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(left.has('twigs') ? [] : [scene.add(faces.twigs), scene.add(faces.woodTwigs)]), ...(left.has('sprays') ? [] : sprays.drawings.map((drawing) => scene.add(drawing))), ...(left.has('fringes') ? [] : [scene.add(fringes.drawing)]), ...(left.has('wood fringes') ? [] : [scene.add(fringes.woods)])] },
     { name: 'bodies', drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)] },
     { name: 'sky', drawn: [scene.add(day.background), scene.add(aimed.drawing)] },
   ];
@@ -398,7 +438,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing))];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...(left.has('leaves') ? [] : [aloft.add(leaves.drawing)])];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -429,7 +469,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = performance.now();
-  await pipelines.compile([terrain, fluid, falls, sea, faces, sprays, shadow, sheet, day, effects, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, sprays, shadow, sheet, day, effects, leaves, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
   const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
@@ -817,6 +857,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   return {
     /** The camera the picture and the shadow's cascades follow. */
     view,
+    leaves,
     player,
     blocks,
     /** The scene's targets, for tests that read the picture before TAA. */
@@ -1067,6 +1108,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       effects.trail(eye, gliding ? velocity : calm, player.surge);
       birds.update(frame.dt, eye[0], eye[2]);
       effects.record(frame, player.position, day.dark);
+      if (!left.has('leaves')) leaves.record(frame);
       day.update(frozen.hour ? paused(frame) : frame);
       if (Math.abs(day.night - keyed) > 0.01) {
         keyed = day.night;
@@ -1135,7 +1177,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, lamps, sprays, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, sprays, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made.destroy();
       }
     },

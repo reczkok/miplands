@@ -39,9 +39,6 @@ const OUTLINE = tgpu.const(d.arrayOf(d.vec2f, 6), [
   d.vec2f(0, 1),
 ]);
 const TRIANGLES = tgpu.const(d.arrayOf(d.u32, 12), [0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
-/** The grass's wind. */
-const WIND = d.vec2f(0.8, 0.6);
-
 const Leaf = d.struct({
   position: d.vec4f,
   world: d.vec3f,
@@ -204,9 +201,9 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     const scale = grown * (1 + 0.3 * nearer) * std.mix(sizeHalf, sizeAll, thinned) * std.select(d.f32(1), thinned, nth >= half);
     // The wind leans their tips, gusts crossing a canopy as they cross a lawn
     let reach = std.normalize(outward * out + lean - d.vec3f(0, droop, 0));
-    const gust = perlin2d.sample(root.xz * 0.05 + time.$ * 0.3 * WIND) * 0.5 + 0.35;
+    const gust = foliage.gustAt(root.xz, time.$);
     const flutter = perlin2d.sample(root.xz * 0.8 + d.f32(leaf) * 0.37 + time.$ * 1.9) * 0.07;
-    reach = std.normalize(reach + d.vec3f(WIND.x, 0, WIND.y) * (gust * 0.35 + flutter * 2) + d.vec3f(0, flutter * 2, 0));
+    reach = std.normalize(reach + d.vec3f(foliage.WIND.x, 0, foliage.WIND.y) * (gust * 0.35 + flutter * 2) + d.vec3f(0, flutter * 2, 0));
     const turn = randf.sample() * 6.2832;
     const flat = d.vec3f(u) * std.cos(turn) + d.vec3f(v) * std.sin(turn) + outward * 0.2;
     const wide = std.normalize(flat - reach * std.dot(flat, reach) + d.vec3f(1e-4, 0, 0));
@@ -228,7 +225,8 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
     const upright = std.abs(outward.y) < 0.5;
     let height = (under + std.saturate(world.y - d.f32(least.y))) / (under + 1 + over);
     if (!upright) height = std.select(under / (under + 1 + over), (under + 1) / (under + 1 + over), outward.y > 0);
-    const way = foliage.crownWayAt(root, std.select(foliage.trunkNear(root.xz), leafTrunk(face.shape, root.xz), grownLeaf(face.shape)), outward, height);
+    const place = foliage.placeOf(root, height, shelterAt(root + outward * 0.5, d.f32(1)));
+    const way = foliage.crownWayAt(root, std.select(foliage.trunkNear(root.xz), leafTrunk(face.shape, root.xz), grownLeaf(face.shape)), outward, place.x);
     const color = foliage.leafColorOf(treeColorOf(kind, std.floor(d.vec2f(cell.xz) / GROVE)), randf.sample(), d.f32(1), d.f32(1));
     return Leaf({
       position: view.viewProjection * d.vec4f(world, 1),
@@ -240,7 +238,7 @@ export function create(root: TgpuRoot, faces: Faces, terrain: Terrain, time: Tgp
       up: shape.y,
       side: shape.x,
       sun: foliage.sunOf(d.vec3f(cell) + 0.5, outward, (1 - height) * (under + 1 + over)),
-      sky: foliage.skyOf(height, shelterAt(root + outward * 0.5, d.f32(1))),
+      sky: place.y,
       grown: std.select(d.f32(0), d.f32(1), grownLeaf(face.shape)),
     });
   };

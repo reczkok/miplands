@@ -1,4 +1,5 @@
 import { cameras, materials, shading } from '@typegpu/kit';
+import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
 import { GROVE, trunkOf } from './land.ts';
 import { SPAN } from './leaftile.ts';
@@ -11,6 +12,14 @@ import { SPAN } from './leaftile.ts';
  * the crown on its far side when the crown's sunward side is lit; the sky lights it by the crown's
  * way out at its place, less what the crown hides of it.
  */
+
+/** The way the wind blows over the land, and how hard, by `gustAt`. */
+export const WIND = d.vec2f(0.8, 0.6);
+/** How hard the wind gusts at `xz` at `time` seconds, about 0.35: gusts crossing a canopy as they cross a lawn. */
+export const gustAt = (xz: d.v2f, time: number) => {
+  'use gpu';
+  return perlin2d.sample(xz * 0.05 + time * 0.3 * WIND) * 0.5 + 0.35;
+};
 
 /** How far sunlight wraps round a leaf past edge on. */
 export const WRAP = 0.25;
@@ -126,13 +135,35 @@ export const skyOf = (height: number, shelter: number) => {
 };
 
 /**
+ * Leaves this near the eye light by the sky their air sees, easing over the last `CLOSE[1]` to
+ * their crown's height. Near the eye a crown is many drawings' leaves, each on its own face, and
+ * the sky the air sees runs smoothly through the crown where those faces' heights jump; further
+ * off a crown's height keeps its lit cap and dark underside.
+ */
+export const CLOSE = [42, 16] as const;
+/**
+ * Where a leaf at `world` lies in its crown for its light, `height` up the crown by its drawing's
+ * measure and `shelter` the sky the air there sees: the height its way turns by, and its sky.
+ */
+export const placeOf = (world: d.v3f, height: number, shelter: number) => {
+  'use gpu';
+  const close = std.saturate((CLOSE[0] - std.distance(world, cameras.current.$.position)) / CLOSE[1]);
+  return d.vec2f(std.mix(height, shelter, close), std.mix(skyOf(height, shelter), shelter, close));
+};
+
+/**
  * The sun on a leaf of the crown cell centred at `cell`, the face it shows turned `out`, `top` cells
  * under the crown's top: on the cell, half a cell out past the face, and on the crown as a whole,
  * over its top. Every layer that draws the cell asks the same two places.
  */
 export const sunOf = (cell: d.v3f, out: d.v3f, top: number) => {
   'use gpu';
-  return d.vec2f(shading.sunShare(shading.pointAt(cell + out, out)), crownSun.$(cell, top));
+  return d.vec2f(cellSunOf(cell, out), crownSun.$(cell, top));
+};
+/** {@link sunOf}'s read on the cell alone, for a layer that reads the crown's once for many cells. */
+export const cellSunOf = (cell: d.v3f, out: d.v3f) => {
+  'use gpu';
+  return shading.sunShare(shading.pointAt(cell + out, out));
 };
 
 /** The sun on the crown over the cell centred at `cell`, `top` cells under the crown's top there. */
@@ -162,6 +193,11 @@ export const groundLight = (color: d.v3f, normal: d.v3f) => {
 
 export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun: d.v2f, sky: number, wrap: number) => {
   'use gpu';
+  return leafLitIn(color, world, way, bend, sun, sky, wrap, shading.fog.$(shading.pointAt(world, std.normalize(way + bend))));
+};
+/** {@link leafLit} seen through `air`, for a layer that reads the air once for many leaves. */
+export const leafLitIn = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun: d.v2f, sky: number, wrap: number, air: shading.Air) => {
+  'use gpu';
   const toSun = shading.towardsSun();
   const normal = std.normalize(way + bend);
   const env = shading.settings();
@@ -180,6 +216,5 @@ export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun
   const point = shading.pointAt(world, normal);
   const material = materials.matte(color);
   material.occlusion = sky;
-  const air = shading.fog.$(point);
   return std.min((shading.ambient.$(material, point) + (color * front + through) * (sunlight * SUN)) * air.through + air.added, d.vec3f(65504));
 };

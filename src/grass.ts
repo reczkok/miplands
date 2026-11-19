@@ -5,6 +5,7 @@ import { Kind, TREE_SHIFT } from './cells.ts';
 import type { Shown } from './faces.ts';
 import { bladeOf, BLOOMING, bloomOf, clumpOf, dryOf, heightOf, kindOf, LAWN, unpackLook } from './land.ts';
 import { SPAN, type Terrain } from './terrain.ts';
+import * as foliage from './foliage.ts';
 
 /** Blades grow on the cells this near the eye, thinning towards the edge. */
 export const REACH = 40;
@@ -32,9 +33,6 @@ const EYE = d.vec3f(0.22, 0.14, 0.03);
 const SHADY = [0.1, 0.3] as const;
 /** How far a blade's normal turns across it, so it reads as folded along its middle rather than flat. */
 const FOLD = 0.45;
-/** The way the wind blows, and how far it leans a blade of unit height. */
-const WIND = d.vec2f(0.8, 0.6);
-
 const Blade = d.struct({
   position: d.vec4f,
   world: d.vec3f,
@@ -128,7 +126,7 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     const shady = std.smoothstep(SHADY[0], SHADY[1], look.canopy);
     const flower = blooms < bloom.w * BLOOMING * (1 - dryOf(column)) * (1 - shady);
     const shape = SHAPE.$[vertexIndex];
-    const gust = perlin2d.sample(foot.xz * 0.05 + time.$ * 0.3 * WIND) * 0.5 + 0.35;
+    const gust = foliage.gustAt(foot.xz, time.$);
     const flutter = perlin2d.sample(foot.xz * 0.8 + time.$ * 1.9) * 0.07;
     // Wide enough to cover a pixel however far it stands; a flower's stalk opens into its head
     const wide = (0.055 + away * 0.0016) * std.select(d.f32(1), 0.4 + shape.y * 1.2, flower);
@@ -138,7 +136,7 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     const across = d.vec3f(std.cos(turn), 0, std.sin(turn));
     const facing = d.vec2f(-across.z, across.x);
     const outward = facing * std.select(d.f32(-1), d.f32(1), std.dot(facing, spot - 0.5) >= 0);
-    const arc = outward * bend + WIND * (gust * 0.4 + flutter);
+    const arc = outward * bend + foliage.WIND * (gust * 0.4 + flutter);
     const rise = 1 - 0.5 * bend * bend;
     const up = shape.y;
     const world = foot + across * (shape.x * wide) + d.vec3f(arc.x * up * up, rise * up, arc.y * up * up) * height;

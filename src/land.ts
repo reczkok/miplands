@@ -952,26 +952,49 @@ const GIANT_CLEAR = 14;
 const GIANT_GROVES = GIANT_GRID / GROVE;
 /** Two grown giants stand at least this far apart: the later one gives way. */
 const GIANT_APART = 26;
+/**
+ * A giant's lane through the canopy round it: how far it reaches, its half width at the giant and
+ * per cell out, and how far each grove's edge strays either way.
+ */
+const LANE_LONG = 18;
+const LANE_WIDE = 3;
+const LANE_FLARE = 0.2;
+const LANE_RAGGED = 1.5;
 /** The share of warm shores' groves a palm stands in. */
-const PALMS = 0.45;
+const PALMS = 0.3;
 /**
  * How high far off a recipe tree's crown stands over its foot, as the library's templates stand on
  * the mean: an oak in its three sizes by `zoned`'s height, a small giant, a grown one and a palm.
  */
 const OAK_TOPS = [13, 16, 19] as const;
-const [SMALL_GIANT_TOP, GIANT_TOP, PALM_TOP] = [18, 37, 15];
+const [SMALL_GIANT_TOP, GIANT_TOP, PALM_TOP] = [15, 37, 15];
 
 /**
  * The giant that the square of `GIANT_GRID` columns `square` may grow: its trunk, one of its
- * groves', and in z 1 where it grows, about a third of them, as the lake district allows.
+ * groves', and in z 1 where it grows, about a fifth of them, as the lake district allows.
  */
 export const giantIn = (square: d.v2i) => {
   'use gpu';
   randf.seed2(d.vec2f(square) + 0.29);
   const pick = d.vec2i(std.floor(d.vec2f(randf.sample(), randf.sample()) * 3.99));
-  const kept = randf.sample() < 0.34;
+  const kept = randf.sample() < 0.2;
   const trunk = trunkOf((square * GIANT_GROVES + pick) * GROVE);
   return d.vec3i(trunk, std.select(d.i32(0), d.i32(1), kept));
+};
+/**
+ * The way the lane runs from the giant of `square`, cleared of groves so its foot, trunk and first
+ * fork read from that side, on two giants in five; zero on the rest.
+ */
+export const laneOf = (square: d.v2i) => {
+  'use gpu';
+  randf.seed2(d.vec2f(square) + 0.29);
+  // The giant's own three draws
+  randf.sample();
+  randf.sample();
+  randf.sample();
+  const opens = randf.sample() < 0.4;
+  const angle = randf.sample() * Math.PI * 2;
+  return std.select(d.vec2f(), d.vec2f(std.cos(angle), std.sin(angle)), opens);
 };
 /** Which of the four ways along the axes, as `WAYS` in the recipes order them, the land falls fastest from the column `trunk`: the way a palm leans. */
 export const downhillOf = (trunk: d.v2i) => {
@@ -985,8 +1008,8 @@ export const downhillOf = (trunk: d.v2i) => {
 /**
  * Where the map grows recipe trees, what grows at the grove whose trunk is `trunk`, rolling `roll`,
  * on the ground `under` its trunk: -1 nothing, 0 the grove's own tree, or a giant's or palm's tall. A warm shore grows palms alone; in the lake district a square's giant stands
- * whatever its grove rolled, clears the groves round it, and the broadleaves past it grow as the
- * smaller giants under it.
+ * whatever its grove rolled, clears the groves round it and along its lane, and the broadleaves past
+ * it grow as the smaller giants under it.
  */
 const worldTreeOf = (trunk: d.v2i, roll: number, under: d.Infer<typeof Ground>) => {
   'use gpu';
@@ -997,18 +1020,25 @@ const worldTreeOf = (trunk: d.v2i, roll: number, under: d.Infer<typeof Ground>) 
   const own = giantIn(square);
   let grown = own.z === 1 && std.all(std.eq(own.xy, trunk));
   let cleared = false;
+  // Where a lane's edge passes this grove, so the lane's sides are ragged, not ruled
+  randf.seed2(d.vec2f(trunk) + 0.53);
+  const ragged = (randf.sample() * 2 - 1) * LANE_RAGGED;
   // The giants of the squares round it, where the lake district reaches them: a grown one gives way
   // to one before it too near, and the rest clear the groves round them
   for (let n = 0; n < 9; n++) {
     const step = d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
     const near = giantIn(square + step);
     if (near.z !== 1 || std.all(std.eq(near.xy, trunk))) continue;
-    const far = std.distance(d.vec2f(near.xy), d.vec2f(trunk));
+    const off = d.vec2f(trunk - near.xy);
+    const far = std.length(off);
     const yields = grown && n < 4 && far < GIANT_APART;
-    if (!yields && (grown || far >= GIANT_CLEAR)) continue;
+    const lane = laneOf(square + step);
+    const along = std.dot(off, lane);
+    const opened = along > 0 && along < LANE_LONG && std.abs(off.x * lane.y - off.y * lane.x) < LANE_WIDE + along * LANE_FLARE + ragged;
+    if (!yields && (grown || (far >= GIANT_CLEAR && !opened))) continue;
     if (countryOf(warped(d.vec2f(near.xy) + 0.5 + SEED)).z < 0.5) continue;
     if (yields) grown = false;
-    if (far < GIANT_CLEAR) cleared = true;
+    if (far < GIANT_CLEAR || opened) cleared = true;
   }
   if (grown) return d.i32(GIANT_TALL);
   if (cleared) return d.i32(-1);
@@ -1332,11 +1362,15 @@ export const dryOf = tgpu.fn([d.u32], d.f32)((column) => {
 export const Part = d.struct({ low: d.vec3i, size: d.vec3i });
 /** How many boxes a tree's shape is made of, the trunk first: enough for the tallest fir's plates and spike. */
 export const SHAPE_BOXES = 8;
-/** Which way a tree's second lobe leans, rolled for its grove from its trunk's column: one of four. */
+/**
+ * A grove's tree's rolls, from its trunk's column: in its low two bits which way its crown leans,
+ * and over them a birch's crown start, whether it grows a lobe, and on which side.
+ */
 export const turnOf = (trunk: d.v2i) => {
   'use gpu';
   randf.seed2(d.vec2f(std.bitShiftRight(trunk, d.vec2u(3))) + 0.25);
-  return d.u32(randf.sample() * 3.99);
+  const lean = d.u32(randf.sample() * 3.99);
+  return lean | (d.u32(randf.sample() * 63.99) << 2);
 };
 
 /** How high a fir's lowest plate stands over its foot. */
@@ -1355,7 +1389,8 @@ const plateRadius = (radius: number, k: number) => {
 export const Crown = d.struct({ centre: d.vec3f, wide: d.f32, high: d.f32 });
 /**
  * The crown of a broadleaf or birch: as high as 0.7 of its width on a broadleaf, narrow and tall
- * on a birch, over a bare trunk 45% of the tree's height, pushed the way `turn` leans.
+ * on a birch, over a bare trunk 45% of the tree's height, pushed the way `turn` leans. A birch's
+ * crown starts lower on some trees, from 60% of that trunk, and reaches as high.
  */
 export const crownOf = (leaf: number, tall: number, turn: number) => {
   'use gpu';
@@ -1364,9 +1399,24 @@ export const crownOf = (leaf: number, tall: number, turn: number) => {
   const grown = std.clamp(d.f32(tall) * std.select(d.f32(0.36), d.f32(0.2), birch), std.select(d.f32(1.5), d.f32(1.2), birch), std.select(d.f32(3.8), d.f32(2.2), birch));
   const wide = std.min(grown * 1.5, 3.6);
   const high = wide * std.select(d.f32(0.7), d.f32(1.6), birch);
-  const bottom = high * 2 * (0.45 / 0.55);
+  const trunk = high * 2 * (0.45 / 0.55);
+  const bottom = trunk * std.select(d.f32(1), 0.6 + 0.15 * d.f32((turn >>> 2) & 3), birch);
+  const reach = high + (trunk - bottom) / 2;
   const pushed = lean * (wide * std.select(d.f32(0.25), d.f32(0.12), birch));
-  return Crown({ centre: d.vec3f(0.5 + pushed.x, bottom + high, 0.5 + pushed.y), wide, high });
+  return Crown({ centre: d.vec3f(0.5 + pushed.x, bottom + reach, 0.5 + pushed.y), wide, high: reach });
+};
+/**
+ * A birch's lobe, rolled on one tree in four: a small ellipsoid off its crown's side, low in it;
+ * of no size on the others.
+ */
+export const lobeOf = (leaf: number, tall: number, turn: number) => {
+  'use gpu';
+  const crown = crownOf(leaf, tall, turn);
+  const side = d.f32((turn >>> 7) & 1) * 2 - 1;
+  const out = std.select(d.vec2f(0, side), d.vec2f(side, 0), ((turn >>> 6) & 1) === 1) * crown.wide;
+  const grows = leaf === Kind.birch && ((turn >>> 4) & 3) === 0;
+  const centre = crown.centre + d.vec3f(out.x, -crown.high * 0.35, out.y);
+  return Crown({ centre, wide: std.select(d.f32(0), 1.6, grows), high: std.select(d.f32(0), 1.2, grows) });
 };
 /** The first cell and the count of cells whose middles lie within `half` of `centre`. */
 export const spanOf = (centre: number, half: number) => {
@@ -1377,8 +1427,8 @@ export const spanOf = (centre: number, half: number) => {
 
 /**
  * The kind of a tree's cell `offset` from its foot, standing on `trunk`: bark, leaf or air. A fir
- * is a trunk through one-cell plates, each a diamond, a cell of trunk and sky between them,
- * narrowing to a two-cell spike; a broadleaf or birch is its crown's boxes, full, and past them the
+ * is a trunk through one-cell plates, each a diamond whose rim breaks into unequal boughs, a cell
+ * of trunk and sky between them, narrowing to a two-cell spike; a broadleaf or birch is its crown's boxes, full, and past them the
  * cells of its crown's ellipsoid, a fifth of those on its surface rolled out (a third on a birch)
  * and a few just outside rolled in, per tree and cell. Its boxes, `shapeBox`, are what `faces`
  * draws a far tree with, so a tree keeps its shape when the volume takes it over from a ring.
@@ -1395,32 +1445,44 @@ export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, tr
     const r = plateRadius(radius, k >> 1);
     const x = std.abs(offset.x);
     const z = std.abs(offset.z);
-    return std.select(d.u32(0), tree.leaf, std.max(x, z) <= r && x + z <= r + (r >> 1));
+    const plate = std.max(x, z) <= r && x + z <= r + (r >> 1);
+    if (r < 2 || (std.max(x, z) <= r - 1 && x + z <= r - 1 + ((r - 1) >> 1))) return std.select(d.u32(0), tree.leaf, plate);
+    // A plate's rim breaks into unequal boughs: a few of its cells give way to daylight, and along
+    // the axes and diagonals some boughs reach a cell past it
+    if (std.max(x, z) > r + 1 || x + z > r + 1 + ((r + 1) >> 1)) return d.u32(0);
+    randf.seed4(d.vec4f(d.vec2f(trunk), d.f32(offset.y), d.f32(offset.x * 16 + offset.z)));
+    const roll = randf.sample();
+    if (plate) return std.select(tree.leaf, d.u32(0), roll < 0.3);
+    return std.select(d.u32(0), tree.leaf, (x === 0 || z === 0 || x === z) && roll < 0.55);
   }
   const birch = tree.leaf === Kind.birch;
   const turn = turnOf(trunk);
   const crown = crownOf(tree.leaf, tree.tall, turn);
   if (centred && offset.y >= 0 && d.f32(offset.y) < crown.centre.y) return std.select(d.u32(Kind.wood), d.u32(Kind.bark), birch);
   // The crown's boxes are its body, full, as the rings draw it far off
-  for (let n = 1; n <= 4; n++) {
+  for (let n = 1; n <= 5; n++) {
     const part = shapeBox(tree.leaf, tree.tall, turn, n);
     if (std.all(std.ge(offset, part.low)) && std.all(std.lt(offset, part.low + part.size))) return tree.leaf;
   }
   const off = (d.vec3f(offset) + 0.5 - crown.centre) / d.vec3f(crown.wide, crown.high, crown.wide);
   const q = std.dot(off, off);
-  if (q > 1.35) return d.u32(0);
+  const lobe = lobeOf(tree.leaf, tree.tall, turn);
+  const aside = (d.vec3f(offset) + 0.5 - lobe.centre) / std.max(d.vec3f(lobe.wide, lobe.high, lobe.wide), d.vec3f(1e-3));
+  const inLobe = lobe.wide > 0 && std.dot(aside, aside) <= 1;
+  if (q > 1.35 && !inLobe) return d.u32(0);
   randf.seed4(d.vec4f(d.vec2f(trunk), d.f32(offset.y), d.f32(offset.x * 16 + offset.z)));
   const roll = randf.sample();
   const inner = 1 - 1 / std.min(crown.wide, crown.high);
   if (q <= 1) return std.select(tree.leaf, d.u32(0), q > inner * inner && roll < std.select(d.f32(0.2), d.f32(0.33), birch));
+  if (inLobe) return std.select(tree.leaf, d.u32(0), roll < 0.33);
   return std.select(d.u32(0), tree.leaf, roll < 0.15);
 });
 
 /**
  * Box `n` of a tree of `leaf`, `tall` and `turn`, an empty one past its last: a fir's trunk, then
  * a box a plate as the volume grows them, then the spike; a broadleaf's or birch's
- * trunk, then its crown's hull: a narrow box, a cross of two at its widest, and a narrow box over
- * them.
+ * trunk, then its crown's hull: a narrow box, a cross of two at its widest, a narrow box over
+ * them, and a birch's lobe.
  */
 export const shapeBox = (leaf: number, tall: number, turn: number, n: number) => {
   'use gpu';
@@ -1451,6 +1513,13 @@ export const shapeBox = (leaf: number, tall: number, turn: number, n: number) =>
   if (n === 2) part = Part({ low: d.vec3i(across.x, low, narrowZ.x), size: d.vec3i(across.y, high - low, narrowZ.y) });
   if (n === 3) part = Part({ low: d.vec3i(narrowX.x, low, along.x), size: d.vec3i(narrowX.y, high - low, along.y) });
   if (n === 4) part = Part({ low: d.vec3i(narrowX.x, high, narrowZ.x), size: d.vec3i(narrowX.y, up.x + up.y - high, narrowZ.y) });
+  const lobe = lobeOf(leaf, tall, turn);
+  if (n === 5 && lobe.wide > 0) {
+    const x = spanOf(lobe.centre.x, lobe.wide * 0.65);
+    const y = spanOf(lobe.centre.y, lobe.high * 0.6);
+    const z = spanOf(lobe.centre.z, lobe.wide * 0.65);
+    part = Part({ low: d.vec3i(x.x, y.x, z.x), size: d.vec3i(x.y, y.y, z.y) });
+  }
   return part;
 };
 /**

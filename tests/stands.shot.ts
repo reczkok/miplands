@@ -7,7 +7,8 @@ import { stage } from './shoot.ts';
 // and at dusk; each stand from 200 cells and from 60 on the same sightline, high enough to clear
 // the groves; the whole bench from 60 and 200 cells; and the jungle across the volume's hand-over to the first
 // ring and across ring 2 to 3. Saved under shots/bench/stand-*. ONLY names views to shoot, such as
-// ONLY=oaks,jungle, and NOON shoots noon alone. A view `on` another stands `distance` cells from
+// ONLY=oaks,jungle, and NOON shoots noon alone. TREES=recipes grows the world's oaks too, and
+// NOBENCH leaves the bench out; either saves its stills under shots/bench/world-*. A view `on` another stands `distance` cells from
 // the point both look at, on the other's line of sight, so the pair shows one approach.
 const [W, H] = [1280, 720];
 /** Where each view stands, how high over the ground, and the point it looks at: x and z, and its height over the ground there. */
@@ -20,6 +21,10 @@ const VIEWS: Record<string, View> = {
   'bench-200': { from: [3856, -2644], lift: 30, at: [3715, 10, -2785] },
   'oaks-200': { from: [3814, -2969], lift: 45, at: [3673, 6, -2828] },
   'oaks-60': { on: 'oaks-200', distance: 60 },
+  // The world's oak wood from its beach across the fringe's band, at eye height
+  'oaks-30': { from: [3696, -2847], lift: 0, at: [3673, 6, -2828] },
+  'oaks-40': { from: [3704, -2854], lift: 0, at: [3673, 6, -2828] },
+  'oaks-48': { from: [3710, -2859], lift: 0, at: [3673, 6, -2828] },
   'jungle-200': { from: [3854, -2624], lift: 45, at: [3713, 16, -2765] },
   'jungle-60': { on: 'jungle-200', distance: 60 },
   'palms-200': { from: [3863, -2953], lift: 45, at: [3722, 9, -2812] },
@@ -29,11 +34,43 @@ const VIEWS: Record<string, View> = {
   'handover-56': { from: [3753, -2724], lift: 4, at: [3713, 14, -2764] },
   'ring-430': { from: [4017, -2460], lift: 40, at: [3713, 14, -2764] },
   'ring-490': { from: [4059, -2418], lift: 40, at: [3713, 14, -2764] },
+  // The world's stands with TREES=recipes: a grown giant across a lake, a warm shore of palms and
+  // a wood's edge where oaks stand among firs
+  lakes: { from: [2900, 3228], lift: 0, at: [2935, 14, 3188] },
+  'lakes-200': { from: [2803, 3339], lift: 45, at: [2935, 14, 3188] },
+  'lakes-60': { on: 'lakes-200', distance: 60 },
+  'lakes-handover-36': { on: 'lakes-200', distance: 36 },
+  'lakes-handover-46': { on: 'lakes-200', distance: 46 },
+  'lakes-handover-56': { on: 'lakes-200', distance: 56 },
+  'lakes-ring-430': { on: 'lakes-200', distance: 430 },
+  'lakes-ring-490': { on: 'lakes-200', distance: 490 },
+  // On a giant's lane through the canopy round it, 20 cells out: its foot, trunk and first fork
+  'lakes-opening': { from: [2714.7, 3089.5], lift: 0, at: [2731.5, 11, 3101.5] },
+  // The same lane from above, across it, from 200 and 60 cells
+  'lakes-lane-200': { from: [2749, 2907], lift: 90, at: [2731, 0, 3101] },
+  'lakes-lane-60': { on: 'lakes-lane-200', distance: 60 },
+  // A lakeside oak's low side mass, from the ground, as its forks pass the twigs' fade
+  'float-10': { from: [3577, -2668], lift: 0, at: [3567, 7, -2668] },
+  'float-20': { from: [3587, -2668], lift: 0, at: [3567, 7, -2668] },
+  'float-30': { from: [3597, -2668], lift: 0, at: [3567, 7, -2668] },
+  'float-40': { from: [3607, -2668], lift: 0, at: [3567, 7, -2668] },
+  'float-60': { from: [3627, -2668], lift: 0, at: [3567, 7, -2668] },
+  shore: { from: [3470, 2600], lift: 0, at: [3420, 8, 2580] },
+  'shore-200': { from: [3606, 2654], lift: 45, at: [3420, 8, 2580] },
+  'shore-60': { on: 'shore-200', distance: 60 },
+  // A palm at the lagoon spit's tip, leaning out over the water
+  'lone-palm': { from: [3524, 2619], lift: 2, at: [3543, 8, 2626] },
+  edge: { from: [3585, -2670], lift: 0, at: [3526, 8, -2674] },
+  'edge-200': { from: [3725, -2661], lift: 45, at: [3526, 8, -2674] },
+  'edge-60': { on: 'edge-200', distance: 60 },
+  // The birches up the slope behind the edge, two with lobes off their crowns
+  birches: { from: [3630, -2638], lift: 14, at: [3575, 9, -2640] },
 };
 
 it('shoots the bench stands', async () => {
   mkdirSync('shots/bench', { recursive: true });
-  const shot = await stage(W, H, { bench: 'trees', aim: false });
+  const shot = await stage(W, H, { bench: process.env.NOBENCH ? null : 'trees', trees: process.env.TREES ?? null, aim: false, without: process.env.WITHOUT?.split(',') } as Parameters<typeof stage>[2]);
+  const prefix = process.env.TREES || process.env.NOBENCH ? 'world-' : 'stand-';
   const { loam } = shot;
   const { player, blocks } = loam;
   player.toggleFlying();
@@ -81,7 +118,7 @@ it('shoots the bench stands', async () => {
         player.face(yaw, pitch);
         await shot.run(1, n < 60 ? 1 / 60 : 0);
       }
-      await shot.shoot(`bench/stand-${name}${dusk ? (hour === 12 ? '-noon' : '-dusk') : ''}`);
+      await shot.shoot(`bench/${prefix}${name}${dusk ? (hour === 12 ? '-noon' : '-dusk') : ''}`);
     }
   }
   shot.destroy();

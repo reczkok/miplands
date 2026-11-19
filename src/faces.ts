@@ -15,7 +15,7 @@ import { d, std, tgpu, type Configurable, type TgpuRenderCommands, type TgpuRoot
 import { barky, DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME } from './cells.ts';
 import { REACH as BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
-import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SMALL_GIANT_TALL, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeColorOf, treeOf, trunkBase, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
+import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, GIANT_TALL, SHAPE_BOXES, shapeBox, SMALL_GIANT_TALL, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeColorOf, treeOf, trunkBase, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
 import { groundKind, HANDLES, hiddenBy, LEVELS, levelReach, LOOKS, MARGIN, overhead, SPAN, STEP, type Terrain, WATERS } from './terrain.ts';
 import { bottomOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { leafTile } from './leaftile.ts';
@@ -48,7 +48,7 @@ export const TURNS = FLANKS * 3;
  * the most, a tree's boxes apiece over a ring's worth of woods, level 3's two;
  * the volume leaves room for what the player builds and digs.
  */
-const CAPACITIES = [1 << 18, 1 << 18, 3 << 17, 3 << 18, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
+const CAPACITIES = [1 << 18, 1 << 18, 15 << 15, 7 << 17, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
 /** Where each region's faces start in the list. */
 export const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).reduce((sum: number, count) => sum + count, 0));
 const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1];
@@ -101,24 +101,33 @@ export const keptOf = (alpha: number) => {
 export const HANDOVER = [40, 50] as const;
 /**
  * The world's recipe trees listed near the eye: at most this many the volume reaches and this many
- * oaks out to `WOODS_REACH`, the oaks' fringe's reach and a crown's, over the grove squares `WOODS_SQUARES`
+ * oaks and giants out to `WOODS_REACH`, their fringe's reach and a crown's, nearest first, so the
+ * fringes nearer the eye hide those behind them before they shade, over the grove squares `WOODS_SQUARES`
  * each way of the volume's middle, by a workgroup of `WOODS_LANES`.
  */
-const WOODS_NEAR = 512;
-const WOODS_FAR = 2048;
+export const WOODS_NEAR = 512;
+const WOODS_FAR = 512;
 const WOODS_REACH = HANDOVER[1] + GROVE * 2;
 const WOODS_SQUARES = Math.ceil(WOODS_REACH / 8);
 const WOODS_ACROSS = WOODS_SQUARES * 2 + 1;
 const WOODS_LANES = 256;
 const NEAR_SHARE = WOODS_NEAR / WOODS_LANES;
 /**
- * A world tree's thin wood fades out between `TWIGS_FADE` cells from the eye, each run at its own
- * distance; a palm's, its trunk, stands as far as the volume reaches.
+ * A world tree's fine twigs fade out between `TWIGS_FADE` cells from the eye, each run at its own
+ * distance, counting its height only where it lies under the eye, so a giant's high limbs show over
+ * an eye that stands near it; the thin wood that carries its masses, and a palm's, stand as far as
+ * the volume reaches.
  */
 const TWIGS_FADE = [24, 32] as const;
+/** The highest a world tree's thin wood reaches over the land under it: an eye this far over the volume's reach sees none. */
+const TWIGS_OVER = 48;
+/** A listed near tree's word bit: it stands past the twigs' fade, so only its stem and carrying wood are drawn. */
+const CARRYING_ONLY = 1 << 16;
 const FAR_SHARE = WOODS_FAR / WOODS_LANES;
 /** A world tree's cluster's fringe: three shells of 18 corners, its blob's layers. */
 export const WOOD_FRINGE_VERTICES = 54;
+/** No world tree's trunk: the faces listed find their crowns themselves. */
+const NO_TRUNK = -0x40000000;
 const WoodDraw = d.struct({ vertexCount: d.u32, instanceCount: d.u32, firstVertex: d.u32, firstInstance: d.u32 });
 /**
  * The depth of the nearest land where levels fade, laid undithered before the fades: the two
@@ -247,6 +256,12 @@ const coreOf = (distance: number) => {
 };
 /** How far, in cells, a face under sprays sinks into its crown, and how dark it turns there: the crown's shade. */
 const [SINK, CORE] = [0.33, 0.35];
+/**
+ * A ring's tree is boxes that overlap, its own and its neighbours', so two of its faces can lie in
+ * one plane: each face sinks into its box by its own share of this, in cells of its level, and the
+ * same one of the two shows on every frame.
+ */
+const INSET = 0.03;
 /** Whether a face of `kind` in `region` carries sprays: a broadleaf's in the volume. */
 export const sprayable = (region: number, kind: number) => {
   'use gpu';
@@ -282,6 +297,11 @@ export const smoothedIn = (region: number, reach: number) => {
 export const FLAT = 1 << 5;
 export const HUNG = 1 << 6;
 export const ROOF = 1 << 7;
+/** Whether a face of `kind` carries `flag`: a leaf face's bits there hold its crown instead. */
+const flagged = (shape: number, kind: number, flag: number) => {
+  'use gpu';
+  return !leafy(kind) && (shape & (d.u32(flag) << DIRECTION_SHIFT)) !== 0;
+};
 /** A face's direction from its shape, and its region from its corner's shade. */
 export const directionOf = (shape: number) => {
   'use gpu';
@@ -489,6 +509,8 @@ export function create(
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
   const { where, voxelAt, shelterAt, fieldIn, recipes } = terrain;
+  /** The trunk of the world tree whose boxes are being listed, whose leaves turn out from it, or `NO_TRUNK`. */
+  const listedTrunk = tgpu.privateVar(d.vec2i, d.vec2i(NO_TRUNK));
   const emit = tgpu.fn([d.u32, d.vec3i, d.u32, d.vec2i, d.u32, d.u32])((region, corner, direction, size, kind, shade) => {
     'use gpu';
     const slot = std.intdiv(std.atomicAdd(counts.$[region].vertexCount, 6), 6);
@@ -502,10 +524,16 @@ export function create(
     if (leafy(kind)) {
       const along = sidesOf(direction & 7);
       const middle = d.vec2f(corner.xz) + d.vec3f(AXES.$[along.x]).xz * (d.f32(size.x) * 0.5) + d.vec3f(AXES.$[along.y]).xz * (d.f32(size.y) * 0.5) - d.vec3f(towards(direction & 7)).xz * 0.5;
-      // The nearest trunk of the four groves round the face, and the nearest world oak's: most
-      // often the same, so the others are read only where it is none
+      // A listed world tree's leaves name its trunk among the four groves round the face
+      const listed = listedTrunk.$;
+      if (listed.x !== NO_TRUNK) {
+        const off = std.clamp(std.bitShiftRight(listed, d.vec2u(3)) - d.vec2i(std.floor(middle / GROVE - 0.5)), d.vec2i(), d.vec2i(1));
+        grove = d.u32(off.x + off.y * 2) + std.select(d.u32(0), d.u32(OAKEN), kind === Kind.leaf || kind === Kind.rust);
+      }
+      // Otherwise the nearest trunk of the four groves round the face, and the nearest world
+      // oak's: most often the same, so the others are read only where it is none
       let near = d.f32(1e9);
-      for (let n = d.u32(0); n < 4; n++) {
+      for (let n = d.u32(0); n < std.select(d.u32(4), d.u32(0), listed.x !== NO_TRUNK); n++) {
         const far = std.distance(foliage.trunkAround(middle, n), middle);
         if (far < near) {
           near = far;
@@ -513,7 +541,7 @@ export function create(
         }
       }
       let oaken = d.u32(0);
-      if (recipes.world && (kind === Kind.leaf || kind === Kind.rust)) {
+      if (recipes.world && listed.x === NO_TRUNK && (kind === Kind.leaf || kind === Kind.rust)) {
         let oak = d.f32(1e9);
         for (let k = d.u32(0); k < 4; k++) {
           const n = (grove + k) % 4;
@@ -528,8 +556,8 @@ export function create(
           }
         }
       }
-      const centre = recipes.centreNear(d.vec3f(middle.x, d.f32(corner.y) + 0.5, middle.y), d.vec2f(middle));
-      const out = middle - centre;
+      let out = d.vec2f();
+      if (listed.x === NO_TRUNK) out = middle - recipes.centreNear(d.vec3f(middle.x, d.f32(corner.y) + 0.5, middle.y), d.vec2f(middle));
       // A bench tree's leaves turn out from its cluster's middle; a world oak's from its trunk
       if (std.dot(out, out) > 0) grove = TURNED + (d.u32(std.round((std.atan2(out.y, out.x) / (2 * Math.PI)) * 16 + 16)) % 16);
       else if (oaken !== 0) grove = oaken;
@@ -537,7 +565,7 @@ export function create(
     faces.$[STARTS_AT.$[region] + slot] = Face({
       x: corner.x,
       z: corner.z,
-      shape: sizes.x | (sizes.y << 12) | (direction << DIRECTION_SHIFT) | (grove << GROVE_SHIFT),
+      shape: sizes.x | (sizes.y << 12) | (std.select(direction, direction & 7, leafy(kind)) << DIRECTION_SHIFT) | (grove << GROVE_SHIFT),
       shade: shade | (kind << KIND_AT) | (region << REGION_AT) | (d.u32(corner.y) << HEIGHT_AT),
     });
   });
@@ -810,21 +838,30 @@ export function create(
    * `spacing` wide over ground `top` high: the whole wood and the clusters' bodies of its template
    * `template`, turned by `turn`, its leaves of the kind `leaf`; the wood alone where it stands `bare`. Past the finest ring a
    * blob is one box of its whole mass, which its layers would thin, and in cells `thinFrom` wide
-   * and wider its thin wood stands a cell across. A world tree, not `whole`, keeps a blob one box
-   * in the finest ring; past it, its wood to its trunk and its leaves in its few far boxes, and from
-   * a grove's spacing out in one.
+   * and wider its thin wood that carries a mass stands a cell across, a rod's cells each once. A
+   * world tree, not `whole`, keeps a blob's outer and inner layers in the finest ring; past the
+   * second, its leaves in its few far boxes; and from a grove's spacing out, in one. Its wood stands
+   * in the boxes its template baked for each ring, no finer than its leaves there.
    */
   const grownBoxes = (region: number, template: number, foot: d.v3i, turn: number, leaf: number, spacing: number, top: number, bare: boolean, thinFrom: number, whole: boolean) => {
     'use gpu';
     const grown = recipes.table.$.templates[template];
-    for (let n = d.u32(0); n < grown.runs.y; n++) {
-      if (!whole && spacing > 1 && n !== grown.trunk && spacing < thinFrom) continue;
-      const run = recipes.table.$.runs[grown.runs.x + n];
+    // A world tree's wood as its template baked it for the ring, but a bare one's, which no
+    // leaves hide: its runs the rings draw, which come first
+    const ringed = !whole && !bare;
+    const baked = grown.rings[std.select(std.select(std.select(d.u32(3), d.u32(2), spacing === 4), d.u32(1), spacing === 2), d.u32(0), spacing === 1)];
+    const from = std.select(grown.runs.x, baked.x, ringed);
+    const runs = std.select(std.min(grown.boxed, grown.runs.y), baked.y, ringed);
+    let last = d.vec3i(1 << 30);
+    let lastSize = d.vec3i();
+    for (let n = d.u32(0); n < runs; n++) {
+      const run = recipes.table.$.runs[from + n];
       let low = d.vec3f(run.low);
       let high = d.vec3f(run.high);
-      if (run.radius < recipesOf.FULL) {
+      const thin = run.radius < recipesOf.FULL;
+      if (thin) {
         // Thin wood past the twigs' reach, a cell across where it is thinner than one
-        if (spacing < thinFrom || run.radius < 5) continue;
+        if (spacing < thinFrom || run.radius < recipesOf.RINGED) continue;
         const narrow = std.lt(high - low, d.vec3f(1));
         const middle = std.floor((low + high) * 0.5);
         low = std.select(low, middle, narrow);
@@ -834,6 +871,12 @@ export function create(
       const cells = recipes.cellsOf(turned.low, turned.high);
       let first = foot + d.vec3i(cells.low);
       let size = d.vec3i(cells.high);
+      // A rod's boxes overlap, so most fall in the cell its last one took
+      if (thin && std.all(std.eq(first, last)) && std.all(std.eq(size, lastSize))) continue;
+      if (thin) {
+        last = d.vec3i(first);
+        lastSize = d.vec3i(size);
+      }
       // Wood standing on the foot reaches down to the cell's top
       if (cells.low.y === 0 && top < foot.y) {
         size = size + d.vec3i(0, foot.y - top, 0);
@@ -843,19 +886,20 @@ export function create(
       box(region, first, size, 0x3f, run.kind, 0x55);
     }
     if (bare) return;
-    const far = !whole && spacing > 1 && grown.far.y > 0;
+    const far = !whole && spacing > 2 && grown.far.y > 0;
     let first = grown.clusters.x;
     let count = grown.clusters.y;
     if (far) {
-      first = std.select(grown.far.x, grown.far.x + grown.far.y, spacing >= GROVE);
-      count = std.select(grown.far.y, d.u32(1), spacing >= GROVE);
+      first = std.select(grown.far.x, grown.far.x + (grown.far.y & 0xff), spacing >= GROVE);
+      count = std.select(grown.far.y & 0xff, grown.far.y >>> 8, spacing >= GROVE);
     }
     for (let n = d.u32(0); n < count; n++) {
       const cluster = recipes.table.$.clusters[first + n];
       for (let c = d.u32(0); c < recipesOf.LAYERS; c++) {
-        if ((cluster.box === 1 || spacing > 1 || !whole) && c > 0) continue;
+        // A world tree's blob in the finest ring keeps its wide base and its tall core
+        if ((cluster.box === 1 || spacing > 1 || (!whole && c === 1)) && c > 0) continue;
         let bounds = recipes.layerOf(cluster, c);
-        if (spacing > 1 || !whole) bounds = recipesOf.Bounds({ low: cluster.centre - cluster.half * d.vec3f(0.95, 0.8, 0.95), high: cluster.centre + cluster.half * d.vec3f(0.95, 0.8, 0.95) });
+        if (spacing > 1) bounds = recipesOf.Bounds({ low: cluster.centre - cluster.half * d.vec3f(0.95, 0.8, 0.95), high: cluster.centre + cluster.half * d.vec3f(0.95, 0.8, 0.95) });
         if (cluster.box === 1) bounds = recipesOf.Bounds({ low: cluster.centre - cluster.half, high: cluster.centre + cluster.half });
         const turned = recipes.turnedBounds(bounds.low, bounds.high, turn);
         const cells = recipes.cellsOf(turned.low, turned.high);
@@ -1010,9 +1054,11 @@ export function create(
         const trunk = trunkOf(at);
         const word = recipes.wordOf(trunk, column);
         const foot = low.y + tree.rise;
-        // A palm's trunk is thin wood, which the twigs draw only where the volume reaches it
-        const palm = tree.leaf === Kind.leaf && tree.tall === PALM_TALL;
-        grownBoxes(region, word & 0xff, d.vec3i(trunk.x, foot, trunk.y), (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, std.select(d.i32(1 << 30), d.i32(1), palm), false);
+        // Its thin wood that carries a mass, a palm's trunk too, stands a cell across in every ring,
+        // as far as its leaves
+        listedTrunk.$ = d.vec2i(trunk);
+        grownBoxes(region, word & 0xff, d.vec3i(trunk.x, foot, trunk.y), (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, 1, false);
+        listedTrunk.$ = d.vec2i(NO_TRUNK);
       } else if (tree.tall > 0) {
         let foot = low + d.vec3i(tree.offset.x + trunkBase(spacing), tree.rise, tree.offset.y + trunkBase(spacing));
         if (spacing === GROVE) foot = low + d.vec3i(tree.offset.x * 2 + 1, tree.rise, tree.offset.y * 2 + 1);
@@ -1101,6 +1147,8 @@ export function create(
   const nearCount = tgpu.workgroupVar(d.atomic(d.u32));
   const farCount = tgpu.workgroupVar(d.atomic(d.u32));
   const sums = tgpu.workgroupVar(d.arrayOf(d.u32, WOODS_LANES));
+  /** The far trees' keys, their distance over their place, which a bitonic sort puts in order. */
+  const keys = tgpu.workgroupVar(d.arrayOf(d.u32, WOODS_FAR));
   /** The first of each lane's `mine` over the workgroup's lanes before it, and their whole sum at `sums`' last. */
   const scanned = (lid: number, mine: number) => {
     'use gpu';
@@ -1127,6 +1175,12 @@ export function create(
       else high = middle;
     }
     return low;
+  };
+  /** How many of its runs a listed near tree draws: all, or past the twigs' fade its stem and carrying wood, which come first. */
+  const listedRuns = (word: number) => {
+    'use gpu';
+    const template = recipes.table.$.templates[word & 0xff];
+    return std.select(template.runs.y, std.min(template.boxed, template.runs.y), (word & CARRYING_ONLY) !== 0);
   };
   const listWoods = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [WOODS_LANES], in: { lid: d.builtin.localInvocationIndex } })(({ lid }) => {
@@ -1155,13 +1209,14 @@ export function create(
         const tree = treeOf(column);
         const off = std.abs(d.vec2f(trunk) + 0.5 - centre);
         const palm = tree.leaf === Kind.leaf && tree.tall === PALM_TALL;
-        const near = std.max(off.x, off.y) < VOLUME / 2 + GROVE * 2 && (palm || std.length(off) < TWIGS_FADE[1] + GROVE * 2);
-        const far = tree.tall < SMALL_GIANT_TALL && kindOf(column) !== Kind.ash && std.distance(d.vec2f(trunk) + 0.5, centre) < WOODS_REACH;
+        const near = std.max(off.x, off.y) < VOLUME / 2 + GROVE * 2;
+        const fine = palm || std.length(off) < TWIGS_FADE[1] + GROVE * 2;
+        const far = (tree.tall < SMALL_GIANT_TALL || tree.tall === GIANT_TALL) && kindOf(column) !== Kind.ash && std.distance(d.vec2f(trunk) + 0.5, centre) < WOODS_REACH;
         if (!near && !far) continue;
         const wood = d.vec4i(trunk.x, heightOf(column) + tree.rise, trunk.y, d.i32(recipes.wordOf(trunk, column)));
         if (near) {
           const at = std.atomicAdd(nearCount.$, 1);
-          if (at < WOODS_NEAR) woodsListing.$.nearTrees[at] = d.vec4i(wood);
+          if (at < WOODS_NEAR) woodsListing.$.nearTrees[at] = d.vec4i(wood.xyz, wood.w | std.select(d.i32(CARRYING_ONLY), d.i32(0), fine));
         }
         if (far) {
           const at = std.atomicAdd(farCount.$, 1);
@@ -1171,18 +1226,52 @@ export function create(
       std.workgroupBarrier();
       const near = std.min(std.atomicLoad(nearCount.$), WOODS_NEAR);
       const far = std.min(std.atomicLoad(farCount.$), WOODS_FAR);
+      // The far trees nearest first: keys of their distance in sixteenths over their place
+      for (let k = d.u32(0); k < FAR_SHARE; k++) {
+        const t = lid * FAR_SHARE + k;
+        const trunk = woodsListing.$.farTrees[std.min(t, WOODS_FAR - 1)].xz;
+        const away = d.u32(std.distance(d.vec2f(trunk) + 0.5, centre) * 16);
+        keys.$[t] = std.select(d.u32(0xffffffff), (away << 9) | t, t < far);
+      }
+      std.workgroupBarrier();
+      for (let size = d.u32(2); size <= WOODS_FAR; size *= 2) {
+        for (let stride = std.intdiv(size, 2); stride > 0; stride = std.intdiv(stride, 2)) {
+          for (let k = d.u32(0); k < FAR_SHARE; k++) {
+            const t = lid * FAR_SHARE + k;
+            const other = t ^ stride;
+            if (other > t) {
+              const rising = (t & size) === 0;
+              const a = keys.$[t];
+              const b = keys.$[other];
+              if ((a > b) === rising) {
+                keys.$[t] = b;
+                keys.$[other] = a;
+              }
+            }
+          }
+          std.workgroupBarrier();
+        }
+      }
+      const sorted = [d.vec4i(), d.vec4i()];
+      for (let k = d.u32(0); k < FAR_SHARE; k++) sorted[k] = d.vec4i(woodsListing.$.farTrees[keys.$[lid * FAR_SHARE + k] & (WOODS_FAR - 1)]);
+      std.storageBarrier();
+      for (let k = d.u32(0); k < FAR_SHARE; k++) {
+        const t = lid * FAR_SHARE + k;
+        if (t < far) woodsListing.$.farTrees[t] = d.vec4i(sorted[k]);
+      }
+      std.storageBarrier();
       // The near trees' runs, a lane's share of trees in turn, then the far trees' clusters
       let runs = d.u32(0);
       for (let k = d.u32(0); k < NEAR_SHARE; k++) {
         const t = lid * NEAR_SHARE + k;
-        if (t < near) runs += recipes.table.$.templates[d.u32(woodsListing.$.nearTrees[t].w) & 0xff].runs.y;
+        if (t < near) runs += listedRuns(d.u32(woodsListing.$.nearTrees[t].w));
       }
       let first = scanned(lid, runs);
       for (let k = d.u32(0); k < NEAR_SHARE; k++) {
         const t = lid * NEAR_SHARE + k;
         if (t >= near) continue;
         woodsListing.$.nearFirst[t] = first;
-        first += recipes.table.$.templates[d.u32(woodsListing.$.nearTrees[t].w) & 0xff].runs.y;
+        first += listedRuns(d.u32(woodsListing.$.nearTrees[t].w));
       }
       if (lid === WOODS_LANES - 1) twigDrawing.$ = WoodDraw({ vertexCount: 36, instanceCount: sums.$[lid], firstVertex: 0, firstInstance: 0 });
       std.workgroupBarrier();
@@ -1405,9 +1494,9 @@ export function create(
     // A corner rides the surface it lies on: a column's highest top smooths and slides, a lower top
     // or underside stays. A wall's top lies on its own block and its foot on the top over it in
     // front, or its own underside; a hung top keeps over its underside, a hung wall's top its foot
-    const flat = (face.shape & (FLAT << DIRECTION_SHIFT)) !== 0;
-    const hung = (face.shape & (HUNG << DIRECTION_SHIFT)) !== 0;
     const kind = (face.shade >>> KIND_AT) & 0x1f;
+    const flat = flagged(face.shape, kind, FLAT);
+    const hung = flagged(face.shape, kind, HUNG);
     const wall = side && !leafy(kind) && kind !== Kind.wood && kind !== Kind.bark && !barky(kind);
     const level = std.max(d.i32(region) - 1, 0);
     const out = d.vec3f(towards(direction));
@@ -1450,6 +1539,10 @@ export function create(
       }
     }
     if (hung && (up > 0 || !side)) world.y = std.max(world.y, floor);
+    if (region > 0 && (leafy(kind) || kind === Kind.wood || kind === Kind.bark || barky(kind))) {
+      randf.seed4(d.vec4f(d.f32(face.x), low, d.f32(face.z), d.f32(face.shape & 0xffffff)));
+      world -= out * (randf.sample() * INSET * cell);
+    }
     let trunk = d.vec2f();
     if (leafy(kind)) trunk = leafTrunk(face.shape, middle.xz);
     return Corner({
@@ -1526,7 +1619,7 @@ export function create(
     const comesIn = std.select(reach.x * 2 < (FADE + FADING) * box.cell, reach.z < HANDOVER[1], region === 1);
     // Near stretches or a lake, at its level or the coarser one it slides and turns to, a face's
     // corners read them; a hung face stands on stretches
-    let rich = (face.shape & (HUNG << DIRECTION_SHIFT)) !== 0;
+    let rich = flagged(face.shape, (face.shade >>> KIND_AT) & 0x1f, HUNG);
     const level = d.i32(region) - 1;
     for (let l = level; l < std.min(level + 2, LEVELS); l++) {
       for (let end = 0; end < 2; end++) {
@@ -1743,7 +1836,7 @@ export function create(
     const riser = d.f32(upOf(corner.shape));
     if (riser > 0 && !leafy(kind)) smoothing = std.max(smoothing, std.saturate(RISER - riser / footprint));
     // A stretch's underside faces down whatever the land over it does
-    if (direction === 3 && (corner.shape & (FLAT << DIRECTION_SHIFT)) !== 0) smoothing = 0;
+    if (direction === 3 && flagged(corner.shape, kind, FLAT)) smoothing = 0;
     // The cell's look, edgeless as it smooths, turning to the coarser level's before this one fades
     let look = lookSmoothed(level, at.xz, smoothing);
     if (parent > 0) look = mixLooks(look, lookSmoothed(level + 1, at.xz, smoothing), parent);
@@ -1932,7 +2025,6 @@ export function create(
           // crown's depth between them, past them the plain leaves
           leafing = true;
           albedo = foliage.leafColorOf(treeColorOf(kind, std.floor(at.xz / GROVE)), 0.5, bare, painted) * std.mix(d.f32(1), foliage.BLOCK.share, bare);
-          leafWay = foliage.crownWayAt(at, corner.trunk, facing, height);
           // Under sprays a face sinks and its edges stretch up to SINK past its cell: the sun and
           // the sky are the face's own cell's there, not the neighbour's the stretched edge reaches into
           const way = sidesOf(direction);
@@ -1951,7 +2043,7 @@ export function create(
     }
 
     // A ring's roofed face is open at its corners, its byte holding its sky
-    const roofed = (corner.shape & (ROOF << DIRECTION_SHIFT)) !== 0;
+    const roofed = flagged(corner.shape, kind, ROOF);
     const baked = roofed && region > 0;
     const shade = std.select(corner.shade, corner.shade | OPEN, baked);
     const t = std.saturate(corner.across);
@@ -1989,11 +2081,15 @@ export function create(
     if (kind === Kind.lamp) material.emission = d.vec3f(1.1, 0.48, 0.12) * (0.1 + pattern.y);
     let lit = d.vec3f();
     if (leafing) {
-      lit = foliage.leafLit(albedo, at, leafWay, leafBend, foliage.sunOf(leafCell, facing, leafTop), foliage.skyOf(height, sky), d.f32(foliage.BLOCK.wrap));
+      const place = foliage.placeOf(at, height, sky);
+      leafWay = foliage.crownWayAt(at, corner.trunk, facing, place.x);
+      lit = foliage.leafLit(albedo, at, leafWay, leafBend, foliage.sunOf(leafCell, facing, leafTop), place.y, d.f32(foliage.BLOCK.wrap));
     } else {
       lit = shading.shade(material, shading.pointAt(at, shaded));
     }
-    if (barky(kind) || kind === Kind.frond) lit += foliage.groundLight(material.color, shaded);
+    // Wood takes the bounce on its undersides no stronger than on its sides, so the steps of a
+    // limb seen from below never read as a ladder of pale bands
+    if (barky(kind) || kind === Kind.frond) lit += foliage.groundLight(material.color, shaded) * (1 + std.min(shaded.y, 0) * 0.5);
     if (leafing && grownLeaf(corner.shape)) lit += foliage.groundLight(albedo, leafWay);
     if (crowned && !leafing) {
       // A low sun behind a crown glows through its thin upper edges towards the eye
@@ -2149,9 +2245,30 @@ export function create(
     return corner;
   };
 
+  /** Whether level 0's map holds the four columns `groundUnder` reads round `xz`. */
+  const groundHeld = (xz: d.v2f) => {
+    'use gpu';
+    const cell = d.vec2i(std.floor(xz - 0.5)) - d.vec2i(where.$.levels[0].xy);
+    return std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN - 1)));
+  };
+  /** The generated ground's height under `xz`, read smoothly between the columns' middles of level 0's map. */
+  const groundUnder = (xz: d.v2f) => {
+    'use gpu';
+    const corner = std.floor(xz - 0.5);
+    const t = xz - 0.5 - corner;
+    const cell = d.vec2i(corner) - d.vec2i(where.$.levels[0].xy);
+    const a = d.f32(heightOf(columnAt(0, cell)));
+    const b = d.f32(heightOf(columnAt(0, cell + d.vec2i(1, 0))));
+    const c = d.f32(heightOf(columnAt(0, cell + d.vec2i(0, 1))));
+    const e = d.f32(heightOf(columnAt(0, cell + d.vec2i(1, 1))));
+    return std.mix(std.mix(a, b, t.x), std.mix(c, e, t.x), t.y);
+  };
+
   /**
    * A corner of the recipes' thin wood: a run under a cell thick is a box of six faces, open at
-   * every corner and lit as the volume's wood, drawn as far as the volume hands over.
+   * every corner and lit as the volume's wood, drawn as far as the volume hands over. A root's
+   * plate, the thin wood that reaches under the foot, follows the ground down where it falls away
+   * from the trunk, so the root ends in the soil and never stands over it.
    */
   const twigCorner = (vertexIndex: number, foot: d.v3f, low: d.v3f, high: d.v3f, thin: boolean, kind: number) => {
     'use gpu';
@@ -2163,7 +2280,10 @@ export function create(
     const wayX = d.vec3f(AXES.$[along.x]);
     const wayY = d.vec3f(AXES.$[along.y]);
     const lift = std.select(std.dot(out, size), d.f32(0), (direction & 1) === 1);
-    const world = foot + low + out * lift + wayX * (uv.x * std.dot(wayX, size)) + wayY * (uv.y * std.dot(wayY, size));
+    let world = foot + low + out * lift + wayX * (uv.x * std.dot(wayX, size)) + wayY * (uv.y * std.dot(wayY, size));
+    // Each corner follows the ground under it, so the plates' tops slope with it and meet
+    // unstepped; past level 0's map the root keeps its own shape
+    if (thin && low.y < -1 && groundHeld(world.xz) && groundHeld(foot.xz + 0.5)) world = world + d.vec3f(0, std.min(groundUnder(world.xz) - groundUnder(foot.xz + 0.5), 0), 0);
     let position = cameras.current.$.viewProjection * d.vec4f(world, 1);
     if (!thin) position = d.vec4f(2, 2, 2, 1);
     return Corner({
@@ -2187,6 +2307,8 @@ export function create(
     return twigCorner(vertexIndex, foot, run.low, run.high, thin, run.kind);
   };
   /** A corner of the thin wood of the world's recipe trees the volume reaches, turned as each tree turns its template. */
+  /** Whether the eye stands near enough the land for the world trees' thin wood to show. */
+  let twigged = true;
   const woodTwigAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const t = woodOf(instanceIndex, false);
@@ -2198,7 +2320,9 @@ export function create(
     const middle = foot + (turned.low + turned.high) * 0.5;
     randf.seed3(std.floor(middle * 4));
     const gone = std.mix(TWIGS_FADE[0], TWIGS_FADE[1], randf.sample());
-    const shown = ((word >>> 11) & 0x1f) === Kind.frond || std.distance(middle, cameras.current.$.position) < gone;
+    const eye = cameras.current.$.position;
+    const away = d.vec3f(middle.x - eye.x, std.max(eye.y - middle.y, 0), middle.z - eye.z);
+    const shown = ((word >>> 11) & 0x1f) === Kind.frond || run.radius >= recipesOf.RINGED || std.length(away) < gone;
     return twigCorner(vertexIndex, foot, turned.low, turned.high, run.radius < recipesOf.FULL && shown, run.kind);
   };
 
@@ -2315,6 +2439,7 @@ export function create(
     list,
     /** The packed column of ring level `level`'s map at `cell`. */
     ringColumn: columnAt,
+    waterAt,
     /** The leaf tile at `uv`, a tile to a cell, at mip `lod`. */
     leafAt: (uv: d.v2f, lod: number) => {
       'use gpu';
@@ -2363,7 +2488,7 @@ export function create(
       primitive,
       inject: plainly,
       draw: (pass: TgpuRenderCommands) => {
-        if (recipes.world) pass.drawIndirect(twigDraws);
+        if (recipes.world && twigged) pass.drawIndirect(twigDraws);
       },
     }),
     /** The world's recipe trees out to the fringe's reach, for the fringe: the list, the tree whose instances hold one, and the draw. */
@@ -2567,7 +2692,7 @@ export function create(
       at: woodTwigAt,
       primitive,
       draw: (pass: TgpuRenderCommands) => {
-        if (recipes.world) pass.drawIndirect(twigDraws);
+        if (recipes.world && twigged) pass.drawIndirect(twigDraws);
       },
     }),
 
@@ -2586,6 +2711,8 @@ export function create(
      */
     record(frame: Frame, regions: number, wet: number, x: number, y: number, z: number) {
       if (regions !== 0) stale.write(regions);
+      const land = terrain.landAt(x, z);
+      twigged = land === undefined || y - land < VOLUME / 2 + TWIGS_OVER;
       let shown = (1 << REGIONS) - 1;
       for (let region = 1; region < REGIONS - 1; region++) {
         const level = region - 1;
@@ -2600,7 +2727,8 @@ export function create(
       const pass = frame.encoder.beginComputePass();
       if (regions & 1) listVolume.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8, STOREYS / 4);
       if (regions >> 1) listRings.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
-      if (recipes.world) listWoods.with(pass).dispatchWorkgroups(1);
+      // The near trees change only where the volume or the two finest levels fill again
+      if (recipes.world && regions & 0b111) listWoods.with(pass).dispatchWorkgroups(1);
       if ((regions | wet) >> 1) {
         markTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
         spreadTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);

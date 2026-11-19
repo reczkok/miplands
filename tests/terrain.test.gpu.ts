@@ -482,7 +482,7 @@ it("fills every cell of a leafy crown's boxes in the volume, so a crown keeps it
         trees.set(tree.leaf, (trees.get(tree.leaf) ?? 0) + 1);
         // The lobe's turn rolls the noise's seed, which the CPU reads only in a simulation
         const turn = tgpu['~unstable'].simulate(() => turnOf(trunk)).value;
-        for (let n = 1; n <= 4; n++) {
+        for (let n = 1; n <= 5; n++) {
           const { low, size } = shapeBox(tree.leaf, tree.tall, turn, n);
           for (let dy = 0; dy < size.y; dy++) {
             for (let dz = 0; dz < size.z; dz++) {

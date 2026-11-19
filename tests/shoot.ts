@@ -227,7 +227,7 @@ export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View)
   const { player, blocks } = loam;
   loam.day.hour = view.hour;
   const [x, z] = (view.at ?? [SPAWN.position[0], SPAWN.position[2]]).map(Math.floor) as [number, number];
-  player.toggleFlying();
+  if (!player.flying) player.toggleFlying();
   player.position.splice(0, 3, x + 0.5, 100, z + 0.5);
   player.face(view.yaw ?? SPAWN.yaw, view.pitch ?? SPAWN.pitch);
   for (let n = 0; n < 150 && !(blocks.ready && blocks.ground(x, z) > 0); n++) await shot.run(1);

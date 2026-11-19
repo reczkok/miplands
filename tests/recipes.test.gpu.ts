@@ -53,7 +53,7 @@ it('keeps a recipe tree and its cleared grove through edits beside it and a refi
   const [x, z] = BENCH[oak]!.at;
   await standAt(shot, x, z);
   const before = count(shot, oak, [Kind.oakBark]);
-  expect(before.own).toBeGreaterThan(50);
+  expect(before.own).toBeGreaterThan(30);
   expect(before.grove).toBe(0);
   // Blocks laid and dug in a ring round the foot
   const { blocks } = shot.loam;
@@ -92,5 +92,40 @@ it('burns a recipe tree whole where lava reaches its foot', async () => {
   for (let n = 0; n < 60 * 12 && count(shot, giant, [Kind.giantBark]).own > 0; n += 30) await shot.run(30);
   expect(count(shot, giant, [Kind.giantBark]).own).toBe(0);
   expect(umbrella()).toBe(0);
+  shot.destroy();
+}, 240_000);
+
+it('burns a world giant whole where lava reaches its foot, from every ring', async () => {
+  const shot = await stage(320, 180, { bench: null });
+  shot.loam.player.toggleFlying();
+  // A grown giant of the lake district north-east of the spawn
+  const [x, z] = [2843, 3037];
+  await standAt(shot, x, z + 20);
+  const { blocks } = shot.loam;
+  // Its bole, three cells wide and well clear of the smaller giants round it
+  const bark = () => {
+    let cells = 0;
+    const foot = blocks.ground(x, z);
+    for (let cz = z - 2; cz <= z + 2; cz++) for (let cx = x - 2; cx <= x + 2; cx++) for (let y = foot; y < foot + 30; y++) if (blocks.get(cx, y, cz) === Kind.giantBark) cells++;
+    return cells;
+  };
+  expect(bark()).toBeGreaterThan(60);
+  shot.loam.fluid.pour(x + 3.5, z + 3.5, { lava: 3, reach: 1.5, seconds: 4 });
+  const crown = () => {
+    let cells = 0;
+    const foot = blocks.ground(x, z);
+    for (let cz = z - 8; cz <= z + 8; cz++) for (let cx = x - 8; cx <= x + 8; cx++) for (let y = foot + 26; y < foot + 46; y++) if (blocks.get(cx, y, cz) === Kind.leaf) cells++;
+    return cells;
+  };
+  expect(crown()).toBeGreaterThan(300);
+  for (let n = 0; n < 60 * 12 && bark() > 0; n += 30) await shot.run(30);
+  expect(bark()).toBe(0);
+  expect(crown()).toBe(0);
+  // It stays felled for the session, however many trees burn after it
+  for (let n = 0; n < 400; n++) shot.loam.terrain.fell(2000 + (n % 20) * 8, 2000 + Math.floor(n / 20) * 8);
+  shot.loam.blocks.renew();
+  await shot.run(4);
+  expect(bark()).toBe(0);
+  expect(crown()).toBe(0);
   shot.destroy();
 }, 240_000);

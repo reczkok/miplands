@@ -1,4 +1,4 @@
-import { cameras, passes } from '@typegpu/kit';
+import { cameras, passes, shading } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std } from 'typegpu';
 import { Kind } from './cells.ts';
@@ -36,17 +36,18 @@ const Fringe = d.struct({
   world: d.vec3f,
   color: d.vec3f,
   normal: d.vec3f,
-  u: d.vec3f,
-  v: d.vec3f,
   /** Where the point lies on the leaf tile; on the box's face, in cells from its low corner; and the face's size. */
   tile: d.vec2f,
   local: d.vec2f,
   size: d.vec2f,
   /** The tile's level; how much of the fringe shows, from 0 to 1; and how squarely its face meets the eye. */
   ranks: d.vec3f,
-  /** How high in its crown the point lies, from 0 to 1, and how far under the crown's top, in cells. */
+  /** How high in its crown the point lies, from 0 to 1. */
   height: d.f32,
-  top: d.f32,
+  /** The sun on the crown over the face, and the air between it and the eye, read at its corners for all its leaves. */
+  crown: d.f32,
+  added: d.vec3f,
+  through: d.vec3f,
   /** The crown's other boxes where they meet the face's plane, in its cells, and what each is to it: see `MEETS`. */
   other0: d.vec4f,
   other1: d.vec4f,
@@ -62,6 +63,21 @@ const Fringe = d.struct({
  * A recipe cluster's face meets no other box, and says so as `grown`, apart from every box.
  */
 const MEETS = { grown: -1, apart: 0, over: 1, sharedTheirs: 2, sharedOurs: 3 } as const;
+
+/** The axis a face turned `normal` faces along. */
+const axisOf = (normal: d.v3f) => {
+  'use gpu';
+  return std.select(std.select(d.u32(2), d.u32(1), std.abs(normal.y) > 0.5), d.u32(0), std.abs(normal.x) > 0.5);
+};
+/** The face's two axes across it, its cells' `x` and `y`. */
+const uOf = (normal: d.v3f) => {
+  'use gpu';
+  return d.vec3f(AXES.$[(axisOf(normal) + 1) % 3]);
+};
+const vOf = (normal: d.v3f) => {
+  'use gpu';
+  return d.vec3f(AXES.$[(axisOf(normal) + 2) % 3]);
+};
 /** Where another box meets a face's plane, in the face's cells, and what it is to the face. */
 const Meet = d.struct({ rect: d.vec4f, meets: d.f32 });
 const Seen = d.struct({ color: d.vec4f });
@@ -113,7 +129,7 @@ export function create(faces: Faces, terrain: Terrain) {
 
   const nowhere = () => {
     'use gpu';
-    return Fringe({ position: NOWHERE, world: d.vec3f(), color: d.vec3f(), normal: d.vec3f(0, 1, 0), u: d.vec3f(), v: d.vec3f(), tile: d.vec2f(), local: d.vec2f(), size: d.vec2f(1), ranks: d.vec3f(), height: 0, top: 0, other0: d.vec4f(), other1: d.vec4f(), other2: d.vec4f(), meets: d.vec3f(), trunk: d.vec2f() });
+    return Fringe({ position: NOWHERE, world: d.vec3f(), color: d.vec3f(), normal: d.vec3f(0, 1, 0), tile: d.vec2f(), local: d.vec2f(), size: d.vec2f(1), ranks: d.vec3f(), height: 0, crown: 0, added: d.vec3f(), through: d.vec3f(), other0: d.vec4f(), other1: d.vec4f(), other2: d.vec4f(), meets: d.vec3f(), trunk: d.vec2f() });
   };
 
   /**
@@ -140,12 +156,14 @@ export function create(faces: Faces, terrain: Terrain) {
     // Only the faces towards the eye: those turned away or seen edge on show no leaves
     const middle = plane + (boxSize - d.vec3f(AXES.$[axis]) * depth) * 0.5;
     if (std.dot(normal, std.normalize(view.position - middle)) < 0.1) return nothing;
+    const crownCell = std.floor(middle - normal * (OFF + 0.5)) + 0.5;
 
     const size = d.vec2f(std.dot(boxSize, d.vec3f(u)), std.dot(boxSize, d.vec3f(v)));
     const corner = cornerOf(vertexIndex);
     const local = corner * (size + 2 * REACH) - REACH;
     const world = plane + d.vec3f(u) * local.x + d.vec3f(v) * local.y;
     const height = std.saturate((world.y - base) / std.max(crest - base, 1));
+    const air = shading.fog.$(shading.pointAt(world, normal));
     // One leaf layout a side of a crown, laid in the world, so faces in one plane show the same
     // leaves and each leaf is drawn by one of them
     randf.seed2(seed + d.vec2f(d.f32(side) * 0.13, 0.71));
@@ -165,8 +183,6 @@ export function create(faces: Faces, terrain: Terrain) {
       world,
       color,
       normal,
-      u: d.vec3f(u),
-      v: d.vec3f(v),
       tile: (corner0 + local) / FAR + offset,
       local,
       size,
@@ -176,7 +192,9 @@ export function create(faces: Faces, terrain: Terrain) {
         std.abs(std.dot(normal, std.normalize(view.position - world))),
       ),
       height,
-      top: crest - world.y,
+      crown: foliage.crownSun.$(crownCell, crest - crownCell.y),
+      added: air.added,
+      through: air.through,
       other0: meet0.rect,
       other1: meet1.rect,
       other2: meet2.rect,
@@ -297,8 +315,9 @@ export function create(faces: Faces, terrain: Terrain) {
   };
 
   // Each leaf kept or dropped whole by where its middle lies: none well inside the face; past its edges, fewer and only the upper the further out, never so far that
-  // the shell's edge would cut them; none on a face seen edge on; fewer going out far off
-  const cutout = (fringe: d.Infer<typeof Fringe>) => {
+  // the shell's edge would cut them; none on a face seen edge on; fewer going out far off. A recipe
+  // cluster's face meets no other box, so its cutout skips the meets
+  const cutoutOf = (meeting: boolean) => (fringe: d.Infer<typeof Fringe>) => {
     'use gpu';
     const lod = fringe.ranks.x;
     const shown = fringe.ranks.y;
@@ -308,15 +327,19 @@ export function create(faces: Faces, terrain: Terrain) {
     const past = pastOf(fringe, middle);
     // A leaf is the face's alone: none inside or under another box, and in a plane two faces
     // share, the one it lies further inside
-    if (!ownsLeaf(fringe.other0, fringe.meets.x, middle, past)) return true;
-    if (!ownsLeaf(fringe.other1, fringe.meets.y, middle, past)) return true;
-    if (!ownsLeaf(fringe.other2, fringe.meets.z, middle, past)) return true;
+    if (meeting) {
+      if (!ownsLeaf(fringe.other0, fringe.meets.x, middle, past)) return true;
+      if (!ownsLeaf(fringe.other1, fringe.meets.y, middle, past)) return true;
+      if (!ownsLeaf(fringe.other2, fringe.meets.z, middle, past)) return true;
+    }
     const rank = tile.x * (1 + lod * 0.25);
     const edgeOn = std.mix(1.01, 0, std.smoothstep(0.15, 0.4, fringe.ranks.z));
     const kept = std.select(shown, d.f32(0), past < -0.1);
     // Past a side face's upper and lower edges the leaves reach as far as the sprays' do there
-    const rise = middle.x * fringe.u.y + middle.y * fringe.v.y;
-    const tall = fringe.size.x * fringe.u.y + fringe.size.y * fringe.v.y;
+    const u = uOf(fringe.normal);
+    const v = vOf(fringe.normal);
+    const rise = middle.x * u.y + middle.y * v.y;
+    const tall = fringe.size.x * u.y + fringe.size.y * v.y;
     const over = past > 0 && rise - tall >= past - 1e-3;
     const under = past > 0 && -rise >= past - 1e-3;
     const limit = std.select(std.select(RIM, UNDER, under), TOP, over) - LEAF;
@@ -330,11 +353,11 @@ export function create(faces: Faces, terrain: Terrain) {
     // Lit as the crown's mass, as every leaf is: out from the face, up near its top and down under
     // it, each leaf bulging about its middle
     const bulge = foliage.bulgeOf(tile);
-    const way = foliage.crownWayAt(fringe.world, fringe.trunk, fringe.normal, fringe.height);
-    const bend = (fringe.u * bulge.x + fringe.v * bulge.y) * 0.35;
+    const place = foliage.placeOf(fringe.world, fringe.height, shelterAt(fringe.world + fringe.normal * 0.5, d.f32(1)));
+    const way = foliage.crownWayAt(fringe.world, fringe.trunk, fringe.normal, place.x);
+    const bend = (uOf(fringe.normal) * bulge.x + vOf(fringe.normal) * bulge.y) * 0.35;
     const color = foliage.leafColorOf(fringe.color, tile.y, d.f32(1), foliage.domeOf(tile, fringe.ranks.x));
-    const sky = foliage.skyOf(fringe.height, shelterAt(fringe.world + fringe.normal * 0.5, d.f32(1)));
-    return Seen({ color: d.vec4f(foliage.leafLit(color, fringe.world, way, bend, foliage.sunOf(std.floor(fringe.world - fringe.normal * (OFF + 0.5)) + 0.5, fringe.normal, fringe.top), sky, foliage.WRAP) + foliage.groundLight(color, way) * std.select(d.f32(0), d.f32(1), fringe.meets.x === MEETS.grown), 1) });
+    return Seen({ color: d.vec4f(foliage.leafLitIn(color, fringe.world, way, bend, d.vec2f(foliage.cellSunOf(std.floor(fringe.world - fringe.normal * (OFF + 0.5)) + 0.5, fringe.normal), fringe.crown), place.y, foliage.WRAP, shading.Air({ added: fringe.added, through: fringe.through })) + foliage.groundLight(color, way) * std.select(d.f32(0), d.f32(1), fringe.meets.x === MEETS.grown), 1) });
   };
 
   return {
@@ -342,7 +365,7 @@ export function create(faces: Faces, terrain: Terrain) {
       label: 'fringes',
       Vertex: Fringe,
       at,
-      cutout,
+      cutout: cutoutOf(true),
       pixelOf,
       color: passes.shaded,
       primitive: { topology: 'triangle-list', cullMode: 'none' },
@@ -355,7 +378,7 @@ export function create(faces: Faces, terrain: Terrain) {
       label: 'wood fringes',
       Vertex: Fringe,
       at: woodClusterAt,
-      cutout,
+      cutout: cutoutOf(false),
       pixelOf,
       color: passes.shaded,
       primitive: { topology: 'triangle-list', cullMode: 'none' },
