@@ -914,6 +914,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const tileTops = new Uint16Array(LEVELS * TILES * TILES);
   /** The levels whose tile tops wait for the columns read last, a bit each. */
   let untiled = 0;
+  /** Each level's corner when its tile tops were worked out. */
+  const tiledAt = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
+  /** The levels filled again or patched in place since the last read was asked for, and since the last one came, a bit each: their every tile works out again. */
+  let refilledAsked = 0;
+  let refilled = 0;
   /** Each level's corner when its columns were read, and when they were asked for. */
   const farCorners = Array.from({ length: LEVELS }, () => [0, 0]);
   const farAsked = Array.from({ length: LEVELS }, () => [0, 0]);
@@ -932,6 +937,40 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   let forced = 0;
   /** How many times the grounds were raised, which the water's spaces follow. */
   let raised = 0;
+
+  /**
+   * Works out a level's tile tops from the columns read last, its corner at `left, back` and its
+   * tiles `tile` cells a side.
+   */
+  function retile(level: number, left: number, back: number, tile: number) {
+    const columns = farColumns!;
+    // A level that moved keeps the tops of its tiles inside its old border, as a fill writes only
+    // the columns that came in; one that stayed keeps them all
+    const [dx, dz] = [(left - tiledAt[level]![0]!) / tile, (back - tiledAt[level]![1]!) / tile];
+    const kept = Math.abs(dx) < TILES && Math.abs(dz) < TILES && ((refilled >> level) & 1) === 0;
+    refilled &= ~(1 << level);
+    if (kept && dx === 0 && dz === 0) return;
+    const old = kept ? tileTops.slice(level * TILES * TILES, (level + 1) * TILES * TILES) : undefined;
+    tiledAt[level]!.splice(0, 2, left, back);
+    for (let tz = 0; tz < TILES; tz++) {
+      for (let tx = 0; tx < TILES; tx++) {
+        const [ox, oz] = [tx + dx, tz + dz];
+        if (old && ox > 0 && oz > 0 && ox < TILES - 1 && oz < TILES - 1) {
+          tileTops[(level * TILES + tz) * TILES + tx] = old[oz * TILES + ox]!;
+          continue;
+        }
+        let top = 0;
+        for (let cz = tz * TILE; cz < (tz + 1) * TILE; cz++) {
+          const row = (level * SPAN + cz) * SPAN + tx * TILE;
+          for (let at = row; at < row + TILE; at++) {
+            const height = columns[at]! & HEIGHT_MASK;
+            if (height > top) top = height;
+          }
+        }
+        tileTops[(level * TILES + tz) * TILES + tx] = top;
+      }
+    }
+  }
 
   /**
    * The highest land under the volume's columns, by level 2's map, with a tree and a cell's
@@ -1093,7 +1132,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      * the edits over them, those made since the last frame unless the cells were filled again.
      * Returns `stale`, a bit for the volume and one for each level's ring whose faces are now
      * stale, `moved`, a bit for each level that followed the eye, and `wet`, a bit for each level
-     * whose water words changed, as rings are numbered.
+     * whose water words changed, as rings are numbered, and `edited`, whether edits or a shape
+     * that landed changed the land itself.
      */
     record(frame: Frame, x: number, y: number, z: number) {
       editor?.take();
@@ -1102,6 +1142,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         farColumns = columns;
         farAsked.forEach((corner, level) => farCorners[level]!.splice(0, 2, ...corner));
         untiled = (1 << LEVELS) - 1;
+        refilled |= refilledAsked;
+        refilledAsked = 0;
       }
       const whole = forced;
       const moved = follow(x, z) | whole;
@@ -1112,7 +1154,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (moved === 0 && !shifted && !edited) {
         editor?.capture(frame);
         far.capture(frame);
-        return { stale: 0, moved, wet: 0 };
+        return { stale: 0, moved, wet: 0, edited: false };
       }
 
       if (moved) scroll(frame, moved, whole);
@@ -1150,6 +1192,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       // The CPU's copy follows the maps as they move and as edits are laid over them
       if (moved || counts.patches) {
         origins.forEach((origin, level) => farAsked[level]!.splice(0, 2, origin.x, origin.y));
+        refilledAsked |= whole | (counts.patches ? (1 << LEVELS) - 1 : 0);
         far.request();
       }
       far.capture(frame);
@@ -1161,7 +1204,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       // again, and those the lays that ran laid
       const wet = (moved << 1) | (counts.patches ? ((1 << LEVELS) - 1) << 1 : 0) | (counts.laid << 1);
       // The volume's faces follow its cells alone, never the water laid over the maps
-      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet };
+      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, edited: counts.edits > 0 || counts.landed };
     },
 
     /**
@@ -1178,17 +1221,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (x0 < 0 || z0 < 0 || x1 >= TILES || z1 >= TILES) return undefined;
       if ((untiled >> level) & 1) {
         untiled &= ~(1 << level);
-        const tops = tileTops.subarray(level * TILES * TILES, (level + 1) * TILES * TILES).fill(0);
-        for (let cz = 0; cz < SPAN; cz++) {
-          for (let cx = 0; cx < SPAN; cx++) {
-            const at = ((cz / TILE) | 0) * TILES + ((cx / TILE) | 0);
-            tops[at] = Math.max(tops[at]!, farColumns[(level * SPAN + cz) * SPAN + cx]! & HEIGHT_MASK);
-          }
-        }
+        retile(level, left!, back!, tile);
       }
       let top = 0;
       for (let tz = z0; tz <= z1; tz++) for (let tx = x0; tx <= x1; tx++) top = Math.max(top, tileTops[(level * TILES + tz) * TILES + tx]!);
-      return Math.max(top + TREETOP, editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
+      return Math.max(top + Math.max(TREETOP, recipes.world ? recipes.highest + REACH_SLOPE : 0), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
     },
 
     poolOf: (bx: number, bz: number) => editor?.poolOf(bx, bz) ?? -1,

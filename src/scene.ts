@@ -130,10 +130,10 @@ const DETAIL = ['twigs', 'twig shadows', 'sprays', 'fringes', 'wood fringes', 'l
 
 /**
  * The graphics presets, each the same world in less detail. `max` draws everything at full size;
- * `medium` draws it `UPSCALE` times smaller per side without `DETAIL`; `low` leaves out TAA too.
+ * `medium` draws it `UPSCALE` times smaller per side without `DETAIL`; `low` half the size per side.
  */
 export const QUALITY = {
-  low: { upscale: UPSCALE, smooth: false, without: DETAIL },
+  low: { upscale: 2, smooth: true, without: DETAIL },
   medium: { upscale: UPSCALE, smooth: true, without: DETAIL },
   max: { upscale: 1, smooth: true, without: [] },
 } as const satisfies Record<string, Quality>;
@@ -204,7 +204,10 @@ export interface Options {
   readonly referenceAir?: boolean;
   /** Records the fades' coverage after the land, into `probeMin` and `probeSum`, for tests. Default off. */
   readonly coverage?: boolean;
-  /** How many times smaller per side the world is drawn than TAA resolves it, 1 or `UPSCALE`. Default 1. */
+  /**
+   * How many times smaller per side the world is drawn than the surface: 1, `UPSCALE`, or more,
+   * when TAA resolves it `UPSCALE` times larger and the finish scales that up. Default 1.
+   */
   readonly upscale?: number;
   /** How many edited tiles the editor's pool holds at once, for tests. Default the editor's. */
   readonly pooled?: number;
@@ -277,6 +280,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const pixels = options.pixels ?? 2560 * 1440;
   /** How many times smaller per side the world is drawn than TAA resolves it. */
   let upscale = options.upscale ?? quality?.upscale ?? 1;
+  /**
+   * The share of each side the world is drawn at: at most `pixels`, `upscale` times smaller, and a
+   * large surface never smaller than TAA resolves up from.
+   */
+  const drawn = () => Math.max(1 / Math.max(UPSCALE, upscale), Math.min(1 / upscale, Math.sqrt(pixels / (surface.width * surface.height))));
+  /** What TAA resolves the world to: the surface, or `UPSCALE` times a world drawn smaller still, which the finish scales up. */
+  const resolve = targets.scaled(surface, () => Math.min(1, drawn() * UPSCALE));
   const screen = targets.create(
     root,
     surface,
@@ -293,8 +303,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       boxes: { format: 'depth32float' },
       ...(options.coverage ? { probeMin: { format: 'rgba16float', sampled: true }, probeSum: { format: 'rgba16float', sampled: true } } : {}),
     },
-    // At most `pixels` drawn, `upscale` times smaller per side, never smaller than TAA resolves up from
-    { resolution: () => Math.max(1 / UPSCALE, Math.min(1 / upscale, Math.sqrt(pixels / (surface.width * surface.height)))) },
+    { resolution: drawn },
   );
   const faces = facesOf.create(root, terrain, shown, view, screen.textures.nearest, options.blocks);
   const fadesRead = bindings.share(root, { nearest: faces.nearest });
@@ -303,7 +312,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
   });
-  const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY });
+  const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY }, (regions) => (faces.casting = regions));
   const sheet = sheetOf.create(root, time);
   // A crown's leaves read the sun once over its trunk, in the sun's shadow and the clouds'
   const crownSun = (cell: d.v3f, top: number) => {
@@ -361,7 +370,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const aa = taa.create(root, {
     source: () => screen.textures.lit,
     region: screen.regions.lit,
-    size: surface,
+    size: resolve,
     depth: () => screen.textures.depth,
     camera: view,
     // A gentler blend and a wider clamp than the defaults settle jittered edges of grass and
@@ -1098,7 +1107,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const { width, height } = screen.regions.hdr;
       showing.drawn[0] = width;
       showing.drawn[1] = height;
-      showing.resolved = width / surface.width;
+      showing.resolved = width / resolve.width;
       showing.depths[0] = -near / (FAR - near);
       showing.depths[1] = (-near * FAR) / (FAR - near);
       shown.patch(showing);
@@ -1136,15 +1145,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         while (sweeps.length && performance.now() - began < STAMPING) if (sweeps[0]!.next().done) sweeps.shift();
       }
       if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
-      const { stale, moved, wet } = terrain.record(frame, eye[0], eye[1], eye[2]);
+      const { stale, moved, wet, edited } = terrain.record(frame, eye[0], eye[1], eye[2]);
       fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
       if (!left.has('sprays')) sprays.record(frame);
-      sea.record(frame, wet, moved);
+      sea.record(frame, wet, moved, eye);
       const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
       const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
       sheet.record(frame, eye, frame.time);
-      shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0, (stale & 0b111) !== 0);
+      shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
       day.record(frame);
       nearest.record(frame, nearestOf);
       fades.record(frame, fading);

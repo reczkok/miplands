@@ -2383,6 +2383,8 @@ export function create(
   const drawRegions = (first: number, end: number) => (pass: TgpuRenderCommands) => {
     for (let region = first; region < end; region++) pass.drawIndirect(draws, region * DRAW);
   };
+  /** The near regions the caster draws, a bit each, as `casting` sets them. */
+  let casting = (1 << CASTING) - 1;
   /**
    * A drawing of the rings' faces in view of `group`, as two pipelines from its one definition:
    * one draws the faces away from stretches and lakes with `RICH` false, the other the rest.
@@ -2675,7 +2677,9 @@ export function create(
       Vertex: Corner,
       at: casterAt,
       primitive,
-      draw: drawRegions(0, CASTING),
+      draw: (pass: TgpuRenderCommands) => {
+        for (let region = 0; region < CASTING; region++) if ((casting >> region) & 1) pass.drawIndirect(draws, region * DRAW);
+      },
     }),
     twigCaster: passes.drawing({
       label: 'twig shadows',
@@ -2695,6 +2699,11 @@ export function create(
         if (recipes.world && twigged) pass.drawIndirect(twigDraws);
       },
     }),
+
+    /** Which near regions the caster draws, a bit each: every one, unless the sun's shadow narrows a layer's. */
+    set casting(regions: number) {
+      casting = regions;
+    },
 
     /** The regions drawn, a bit each. */
     get drawn() {

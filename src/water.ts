@@ -2,9 +2,9 @@ import { bindings, cameras, environment, materials, passes, shading, type Frame 
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { heightOf, LEVEL, seaOf, surfaceOf, wetOf } from './land.ts';
-import { HANDLES, LEVELS, levelReach, octaveOf, SHELVES, SPAN, WATERS, WETS, type Terrain } from './terrain.ts';
+import { HANDLES, LEVELS, levelReach, MARGIN, octaveOf, SHELVES, SPAN, WATERS, WETS, type Terrain } from './terrain.ts';
 import { topOf } from './runs.ts';
-import { NEAR, VOLUME } from './cells.ts';
+import { NEAR, STOREYS, VOLUME } from './cells.ts';
 import { beds, DEEP, FROTH, lineOf, SHALLOW, Wave, WET, waterline, waveOf, type Fluid } from './fluid.ts';
 import { FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, smoothedIn, TURNS, turnedIn, type Shown } from './faces.ts';
 import * as fallsOf from './falls.ts';
@@ -222,6 +222,9 @@ export function create(
   const chunked = chunks.as('readonly');
   const chunking = chunks.as('mutable');
   const stale = root.createUniform(d.u32);
+  /** How many times the window has stepped, and how many it had when each level was last listed. */
+  let stepped = 0;
+  const listedAt = Array.from({ length: LEVELS }, () => -1);
   draws.write(
     Array.from({ length: 2 * LEVELS }, (_, level) => ({
       vertexCount: 0,
@@ -1173,11 +1176,23 @@ export function create(
 
     /**
      * Lists the tops again on the levels whose bit `wet` has past the volume's, as the terrain's
-     * `record` gives them, and on every level when the window stepped (`moved`'s level-0 bit): a
-     * cell wholly in the window is never boxed, so the cells it hands back are boxed in that frame.
+     * `record` gives them, and on those whose band may reach the window, seen from `eye`, when the
+     * window stepped (`moved`'s level-0 bit) since they were listed: a cell wholly in the window is
+     * never boxed, so the cells it hands back are boxed in that frame. A coarser level lists again
+     * once the eye rises far enough for its band to reach the window.
      */
-    record(frame: Frame, wet: number, moved: number) {
-      if (moved & 1) wet |= ((1 << LEVELS) - 1) << 1;
+    record(frame: Frame, wet: number, moved: number, eye: ArrayLike<number>) {
+      if (moved & 1) stepped++;
+      const [x, z] = [terrain.origins[0]!.x + MARGIN, terrain.origins[0]!.y + MARGIN];
+      const across = Math.max(Math.abs(eye[0]! - x), Math.abs(eye[0]! - x - VOLUME), Math.abs(eye[2]! - z), Math.abs(eye[2]! - z - VOLUME));
+      // The window's water lies over its floor, which the terrain holds under the land
+      const height = Math.max(Math.abs(eye[1]! - terrain.floor), Math.abs(eye[1]! - terrain.floor - STOREYS));
+      for (let level = 0; level < LEVELS; level++) {
+        // The farthest cell beside the window, as `bandOf` reads it, and the coarser level it may fade to
+        const reach = Math.hypot(across + (2 << level), height);
+        if (level <= Math.floor(Math.log2(Math.max(reach, 1) / FADE)) + 1 && listedAt[level] !== stepped) wet |= 1 << (level + 1);
+        if ((wet >> (level + 1)) & 1) listedAt[level] = stepped;
+      }
       if (wet >> 1 === 0) return;
       stale.write(wet);
       for (let level = 0; level < LEVELS; level++) {
