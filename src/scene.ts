@@ -34,8 +34,6 @@ import { surfaceOf, wetOf } from './land.ts';
 import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
-import * as spraysOf from './sprays.ts';
-import * as fringesOf from './fringes.ts';
 import * as highlightOf from './highlight.ts';
 import { barky, Kind, NEAR, woody } from './cells.ts';
 import * as playerOf from './player.ts';
@@ -125,8 +123,8 @@ export interface Quality {
   readonly without: Options['without'];
 }
 
-/** The fine detail the lower presets leave out of the same world: twigs, leaf cards and falling leaves. */
-const DETAIL = ['twigs', 'twig shadows', 'sprays', 'fringes', 'wood fringes', 'leaves'] as const;
+/** The fine detail the lower presets leave out of the same world: twigs and falling leaves. */
+const DETAIL = ['twigs', 'twig shadows', 'leaves'] as const;
 
 /**
  * The graphics presets, each the same world in less detail. `max` draws everything at full size;
@@ -218,10 +216,10 @@ export interface Options {
   /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
   readonly aim?: boolean;
   /**
-   * Leaves out the recipes' twigs and vines, their shadows, the leaves' sprays, the groves' and the
-   * recipe trees' fringes or the falling leaves, to cost them or see the world without them. Default none.
+   * Leaves out the recipes' twigs and vines, their shadows or the falling leaves, to cost them or
+   * see the world without them. Default none.
    */
-  readonly without?: readonly ('twigs' | 'twig shadows' | 'sprays' | 'fringes' | 'wood fringes' | 'leaves')[];
+  readonly without?: readonly ('twigs' | 'twig shadows' | 'leaves')[];
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -312,7 +310,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
   });
-  const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY }, (regions) => (faces.casting = regions));
+  const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY });
   const sheet = sheetOf.create(root, time);
   // A crown's leaves read the sun once over its trunk, in the sun's shadow and the clouds'
   const crownSun = (cell: d.v3f, top: number) => {
@@ -332,8 +330,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const air = airOf.create(terrain.surfaceAt, () => 1 - day.night);
   const grass = grassOf.create(terrain, time, shown);
   const pebbles = pebblesOf.create(terrain);
-  const sprays = spraysOf.create(root, faces, terrain, time, view);
-  const fringes = fringesOf.create(faces, terrain);
   const effects = effectsOf.create(root, view);
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
   const restAt = (column: d.v2i) => {
@@ -426,7 +422,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(left.has('twigs') ? [] : [scene.add(faces.twigs), scene.add(faces.woodTwigs)]), ...(left.has('sprays') ? [] : sprays.drawings.map((drawing) => scene.add(drawing))), ...(left.has('fringes') ? [] : [scene.add(fringes.drawing)]), ...(left.has('wood fringes') ? [] : [scene.add(fringes.woods)])] },
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(left.has('twigs') ? [] : [scene.add(faces.twigs), scene.add(faces.woodTwigs)])] },
     { name: 'bodies', drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)] },
     { name: 'sky', drawn: [scene.add(day.background), scene.add(aimed.drawing)] },
   ];
@@ -455,7 +451,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const rushing = [overlay.add(effects.overlay)];
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
-  const still = [shadow.add(faces.caster), ...(left.has('twig shadows') ? [] : [shadow.add(faces.twigCaster), shadow.add(faces.woodTwigCaster)])];
+  const still = [...faces.casters.map((caster) => shadow.add(caster)), ...(left.has('twig shadows') ? [] : [shadow.add(faces.twigCaster), shadow.add(faces.woodTwigCaster)])];
   const moving = [shadow.add(bodies.renderer)];
 
   const glow = bloom.create(root, { source: aa, bright: glowing });
@@ -478,7 +474,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = performance.now();
-  await pipelines.compile([terrain, fluid, falls, sea, faces, sprays, shadow, sheet, day, effects, leaves, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, leaves, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = performance.now() - compiling;
 
   const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
@@ -505,7 +501,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const calm = [0, 0, 0] as const;
   /** The direction towards the light at an hour, the frame's own from the day's last update. */
   const towardsAt = (hour: number) => (hour === day.hour ? day.towards : skyOf.towards(hour));
-  const showing = { drawn: [0, 0] as [number, number], resolved: 1, depths: [0, 0] as [number, number] };
+  const showing = { drawn: [0, 0] as [number, number], focal: 1, resolved: 1, depths: [0, 0] as [number, number] };
   const cleared = { hdr: { clear: ['hdr'] }, probeMin: { clear: ['probeMin'] }, probeSum: { clear: ['probeSum'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
   let roll = 0;
@@ -1107,6 +1103,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const { width, height } = screen.regions.hdr;
       showing.drawn[0] = width;
       showing.drawn[1] = height;
+      showing.focal = height / 2 / Math.tan(fov / 2);
       showing.resolved = width / resolve.width;
       showing.depths[0] = -near / (FAR - near);
       showing.depths[1] = (-near * FAR) / (FAR - near);
@@ -1148,7 +1145,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const { stale, moved, wet, edited } = terrain.record(frame, eye[0], eye[1], eye[2]);
       fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
       faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
-      if (!left.has('sprays')) sprays.record(frame);
       sea.record(frame, wet, moved, eye);
       const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
       const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
@@ -1186,7 +1182,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, sprays, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made.destroy();
       }
     },

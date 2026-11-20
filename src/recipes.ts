@@ -1373,6 +1373,8 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     world,
     /** How many cells over its foot the bench's tallest tree reaches. */
     highest: HIGHEST,
+    /** How many cells over its foot the library's tallest tree reaches, the bench's or the world's. */
+    tallest: Math.max(0, ...templateRows.map((row) => row.high.y)),
     /**
      * Fells the world's tree whose trunk stands nearest the point `x, z`, in cells, from the next
      * fill on, for the session. Trunks stand in a square's columns 1 to 6, so a point within a cell

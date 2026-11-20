@@ -2,11 +2,9 @@ import { cameras, materials, shading } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
 import { GROVE, trunkOf } from './land.ts';
-import { SPAN } from './leaftile.ts';
 
 /**
- * Leaves' light, one function for every layer that draws them, so a crown reads the same whatever
- * draws a place of it: the painted faces, the fringe's shell and the sprays.
+ * Leaves' light, for the crowns' blocks and what falls from them.
  *
  * A leaf is thin. The sun lights it on its own side, wrapping a little past edge on, and through
  * the crown on its far side when the crown's sunward side is lit; the sky lights it by the crown's
@@ -57,28 +55,6 @@ export const leafColorOf = (crown: d.v3f, tone: number, covered: number, shape: 
   return std.mix(leaf, d.vec3f(std.dot(leaf, d.vec3f(0.2126, 0.7152, 0.0722))), GREY);
 };
 
-/** A modelled leaf's light, `across` it from -1 to 1 and `along` from its stalk at 0 to its tip at 1: a midrib, darker edges, a lighter tip. */
-export const ribOf = (across: number, along: number) => {
-  'use gpu';
-  return (1 - 0.25 * across * across + 0.1 * std.saturate(1 - std.abs(across) * 6)) * (0.9 + 0.2 * along);
-};
-
-/**
- * A painted leaf's light from the leaf tile's texel `tile`: lighter at its middle, darker to its
- * edge, evening out by the tile's level `lod` as the tile's centres average away.
- */
-export const domeOf = (tile: d.v4f, lod: number) => {
-  'use gpu';
-  const out = std.length(bulgeOf(tile));
-  return std.mix(1, 1.1 - 0.3 * std.min(out * out, 1), std.saturate(1 - lod * 0.4));
-};
-
-/** Where a texel of the leaf tile lies in its leaf, in half its length from its middle. */
-export const bulgeOf = (tile: d.v4f) => {
-  'use gpu';
-  return (tile.zw - 0.5) * (-2 * SPAN / 0.22);
-};
-
 /** The crown's way out at a face turned `normal`, `height` up the crown from 0 to 1: up near its top, down under it. */
 export const wayOf = (normal: d.v3f, height: number) => {
   'use gpu';
@@ -105,14 +81,9 @@ export const aroundNear = (xz: d.v2f) => {
   }
   return best;
 };
-/** The trunk nearest `xz` of the four groves round it. */
-export const trunkNear = (xz: d.v2f) => {
-  'use gpu';
-  return trunkAround(xz, aroundNear(xz));
-};
 
 /**
- * The crown's way out at `world`, `height` up the crown round `trunk`, for every layer alike: out
+ * The crown's way out at `world`, `height` up the crown round `trunk`: out
  * from the trunk's column, a fifth of the place's own `normal` kept, so light turns round the
  * crown, not at a face's corner.
  */
@@ -121,11 +92,6 @@ export const crownWayAt = (world: d.v3f, trunk: d.v2f, normal: d.v3f, height: nu
   const out = world.xz - trunk;
   const across = out / std.max(std.length(out), 0.75);
   return wayOf(d.vec3f(across.x, 0, across.y) * 0.8 + normal * 0.2, height);
-};
-/** {@link crownWayAt}, its trunk the nearest to `world`. */
-export const crownWayOf = (world: d.v3f, normal: d.v3f, height: number) => {
-  'use gpu';
-  return crownWayAt(world, trunkNear(world.xz), normal, height);
 };
 
 /** The share of the sky a leaf `height` up its crown sees, `shelter` being what reaches the crown there. */
@@ -136,9 +102,9 @@ export const skyOf = (height: number, shelter: number) => {
 
 /**
  * Leaves this near the eye light by the sky their air sees, easing over the last `CLOSE[1]` to
- * their crown's height. Near the eye a crown is many drawings' leaves, each on its own face, and
- * the sky the air sees runs smoothly through the crown where those faces' heights jump; further
- * off a crown's height keeps its lit cap and dark underside.
+ * their crown's height. Near the eye a crown's faces, through its holes too, jump in height from
+ * block to block, where the sky the air sees runs smoothly through the crown; further off a
+ * crown's height keeps its lit cap and dark underside.
  */
 export const CLOSE = [42, 16] as const;
 /**
@@ -152,18 +118,13 @@ export const placeOf = (world: d.v3f, height: number, shelter: number) => {
 };
 
 /**
- * The sun on a leaf of the crown cell centred at `cell`, the face it shows turned `out`, `top` cells
- * under the crown's top: on the cell, half a cell out past the face, and on the crown as a whole,
- * over its top. Every layer that draws the cell asks the same two places.
+ * The sun on a leaf at `at` of the crown cell centred at `cell`, the face it shows turned `out`,
+ * `top` cells under the crown's top: at the leaf itself, so the light through the leaves in front
+ * of it dapples it, and on the crown as a whole, over its top.
  */
-export const sunOf = (cell: d.v3f, out: d.v3f, top: number) => {
+export const sunOf = (at: d.v3f, cell: d.v3f, out: d.v3f, top: number) => {
   'use gpu';
-  return d.vec2f(cellSunOf(cell, out), crownSun.$(cell, top));
-};
-/** {@link sunOf}'s read on the cell alone, for a layer that reads the crown's once for many cells. */
-export const cellSunOf = (cell: d.v3f, out: d.v3f) => {
-  'use gpu';
-  return shading.sunShare(shading.pointAt(cell + out, out));
+  return d.vec2f(shading.sunShare(shading.pointAt(at, out)), crownSun.$(cell, top));
 };
 
 /** The sun on the crown over the cell centred at `cell`, `top` cells under the crown's top there. */
@@ -193,11 +154,7 @@ export const groundLight = (color: d.v3f, normal: d.v3f) => {
 
 export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun: d.v2f, sky: number, wrap: number) => {
   'use gpu';
-  return leafLitIn(color, world, way, bend, sun, sky, wrap, shading.fog.$(shading.pointAt(world, std.normalize(way + bend))));
-};
-/** {@link leafLit} seen through `air`, for a layer that reads the air once for many leaves. */
-export const leafLitIn = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun: d.v2f, sky: number, wrap: number, air: shading.Air) => {
-  'use gpu';
+  const air = shading.fog.$(shading.pointAt(world, std.normalize(way + bend)));
   const toSun = shading.towardsSun();
   const normal = std.normalize(way + bend);
   const env = shading.settings();

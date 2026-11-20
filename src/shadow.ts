@@ -2,8 +2,8 @@ import { cameras, lighting, passes, targets, type Frame, type shading } from '@t
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
-import { CASTS, TURNS } from './faces.ts';
-import { SPAN, type Terrain } from './terrain.ts';
+import { CASTS } from './faces.ts';
+import type { Terrain } from './terrain.ts';
 
 /** Cascades in each aim, the view distance they cover and where they split it. */
 const CASCADES = 3;
@@ -37,8 +37,6 @@ const SLID = 8;
 const FOLLOW = [6, 0, 0] as const;
 const AGED = [0, 16, 32] as const;
 export const AROUND = 40;
-/** The caster regions: the volume and the three finest rings, a bit each. */
-const CASTERS = 0b1111;
 /** How far a shaded point moves out along its normal before its comparison, in texels. */
 const LIFT = 1.6;
 /** A point's comparisons reach this far out from it, the filter's half width and the lift, in clip space. */
@@ -73,7 +71,7 @@ interface Aim {
  * the land changes. Moving bodies cast from a layer of their own drawn each frame. Past the
  * cascades, and from casters too far towards the sun for them, the land's horizon shades.
  */
-export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, day: { readonly length: number }, cast?: (regions: number) => void) {
+export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, day: { readonly length: number }) {
   /** Hours between aims: a quarter of a second of the day, over which the shade fades from one to the next. */
   const step = (24 * 0.25) / day.length;
   const horizon = horizonOf.create(root, terrain, REACH);
@@ -264,48 +262,6 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     }
     return true;
   }
-  /**
-   * The caster regions that may reach a layer, a bit each: the volume and ring 0 always, and each
-   * ring past them, which casts only outside the square of the ring inside it, while the layer's
-   * box, cut to the heights of the land under `high`, reaches past that square.
-   */
-  function castersOf(layer: number, high: number) {
-    const at = placed[layer]!;
-    const aim = aims[Math.floor(layer / CASCADES)]!;
-    if (!Number.isFinite(high)) return CASTERS;
-    const corners = Array.from({ length: 8 }, (_, n) => {
-      const [x, y, z] = [at.x + (n & 1 ? at.half : -at.half), at.y + (n & 2 ? at.half : -at.half), n & 4 ? at.z + at.half + REACH : at.z - at.half];
-      return [0, 1, 2].map((i) => aim.right[i]! * x + aim.up[i]! * y + aim.sun[i]! * z);
-    });
-    const bounds = [Infinity, Infinity, -Infinity, -Infinity];
-    const add = (p: readonly number[]) => {
-      bounds[0] = Math.min(bounds[0]!, p[0]!);
-      bounds[1] = Math.min(bounds[1]!, p[2]!);
-      bounds[2] = Math.max(bounds[2]!, p[0]!);
-      bounds[3] = Math.max(bounds[3]!, p[2]!);
-    };
-    for (const p of corners) if (p[1]! >= 0 && p[1]! <= high) add(p);
-    // Where the box's edges cross the land's lowest and highest heights
-    for (let n = 0; n < 8; n++) {
-      for (const bit of [1, 2, 4]) {
-        if (n & bit) continue;
-        const [a, b] = [corners[n]!, corners[n | bit]!];
-        for (const h of [0, high]) {
-          if ((a[1]! - h) * (b[1]! - h) >= 0) continue;
-          const t = (h - a[1]!) / (b[1]! - a[1]!);
-          add(a.map((v, i) => v + (b[i]! - v) * t));
-        }
-      }
-    }
-    let regions = 0b11;
-    for (let region = 2; region < 4; region++) {
-      const inner = terrain.origins[region - 2]!;
-      const [side, cell] = [SPAN << (region - 2), 2 << region];
-      if (bounds[0]! < inner.x + cell || bounds[1]! < inner.y + cell || bounds[2]! > inner.x + side - cell || bounds[3]! > inner.y + side - cell) regions |= 1 << region;
-    }
-    return regions;
-  }
-
   /** Whether a still layer stands where `fit` would place it. */
   const fitted = (layer: number) => {
     const [at, want] = [placed[layer]!, wanted[layer]!];
@@ -397,9 +353,6 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       sun.buffer.write(words.buffer);
       frames++;
 
-      // The highest land that casts, by level 3's map, which holds every caster, and as high as
-      // its columns may rise between those the map holds
-      const high = cast && placed.some((at, layer) => layer < MOVING && at.stale) ? (terrain.highestWithin(3, from[0]!, from[2]!, CASTS) ?? Infinity) + (TURNS << 3) : Infinity;
       for (let layer = 0; layer <= MOVING; layer++) {
         const at = placed[layer]!;
         if (!at.stale || (layer === MOVING && !bodiesNear)) continue;
@@ -410,9 +363,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         at.eye[0] = from[0]!;
         at.eye[1] = from[1]!;
         at.eye[2] = from[2]!;
-        if (layer < MOVING) cast?.(castersOf(layer, high));
         into.record(frame, layer === MOVING ? bodies : still, { layer });
-        cast?.(CASTERS);
       }
     },
 

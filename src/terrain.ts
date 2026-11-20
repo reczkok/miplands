@@ -1225,7 +1225,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       }
       let top = 0;
       for (let tz = z0; tz <= z1; tz++) for (let tx = x0; tx <= x1; tx++) top = Math.max(top, tileTops[(level * TILES + tz) * TILES + tx]!);
-      return Math.max(top + Math.max(TREETOP, recipes.world ? recipes.highest + REACH_SLOPE : 0), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
+      return Math.max(top + Math.max(TREETOP, recipes.templateCount > 0 ? recipes.tallest + REACH_SLOPE : 0), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
     },
 
     poolOf: (bx: number, bz: number) => editor?.poolOf(bx, bz) ?? -1,
