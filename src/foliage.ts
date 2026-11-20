@@ -19,8 +19,6 @@ export const gustAt = (xz: d.v2f, time: number) => {
   return perlin2d.sample(xz * 0.05 + time * 0.3 * WIND) * 0.5 + 0.35;
 };
 
-/** How far sunlight wraps round a leaf past edge on. */
-export const WRAP = 0.25;
 /**
  * A crown's plain painted block stands for many leaves turned every way: sunlight wraps much
  * further round it than round one leaf, and it shows the leaves less the depth between them.
@@ -33,25 +31,17 @@ export const BLOCK = { wrap: 1, share: 0.85 } as const;
 const BACK = { glow: 0.5, far: 0.06 } as const;
 /** Light through a leaf comes out yellower than it went in: SpeedTree's tint, by the leaf's green. */
 const THROUGH = d.vec3f(0.9, 1, 0.2);
-/**
- * A leaf's tone about its crown's colour, and the crown's depth seen between leaves, as shares of
- * it; all at a level that keeps a lit crown at the land's brightness, as the painted crowns were.
- */
+/** A leaf's colour as a share of its crown's: the level that keeps a lit crown at the land's brightness. */
 const LEVEL = 0.9;
-const TONES = [0.82 * LEVEL, 1.18 * LEVEL] as const;
-const DEEP = 0.45 * LEVEL;
 /** How far a leaf's colour greys towards its own level: a leaf's waxy sheen, as the land's surfaces have. */
 const GREY = 0.25;
 /** The sun's share on a leaf against the sky's, so a crown sits in the land's light at noon and at dusk alike. */
 const SUN = 0.65;
 
-/**
- * The colour of a leaf of a crown coloured `crown`, of tone `tone` in the leaf tile, where
- * `covered` says it is a leaf rather than a gap, `shape` its light across it from `ribOf` or `domeOf`.
- */
-export const leafColorOf = (crown: d.v3f, tone: number, covered: number, shape: number) => {
+/** The colour of a leaf of a crown coloured `crown`, painted `shade` by the leaf tile. */
+export const leafColorOf = (crown: d.v3f, shade: number) => {
   'use gpu';
-  const leaf = crown * std.mix(DEEP, std.mix(TONES[0], TONES[1], tone) * shape, covered);
+  const leaf = crown * (LEVEL * shade);
   return std.mix(leaf, d.vec3f(std.dot(leaf, d.vec3f(0.2126, 0.7152, 0.0722))), GREY);
 };
 
@@ -124,8 +114,15 @@ export const placeOf = (world: d.v3f, height: number, shelter: number) => {
  */
 export const sunOf = (at: d.v3f, cell: d.v3f, out: d.v3f, top: number) => {
   'use gpu';
-  return d.vec2f(shading.sunShare(shading.pointAt(at, out)), crownSun.$(cell, top));
+  return d.vec3f(shading.sunShare(shading.pointAt(at, out)), crownSun.$(cell, top), std.exp(-THICK * top));
 };
+/** How much of the light through a crown each cell of its leaves holds back. */
+const THICK = 0.45;
+/**
+ * The sky a leaf's air sees over which its crown counts as open, lit as one mass on its sunward
+ * side: under it a leaf is under the canopy, and only the sun its own place sees lights it.
+ */
+const OPEN = [0.35, 0.7] as const;
 
 /** The sun on the crown over the cell centred at `cell`, `top` cells under the crown's top there. */
 export type CrownSunHook = (cell: d.v3f, top: number) => number;
@@ -139,10 +136,6 @@ export const overOf = (cell: d.v3f, top: number) => {
   return d.vec3f(trunk.x + 0.5, cell.y + top + 4, trunk.y + 0.5);
 };
 
-/**
- * A leaf of colour `color` at `world`, lit as its crown: `way` the crown's way out there, `bend`
- * the leaf's own tilt from it, `sun` from `sunOf` and `sky` from `skyOf`. Fogged, ready to show.
- */
 /** The share of the sun the sunlit ground throws back up onto what faces it. */
 const BOUNCE = 0.14;
 /** The light the sunlit ground throws onto a surface of `color` turned `normal`, most onto the side facing down. */
@@ -152,11 +145,21 @@ export const groundLight = (color: d.v3f, normal: d.v3f) => {
   return color * air.sunColor * (air.sunIntensity * std.max(shading.towardsSun().y, 0) * BOUNCE * (1 - std.normalize(normal).y) * 0.5);
 };
 
-export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun: d.v2f, sky: number, wrap: number) => {
+/** How much of the sunlit ground's light a leaf with `sky` from `placeOf` sees: under the canopy the ground is shaded too. */
+export const groundSeen = (sky: number) => {
   'use gpu';
-  const air = shading.fog.$(shading.pointAt(world, std.normalize(way + bend)));
+  return std.mix(0.2, 1, std.smoothstep(OPEN[0], OPEN[1], sky));
+};
+
+/**
+ * A leaf block of colour `color` at `world`, lit as its crown: `way` the crown's way out there,
+ * `sun` from `sunOf` and `sky` from `placeOf`. Fogged, ready to show.
+ */
+export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, sun: d.v3f, sky: number) => {
+  'use gpu';
+  const normal = std.normalize(way);
+  const air = shading.fog.$(shading.pointAt(world, normal));
   const toSun = shading.towardsSun();
-  const normal = std.normalize(way + bend);
   const env = shading.settings();
   const sunlight = env.sunColor * env.sunIntensity;
   // On the leaf's own side a wrapped cosine; through the crown when it stands in the sun, a
@@ -164,14 +167,19 @@ export const leafLit = (color: d.v3f, world: d.v3f, way: d.v3f, bend: d.v3f, sun
   const facing = std.dot(normal, toSun);
   // The crown's own shadow falls only on its side turned from the sun: there the cell's read, where
   // the light has already let go; on its sunward side the crown's, which still sees hills and trees
-  const shade = std.mix(sun.x, sun.y, std.smoothstep(-0.7, 0.3, facing));
-  const front = std.saturate((facing + wrap) / (1 + wrap)) * shade;
+  // Under the canopy no crown is lit as a mass: the sun its own place sees, and through it what
+  // the leaves over it let pass
+  const open = std.smoothstep(OPEN[0], OPEN[1], sky);
+  const passed = std.max(sun.x, sun.y * sun.z);
+  const shade = std.mix(sun.x, sun.y, std.smoothstep(-0.7, 0.3, facing) * open);
+  const front = std.saturate((facing + BLOCK.wrap) / (1 + BLOCK.wrap)) * shade;
   const toEye = std.normalize(cameras.current.$.position - world);
   const glow = std.pow(std.saturate(-std.dot(toEye, toSun)), 4) * BACK.glow;
-  const through = (THROUGH * (color.y * glow) + color * (std.saturate(-0.6 * facing + 0.4) * BACK.far)) * sun.y;
+  const through = (THROUGH * (color.y * glow) + color * (std.saturate(-0.6 * facing + 0.4) * BACK.far)) * passed;
   // The sky and the light off the land around, as the scene's ambient gives it, by the crown's way
   const point = shading.pointAt(world, normal);
   const material = materials.matte(color);
   material.occlusion = sky;
   return std.min((shading.ambient.$(material, point) + (color * front + through) * (sunlight * SUN)) * air.through + air.added, d.vec3f(65504));
 };
+

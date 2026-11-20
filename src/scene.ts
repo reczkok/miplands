@@ -318,12 +318,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const over = foliage.overOf(cell, top);
     return shadow.sunAt(over) * sheet.shadowAt(over);
   };
+  /** How much of the sky a point of the air near the eye sees. */
+  const airSky = (position: d.v3f) => {
+    'use gpu';
+    return terrain.shelterAt(position, d.f32(1));
+  };
   const day = skyOf.create(
     root,
     lamps,
     view,
     sheet.weather,
-    { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt: sheet.shadowAt },
+    { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt: sheet.shadowAt, skyAt: airSky },
     { referenceAir: options.referenceAir },
   );
   const { light } = day;

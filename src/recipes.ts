@@ -53,8 +53,8 @@ export const Recipe = d.struct({
 });
 /** A run of wood, or a vine: a box from the tree's foot, its radius in sixteenths of a cell, its tree and kind. */
 export const Run = d.struct({ low: d.vec3f, high: d.vec3f, radius: d.f32, tree: d.u32, kind: d.u32 });
-/** A cluster of leaves: a blob round `centre` as wide as `half` each way, or a solid box, its tree and kind. */
-export const Cluster = d.struct({ centre: d.vec3f, half: d.vec3f, box: d.u32, tree: d.u32, kind: d.u32 });
+/** A cluster of leaves: a blob round `centre` as wide as `half` each way, or a solid box, and its kind. */
+export const Cluster = d.struct({ centre: d.vec3f, half: d.vec3f, box: d.u32, kind: d.u32 });
 /** How many trees' feet one workgroup settles. */
 const SETTLING = 16;
 /** How many trees a square of the index holds at most. */
@@ -945,6 +945,38 @@ const templateOf = (built: Built): Built2 => {
       fill(a, b, DENTED);
     }
   }
+  // Wood keeps the leaves round it: a blob's outer cells beside wood take no dents, and a limb's
+  // end that reaches its crown grows leaves on its open sides, so no tip pokes out of its mass
+  const cellAt = (x: number, y: number, z: number) =>
+    x < 0 || y < 0 || z < 0 || x >= size[0]! || y >= size[1]! || z >= size[2]! ? -1 : x + size[0]! * (z + size[2]! * y);
+  const SIDES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+  const leafCode = (code: number) => code === LEAFY || code === DENTED;
+  const covered: number[] = [];
+  for (let y = 0; y < size[1]!; y++) {
+    for (let z = 0; z < size[2]!; z++) {
+      for (let x = 0; x < size[0]!; x++) {
+        if (codes[cellAt(x, y, z)] !== WOODEN) continue;
+        let wood = 0;
+        let crowned = false;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const at = cellAt(x + dx, y + dy, z + dz);
+              if (at < 0 || (dx === 0 && dy === 0 && dz === 0)) continue;
+              if (codes[at] === WOODEN) wood++;
+              else if (leafCode(codes[at]!)) crowned = true;
+            }
+          }
+        }
+        for (const [dx, dy, dz] of SIDES) {
+          const at = cellAt(x + dx, y + dy, z + dz);
+          if (at < 0) continue;
+          if (codes[at] === DENTED || (codes[at] === 0 && crowned && wood <= 1)) covered.push(at);
+        }
+      }
+    }
+  }
+  for (const at of covered) codes[at] = LEAFY;
   const stamp = new Uint32Array(Math.ceil(codes.length / 16));
   for (let n = 0; n < codes.length; n++) stamp[n >>> 4]! |= codes[n]! << ((n & 15) * 2);
   return { built, low, high, crown: [crownLow, crownHigh], clear, stamp };
@@ -987,7 +1019,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
   const stamps: number[] = [];
   for (const [id, template] of templates.entries()) {
     const { built, low, high, crown, clear, stamp } = template;
-    // A bench template's runs and clusters name its tree, which the twigs and fringes read
+    // A bench template's runs name its tree, which the twigs read
     const tree = id < OAKS ? id : 0;
     const far = id >= OAKS && built.clusters.length > 0 ? farBoxesOf(built.clusters) : { near: [], farthest: [] };
     // A world tree's stem first, from its foot up, then its whole wood, then the thin wood that
@@ -1017,12 +1049,11 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
       far: d.vec2u(clusterRows.length + built.clusters.length, far.near.length | (far.farthest.length << 8)),
     });
     for (const run of [...built.runs, ...baked.flat()]) runRows.push({ low: d.vec3f(...run.low), high: d.vec3f(...run.high), radius: run.radius, tree, kind: run.kind });
-    for (const cluster of [...built.clusters, ...far.near, ...far.farthest]) clusterRows.push({ centre: d.vec3f(...cluster.centre), half: d.vec3f(...cluster.half), box: cluster.box ? 1 : 0, tree, kind: cluster.kind });
+    for (const cluster of [...built.clusters, ...far.near, ...far.farthest]) clusterRows.push({ centre: d.vec3f(...cluster.centre), half: d.vec3f(...cluster.half), box: cluster.box ? 1 : 0, kind: cluster.kind });
     for (const word of stamp) stamps.push(word);
   }
-  // The bench's runs and clusters come first, so the twigs and fringes draw those alone
+  // The bench's runs come first, so the twigs draw those alone
   const benchRuns = OAKS ? templateRows[OAKS - 1]!.runs.x + templateRows[OAKS - 1]!.runs.y : 0;
-  const benchClusters = OAKS ? templateRows[OAKS - 1]!.clusters.x + templateRows[OAKS - 1]!.clusters.y : 0;
 
   // The lowest cell any template reaches from its foot, and the highest a bench template does
   const LOWEST = Math.min(0, ...templateRows.map((row) => row.low.y));
@@ -1065,7 +1096,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     squares: index,
     templates: padded(templateRows, Math.max(templateRows.length, 1), { low: d.vec3i(), high: d.vec3i(), runs: d.vec2u(), clusters: d.vec2u(), crown: d.vec2i(), wood: 0, clear: 0, stamp: 0, boxed: 0, rings: [d.vec2u(), d.vec2u(), d.vec2u(), d.vec2u()], far: d.vec2u() }),
     runs: padded(runRows, Math.max(runRows.length, 1), { low: d.vec3f(), high: d.vec3f(), radius: 0, tree: 0, kind: 0 }),
-    clusters: padded(clusterRows, Math.max(clusterRows.length, 1), { centre: d.vec3f(), half: d.vec3f(), box: 0, tree: 0, kind: 0 }),
+    clusters: padded(clusterRows, Math.max(clusterRows.length, 1), { centre: d.vec3f(), half: d.vec3f(), box: 0, kind: 0 }),
     stamps: padded(stamps, Math.max(stamps.length, 1), 0),
   });
   const read = held.as('readonly');
@@ -1365,8 +1396,6 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     turnedBounds,
     /** How many runs the bench's trees hold, thin and full. */
     runCount: benchRuns,
-    /** How many clusters the bench's trees hold. */
-    clusterCount: benchClusters,
     /** How many templates the library holds, the bench's and the world's. */
     templateCount: templateRows.length,
     /** Whether the world's groves stand as recipe oaks. */

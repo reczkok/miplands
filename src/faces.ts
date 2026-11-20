@@ -46,9 +46,10 @@ export const TURNS = FLANKS * 3;
  * Faces each region can hold, the volume then each level's ring, and where its part of the list
  * starts. A face past its region's part is not listed but counted as lost. Levels 2 and 3 hold
  * the most, a tree's boxes apiece over a ring's worth of woods, level 3's two;
- * the volume leaves room for what the player builds and digs.
+ * the volume leaves room for the faces behind leaves, a wood's twice its others, and for what the
+ * player builds and digs.
  */
-const CAPACITIES = [1 << 18, 1 << 18, 15 << 15, 7 << 17, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
+const CAPACITIES = [3 << 17, 1 << 18, 15 << 15, 7 << 17, 5 << 17, 1 << 18, 1 << 18, 1 << 18, 1 << 18] as const;
 /** Where each region's faces start in the list. */
 export const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).reduce((sum: number, count) => sum + count, 0));
 const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1];
@@ -186,11 +187,6 @@ export const grownLeaf = (shape: number) => {
   'use gpu';
   return shape >>> GROVE_SHIFT >= TURNED;
 };
-/** Whether a leaf face of `shape` is a world oak's. */
-export const oakenLeaf = (shape: number) => {
-  'use gpu';
-  return shape >>> GROVE_SHIFT >= OAKEN;
-};
 /** The trunk a leaf face of `shape` at `at` turns out from: its grove's or world oak's, or for a recipe cluster's a point back towards its middle. */
 export const leafTrunk = (shape: number, at: d.v2f) => {
   'use gpu';
@@ -254,7 +250,7 @@ const INNER = 2;
 const DEPTH_AT = 6;
 const BEHIND = 1 << 3;
 /** How much darker a leaf face is a leaf cell deeper into its crown. */
-const DEEPER = 0.7;
+const DEEPER = 0.82;
 /**
  * A ring's tree is boxes that overlap, its own and its neighbours', so two of its faces can lie in
  * one plane: each face sinks into its box by its own share of this, in cells of its level, and the
@@ -806,18 +802,16 @@ export function create(
       const corner = d.vec3i(volume.x, where.$.floor, volume.y);
       const column = columnAt(0, p.xz + MARGIN);
       const dry = dryBits(column);
-      // A leaf's faces carry its place in the crown: the leaves under and over it
+      // A leaf's faces carry its place in the crown: how far its crown's leaves reach under and
+      // over it, past the gaps and limbs between them, which would otherwise shade the leaves just
+      // over them as the crown's underside
       let crowned = d.u32(OPEN);
       if (leafy(kind)) {
         let under = d.i32(0);
-        for (let n = 1; n <= 7; n++) {
-          if (p.y - n < 0 || !leafy(voxelAt(p - d.vec3i(0, n, 0)))) break;
-          under = n;
-        }
         let over = d.i32(0);
         for (let n = 1; n <= 7; n++) {
-          if (p.y + n >= STOREYS || !leafy(voxelAt(p + d.vec3i(0, n, 0)))) break;
-          over = n;
+          if (p.y - n >= 0 && leafy(voxelAt(p - d.vec3i(0, n, 0)))) under = n;
+          if (p.y + n < STOREYS && leafy(voxelAt(p + d.vec3i(0, n, 0)))) over = n;
         }
         crowned = crownBits(under, over);
       }
@@ -1958,13 +1952,12 @@ export function create(
     const crowned = leafy(kind) && region <= 4;
     let height = d.f32(1);
     let thin = d.f32(0);
-    // Under the fringe a broadleaf's face shows the fringe's own leaves, lit as every leaf is
+    // A broadleaf's leaf block is lit as its leaves
     let leafing = false;
     let albedo = d.vec3f();
     let leafWay = d.vec3f(0, 1, 0);
     let leafTop = d.f32(0);
     let leafCell = d.vec3f();
-    let leafBend = d.vec3f();
     if (leafy(kind)) {
       const near = std.saturate(2 - footprint * 2.5);
       const far = std.saturate(2 - footprint * 0.5) * (1 - smoothing * 0.5);
@@ -2011,7 +2004,7 @@ export function create(
         if (!fir) {
           // The crown's blocks, painted with the leaf tile and lit as its leaves
           leafing = true;
-          albedo = foliage.leafColorOf(treeColorOf(kind, std.floor(at.xz / GROVE)), 0.5, d.f32(1), painted) * foliage.BLOCK.share;
+          albedo = foliage.leafColorOf(treeColorOf(kind, std.floor(at.xz / GROVE)), painted) * foliage.BLOCK.share;
           leafCell = std.floor(at - facing * 0.5) + 0.5;
           leafTop = (1 - height) * (under + tall + over);
         }
@@ -2062,17 +2055,19 @@ export function create(
     material.occlusion = (0.22 + 0.78 * creased * creased) * sky;
     if (kind === Kind.lamp) material.emission = d.vec3f(1.1, 0.48, 0.12) * (0.1 + pattern.y);
     let lit = d.vec3f();
+    let leafSky = d.f32(1);
     if (leafing) {
       const place = foliage.placeOf(at, height, sky);
+      leafSky = place.y;
       leafWay = foliage.crownWayAt(at, corner.trunk, facing, place.x);
-      lit = foliage.leafLit(albedo, at, leafWay, leafBend, foliage.sunOf(at, leafCell, facing, leafTop), place.y, d.f32(foliage.BLOCK.wrap));
+      lit = foliage.leafLit(albedo, at, leafWay, foliage.sunOf(at, leafCell, facing, leafTop), place.y);
     } else {
       lit = shading.shade(material, shading.pointAt(at, shaded));
     }
     // Wood takes the bounce on its undersides no stronger than on its sides, so the steps of a
     // limb seen from below never read as a ladder of pale bands
     if (barky(kind) || kind === Kind.frond) lit += foliage.groundLight(material.color, shaded) * (1 + std.min(shaded.y, 0) * 0.5);
-    if (leafing && grownLeaf(corner.shape)) lit += foliage.groundLight(albedo, leafWay);
+    if (leafing && grownLeaf(corner.shape)) lit += foliage.groundLight(albedo, leafWay) * foliage.groundSeen(leafSky);
     if (crowned && !leafing) {
       // A low sun behind a crown glows through its thin upper edges towards the eye
       const sun = shading.towardsSun();
@@ -2187,19 +2182,21 @@ export function create(
   };
 
   /**
-   * The volume's corners, of the faces nearer than the hand-over or of those in and past it.
+   * The volume's corners, of the faces nearer than the hand-over or of those in and past it. A
+   * face the drawing leaves out is dropped before its corners are placed.
    */
   const volumeAt = (band: boolean) => (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    const corner = at(vertexIndex, instanceIndex);
     const face = listed.$[std.intdiv(vertexIndex, 6)];
     const least = d.vec3i(face.x, d.i32(face.shade >>> HEIGHT_AT), face.z);
     const reach = handReachFrom(d.vec3f(least) + 0.5);
     // A face behind leaves shows only through their holes, which have closed past `CUT`
     const kind = (face.shade >>> KIND_AT) & 0x1f;
     const behind = depthOf(face.shape, face.shade, kind) > 0 && reach >= CUT[1] + 1;
-    if (behind || std.select(reach >= HANDOVER[0], reach < HANDOVER[0] - 2, band)) corner.position = d.vec4f(2, 2, 2, 1);
-    return corner;
+    if (behind || std.select(reach >= HANDOVER[0], reach < HANDOVER[0] - 2, band)) {
+      return Corner({ position: d.vec4f(2, 2, 2, 1), world: d.vec3f(), near: d.vec3f(), across: d.vec2f(), below: 0, shape: 0, shade: 0, trunk: d.vec2f() });
+    }
+    return at(vertexIndex, instanceIndex);
   };
 
   /** Whether level 0's map holds the four columns `groundUnder` reads round `xz`. */

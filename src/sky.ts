@@ -1,4 +1,5 @@
 import { cameras, clock, environment, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
+import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type StorageFlag, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
 import { Kind, SEA } from './cells.ts';
 import { COLORS, SNOW } from './land.ts';
@@ -56,14 +57,22 @@ const EDGE = [11800, 14800] as const;
 /**
  * The air before the eye as a volume over the view: columns across and down the screen, and
  * slices along each ray whose far ends lie from `SLICES[0]` to `SLICES[1]` cells out, each a fixed
- * share farther than the one before, 5% here, so the haze between them bends too little to band.
- * Past the last slice the same haze goes on analytically. Nearer than the first slice the air
- * takes that slice's light by its share of the distance, lit by one sample of the shade in its
- * middle.
+ * share farther than the one before, 6% here, so the sun's shafts under the trees near the eye
+ * fall through slices of their own. Past the last slice the same haze goes on analytically.
+ * Nearer than the first slice the air takes that slice's light by its share of the distance.
+ * Each frame a slice is lit at a place of its own along it and each pixel reads the volume a
+ * little nearer or farther, so the steps between slices turn to grain TAA blends away.
  */
-export const FROXELS = [160, 90, 128] as const;
-export const SLICES = [32, 16000] as const;
+export const FROXELS = [160, 90, 152] as const;
+export const SLICES = [2, 16000] as const;
 const RATIO = Math.log(SLICES[1] / SLICES[0]);
+/**
+ * The haze under a canopy per cell, where the air sees `WOODED[0]` of the sky or less, thinning
+ * to none at `WOODED[1]`; its share of the sky's light, which the leaves over it filter.
+ */
+const WOODS = 0.012;
+const WOODED = [0.3, 0.75] as const;
+const WOOD_SKY = 0.5;
 /**
  * Air in shadow keeps this share of the haze's light, the sky's; the rest is the sun's. Looking
  * towards the sun, sunlit air glows by `GLOW` of the sunlight, narrowing by `NARROW`.
@@ -113,13 +122,15 @@ export function create(
     readonly warmthAt: (point: d.v3f) => d.v3f;
     /** The share of the sun the clouds overhead let through to a point. */
     readonly cloudAt: (position: d.v3f) => number;
+    /** How much of the sky a point of the air near the eye sees, 1 further out. */
+    readonly skyAt: (position: d.v3f) => number;
   },
   options: {
     /** Fills the air analytically along the whole ray and unshadowed instead of from the volume, a reference for tests. */
     readonly referenceAir?: boolean;
   } = {},
 ) {
-  const { sunlit, sunAt: reaches, warmthAt, cloudAt } = shade;
+  const { sunlit, sunAt: reaches, warmthAt, cloudAt, skyAt } = shade;
   const reference = options.referenceAir ?? false;
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
@@ -244,12 +255,17 @@ export function create(
     const direction = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2)).direction;
     const depth = depthAlong(view.position.y, direction.y, distance);
     const through = std.exp(std.neg(opticalDepth(depth)));
-    const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
-    const coordinate = d.vec3f(uv, (std.min(index, FROXELS[2] - 1) + 0.5) / FROXELS[2]);
     if (reference) {
       return shading.Air({ added: hazeBeyond(direction, d.f32(0), distance), through });
     }
-    let added = std.textureSampleLevel(gathered.$, clamped.$, coordinate, 0).xyz * std.min(distance / SLICES[0], 1);
+    // Read between the slices, up to half a slice nearer or farther a pixel and a frame; the last
+    // slice holds the glow, so the woods' air stops at the one before it
+    randf.seed3(d.vec3f(std.floor(uv * d.vec2f(4096, 2304)), d.f32(held.$.frame % 4096)));
+    const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1) + randf.sample() - 0.5;
+    const sampled = std.textureSampleLevel(gathered.$, clamped.$, d.vec3f(uv, (std.clamp(index, 0, FROXELS[2] - 1) + 0.5) / FROXELS[2]), 0);
+    const near = std.min(distance / SLICES[0], 1);
+    let added = sampled.xyz * near;
+    const passed = through * std.mix(1, std.select(sampled.w, 1, index > FROXELS[2] - 2), near);
     // The mist pools within a few cells of the low ground, too thin for the volume's slices, so
     // its light adds here over the ray's exact mist, lit as the sun reaches where the ray ends;
     // a ray through less than a pixel can show of it skips it, and a little more fades it in
@@ -267,7 +283,7 @@ export function create(
         (misted * std.saturate(misted / MIST_SEEN - 1));
     }
     if (distance > SLICES[1]) added += hazeBeyond(direction, d.f32(SLICES[1]), distance);
-    return shading.Air({ added, through });
+    return shading.Air({ added, through: passed });
   };
 
   /** The sun's glow in the air the volume holds along a direction, as a share of the sunlight. */
@@ -332,9 +348,8 @@ export function create(
   /**
    * Fills the air's volume, a column of slices for each place on the screen, from the eye
    * outwards: each slice's haze, lit by the haze's light where the sun is hidden from it
-   * by the land or the clouds and more where it reaches, glowing towards the sun, from the
-   * slice's middle: a sample that moved from frame to frame would shimmer, since the volume keeps
-   * no history.
+   * by the land or the clouds and more where it reaches, glowing towards the sun, from a place
+   * along the slice that moves each frame, which TAA blends.
    */
   const fillAir = root
     .pipe(eye.inject())
@@ -355,20 +370,28 @@ export function create(
         let hazed = d.vec3f(1);
         let glow = d.f32(0);
         let from = d.f32(0);
+        let wooded = d.f32(1);
+        randf.seed3(d.vec3f(d.vec2f(id.xy), d.f32(held.$.frame % 4096)));
         for (let slice = 0; slice < FROXELS[2]; slice++) {
           const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
-          const point = ray.origin + ray.direction * ((from + to) * 0.5);
+          const point = ray.origin + ray.direction * std.mix(from, to, randf.sample());
           const thick = thickness(point.y);
           const seen = reaches(point) * cloudAt(point);
           // The haze's light only: the mist's adds per pixel, but it still dims the sun's glow
           const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * seen;
           const hazy = std.exp(std.neg(thick.xyz) * (to - from));
-          const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from));
-          added += hazed * lightIn * (1 - hazy);
+          // Under the trees the air holds more: lit by the sky its air sees through the leaves,
+          // and by the sun in the shafts the leaves let through
+          const open = skyAt(point);
+          const woods = WOODS * (1 - std.smoothstep(WOODED[0], WOODED[1], open));
+          const veiled = std.exp(-woods * (to - from));
+          const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from)) * veiled;
+          added += hazed * (lightIn * (1 - hazy) + (behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing) * seen) * (1 - veiled));
+          hazed *= hazy * veiled;
+          wooded *= veiled;
           glow += tone.luminance(through * (1 - kept)) * seen * forward * GLOW;
-          hazed *= hazy;
           through *= kept;
-          std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), d.vec4f(added, glow));
+          std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), d.vec4f(added, std.select(wooded, glow, slice === FROXELS[2] - 1)));
           from = to;
         }
       }),
@@ -401,7 +424,7 @@ export function create(
   const tints = { step: Number.NaN, from: d.vec3f(), to: d.vec3f(), next: undefined as d.v3f | undefined, tint: d.vec3f() };
   const sunlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(), sunIntensity: SUN };
   const moonlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(0.5, 0.68, 1), sunIntensity: 0 };
-  const weathered = { night: 0, mist: 0 };
+  const weathered = { night: 0, mist: 0, frame: 0 };
   /** The direction towards the light as the last update placed it. */
   let lightTowards = d.vec3f(0, 1, 0);
 
@@ -474,6 +497,7 @@ export function create(
       }
       weathered.night = nightOf(sun);
       weathered.mist = mistAt(hour);
+      weathered.frame = frame.index;
       weather.patch(weathered);
 
       const due = rebake.due(frame.dt);

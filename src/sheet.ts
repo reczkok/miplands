@@ -38,6 +38,8 @@ export const Weather = d.struct({
   heaped: d.vec2f,
   /** The sky's light on the sheet from under it and over it, the same along every ray: set where the sky is baked. */
   skyLight: d.vec3f,
+  /** The frame's number, which seeds the air's jitter. */
+  frame: d.u32,
   /** A big charge's burst: where its fireball stands, and how hard it lights all around, 0 while none shines. */
   blast: d.vec4f,
   /** Its shock front: the burst's place on the land, how far out the front has run, and how strongly it shows, 0 while none runs. */
