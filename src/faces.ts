@@ -12,7 +12,7 @@ import {
 } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type Configurable, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { barky, DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { barky, built, DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
 import { REACH as BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
 import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeColorOf, treeOf, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
@@ -424,9 +424,10 @@ const TINTS = tgpu.const(d.arrayOf(d.vec3f, REGIONS), [
  * resolves, which turns a drawn pixel's measures into a shown one's; and a depth lies
  * `depths.y / (depths.x - depth)` ahead of the eye, from the projection's near and far planes on
  * the CPU, which keeps the far land's distance as exact as its depth; `twigs` 1 draws the recipe
- * trees' fine twigs, 0 only the wood that carries a mass.
+ * trees' fine twigs, 0 only the wood that carries a mass; `windows` how brightly the town's
+ * windows are lit from within, from 0 by day to 1 after dusk.
  */
-export const Shown = d.struct({ levels: d.u32, frame: d.u32, drawn: d.vec2f, focal: d.f32, depths: d.vec2f, resolved: d.f32, twigs: d.u32 });
+export const Shown = d.struct({ levels: d.u32, frame: d.u32, drawn: d.vec2f, focal: d.f32, depths: d.vec2f, resolved: d.f32, twigs: d.u32, windows: d.f32 });
 
 const Corner = d.struct({
   position: d.vec4f,
@@ -475,8 +476,12 @@ const SPREAD = 2;
  * Layers of patterns: one for each kind up to bark, the grass side in place of air, then the
  * trunk's ends. Ash and clay borrow stone's and sand's.
  */
-export const PATTERNS = Kind.bark + 2;
 const SIDES = Kind.bark + 1;
+/** The town's patterns after the trunk's ends, one for each of its kinds but the window, in their order. */
+const TOWN = SIDES + 1;
+export const PATTERNS = TOWN + Kind.cobble - Kind.plank;
+/** A lit window's light, at full dusk. */
+const WINDOW_LIGHT = d.vec3f(2.2, 1.05, 0.38);
 const PLAIN = Array.from({ length: PATTERNS }, () => ({ width: 1, height: 1, pixels: new Uint8Array([128, 0, 0, 255]) }));
 
 /**
@@ -1900,7 +1905,8 @@ export function create(
     // not worked out, nor its pattern once the pattern's bump has faded but for a lamp's glow
     const earthen = kind < Kind.lamp || kind === Kind.snow || (kind >= Kind.ash && kind <= Kind.basalt);
     const cliff = std.select(d.f32(0), std.saturate(footprint * 2 - 0.5), axis !== 1 && earthen);
-    const FAR_SHARE = std.max(smoothing, cliff);
+    // A town's work keeps its own materials however far: the land's look would paint a roof as turf
+    const FAR_SHARE = std.select(std.max(smoothing, cliff), d.f32(0), built(kind));
     const bumping = std.saturate(1.5 - footprint * 6);
     const nearMaterial = FAR_SHARE < 1;
 
@@ -1916,6 +1922,9 @@ export function create(
     if (kind === Kind.wood && axis === 1) layer = SIDES;
     if (barky(kind)) layer = std.select(d.i32(Kind.wood), d.i32(Kind.bark), kind === Kind.palmBark);
     if (kind === Kind.frond) layer = Kind.fir;
+    if (built(kind)) layer = TOWN + d.i32(kind) - Kind.plank - std.select(0, 1, kind > Kind.window);
+    if (kind === Kind.window) layer = Kind.lamp;
+    if (kind === Kind.path) layer = Kind.soil;
     // Ground and leaves blend two turned, stretched readings of their pattern, so it never
     // repeats from block to block; turf sides, lamps and bark keep theirs to the cell. The
     // pattern is read with the gradients its place has across the pixel, taken here where every
@@ -1926,10 +1935,10 @@ export function create(
     const across = std.dpdx(uv) * (resolved * 0.5);
     const down = std.dpdy(uv) * (resolved * 0.5);
     const spread = spreadOf(uv);
-    const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.wood || kind === Kind.bark || barky(kind);
+    const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.wood || kind === Kind.bark || barky(kind) || built(kind);
     let pattern = d.vec4f();
     let detail = d.f32(1);
-    if (nearMaterial || bumping > 0 || kind === Kind.lamp) {
+    if (nearMaterial || bumping > 0 || kind === Kind.lamp || kind === Kind.window) {
       pattern = std.textureSampleGrad(patterns.$, smooth.$, uv, layer, across, down);
       const loose =
         std.textureSampleGrad(patterns.$, smooth.$, uv * 0.43 + 0.31, layer, across * 0.43, down * 0.43).x +
@@ -1942,7 +1951,7 @@ export function create(
     if (nearMaterial) {
       color = treeColorOf(kind, std.floor(at.xz / GROVE));
       if (kind === Kind.stone) color = color * alpineToneOf(at.y, stratumOf(at.y, at.xz), std.max(cell, climb * 3));
-      if ((corner.shade & GROUND) !== 0) {
+      if ((corner.shade & GROUND) !== 0 && !built(kind)) {
         // A snowfield's look holds the ground under it, for the far land to lay its own snow over
         color = std.select(look.color, colorOf(Kind.snow), kind === Kind.snow);
         if (kind === Kind.grass) {
@@ -1974,6 +1983,7 @@ export function create(
         color = std.mix(color, FLOOR, std.saturate(look.canopy * 2.5) * 0.7);
       }
       if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
+      if (kind === Kind.window) color = std.mix(colorOf(Kind.plank), color, pattern.y);
       if (kind === Kind.clay || (kind === Kind.stone && axis !== 1)) {
         // Rock lies in bands a few cells thick, each its own shade, red rock's from rust to pale,
         // evening out to their mean before a band is thinner than a few pixels
@@ -2093,13 +2103,15 @@ export function create(
     const material = materials.matte(color * (0.78 + 0.22 * creased));
     // Up close the pattern stands out of the face a little, fading before its grain is finer than
     // a pixel; the roughness widens where the normal changes faster than a pixel can show
-    const relief = (detail - 1) * BUMP * bumping * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || leafy(kind)) + farRelief;
+    const relief = (detail - 1) * BUMP * bumping * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || kind === Kind.window || leafy(kind)) + farRelief;
     const shaded = std.normalize(bumped(dx, dy, normal, relief) - bent);
     const changing = (std.dot(std.dpdx(shaded), std.dpdx(shaded)) + std.dot(std.dpdy(shaded), std.dpdy(shaded))) * resolved * resolved;
     const rough = std.mix(roughnessOf(kind), 0.9, smoothing);
     material.roughness = std.sqrt(std.min(rough * rough + std.min(changing * 0.5, 0.18), 1));
     material.occlusion = (0.22 + 0.78 * creased * creased) * sky;
     if (kind === Kind.lamp) material.emission = d.vec3f(1.1, 0.48, 0.12) * (0.1 + pattern.y);
+    // Far off a window's frame and panes blend to its mean glow
+    if (kind === Kind.window) material.emission = WINDOW_LIGHT * (shown.$.windows * std.mix(0.55, pattern.y, bumping));
     let lit = d.vec3f();
     let leafSky = d.f32(1);
     if (leafing) {

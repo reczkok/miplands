@@ -53,7 +53,29 @@ export const Kind = {
   palmBark: 19,
   /** A palm's fronds: a lighter, yellower green than a fir's. */
   frond: 20,
+  /** A town's timber boards. */
+  plank: 21,
+  /** A town's pale lime-washed daub between its timbers. */
+  daub: 22,
+  /** A roof of straw. */
+  thatch: 23,
+  /** A roof of fired red tiles. */
+  tile: 24,
+  /** A roof of grey slates. */
+  slate: 25,
+  /** A window: dark glass by day, lit warm from within at dusk and through the night. */
+  window: 26,
+  /** The cobbles of a hearth's square. */
+  cobble: 27,
+  /** Earth worn bare by feet, along a town's paths. */
+  path: 28,
 } as const;
+
+/** Whether a kind is a town's building material, which the land never grows. */
+export const built = (kind: number) => {
+  'use gpu';
+  return kind >= Kind.plank && kind <= Kind.path;
+};
 
 /**
  * A column packs its top's height in 11 bits, its surface kind in 5, its grass's dryness in 3 and

@@ -1,6 +1,8 @@
+import { gltf } from '@typegpu/kit';
 import * as web from '@typegpu/kit/web';
 import { Kind } from './cells.ts';
 import { PATTERNS } from './faces.ts';
+import { PARTS } from './people.ts';
 import { createScene, QUALITY, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as uiOf from './ui.ts';
@@ -49,6 +51,20 @@ const ui = await uiOf.create(blocks);
 ui.select(Kind.soil);
 /** With `?light`: the First Light toy, and its corner: the wisps carried as pips, a note, and the one prompt needed now. */
 const lightToy = query.has('light');
+
+/** With `?light&town`: a hamlet by the first monument, its people Kenney's characters, or Elementa's figures with `people=b`. */
+const town = lightToy && query.has('town');
+const people = query.get('people') === 'b' ? 'b' : 'a';
+const characters =
+  town && people === 'a'
+    ? {
+        models: await Promise.all(
+          ['a', 'b', 'c', 'e', 'f', 'i', 'k', 'm', 'n', 'q'].map((name) =>
+            gltf.load(`${import.meta.env.BASE_URL}town/characters/character-${name}.glb`, { parts: PARTS }),
+          ),
+        ),
+      }
+    : undefined;
 const corner = document.createElement('p');
 corner.style.cssText = 'position:fixed;top:10px;right:14px;margin:0;font-size:15px;line-height:1.5;text-align:right;white-space:pre;pointer-events:none;color:#fff;text-shadow:0 1px 3px #000';
 const pips = corner.appendChild(document.createElement('span'));
@@ -58,7 +74,6 @@ noted.style.display = 'block';
 const needed = corner.appendChild(document.createElement('span'));
 needed.style.display = 'block';
 if (lightToy) document.body.append(corner);
-let cheated = false;
 /** The hour a day begins, the days begun, the hour last frame and the wisps told of. */
 const DAWN = 6;
 let days = 1;
@@ -72,7 +87,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, people, characters, tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -170,7 +185,7 @@ web.host(
           if (event.repeat) return;
           const { light } = scene;
           if (light && !brushes.on) {
-            // The toy's keys: E relays, held X the sight, N the dawn, C the star's core, Y a star, F flight a cheat
+            // The toy's keys: E relays, held X the sight, N the dawn, C the star's core, Y a star
             if (event.code === 'KeyE') return light.use();
             if (event.code === 'KeyX') return light.sight(true);
             if (event.code === 'KeyC') return light.haul();
@@ -181,13 +196,6 @@ web.host(
             if (event.code === 'KeyN') {
               light.dawn();
               return scene.settle();
-            }
-            if (event.code === 'KeyF') {
-              if (light.carrying) return ui.tell('Too heavy to fly');
-              if (!scene.player.flying && !cheated) {
-                cheated = true;
-                ui.tell('Free flight is cheating in this toy');
-              }
             }
           }
           const command = actions[event.code];

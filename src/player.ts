@@ -163,12 +163,11 @@ const SPRINT = 1.1;
 const SPRING = 0.45;
 const FADES = 0.8;
 /**
- * Carrying something heavy: open wings fall `HEAVY_SINK` times as fast as they would and drag
- * `HEAVY_DRAG` times harder, so a dive's speed climbs back less; feet walk at `HEAVY_WALK`.
+ * A ride: flight `speed` cells a second faster, held for `holds` seconds and then fading over
+ * `ends`; it starts with a push of `shove` of that speed along the ride, and on open wings a kick
+ * of `wings` cells a second.
  */
-const HEAVY_SINK = 2;
-const HEAVY_DRAG = 1.5;
-const HEAVY_WALK = 0.6;
+const RIDE = { holds: 1.4, ends: 1, shove: 0.6, wings: 22 } as const;
 
 /** The direction a yaw and a pitch look along: yaw 0 faces -z, and a rising yaw turns left. */
 export function facing(yaw: number, pitch: number, out: [number, number, number] = [0, 0, 0]) {
@@ -207,8 +206,6 @@ export function create(world: World) {
   const piece: [number, number, number] = [0, 0, 0];
   const course: [number, number, number] = [0, 0, 0];
   let spaceWas = false;
-  /** Whether the body carries something heavy: no wisp lifts it, and its wings sink faster. */
-  let heavy = false;
   /** How fast the view turns, smoothed, for the camera to bank with, and the turn since the last update. */
   let turning = 0;
   let turned = 0;
@@ -217,6 +214,10 @@ export function create(world: World) {
   let rise = 0;
   /** What is left of a wisp's surge, from 1 as it is caught. */
   let surge = 0;
+  /** How much faster a ride flies, how steeply it climbs, and how long it has gone on, in seconds. */
+  let rideSpeed = 0;
+  let rideSlope = 0;
+  let ridden = Infinity;
   /** How far the wings are tucked, from 0 to 1, and how much of a stoop's soft drag is left. */
   let tuck = 0;
   let carried = 0;
@@ -241,8 +242,12 @@ export function create(world: World) {
   const pressed = (code: string) => keys.has(code);
   /** What the body cannot pass: fast flight passes through trees. */
   let walls = world.solid;
+  /** What is left of a ride, from 1 while it holds down to 0. */
+  const riding = () => (ridden < RIDE.holds ? 1 : Math.max(0, 1 - (ridden - RIDE.holds) / RIDE.ends) ** 2);
+  /** Flight's speed before a ride: climbs and dives keep to it. */
+  const cruise = () => FLY * NOTCH ** notches * (FASTER.some(pressed) ? FAST : 1);
   /** The speed flight is held to, in cells a second. */
-  const flightSpeed = () => FLY * NOTCH ** notches * (FASTER.some(pressed) ? FAST : 1);
+  const flightSpeed = () => cruise() + rideSpeed * riding();
   /** How fully flight at a speed keeps over the land, from 0 to 1. */
   const skimming = (speed: number) => Math.min(1, Math.max(0, (speed - SKIMS[0]) / (SKIMS[1] - SKIMS[0])));
 
@@ -262,6 +267,7 @@ export function create(world: World) {
 
   function step(dt: number) {
     surge *= Math.exp(-dt / FADES);
+    ridden += dt;
     if (!gliding) tuck = carried = 0;
     const forward = held('KeyW') - held('KeyS');
     const right = held('KeyD') - held('KeyA');
@@ -308,7 +314,7 @@ export function create(world: World) {
       return;
     }
 
-    const speed = ((swimming ? SWIM : WALK) * (heavy ? HEAVY_WALK : 1) * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
+    const speed = ((swimming ? SWIM : WALK) * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
     if (grounded && keys.has('Space')) rising = JUMP * (1 + surge * SPRING);
     if (swimming) rising = keys.has('Space') ? 2.3 : Math.max(-1.2, rising - 3 * dt);
     else rising -= GRAVITY * dt;
@@ -341,7 +347,9 @@ export function create(world: World) {
     const was1 = wanted[1];
     const was2 = wanted[2];
     wanted[0] = alongX * speed;
-    wanted[1] = vertical * speed * (1 + (CLIMB - 1) * climbing);
+    // A ride climbs and dives with its way while the body flies on
+    const rideLift = alongX !== 0 || alongZ !== 0 ? rideSlope * speed * riding() : 0;
+    wanted[1] = vertical * cruise() * (1 + (CLIMB - 1) * climbing) + rideLift;
     wanted[2] = alongZ * speed;
     if (Math.hypot(wanted[0] - was0, wanted[1] - was1, wanted[2] - was2) > 1e-6 * speed) {
       pace = Math.max(Math.hypot(wanted[0], wanted[1], wanted[2]), Math.hypot(velocity[0], velocity[1], velocity[2])) / EASE;
@@ -525,7 +533,7 @@ export function create(world: World) {
         const b = Math.sin(turn) / sin;
         for (let axis = 0; axis < 3; axis++) velocity[axis] = (course[axis]! * a + want[axis]! * b) * speed;
       }
-      let drag = (DRAG * speed + DRAG_SQUARED * speed * speed) * (heavy ? HEAVY_DRAG : 1);
+      let drag = DRAG * speed + DRAG_SQUARED * speed * speed;
       // A stoop's tucked wings drag less
       if (carried > 0) drag *= 1 - carried * (1 - TUCK_DRAG);
       const slowed = Math.max(0, speed - drag * dt) / speed;
@@ -534,7 +542,7 @@ export function create(world: World) {
     // The wings fly through the air, and rising air carries them up with it, as far as the ceiling
     const lift = position[1] < CEILING ? (world.updraft?.(position[0], position[1], position[2]) ?? 0) : 0;
     move[0] = velocity[0] * dt;
-    move[1] = ((heavy && velocity[1] < 0 ? velocity[1] * HEAVY_SINK : velocity[1]) + lift) * dt;
+    move[1] = (velocity[1] + lift) * dt;
     move[2] = velocity[2] * dt;
     const stopped = travel(move);
     for (let axis = 0; axis < 3; axis++) if (stopped & (1 << axis)) velocity[axis] = 0;
@@ -610,18 +618,26 @@ export function create(world: World) {
       return tuck;
     },
 
-    /** Whether the body carries something heavy: its wings sink about twice as fast and no wisp lifts it. */
-    get heavy() {
-      return heavy;
+    /** What is left of a ride, from 1 while it holds down to 0. */
+    get riding() {
+      return riding();
     },
-    set heavy(value: boolean) {
-      heavy = value;
-      if (heavy) surge = 0;
+
+    /**
+     * Rides along a unit `direction`: flight `speed` cells a second faster for a while, climbing or
+     * diving as steeply as it while flying on, starting with a push along it; on open wings a kick
+     * along it.
+     */
+    ride(direction: readonly number[], speed: number) {
+      rideSpeed = speed;
+      rideSlope = Math.max(-1, Math.min(1, direction[1]! / Math.max(1e-3, Math.hypot(direction[0]!, direction[2]!))));
+      ridden = 0;
+      const push = gliding ? RIDE.wings : flying ? speed * RIDE.shove : 0;
+      for (let axis = 0; axis < 3; axis++) velocity[axis]! += direction[axis]! * push;
     },
 
     /** A caught wisp: a kick along the view on open wings, a sprint and a higher jump on foot. */
     boost() {
-      if (heavy) return;
       surge = 1;
       if (!gliding) return;
       const want = facing(yaw, pitch, direction);

@@ -1370,6 +1370,12 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       return column === undefined ? undefined : Math.max(column & HEIGHT_MASK, SEA);
     },
 
+    /** Whether a tree stands in a column of the finest level read back, or undefined before any is. */
+    treeAt(x: number, z: number) {
+      const column = packedAt(x, z, 0);
+      return column === undefined ? undefined : column >>> TREE_SHIFT !== 0;
+    },
+
     /** The land's height at a column from the finest level read back, or undefined before any is. */
     landAt(x: number, z: number) {
       const column = packedAt(x, z, 0);

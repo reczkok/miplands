@@ -3,7 +3,7 @@ import { meshes } from '@typegpu/kit/geometry';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { sequence } from './blasts.ts';
 import { Mode, type Blocks, type Shape } from './blocks.ts';
-import { Kind, SEA } from './cells.ts';
+import { Kind, SEA, woody } from './cells.ts';
 import type { Effects } from './effects.ts';
 import { SEED } from './land.ts';
 import { facing, type Player } from './player.ts';
@@ -14,8 +14,9 @@ import type { Terrain } from './terrain.ts';
  * spends wisps on relays, small pillars with a lamp on top; two nodes link when they stand in range
  * and in sight of each other. At first light each day the light leaves every monument and searches
  * the network, one step dimmer at each relay: the fourth relay from a source lights but passes
- * nothing on. Stars fall at night; one leaves a crater with wisps and a core, which the player
- * hauls, heavy, to raise a monument where they set it down or to stretch an existing one's reach.
+ * nothing on. Stars fall at night, far off; a trail of wisps leads from the nearest monument to the
+ * crater, whose core the player carries back to raise a monument where they set it down or to
+ * stretch an existing one's reach.
  */
 
 /** The monuments' footprint: a 9 by 9 core in an 11 by 11 box whose ring carries a stair. */
@@ -56,7 +57,7 @@ const RIBBONS = 256;
  * caught again only after it leaves every stream.
  */
 const RIDE = { radius: 10, over: 3, pull: 3, top: 72, speeds: 30, brakes: 45, cone: Math.cos(1.05) };
-const GLOWS = 128;
+const GLOWS = 192;
 const BENDS = 6;
 const DASHES = 48;
 const BALLS = 128;
@@ -89,12 +90,12 @@ const GRAZE = 2;
 /** How long a run the light gave up on takes to fade, in seconds. */
 const FADES = 1.5;
 /**
- * Stars: one falls on every second night, at an hour from `hours`, `away` cells from the player
- * and never within `clear` of a monument or the spawn. Its streak runs `streak` seconds from
- * `high` cells over the land and `lean` cells aside; its flash fades over `flash` seconds; its
- * thump travels at `sound` cells a second.
+ * Stars: one falls on every second night, at an hour from `hours`, `away` cells from the player,
+ * never within `clear` of a monument or the spawn, on land no more than `rise` cells higher or lower
+ * `level` cells round. Its streak runs `streak` seconds from `high` cells over the land and `lean`
+ * cells aside, and its thump travels at `sound` cells a second.
  */
-const STAR = { hours: [21.5, 26.5], away: [1500, 6000], clear: 700, streak: 1.8, high: 2600, lean: 1700, flash: 1.4, sound: 300 } as const;
+const STAR = { hours: [21.5, 26.5], away: [6000, 12000], clear: 700, streak: 1.8, high: 2600, lean: 1700, sound: 300, level: 60, rise: 14 } as const;
 /** The hour a night begins, for counting nights. */
 const DUSK = 20;
 /** What a crater holds: `wisps` wisps, `ring` cells round its middle at least and at most, read again every `every` seconds within `near` cells. */
@@ -106,6 +107,71 @@ const INTO = 16;
 /** Crater wisps and star cores drawn at once. */
 const GLEAMS = 96;
 const CORES = 8;
+/** The carried core: how far below the view's middle it is held, in radians, how far out, its radius and its glow. */
+const CARRIED = { below: 0.36, out: 1.5, radius: 0.09, glow: 4 };
+/**
+ * The trail of wisps to a fallen star, from the nearest monument over the land. Its path swings
+ * aside of the straight line by `swing` of its length in two octaves, `cycles` swings of each
+ * along it, closing on both ends; every `step` cells it leans towards the lowest land up to
+ * `lean` cells aside, a cell aside costing `cost` cells of height. Its height over the land swells
+ * from `low` cells in long arcs, one a `swells` cells of its length and at most `most`, each
+ * `high` cells up at its crest and climbing over `climb` cells, kept clear of its first `clear[0]`
+ * and last `clear[1]` cells; they crest where the land is low against what lies `view` cells
+ * ahead, and over water. Its wisps lie `gaps` apart, now and then in loose clusters or past longer
+ * gaps, `jitter` cells about its height and drifting `drift` cells about; each is as big as `size` of its distance from the eye, glowing `day` by
+ * day and `night` by night. It lights up out from the monument at `run` cells a second, each
+ * wisp flaring over `pops` seconds as it does; a wave of light runs along it towards the crater
+ * at `wave` a second, `ripple` a cell along it; and it fades over `fades` seconds once the core
+ * is lifted. Flying within `reach` cells of a lit wisp, across and up or down, rides it: flight `rides[n]` cells a second
+ * faster for the `n`th wisp in a row, a push along the trail, and the wisp bursting, back in
+ * `back` seconds. A ride ends once it has faded, so the next wisp must come before then.
+ */
+const TRAIL_WISPS = {
+  swing: [0.09, 0.04],
+  cycles: [[1, 1.6], [3, 5]],
+  step: 120,
+  lean: [40, 80, 120],
+  cost: 0.25,
+  gaps: [80, 250],
+  cluster: { chance: 0.15, count: [2, 4], gaps: [14, 32] },
+  long: { chance: 0.08, gaps: [320, 420] },
+  low: 10,
+  swells: 2800,
+  most: 4,
+  high: [250, 400],
+  climb: [700, 1200],
+  clear: [500, 1500],
+  view: 1500,
+  jitter: [-2, 14],
+  drift: [4, 2.5],
+  size: 0.0042,
+  day: 12,
+  night: 3.5,
+  run: 1500,
+  pops: 0.4,
+  wave: 2.2,
+  ripple: 0.003,
+  fades: 1.5,
+  reach: [16, 60],
+  rides: [80, 130, 180, 230, 280, 330],
+  back: 8,
+} as const;
+const TRAILS = 160;
+/**
+ * A crater's dressing, laid once the eye comes within `near` cells: a coat of black glass on its
+ * walls from `rim` cells out, a ring of molten light along its lip, found as far as `lip` cells out
+ * at `RING_POINTS` points round it, and embers spat up off its lava, `embers` a second within
+ * `spits` cells of the eye.
+ */
+const DRESS = { near: 700, rim: [33, 47], lip: [28, 80], embers: 40, spits: 2500 } as const;
+const RING_POINTS = 32;
+/** How far a crater's floor lies under where its star struck. */
+const DEEP = 21;
+/**
+ * A strike's light in the sky over the land between: it rises over `rise` seconds to `peak` and
+ * fades over `fades`, centred `lift` over the horizon towards the strike.
+ */
+const STRIKE = { rise: 0.12, peak: 0.45, fades: 1.8, lift: 0.03 };
 
 const WARM = [1, 0.72, 0.36] as const;
 const STARRY = [1, 0.9, 0.65] as const;
@@ -114,17 +180,17 @@ const DIM = [0.55, 0.7, 1] as const;
 const WISPY = [0.75, 0.95, 1] as const;
 /** The ribbons' light: a link touching nothing the light reaches, one it will reach, one it ran along, and one just grown. */
 const COLD_LINK = [0.45, 0.58, 0.95] as const;
-const JOINED = [2, 1.2, 0.45] as const;
-const ROUTE = [7, 4.2, 1.4] as const;
-const FRESH = [7, 6, 4.5] as const;
+const JOINED = [1.4, 0.85, 0.32] as const;
+const ROUTE = [2.4, 1.45, 0.5] as const;
+const FRESH = [2.6, 2.2, 1.6] as const;
 /** The search: the run behind a light, the comet at its head, and a light guttering out. */
-const TRAIL = [3, 1.8, 0.6] as const;
-const HOT = [10, 8, 5] as const;
+const TRAIL = [1.5, 0.9, 0.3] as const;
+const HOT = [3.2, 2.6, 1.6] as const;
 const EMBER = [1, 0.35, 0.1] as const;
 const RED = [1, 0.22, 0.1] as const;
 /** A falling star's streak and its head. */
-const STREAK_LIGHT = [6, 5, 4] as const;
-const STREAK_HOT = [30, 26, 18] as const;
+const STREAK_LIGHT = [1.6, 1.35, 1.05] as const;
+const STREAK_HOT = [5, 4.3, 3] as const;
 /** A sight's lines: in sight, hidden at the stub, beyond reach; and the ghost of a relay the light reaches there or not. */
 const SEEN = [0.85, 0.9, 1] as const;
 const BLOCKED = [2.4, 0.35, 0.12] as const;
@@ -135,11 +201,22 @@ const UNFIT = [0.9, 0.22, 0.1] as const;
 /** How dark a rim is against its core: a link at rest or a sight's line, and a lit route. */
 const RIM = 0.06;
 const ROUTE_RIM = 0.15;
-const STREAK = [6, 5, 3.4] as const;
+const STREAK = [2, 1.7, 1.15] as const;
 /** How far towards the eye the light running over a link is drawn, as a share of its distance, so it lies on top. */
 const PULL = 0.003;
-/** A relay's lamp at each step from its source, 1 to `LAST`: brighter nearer. */
-const STEPS = [16, 10, 6, 3.5] as const;
+/**
+ * A lit relay at each step from its source, 1 to `LAST`, brighter and bigger nearer: its lamp's
+ * glow and its radius as a share of its distance from the eye, its beacon's height in cells, light
+ * and least width in points, and its route link's light as a share of a monument's.
+ */
+const STEPS = {
+  glow: [6, 4, 2.6, 1.7],
+  size: [0.0065, 0.0052, 0.0042, 0.0034],
+  beacon: [150, 100, 62, 32],
+  shine: [1.6, 1.1, 0.7, 0.4],
+  width: [6, 4.5, 3.2, 2.2],
+  link: [1, 0.6, 0.36, 0.2],
+} as const;
 
 /**
  * A link at rest: an opaque ribbon, drawn into depth so the sky drawn after it cannot cover it, with
@@ -244,6 +321,25 @@ interface Star {
   /** Whether lava was poured into the crater, once the player came near, and when its heights are read again. */
   poured: boolean;
   readIn: number;
+  /** The trail of wisps to it, when it began to light up, and how far it has faded since the core was lifted. */
+  trail: Wisp[];
+  lit: number;
+  faded: number;
+  /** Whether its dressing is laid, how far out its lip lies round it where found yet, the ring of light along it, and the embers owed. */
+  dressed: boolean;
+  lip: number[];
+  ring: V3[];
+  owed: number;
+}
+
+/** A trail's wisp: where it hangs, how far along the trail it lies, how high over the land, and its own phase. */
+interface Wisp {
+  at: V3;
+  along: number;
+  hover: number;
+  phase: number;
+  /** When it was last flown through, or -Infinity. */
+  taken: number;
 }
 
 /** A star on its way down: the crater it leaves, where its streak starts, and when it lands and is heard. */
@@ -267,8 +363,10 @@ export interface Needs {
   put: (x: number, y: number, z: number, kind: number) => void;
   /** Shapes a big crater at a point, burst by the function it returns. */
   fall: (at: readonly number[]) => () => void;
-  /** Pours cooling lava into a crater. */
-  pour: (at: readonly number[]) => void;
+  /** Lights the sky towards a far light, as the sky's `flare` does. */
+  flare: (towards: readonly number[], light: readonly number[]) => void;
+  /** Pours cooling lava into a crater, saying whether it could yet. */
+  pour: (at: readonly number[]) => boolean;
   tell: (words: string) => void;
   spawn: readonly number[];
 }
@@ -277,15 +375,18 @@ export interface Needs {
 const SEEDED = (Math.imul(Math.round(SEED.x), 73856093) ^ Math.imul(Math.round(SEED.y), 19349663)) >>> 0;
 
 /** Creates the toy: its first monument stands once the land round the spawn is known. */
-export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, put, fall, pour, tell, spawn }: Needs) {
+export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, put, fall, flare, pour, tell, spawn }: Needs) {
   const core = meshes.icosphere({ radius: 1, segments: 1 });
-  const pool = meshPool.create(root, meshPool.roomFor([core]));
+  const round = meshes.icosphere({ radius: 1, segments: 3 });
+  const pool = meshPool.create(root, meshPool.roomFor([core, round]));
   const ball = pool.add(core);
-  const set = instances.create(root, pool, { kind: Light, capacity: MONUMENTS + RELAYS + BALLS + GLEAMS + CORES });
+  const smooth = pool.add(round);
+  const set = instances.create(root, pool, { kind: Light, capacity: MONUMENTS + RELAYS + BALLS + GLEAMS + CORES + TRAILS });
   const lights = Array.from({ length: MONUMENTS + RELAYS }, () => set.add(ball, { scale: 0 }));
   const balls = Array.from({ length: BALLS }, () => set.add(ball, { scale: 0 }));
   const gleams = Array.from({ length: GLEAMS }, () => set.add(ball, { scale: 0 }));
-  const cores = Array.from({ length: CORES }, () => set.add(ball, { scale: 0 }));
+  const cores = Array.from({ length: CORES }, () => set.add(smooth, { scale: 0 }));
+  const trails = Array.from({ length: TRAILS }, () => set.add(ball, { scale: 0 }));
   const ribbons = lines.create(root, { capacity: RIBBONS, length: BENDS, units: 'points', blend: 'opaque', shade: banded, label: 'light links' });
   const glows = lines.create(root, { capacity: GLOWS, length: BENDS, units: 'points', blend: 'add', shade: glowing, label: 'light runs' });
   const dashes = lines.create(root, { capacity: DASHES, length: 2, units: 'points', blend: 'opaque', shade: dashing, startCap: lines.caps.butt, endCap: lines.caps.butt, label: 'light reach' });
@@ -300,6 +401,14 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     return blocks.holds(cx, cz) ? blocks.ground(cx, cz) : terrain.heightAt(x, z);
   };
   const landOf = (x: number, z: number) => groundOf(x, z) ?? 0;
+  /** The bare land's height at a column, under any tree standing there where the volume holds it. */
+  const soilOf = (x: number, z: number) => {
+    const [cx, cz] = [Math.floor(x), Math.floor(z)];
+    if (!blocks.holds(cx, cz)) return landOf(x, z);
+    let y = blocks.ground(cx, cz);
+    while (y > 0 && woody(blocks.get(cx, y - 1, cz))) y--;
+    return y;
+  };
   const rings = ringsOf(root, landOf);
 
   const monuments: Monument[] = [];
@@ -335,6 +444,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   let due: number | undefined;
   /** Whether a star was called before tonight's dusk, which then sends none of its own. */
   let called = false;
+  /** Whether a called dawn skipped a night's star, which then falls on the next night. */
+  let owed = false;
+  let skipping = false;
   let fell = 0;
   /** The keys used once, after which their prompts no longer show. */
   const used = { sight: false, place: false, take: false, dawn: false, star: false };
@@ -359,6 +471,16 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   };
   const dot = (a: readonly number[], b: readonly number[]) => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
   const minus = (a: readonly number[], b: readonly number[]): V3 => [a[0]! - b[0]!, a[1]! - b[1]!, a[2]! - b[2]!];
+  /**
+   * How near a point came to an eye moving from `from` to `to` this frame, heights counting
+   * `squash` as much; from `to` alone when `from` is unknown.
+   */
+  const passing = (from: readonly number[], to: readonly number[], point: readonly number[], squash: number) => {
+    const [mx, my, mz] = [to[0]! - from[0]!, to[1]! - from[1]!, to[2]! - from[2]!];
+    const moved = mx * mx + my * my + mz * mz;
+    const t = moved > 0 ? Math.max(0, Math.min(1, ((point[0]! - from[0]!) * mx + (point[1]! - from[1]!) * my + (point[2]! - from[2]!) * mz) / moved)) : 1;
+    return Math.hypot(from[0]! + mx * t - point[0]!, (from[1]! + my * t - point[1]!) * squash, from[2]! + mz * t - point[2]!);
+  };
 
   /** The first monument: on the best footing `NEAR` cells from the spawn, once the volume holds it. */
   function site() {
@@ -750,6 +872,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       const [x, z] = [Math.floor(px + Math.sin(bearing) * away), Math.floor(pz + Math.cos(bearing) * away)];
       const height = terrain.heightAt(x, z);
       if (height === undefined || height <= SEA + 2) continue;
+      // Open, gentle land, where a crater reads as one
+      const round = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([dx, dz]) => terrain.heightAt(x + dx! * STAR.level, z + dz! * STAR.level));
+      if (round.some((h) => h === undefined || Math.abs(h - height) > STAR.rise)) continue;
       if (Math.hypot(x - spawn[0]!, z - spawn[2]!) < STAR.clear) continue;
       if (monuments.some((one) => Math.hypot(x - one.x, z - one.z) < STAR.clear)) continue;
       // The far maps' height may stand on the crowns of a wood: the burst goes in a little under it
@@ -775,6 +900,13 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       core: [at[0], at[1], at[2]],
       poured: false,
       readIn: 0,
+      trail: [],
+      lit: 0,
+      faded: 0,
+      dressed: false,
+      lip: Array.from({ length: RING_POINTS }, () => Number.NaN),
+      ring: [],
+      owed: 0,
     };
     falling = { star, from, start: time, burst: fall(at), landed: false, heard: Infinity };
   }
@@ -785,6 +917,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       const ground = groundOf(wisp.at[0], wisp.at[2]);
       if (ground !== undefined) wisp.at[1] = ground + wisp.lift;
     }
+    if (star.dressed) ring(star);
     if (star.core && star !== carrying) {
       const ground = groundOf(star.core[0], star.core[2]);
       if (ground !== undefined) star.core[1] = ground + 1.2;
@@ -801,10 +934,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     const star = stars.find((one) => one.core && apart(one.core, body) < LIFTS);
     if (!star) return;
     carrying = star;
-    player.heavy = true;
-    if (player.flying) player.toggleFlying();
     effects.burst(star.core!, { count: 200, scatter: 6, color: [6, 5, 3, 1], size: 0.35, life: 1 });
-    tell('The star is heavy: only thermals, lifts and links carry you up');
   }
 
   /**
@@ -840,12 +970,10 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       // Let go in the air, it falls and lies on the land below
       star.core = [x + 0.5, landOf(x, z) + 1.2, z + 0.5];
       carrying = undefined;
-      player.heavy = false;
       return;
     }
     star.core = undefined;
     carrying = undefined;
-    player.heavy = false;
   }
 
   /**
@@ -873,6 +1001,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   function glow(from: readonly number[], to: readonly number[], eye: readonly number[], color: readonly number[], least: number, hot?: readonly number[]) {
     if (glowed < GLOWS) stroke(glows, glowed++, from, to, eye, color, 1, least, BENDS, PULL, hot);
   }
+  /** The step a node shows: the one the light is reaching it at now, else the last dawn's. */
+  const shownStep = (node: Node) => (node.monument ? 0 : search && node.reached ? node.step : node.lit);
+
   let dashed = 0;
   function dash(from: readonly number[], to: readonly number[], color: readonly number[]) {
     if (dashed >= DASHES) return;
@@ -899,17 +1030,23 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   /** Whether the hour went past `at` since the last frame, however it came past it. */
   const past = (was: number, now: number, at: number) => (now >= was ? was < at && now >= at : was < at || now >= at);
 
-  /** Moves the night on: counts nights, and on every second one sends a star down at its hour. */
-  function night(was: number, now: number) {
+  /**
+   * Moves the night on: counts nights, and on every second one sends a star down at its hour. A
+   * called dawn that skips past a star's hour owes it, and the next night sends it down.
+   */
+  function night(was: number, now: number, skipped: boolean) {
     if (past(was, now, DUSK)) {
       nights++;
       const next = sequence(SEEDED ^ Math.imul(nights, 0x27d4eb2d));
-      due = nights % 2 === 1 && !called ? (STAR.hours[0] + next() * (STAR.hours[1] - STAR.hours[0])) % 24 : undefined;
+      const own = nights % 2 === 1 && !called;
+      due = own || owed ? (STAR.hours[0] + next() * (STAR.hours[1] - STAR.hours[0])) % 24 : undefined;
+      if (!own) owed = false;
       called = false;
     }
     if (due !== undefined && past(was, now, due)) {
       due = undefined;
-      starfall();
+      if (skipped) owed = true;
+      else starfall();
     }
   }
 
@@ -920,21 +1057,242 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     const t = (time - falling.start) / STAR.streak;
     if (t < 1) {
       const head = toward(from, star.at, t * t);
-      glow(toward(from, star.at, Math.max(0, t - 0.3) ** 2), head, eye, STREAK_LIGHT, 2.5, STREAK_HOT);
-      bead(head, eye, 600, WHITE, 0.003);
+      glow(toward(from, star.at, Math.max(0, t - 0.3) ** 2), head, eye, STREAK_LIGHT, 4, STREAK_HOT);
+      bead(head, eye, 24, WHITE, 0.004);
       return;
     }
     if (!falling.landed) {
       falling.landed = true;
       falling.burst();
       stars.push(star);
+      star.trail = trailTo(star.at);
+      // The trail lights up once the strike's light has mostly faded
+      star.lit = time + STRIKE.rise + STRIKE.fades * 0.5;
       falling.heard = time + apart(star.at, eye) / STAR.sound;
     }
-    const k = (time - falling.start - STAR.streak) / STAR.flash;
-    if (k < 1) bead([star.at[0], star.at[1] + 30, star.at[2]], eye, 3000 * (1 - k) ** 2, STARRY, 0.02 * (1 + k));
+    // The strike lights the sky over the land between, which stands dark against it, and fades
+    const since = time - falling.start - STAR.streak;
+    if (since < STRIKE.rise + STRIKE.fades) {
+      const fade = (1 - Math.max(0, since - STRIKE.rise) / STRIKE.fades) ** 2;
+      const [dx, dz] = [star.at[0] - eye[0]!, star.at[2] - eye[2]!];
+      const flat = Math.hypot(dx, dz) || 1;
+      const lift = Math.max(0, (star.at[1] - eye[1]!) / flat) + STRIKE.lift;
+      const length = Math.hypot(1, lift);
+      flare([dx / flat / length, lift / length, dz / flat / length], STARRY.map((v) => v * STRIKE.peak * Math.min(1, since / STRIKE.rise) * fade));
+    } else flare([0, 1, 0], [0, 0, 0]);
     if (time >= falling.heard) {
       audio.thump(Math.min(1, Math.max(0.25, 1800 / Math.max(1, apart(star.at, eye)))));
       falling = undefined;
+    }
+  }
+
+  /**
+   * The trail to a star landed at `at`, from the monument nearest it, or from where the player is
+   * when there is none: a path that meanders aside of the straight line and leans into the low
+   * land, closing on the crater, with wisps strewn along it as `TRAIL_WISPS` says.
+   */
+  function trailTo(at: V3): Wisp[] {
+    const nearest = [...monuments].sort((a, b) => Math.hypot(a.x - at[0], a.z - at[2]) - Math.hypot(b.x - at[0], b.z - at[2]))[0];
+    const from = nearest ? [nearest.x + 0.5, nearest.z + 0.5] : [player.position[0], player.position[2]];
+    const length = Math.hypot(at[0] - from[0]!, at[2] - from[1]!);
+    const [ux, uz] = [(at[0] - from[0]!) / length, (at[2] - from[1]!) / length];
+    const next = sequence(SEEDED ^ Math.imul(Math.floor(at[0]) * 73 + Math.floor(at[2]), 0x6a09e667));
+    const between = (range: readonly number[]) => range[0]! + next() * (range[1]! - range[0]!);
+    const octaves = TRAIL_WISPS.swing.map((swing, n) => ({ swing: swing * length, cycles: between(TRAIL_WISPS.cycles[n]!), phase: next() * Math.PI * 2 }));
+    // The path's sideways offset every `step` cells: two swings, closing at both ends, leaning towards low land
+    const count = Math.max(2, Math.ceil(length / TRAIL_WISPS.step));
+    const aside = Array.from({ length: count + 1 }, (_, n) => {
+      const t = n / count;
+      const close = Math.sin(Math.PI * t) ** 0.7;
+      const swung = close * octaves.reduce((sum, { swing, cycles, phase }) => sum + swing * Math.sin(Math.PI * 2 * cycles * t + phase), 0);
+      const [x, z] = [from[0]! + ux * length * t - uz * swung, from[1]! + uz * length * t + ux * swung];
+      let best = { off: 0, cost: terrain.heightAt(x, z) ?? Infinity };
+      for (const lean of TRAIL_WISPS.lean) {
+        for (const off of [-lean, lean]) {
+          const cost = (terrain.heightAt(x - uz * off, z + ux * off) ?? Infinity) + TRAIL_WISPS.cost * lean;
+          if (cost < best.cost) best = { off, cost };
+        }
+      }
+      return swung + best.off * Math.min(1, close * 2);
+    });
+    for (let pass = 0; pass < 3; pass++) {
+      for (let n = 1; n < count; n++) aside[n] = (aside[n - 1]! + 2 * aside[n]! + aside[n + 1]!) / 4;
+    }
+    // The path as points, and how far along it each lies
+    const path = aside.map((off, n) => [from[0]! + ux * (length * n) / count - uz * off, from[1]! + uz * (length * n) / count + ux * off] as const);
+    const runs = [0];
+    for (let n = 1; n <= count; n++) runs.push(runs[n - 1]! + Math.hypot(path[n]![0] - path[n - 1]![0], path[n]![1] - path[n - 1]![1]));
+    const total = runs[count]!;
+    const pointAt = (along: number) => {
+      let n = 1;
+      while (n < count && runs[n]! < along) n++;
+      const t = (along - runs[n - 1]!) / (runs[n]! - runs[n - 1]! || 1);
+      return [path[n - 1]![0] + (path[n]![0] - path[n - 1]![0]) * t, path[n - 1]![1] + (path[n]![1] - path[n - 1]![1]) * t] as const;
+    };
+    // Its swells: crests where the land lies low against the land ahead, or under water, apart
+    const heightAt = (along: number) => terrain.heightAt(...pointAt(along)) ?? SEA;
+    const [first, last] = [TRAIL_WISPS.clear[0] + TRAIL_WISPS.climb[1], total - TRAIL_WISPS.clear[1] - TRAIL_WISPS.climb[1]];
+    const crests: { along: number; score: number }[] = [];
+    for (let along = first; along <= last; along += 300) {
+      const here = heightAt(along);
+      let ahead = here;
+      for (let out = 300; out <= TRAIL_WISPS.view; out += 300) ahead = Math.max(ahead, heightAt(along + out));
+      crests.push({ along, score: ahead - here + (here <= SEA + 2 ? 60 : 0) + next() * 40 });
+    }
+    crests.sort((a, b) => b.score - a.score);
+    const swells: { along: number; high: number; climb: number }[] = [];
+    const most = Math.min(TRAIL_WISPS.most, Math.max(1, Math.round(total / TRAIL_WISPS.swells)));
+    for (const crest of crests) {
+      if (swells.length >= most) break;
+      const climb = between(TRAIL_WISPS.climb);
+      if (swells.some((one) => Math.abs(one.along - crest.along) < one.climb + climb + 400)) continue;
+      swells.push({ along: crest.along, high: between(TRAIL_WISPS.high), climb });
+    }
+    /** The trail's height over the land along it: low, swelling in raised cosines to each crest. */
+    const liftAt = (along: number) =>
+      swells.reduce<number>((height, { along: crest, high, climb }) => {
+        const t = Math.min(1, Math.abs(along - crest) / climb);
+        return Math.max(height, TRAIL_WISPS.low + (high - TRAIL_WISPS.low) * 0.5 * (1 + Math.cos(Math.PI * t)));
+      }, TRAIL_WISPS.low);
+    // Wisps strewn along it: mostly a gap apart, now and then a loose cluster, now and then a longer gap
+    const wisps: Wisp[] = [];
+    const lay = (along: number) => {
+      const [x, z] = pointAt(along);
+      const [sx, sz] = [(next() - 0.5) * 16, (next() - 0.5) * 16];
+      const hover = Math.max(8, liftAt(along) + between(TRAIL_WISPS.jitter));
+      wisps.push({ at: [x + sx, landOf(x + sx, z + sz) + hover, z + sz], along, hover, phase: next() * Math.PI * 2, taken: -Infinity });
+    };
+    const end = total - DRESS.rim[1] - 10;
+    for (let along = between(TRAIL_WISPS.gaps) * 0.5; along < end && wisps.length < TRAILS; ) {
+      lay(along);
+      const roll = next();
+      if (roll < TRAIL_WISPS.cluster.chance) {
+        for (let more = Math.floor(between(TRAIL_WISPS.cluster.count)) - 1; more > 0 && along < end; more--) {
+          along += between(TRAIL_WISPS.cluster.gaps);
+          lay(along);
+        }
+        along += between(TRAIL_WISPS.gaps);
+      } else along += between(roll < TRAIL_WISPS.cluster.chance + TRAIL_WISPS.long.chance ? TRAIL_WISPS.long.gaps : TRAIL_WISPS.gaps);
+    }
+    return wisps;
+  }
+
+  /** The trails' wisps, drifting over the land as it is known near the eye, a wave running along each towards its star. */
+  const drifted: V3 = [0, 0, 0];
+  /** Where the eye was a frame ago, the trail's way at the wisp last ridden, and how many have been ridden in a row. */
+  const was: V3 = [NaN, 0, 0];
+  const way: V3 = [0, 0, 0];
+  let chain = 0;
+  /** Rides a trail's `n`th wisp, met at `at`: a push towards the next wisp the way the eye moves along the trail, and its burst and whoosh. */
+  function rideTrail(trail: readonly Wisp[], n: number, at: readonly number[], eye: readonly number[]) {
+    const [back, ahead] = [trail[Math.max(0, n - 1)]!.at, trail[Math.min(trail.length - 1, n + 1)]!.at];
+    const next = dot(player.velocity, minus(ahead, back)) >= 0 ? ahead : back;
+    for (let axis = 0; axis < 3; axis++) way[axis] = next[axis]! - at[axis]!;
+    const length = Math.hypot(...way) || 1;
+    for (let axis = 0; axis < 3; axis++) way[axis] = way[axis]! / length;
+    chain = player.riding > 0 ? chain + 1 : 1;
+    const { rides } = TRAIL_WISPS;
+    player.ride(way, rides[Math.min(chain, rides.length) - 1]!);
+    player.boost();
+    effects.caught(at, eye, way, 0.4);
+    audio.whoosh(Math.min(chain, rides.length) / rides.length);
+  }
+  function drawTrails(dt: number, eye: readonly number[]) {
+    let trailed = 0;
+    const light = TRAIL_WISPS.day + (TRAIL_WISPS.night - TRAIL_WISPS.day) * day.night;
+    const [aside, bob] = TRAIL_WISPS.drift;
+    // A jump of the eye, as at a teleport, sweeps past nothing
+    if (!(apart(was, eye) < 60)) was.splice(0, 3, eye[0]!, eye[1]!, eye[2]!);
+    for (let s = stars.length - 1; s >= 0; s--) {
+      const star = stars[s]!;
+      if (!star.trail.length) continue;
+      if (star.core === undefined || star === carrying) star.faded = Math.min(1, star.faded + dt / TRAIL_WISPS.fades);
+      if (star.faded >= 1) {
+        star.trail = [];
+        continue;
+      }
+      const left = 1 - star.faded;
+      star.trail.forEach((wisp, n) => {
+        const { at, along, hover, phase } = wisp;
+        if (trailed >= TRAILS) return;
+        const away = apart(at, eye);
+        if (away < 1500) at[1] = landOf(at[0], at[2]) + hover;
+        // Each wisp lights as the run out from the monument reaches it, flaring as it does
+        const since = time - star.lit - along / TRAIL_WISPS.run;
+        const gone = time - wisp.taken;
+        if (since < 0 || gone < TRAIL_WISPS.back) return;
+        const pop = Math.max(0, 1 - Math.min(since, gone - TRAIL_WISPS.back) / TRAIL_WISPS.pops) ** 2;
+        const wave = Math.max(0, Math.sin(time * TRAIL_WISPS.wave - along * TRAIL_WISPS.ripple)) ** 6;
+        drifted[0] = at[0] + Math.sin(time * 0.31 + phase) * aside;
+        drifted[1] = at[1] + Math.sin(time * 0.6 + phase * 2.3) * bob;
+        drifted[2] = at[2] + Math.cos(time * 0.23 + phase * 1.7) * aside;
+        if ((player.flying || player.gliding) && left === 1 && away < 100 && passing(was, eye, drifted, TRAIL_WISPS.reach[0] / TRAIL_WISPS.reach[1]) < TRAIL_WISPS.reach[0]) {
+          wisp.taken = time;
+          rideTrail(star.trail, n, drifted, eye);
+          return;
+        }
+        set.write(trails[trailed++]!, { position: drifted, scale: Math.max(1, away * TRAIL_WISPS.size) * (1 + 0.25 * wave + 0.8 * pop) * left, glow: light * (0.7 + 0.6 * wave + 1.6 * pop) * left, tint: WISPY as unknown as V3 });
+      });
+    }
+    was.splice(0, 3, eye[0]!, eye[1]!, eye[2]!);
+    for (let n = trailed; n < TRAILS; n++) set.write(trails[n]!, { scale: 0 });
+  }
+
+  /** Lays a star's crater's dressing: black glass over its walls, its lip found and lit. Says whether it could. */
+  function dress(star: Star) {
+    const [cx, cz] = [Math.floor(star.at[0]), Math.floor(star.at[2])];
+    // The crater is shaped round where the star struck, so its floor lies a set depth under it however far the land is known
+    const floor = Math.round(star.at[1]) - DEEP;
+    const [r0, r1] = DRESS.rim;
+    blocks.stamp([shapeIn([cx - r1, floor - 4, cz - r1], [r1 * 2 + 1, DEEP + 40, r1 * 2 + 1], Kind.glass, Mode.coat, (x, _y, z) => {
+      const out = Math.hypot(x - cx, z - cz);
+      return out >= r0 && out <= r1;
+    })]);
+    star.dressed = true;
+    ring(star);
+    return true;
+  }
+
+  /**
+   * Finds a crater's lip where the volume holds it, the crest where the land stops rising out from
+   * its floor, and lays the ring of light along it on the bare land; where it is not found yet, the
+   * ring keeps as far out as the farthest found, so it stays out of the bowl.
+   */
+  function ring(star: Star) {
+    const floor = Math.round(star.at[1]) - DEEP;
+    star.lip.forEach((_, n) => {
+      const turn = (n / RING_POINTS) * Math.PI * 2;
+      const [ux, uz] = [Math.cos(turn), Math.sin(turn)];
+      const at = (r: number) => [star.at[0] + ux * r, star.at[2] + uz * r] as const;
+      const held = (r: number) => blocks.holds(Math.floor(at(r)[0]), Math.floor(at(r)[1]));
+      for (let r = DRESS.lip[0]; r < DRESS.lip[1] && held(r + 3); r++) {
+        const here = soilOf(...at(r));
+        if (here > floor + 8 && soilOf(...at(r + 3)) <= here) {
+          star.lip[n] = r;
+          break;
+        }
+      }
+    });
+    const found = star.lip.filter((r) => !Number.isNaN(r));
+    const farthest = found.length ? Math.max(...found) : DRESS.rim[1] - 1;
+    star.ring = star.lip.map((r, n) => {
+      const turn = (n / RING_POINTS) * Math.PI * 2;
+      const out = Number.isNaN(r) ? farthest : r;
+      const [x, z] = [star.at[0] + Math.cos(turn) * out, star.at[2] + Math.sin(turn) * out];
+      return [x, soilOf(x, z) + 0.7, z];
+    });
+  }
+
+  /** A crater's dressing as it lives on while its star lies: the ring along its lip and embers off its lava. */
+  function dressing(star: Star, dt: number, eye: readonly number[], away: number) {
+    if (!star.core || !star.dressed) return;
+    const flicker = 0.75 + 0.25 * Math.sin(time * 5.3) * Math.sin(time * 3.1);
+    star.ring.forEach((point, n) => glow(point, star.ring[(n + 1) % RING_POINTS]!, eye, EMBER.map((v) => v * 1.8 * (n % 3 === 0 ? flicker : 1)), 3));
+    if (away > DRESS.spits) return;
+    for (star.owed += dt * DRESS.embers; star.owed >= 1; star.owed--) {
+      const [turn, out] = [Math.random() * Math.PI * 2, Math.random() * DRESS.rim[0] * 0.6];
+      const [x, z] = [star.at[0] + Math.cos(turn) * out, star.at[2] + Math.sin(turn) * out];
+      effects.burst([x, landOf(x, z) + 2, z], { count: 3, scatter: 9, color: [8, 2.6, 0.5, 1], size: 0.45, life: 2.2 });
     }
   }
 
@@ -949,10 +1307,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         star.readIn = CRATER.every;
         settle(star);
       }
-      if (!star.poured && away < 300) {
-        star.poured = true;
-        pour(star.at);
-      }
+      if (!star.poured && away < 300) star.poured = pour(star.at);
+      if (!star.dressed && away < DRESS.near) dress(star);
+      dressing(star, dt, eye, away);
       for (const wisp of star.wisps) {
         if (wisp.caught || Math.hypot(wisp.at[0] - eye[0]!, wisp.at[2] - eye[2]!) > CRATER.near) continue;
         if (apart(wisp.at, body) < CATCH) {
@@ -964,22 +1321,24 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         }
         if (gleamed >= GLEAMS) continue;
         const bob = Math.sin(time * 1.3 + wisp.lift * 9) * 0.4;
-        set.write(gleams[gleamed++]!, { position: [wisp.at[0], wisp.at[1] + bob, wisp.at[2]], scale: 0.55, glow: 5 + Math.sin(time * 3 + wisp.lift * 5) * 1.5, tint: WISPY as unknown as V3 });
+        set.write(gleams[gleamed++]!, { position: [wisp.at[0], wisp.at[1] + bob, wisp.at[2]], scale: 0.55, glow: 3 + Math.sin(time * 3 + wisp.lift * 5), tint: WISPY as unknown as V3 });
       }
       if (!star.core || cored >= CORES) continue;
       if (star === carrying) {
-        const ahead = facing(player.yaw, Math.min(0, player.pitch));
-        star.core.splice(0, 3, eye[0]! + ahead[0] * 1.4, eye[1]! + ahead[1] * 1.4 - 0.7, eye[2]! + ahead[2] * 1.4);
+        // Held in front of the body, low in the middle of the view wherever it looks
+        const held = facing(player.yaw, player.pitch - CARRIED.below);
+        star.core.splice(0, 3, eye[0]! + held[0] * CARRIED.out, eye[1]! + held[1] * CARRIED.out, eye[2]! + held[2] * CARRIED.out);
       }
       const near = apart(star.core, eye);
       const pulse = 1 + 0.15 * Math.sin(time * 4);
       set.write(cores[cored++]!, {
         position: star.core,
-        scale: star === carrying ? 0.32 : Math.max(0.9, near * 0.004),
-        glow: (star === carrying ? 14 : 90) * pulse,
+        scale: star === carrying ? CARRIED.radius : Math.max(0.9, near * 0.004),
+        glow: (star === carrying ? CARRIED.glow : 10) * pulse,
         tint: STARRY as unknown as V3,
       });
     }
+    drawTrails(dt, eye);
     for (let n = gleamed; n < GLEAMS; n++) set.write(gleams[n]!, { scale: 0 });
     for (let n = cored; n < CORES; n++) set.write(cores[n]!, { scale: 0 });
   }
@@ -988,7 +1347,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     monuments,
     nodes,
     renderer: set.renderer(),
-    ribbons: [ribbons.drawing, dashes.drawing, glows.drawing, rings.drawing],
+    ribbons: [ribbons.drawing, dashes.drawing],
+    /** The light running over the links, a falling star and the rings, added after the sky. */
+    overSky: [glows.drawing, rings.drawing],
 
     /** How fast the air rises at a point over a monument or a lit relay, in cells a second. */
     updraft(x: number, y: number, z: number) {
@@ -1041,6 +1402,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     dawn() {
       if (search) return;
       used.dawn = true;
+      skipping = true;
       day.hour = FIRST_LIGHT - 0.01;
     },
 
@@ -1101,7 +1463,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       // First light sets the search out, however the hour came past it; dusk counts the nights
       const now = day.hour;
       const passed = past(hour, now, FIRST_LIGHT);
-      night(hour, now);
+      night(hour, now, skipping);
+      skipping = false;
       hour = now;
       if (passed && !search && nodes.length) dawn();
       aimed = search ? undefined : aiming();
@@ -1132,7 +1495,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         const end = toward(one.a.at, one.b.at, grown);
         const onRoute = rideable(one);
         // While the light searches, the links at rest dim so its runs stand out
-        const rest = onRoute ? ROUTE : (one.a.warm && one.b.warm && (passes(one.a) || passes(one.b)) ? JOINED : COLD_LINK).map((v) => (search ? v * 0.5 : v));
+        const rest = onRoute ? ROUTE.map((v) => v * STEPS.link[Math.min(LAST, Math.max(1, Math.max(shownStep(one.a), shownStep(one.b)))) - 1]!) : (one.a.warm && one.b.warm && (passes(one.a) || passes(one.b)) ? JOINED : COLD_LINK).map((v) => (search ? v * 0.5 : v));
         const fresh = one.born === -Infinity ? 1 : Math.min(1, Math.max(0, (time - one.born - GROW) / 0.5));
         ribbon(one.a.at, end, eye, mix(FRESH, rest, fresh), onRoute ? 4.5 : 3.5, BENDS, onRoute ? ROUTE_RIM : RIM);
         if (grown < 1) bead(end, eye, 120, WHITE, 0.006);
@@ -1204,13 +1567,21 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         node.flare = Math.max(0, node.flare - dt * 1.2);
         const away = apart(node.at, eye);
         const shimmer = node === aimed ? 0.5 + 0.5 * Math.sin(time * 12) : 0;
-        const glow = node.monument ? 40 + 10 * node.monument.stars : node.lit < Infinity ? STEPS[Math.min(LAST, node.lit) - 1]! : node.warm ? 1.8 : 2.5;
-        const radius = node.monument ? Math.max(1.4, away * 0.006) * (0.8 + 0.2 * node.monument.stars) : Math.max(0.35, away * 0.0025);
+        const shown = shownStep(node);
+        const step = Math.min(LAST, shown) - 1;
+        const lit = !node.monument && shown < Infinity;
+        const bright = node.monument ? 5 + node.monument.stars : lit ? STEPS.glow[step]! : node.warm ? 1.8 : 2.5;
+        const radius = node.monument ? Math.max(1, away * 0.0042) * (0.85 + 0.15 * node.monument.stars) : lit ? Math.max(0.5, away * STEPS.size[step]!) : Math.max(0.35, away * 0.0025);
+        // A lit relay's beacon stands over it, taller and brighter nearer its source
+        if (lit) {
+          const top: V3 = [node.at[0], node.at[1] + STEPS.beacon[step]!, node.at[2]];
+          glow(top, node.at, eye, WARM.map((v) => v * STEPS.shine[step]! * 0.15), STEPS.width[step]!, WARM.map((v) => v * STEPS.shine[step]!));
+        }
         set.write(lights[n]!, {
           position: node.at,
-          scale: radius * (1 + 1.5 * node.flare + 0.6 * shimmer),
-          glow: glow * (1 + 10 * node.flare * node.flare) + 30 * shimmer,
-          tint: node.monument ? (WARM as unknown as V3) : node === aimed ? (WHITE as unknown as V3) : node.lit < Infinity || node.warm ? (WARM as unknown as V3) : (DIM as unknown as V3),
+          scale: radius * (1 + 0.6 * node.flare + 0.4 * shimmer),
+          glow: bright * (1 + 3 * node.flare * node.flare) + 4 * shimmer,
+          tint: node.monument ? (WARM as unknown as V3) : node === aimed ? (WHITE as unknown as V3) : lit || node.warm ? (WARM as unknown as V3) : (DIM as unknown as V3),
         });
       });
       for (let n = nodes.length; n < lights.length; n++) set.write(lights[n]!, { scale: 0 });
@@ -1244,8 +1615,10 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       steps: nodes.map((node) => node.step),
       lit: nodes.map((node) => node.lit),
       searching: search !== undefined,
+      owed,
+      chain,
       route: [...route].map(({ a, b }) => [nodes.indexOf(a), nodes.indexOf(b)]),
-      stars: stars.map((star) => ({ at: star.at.map(Math.round), core: star.core?.map(Math.round), wisps: star.wisps.filter((wisp) => !wisp.caught).length })),
+      stars: stars.map((star) => ({ at: star.at.map(Math.round), core: star.core?.map(Math.round), wisps: star.wisps.filter((wisp) => !wisp.caught).length, trail: star.trail.map((wisp) => wisp.at.map(Math.round)), path: star.trail.map((wisp) => ({ along: Math.round(wisp.along), hover: Math.round(wisp.hover), taken: wisp.taken })), dressed: star.dressed })),
       falling: falling && { at: falling.star.at.map(Math.round), landed: falling.landed },
       nights,
       due,
@@ -1264,15 +1637,53 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
 }
 
 /**
- * A deep thump, made on the spot with Web Audio: a falling sine and a burst of low noise, as loud
- * as `gain`. The context starts on its first thump, after the player has pressed a key.
+ * The toy's sounds, made on the spot with Web Audio: a deep thump, a falling sine and a burst of
+ * low noise as loud as `gain`, and a whoosh. The context starts on the first, after the player has
+ * pressed a key.
  */
 function thumper() {
   let context: AudioContext | undefined;
+  let hiss: AudioBuffer | undefined;
+  /** The context, started, or none where there is no Web Audio, as on dawn.node. */
+  const started = () => {
+    if (typeof AudioContext === 'undefined') return undefined;
+    context ??= new AudioContext();
+    void context.resume();
+    return context;
+  };
   return {
+    /**
+     * A rush of air past the ears: a band of noise sweeping up and dying in under half a second,
+     * higher and louder at a `pitch` from 0 to 1.
+     */
+    whoosh(pitch: number) {
+      const context = started();
+      if (!context) return;
+      const now = context.currentTime;
+      if (!hiss) {
+        hiss = context.createBuffer(1, context.sampleRate * 0.6, context.sampleRate);
+        const data = hiss.getChannelData(0);
+        for (let n = 0; n < data.length; n++) data[n] = Math.random() * 2 - 1;
+      }
+      const level = context.createGain();
+      level.gain.setValueAtTime(0, now);
+      level.gain.linearRampToValueAtTime(0.25 + 0.2 * pitch, now + 0.06);
+      level.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+      level.connect(context.destination);
+      const band = context.createBiquadFilter();
+      band.type = 'bandpass';
+      band.Q.value = 1.4;
+      band.frequency.setValueAtTime(300 + 200 * pitch, now);
+      band.frequency.exponentialRampToValueAtTime(1400 + 1400 * pitch, now + 0.18);
+      band.frequency.exponentialRampToValueAtTime(500, now + 0.5);
+      const noise = context.createBufferSource();
+      noise.buffer = hiss;
+      noise.connect(band).connect(level);
+      noise.start(now);
+    },
     thump(gain: number) {
-      context ??= new AudioContext();
-      void context.resume();
+      const context = started();
+      if (!context) return;
       const now = context.currentTime;
       const level = context.createGain();
       level.gain.setValueAtTime(0, now);
@@ -1341,6 +1752,22 @@ function ringsOf(root: TgpuRoot, landAt: (x: number, z: number) => number) {
  * A monument's stamp: a stone core from `base` to `top`, with a stair of single cells round its ring
  * from the highest ground beside it to the top. `ring` gives the ground at a cell of the 11 by 11 box.
  */
+/** A shape of `kind`, laid as `mode`, over the box from `min` `size` big, holding the cells `holds` picks. */
+function shapeIn(min: V3, size: V3, kind: number, mode: number, holds: (x: number, y: number, z: number) => boolean): Shape {
+  const [sx, sy, sz] = size;
+  const bits = new Uint32Array(Math.ceil((sx * sy * sz) / 32));
+  for (let ly = 0; ly < sy; ly++) {
+    for (let lz = 0; lz < sz; lz++) {
+      for (let lx = 0; lx < sx; lx++) {
+        if (!holds(min[0] + lx, min[1] + ly, min[2] + lz)) continue;
+        const bit = lx + sx * (lz + sz * ly);
+        bits[bit >> 5]! |= 1 << (bit & 31);
+      }
+    }
+  }
+  return { min, size, kind, mode, bits };
+}
+
 function shapeOf(x: number, z: number, base: number, top: number, ring: (lx: number, lz: number) => number): Shape {
   const half = (BOX - 1) / 2;
   const tall = top - base;

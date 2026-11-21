@@ -269,15 +269,15 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
 
     /**
-     * A wisp caught by a body moving along `course`: a flash of cold light where it was, and a rush
-     * of air past the eye.
+     * A wisp caught by a body moving along `course`: a flash of cold light where it was, `bright`
+     * as strong, and a rush of air past the eye.
      */
-    caught(at: readonly number[], eye: readonly number[], course: readonly number[]) {
+    caught(at: readonly number[], eye: readonly number[], course: readonly number[], bright = 1) {
       glints.burst({
-        count: 140,
+        count: Math.round(140 * bright),
         position: [at[0]!, at[1]!, at[2]!],
         scatter: 11,
-        color: [1.2, 2.2, 3.2, 1],
+        color: [1.2 * bright, 2.2 * bright, 3.2 * bright, 1],
         size: 0.22,
         life: 0.9,
       });
@@ -352,6 +352,11 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     /** Steam off water that lava meets at a point: pale puffs that boil up and swell into a plume. */
     steam(at: readonly number[]) {
       vapours.burst({ count: 5, position: [at[0]!, at[1]!, at[2]!], area: [0.6, 0.2, 0.6], velocity: [0, 4.5, 0], scatter: 1.6, color: [0.9, 0.92, 0.95, 0.55], size: 1.3, life: 4 });
+    },
+
+    /** A puff of a chimney's or a hearth's smoke at a point, drifting downwind as `drift` says: a thin grey thread over time. */
+    smoke(at: readonly number[], drift: readonly number[]) {
+      vapours.burst({ count: 1, position: [at[0]!, at[1]!, at[2]!], area: [0.15, 0.1, 0.15], velocity: [drift[0]!, 0.8, drift[1]!], scatter: 0.3, color: [0.24, 0.23, 0.22, 0.38], size: 0.45, life: 10 });
     },
 
     /** Spray where a fall lands at a point, as thick as `strength` from 0 to 1: a puff of mist that drifts up and spreads. */

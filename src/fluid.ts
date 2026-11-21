@@ -1103,8 +1103,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           const land = d.f32(heightOf(map.$[mapped(next)]));
           const at = inTile(thread.xy + SIDES.$[side]);
           if (past.x < AWAKE) {
-            falls += mask * (top - bed.$[past.x * COLUMNS + at] - pool.$.depths[past.y * COLUMNS + at]);
-            open += mask;
+            // Its ground's space, as the window's meet, so a roof over it holds as one over a column of the window does
+            const floor = bed.$[past.x * COLUMNS + at];
+            const gap = d.vec3f(floor, records.roofIn(farColumnOf(past.x, at).w), floor + pool.$.depths[past.y * COLUMNS + at]);
+            if (weightOf(ground, here.ceiling, top, gap) >= 0) {
+              falls += mask * (top - gap.z);
+              open += mask;
+            }
           } else if (past.x === WAITING) {
             waits += mask;
           } else if (past.x === UNTOUCHED && ringSea.$[n] !== 0) {
@@ -1437,8 +1442,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         } else if (past === WINDOW) {
           const beside = column + SIDES.$[side];
           const there = held.$.columns[slotOf(beside)];
-          falls += mask * (top - groundAt(beside - cornerOf()) - there.lava - there.water);
-          open += mask;
+          const land = groundAt(beside - cornerOf());
+          const gap = d.vec3f(land, there.ceiling, land + there.lava + there.water);
+          if (weightOf(floor, records.roofIn(own.w), top, gap) >= 0) {
+            falls += mask * (top - gap.z);
+            open += mask;
+          }
         } else if (past === WAITING) {
           waits += mask;
         } else {

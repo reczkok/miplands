@@ -45,6 +45,8 @@ import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
 import * as wispsOf from './wisps.ts';
 import * as lightOf from './light.ts';
+import type { Characters } from './people.ts';
+import * as townOf from './town.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
 
@@ -100,7 +102,9 @@ const BIG = {
   carving: 4,
 };
 /** How white a falling star's burst turns the picture at most, seen from far. */
-const STAR_WHITE = 0.06;
+const STAR_WHITE = 0;
+/** How strongly a falling star's burst lights the land, as a share of a big charge's. */
+const STAR_FLASH = 0.12;
 /** How far, in cells, the view shakes at most, and how fast a shake dies. */
 const SHAKE = { reach: 0.35, dies: 5 };
 /** How wide a mound the raise tool heaps. */
@@ -222,6 +226,12 @@ export interface Options {
   readonly without?: readonly ('twigs' | 'leaves')[];
   /** Stands the grey-box First Light toy in the land, as `?light` asks. Default off. */
   readonly light?: boolean;
+  /** Lays a hamlet near the toy's first monument, as `?light&town` asks. Default off. */
+  readonly town?: boolean;
+  /** Which people walk the town, as `?people=a` or `b` asks: Kenney's characters or round figures. Default `a`. */
+  readonly people?: 'a' | 'b';
+  /** Kenney's characters for people `a`, read with their parts. */
+  readonly characters?: Characters;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -389,11 +399,29 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         terrain,
         put: (x, y, z, kind) => put(x, y, z, kind),
         fall: (at) => fall(at),
-        pour: (at) => fluid.pour(at[0]!, at[2]!, { reach: 8, lava: 3, hot: true, seconds: 14 }),
+        flare: (towards, light) => day.flare(towards, light),
+        // Lava pours once the water's window holds the crater
+        pour: (at) => fluid.depthsAt(at[0]!, at[2]!) !== undefined && fluid.pour(at[0]!, at[2]!, { reach: 8, lava: 3, seconds: 14 }),
         tell: (words) => options.tell?.(words),
         spawn: SPAWN.position,
       })
     : undefined;
+  const town = toy && options.town
+    ? townOf.create(
+        root,
+        {
+          blocks,
+          terrain,
+          effects,
+          monument: () => toy.monuments[0],
+          put: (x, y, z, kind) => put(x, y, z, kind),
+          dusk: () => windowsLit,
+        },
+        { people: options.people ?? 'a', characters: options.characters },
+      )
+    : undefined;
+  /** How brightly the town's windows are lit, from the sun's height: from just before sunset to well after it. */
+  let windowsLit = 0;
   const brushes = brushesOf.create(root, {
     blocks,
     solid,
@@ -471,9 +499,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : [])],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...(town ? town.drawings.map((drawing) => scene.add(drawing)) : [])],
     },
-    { name: 'sky', drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : [])] },
+    // The toy's light is added over the sky, which would cover it where nothing stands behind it
+    {
+      name: 'sky',
+      drawn: [scene.add(day.background), ...(toy ? toy.overSky.map((drawing) => scene.add(drawing)) : []), ...(aimed ? [scene.add(aimed.drawing)] : [])],
+    },
   ];
   const main = parts.flatMap((part) => part.drawn);
   let mainDrawn = main;
@@ -513,7 +545,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
   const still = [...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster));
-  const moving = [shadow.add(bodies.renderer)];
+  const moving = [shadow.add(bodies.renderer), ...(town ? town.drawings.map((drawing) => shadow.add(drawing)) : [])];
 
   // Turning off TAA exposes the active world region to post-processing.
   const postRegion = scaledFlight ? {
@@ -599,6 +631,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     depths: [0, 0] as [number, number],
     resolved: 1,
     twigs: options.without?.includes('twigs') ? 0 : 1,
+    windows: 0,
   };
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
@@ -611,7 +644,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shaping = new Map<blastsOf.Charge, { steps: Generator<void, blocksOf.Shape[]>; shapes?: blocksOf.Shape[] }>();
   let carving = 0;
   /** Big charges' bursts: where, how long ago, and whether their shock front has reached the eye. */
-  const bursts: { at: readonly number[]; age: number; reached: boolean; white: number }[] = [];
+  const bursts: { at: readonly number[]; age: number; reached: boolean; white: number; flash: number }[] = [];
   /** The big blasts' footprints burnt into the land, oldest first. */
   const burns: terrainOf.Burn[] = [];
   const shining = { blast: d.vec4f(), front: d.vec4f() };
@@ -664,7 +697,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
    * mushroom, a ring of dust races out over the land and the crater goes in under it all, shaped
    * on the cell the charge rests in.
    */
-  function burstBig(charge: Readonly<blastsOf.Charge>, faint: number = BIG.faint) {
+  function burstBig(charge: Readonly<blastsOf.Charge>, faint: number = BIG.faint, look = { plume: true, burns: true, flash: 1 }) {
     const cell = charge.position.map(Math.floor);
     const prepared = shaping.get(charge)!;
     shaping.delete(charge);
@@ -686,13 +719,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       sweeps.push(sweep(bowl!));
     });
     const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
-    effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
-    burns.push({ x: centre[0]!, z: centre[2]!, reach: BIG.burns, seed: (centre[0]! * 0.0131 + centre[2]! * 0.0217) % 1 });
-    if (burns.length > terrainOf.BLASTS) burns.shift();
-    terrain.burn(burns);
+    if (look.plume) effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
+    if (look.burns) {
+      burns.push({ x: centre[0]!, z: centre[2]!, reach: BIG.burns, seed: (centre[0]! * 0.0131 + centre[2]! * 0.0217) % 1 });
+      if (burns.length > terrainOf.BLASTS) burns.shift();
+      terrain.burn(burns);
+    }
     const away = Math.hypot(eye[0] - centre[0]!, eye[1] - centre[1]!, eye[2] - centre[2]!);
     const white = Math.max(faint, Math.min(1, 1 - (away - BIG.near) / (BIG.near * 5)));
-    bursts.push({ at: centre, age: 0, reached: false, white });
+    bursts.push({ at: centre, age: 0, reached: false, white, flash: look.flash });
     const row = lamps.add({ position: [centre[0]!, centre[1]! + BIG.radius * 0.8, centre[2]!], color: [1, 0.72, 0.45], intensity: BIG.light, range: BIG.radius * 8 });
     flashes.push({ row, left: BIG.glows, fades: BIG.glows, intensity: BIG.light, heat: true });
   }
@@ -715,7 +750,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (!lit && front < SHOCKS) {
         lit = true;
         const easing = Math.min(1, Math.max(0, (age - BIG.flashes) / BIG.flashes));
-        const flash = BIG.flash * (1 - easing * easing * (3 - 2 * easing) + 0.1 * heatOf(age));
+        const flash = BIG.flash * burst.flash * (1 - easing * easing * (3 - 2 * easing) + 0.1 * heatOf(age));
         shining.blast = d.vec4f(at[0]!, at[1]! + BIG.scale * 0.45, at[2]!, flash);
         shining.front = d.vec4f(at[0]!, at[2]!, front, shockStrength(front, BIG.scale));
         sheet.weather.patch(shining);
@@ -785,7 +820,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   function fall(at: readonly number[]) {
     const charge: blastsOf.Charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
     shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
-    return () => burstBig(charge, STAR_WHITE);
+    return () => burstBig(charge, STAR_WHITE, { plume: false, burns: true, flash: STAR_FLASH });
   }
 
   /** Shapes the craters of big charges still falling, for as long as `budget` milliseconds. */
@@ -1060,6 +1095,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     mat4.lookAt(eye, ahead, up, looking);
     view.write(looking, projection);
     toy?.update(frame.dt, eye);
+    if (town) {
+      windowsLit = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
+      showing.windows = windowsLit;
+      town.update(frame.dt, eye);
+    }
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
@@ -1114,7 +1154,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
     sea.record(frame, wet, moved, eye);
-    const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
+    const bodiesNear = (town?.near(eye) ?? false) || stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
     sheet.record(frame, eye, frame.time);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
@@ -1153,6 +1193,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     wisps,
     /** The First Light toy, with `?light`. */
     light: toy,
+    /** The town by the first monument, with `?light&town`. */
+    town,
     put,
     /** Brush mode's tools, which index.ts drives. */
     brushes,
@@ -1301,7 +1343,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },
