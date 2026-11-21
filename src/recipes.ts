@@ -91,8 +91,6 @@ const FELLED_HALF = FELLED_SQUARES / 2;
 const Felled = d.struct({ centre: d.vec2i, bits: d.arrayOf(d.u32, (FELLED_SQUARES * FELLED_SQUARES) / 32) });
 /** Wood this thick and over is two cells wide. */
 const THICK = 16;
-/** A palm frond's strand at its tip, in sixteenths. */
-const TWIG = 3;
 /** A world tree's leaves past the finest ring stand in this many boxes. */
 const FAR_BOXES = 4;
 /** How far a trunk sinks into the ground, so none floats where the ground falls away from it. */
@@ -103,8 +101,13 @@ const LAYER_REACHES = [[1, 0.45, 1], [0.78, 0.7, 0.78], [0.48, 0.95, 0.48]] as c
 const LAYER_REACH = tgpu.const(d.arrayOf(d.vec3f, LAYERS), LAYER_REACHES.map(([x, y, z]) => d.vec3f(x, y, z)));
 /** How far apart, in cells, the samples of a curve of thin wood lie. */
 const ROD_STEP = 0.4;
-/** How far, in cells, a palm frond runs out of the hub as a thin stalk before its leaves start. */
-const STALK = 1.8;
+/** A palm trunk's radius at its foot and under its hub, in sixteenths. */
+const PALM_TRUNK = [6, 4] as const;
+/** How far, in cells, a palm frond runs out of the hub before its first cube, past the hub's own cell. */
+const STALK = 1.4;
+/** How far, in cells, a palm frond runs before its leaflets start, and the shares of its length past which they hang a cell lower, then stop. */
+const LEAFLET_FROM = 2.6;
+const LEAFLETS = [0.55, 0.8] as const;
 /** How far, in cells, one sample of a slanting curve of thin wood steps across and up, at most. */
 const ROD_TREAD = 0.15;
 
@@ -570,22 +573,25 @@ const canopy = (seed: number, size: number, form: (typeof CANOPY_FORMS)[number])
 };
 
 /**
- * A palm leaning `lean` of the way out towards `way`: a full cell at its foot, then thin wood that
- * leans a little more at each short step, narrowing to the hub; and six or seven fronds leaving the hub at staggered heights with gaps of sky between them, one
+ * A palm leaning `lean` of the way out towards `way`: a full cell at its foot, then a square trunk of
+ * thin wood narrowing to the hub, upright between whole-cell steps sideways that lean it a little more as it climbs; and six or seven fronds leaving the hub at staggered heights with gaps of sky between them, one
  * reaching long over the lean or to one side and the one across from it short, each rising briefly
- * and falling steeply far under the hub: a thin stalk out of the hub, then a cell wide, leaflets on
- * both sides of every other cell over the arch, then a strand thinner than a cell falling to its tip.
+ * and falling steeply far under the hub: leaf cubes stepping along its curve from the hub's edge to
+ * its tip, a leaflet on both sides of every other cube, hanging lower as it falls, none at the tip.
  */
 const palm = (seed: number, way: number, lean: number) => {
   const random = streamOf(seed);
-  const { built, box, rod, blob, leafBox, trunk } = builderOf(Kind.palmBark);
+  const { built, box, limb, blob, leafBox, trunk } = builderOf(Kind.palmBark);
   const tall = 12 + Math.floor(random() * 3);
   const angle = way + (random() - 0.5) * 0.4;
   const sway = (2 + random() * 2) * (0.5 + lean);
   const at = (t: number): V3 => add([0.5, 0.6, 0.5], along(angle, sway * Math.pow(t, 1.8), (tall - 0.6) * t));
+  // A full cell at its foot, then square sections through whole cells, stepping a cell sideways
+  // where the lean has carried the curve over a cell's edge, each step a short level run between two
+  // upright ones
   trunk(() => {
     box([0, -SINK, 0], [1, 1, 1], FULL);
-    rod(Array.from({ length: 25 }, (_, n) => at(n / 24)), FULL - 0.5, 4.5);
+    limb(Array.from({ length: tall + 1 }, (_, n) => at(n / tall)), PALM_TRUNK[0], PALM_TRUNK[1]);
   });
   const hub = at(1);
   blob(add(hub, [0, 0.3, 0]), [0.6, 0.5, 0.6], Kind.frond);
@@ -617,37 +623,26 @@ const palm = (seed: number, way: number, lean: number) => {
     // The fronds leave the hub at heights spread over a cell
     let point: V3 = add(hub, [0, (spread(n, random) - 0.5) * 1.2, 0]);
     let count = 0;
-    const strand: V3[] = [];
-    // A thin stalk out of the hub, so the hub stays small with sky between the fronds
-    const stalk: V3[] = [point];
     for (let s = 0; s <= length; s += 0.2) {
       const pitch = rise - (rise + fall) * (1 - Math.pow(1 - s / length, 2.2));
       point = add(point, along(heading, 0.2 * Math.cos(pitch), 0.2 * Math.sin(pitch)));
-      if (s < STALK) {
-        stalk.push(point);
-        continue;
-      }
-      // Past its crest the frond narrows to a strand thinner than a cell, down to its tip
-      if (s > length * 0.55) {
-        strand.push(point);
-        continue;
-      }
+      // The hub's own cell stays its blob, so sky shows between the fronds
+      if (s < STALK) continue;
       const cell = cellOf(point);
       if (laid.has(`${cell[0]},${cell[1]},${cell[2]}`)) continue;
       leaf(...cell);
-      strand.splice(0, strand.length, add(cell, [0.5, 0.5, 0.5]));
-      const beside = (sides: readonly number[]) => {
-        for (const side of sides) {
-          const out: V3 = [...cell];
-          out[across] += side;
-          leaf(...out);
+      // A leaflet on both sides of every other cube, level over the arch, a cell lower past it as the
+      // frond falls, and none near the tip
+      const out = s / length;
+      if (s > LEAFLET_FROM && out < LEAFLETS[1] && count++ % 2 === 0) {
+        for (const side of [-1, 1]) {
+          const leaflet: V3 = [...cell];
+          leaflet[across] += side;
+          if (out > LEAFLETS[0]) leaflet[1] -= 1;
+          leaf(...leaflet);
         }
-      };
-      // Leaflets on every other cell over the arch
-      if (s > 2.6 && count++ % 2 === 0) beside([-1, 1]);
+      }
     }
-    rod(stalk, 4.5, 4.5, Kind.frond);
-    rod(strand, 4.5, TWIG, Kind.frond);
   }
   return built;
 };

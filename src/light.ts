@@ -1,0 +1,1370 @@
+import { instances, lines, materials, meshPool, type Lines } from '@typegpu/kit';
+import { meshes } from '@typegpu/kit/geometry';
+import { d, std, type TgpuRoot } from 'typegpu';
+import { sequence } from './blasts.ts';
+import { Mode, type Blocks, type Shape } from './blocks.ts';
+import { Kind, SEA } from './cells.ts';
+import type { Effects } from './effects.ts';
+import { SEED } from './land.ts';
+import { facing, type Player } from './player.ts';
+import type { Terrain } from './terrain.ts';
+
+/**
+ * A grey-box toy behind `?light`, "First Light": one stone monument near the spawn, lit. The player
+ * spends wisps on relays, small pillars with a lamp on top; two nodes link when they stand in range
+ * and in sight of each other. At first light each day the light leaves every monument and searches
+ * the network, one step dimmer at each relay: the fourth relay from a source lights but passes
+ * nothing on. Stars fall at night; one leaves a crater with wisps and a core, which the player
+ * hauls, heavy, to raise a monument where they set it down or to stretch an existing one's reach.
+ */
+
+/** The monuments' footprint: a 9 by 9 core in an 11 by 11 box whose ring carries a stair. */
+const CORE = 9;
+const BOX = 11;
+/** How tall the first monument and a raised one stand over the highest ground under them. */
+const TALL = { first: 70, raised: 60 };
+/** Where the first monument stands: on the best footing this many cells from the spawn. */
+const NEAR = [40, 120] as const;
+/** The most monuments, whose thermals show motes. */
+const MONUMENTS = 8;
+/** The thermal over a monument: its radius, how fast it lifts at its middle and how high over the top it reaches. */
+const THERMAL = { radius: 12, rise: 26, over: 150, fades: 30 };
+/** How far a relay reaches, and a monument holding one, two or three stars: two nodes link within the shorter reach of the two. */
+const RANGE = { relay: 260, monument: [400, 800, 1500] } as const;
+/** A relay: 3 by 3 cells of stone `STONE` high with a lamp on top; its light hangs `RELAY_EYE` over its foot. */
+const STONE = 6;
+const RELAY_EYE = 8;
+/** Wisps the player starts with, and the most relays standing at once. */
+const START = 12;
+const RELAYS = 32;
+/** The step of the last relay the light reaches from a source: it lights, and passes nothing on. */
+const LAST = 4;
+/** How far light runs out of the last relay along its other links before it dies: a share of the link, at most `most` cells. */
+const DRY = { share: 0.3, most: 70 };
+/** A monument's light hangs this far over its top. */
+const BEACON = 5;
+/** The hour the light sets out each day, a little before the sun clears the land, and how fast it runs, in cells a second. */
+const FIRST_LIGHT = 5.05;
+const PULSE = 175;
+/** Ribbons for the links and a sight, the points along each, dashed lines and beads of light at once. */
+const RIBBONS = 256;
+/**
+ * The ride along a link the dawn's light ran along: a glider within `radius` cells of it is caught,
+ * drawn to `over` cells above it at `pull` of its distance a second, and carried towards `top`
+ * cells a second, gaining `speeds` a second and losing `brakes` a second under S. At a node it takes
+ * the lit link nearest the view within `cone`, else coasts out. A glider let go or coasted out is
+ * caught again only after it leaves every stream.
+ */
+const RIDE = { radius: 10, over: 3, pull: 3, top: 72, speeds: 30, brakes: 45, cone: Math.cos(1.05) };
+const GLOWS = 128;
+const BENDS = 6;
+const DASHES = 48;
+const BALLS = 128;
+/**
+ * A ribbon's width near the eye, in cells, and the points a cell spans one cell from the eye in a
+ * window about 900 points tall, to turn it into points.
+ */
+const WORLD = 0.35;
+const SPREAD = 780;
+/** A new link grows out over `GROW` seconds, the next `STAGGER` after it, `RISE` after the relay stands; warmth runs on at `WAVE` cells a second. */
+const GROW = 0.3;
+const STAGGER = 0.1;
+const RISE = 0.08;
+const WAVE = 1500;
+/** How far off a relay can be taken back from. */
+const TAKES = 40;
+/** How long a light that dies takes to gutter out, and how far the comet behind a light reaches. */
+const GUTTER = 0.7;
+const COMET = 70;
+/** The lift over a lit relay: its radius, how fast it lifts at its middle, and how high over the lamp it reaches before it fades. */
+const LIFT = { radius: 12, rise: 18, over: 40, fades: 10 };
+/** The ring of light round a monument as it rises: how far it spreads, in cells, and for how long; and the points round it. */
+const RING = { radius: 150, lasts: 2.4 };
+const ROUND = 96;
+/**
+ * How far the land may stand over a line between two nodes and still let them see each other: the
+ * land far from the player comes from coarser maps, and a grazing line should not come and go with them.
+ */
+const GRAZE = 2;
+/** How long a run the light gave up on takes to fade, in seconds. */
+const FADES = 1.5;
+/**
+ * Stars: one falls on every second night, at an hour from `hours`, `away` cells from the player
+ * and never within `clear` of a monument or the spawn. Its streak runs `streak` seconds from
+ * `high` cells over the land and `lean` cells aside; its flash fades over `flash` seconds; its
+ * thump travels at `sound` cells a second.
+ */
+const STAR = { hours: [21.5, 26.5], away: [1500, 6000], clear: 700, streak: 1.8, high: 2600, lean: 1700, flash: 1.4, sound: 300 } as const;
+/** The hour a night begins, for counting nights. */
+const DUSK = 20;
+/** What a crater holds: `wisps` wisps, `ring` cells round its middle at least and at most, read again every `every` seconds within `near` cells. */
+const CRATER = { wisps: 30, ring: [10, 40] as const, every: 0.5, near: 700 };
+/** How near a body catches a crater's wisp, how near it lifts the core, and how near a monument a star goes into it. */
+const CATCH = 3.2;
+const LIFTS = 6;
+const INTO = 16;
+/** Crater wisps and star cores drawn at once. */
+const GLEAMS = 96;
+const CORES = 8;
+
+const WARM = [1, 0.72, 0.36] as const;
+const STARRY = [1, 0.9, 0.65] as const;
+const WHITE = [1, 0.9, 0.7] as const;
+const DIM = [0.55, 0.7, 1] as const;
+const WISPY = [0.75, 0.95, 1] as const;
+/** The ribbons' light: a link touching nothing the light reaches, one it will reach, one it ran along, and one just grown. */
+const COLD_LINK = [0.45, 0.58, 0.95] as const;
+const JOINED = [2, 1.2, 0.45] as const;
+const ROUTE = [7, 4.2, 1.4] as const;
+const FRESH = [7, 6, 4.5] as const;
+/** The search: the run behind a light, the comet at its head, and a light guttering out. */
+const TRAIL = [3, 1.8, 0.6] as const;
+const HOT = [10, 8, 5] as const;
+const EMBER = [1, 0.35, 0.1] as const;
+const RED = [1, 0.22, 0.1] as const;
+/** A falling star's streak and its head. */
+const STREAK_LIGHT = [6, 5, 4] as const;
+const STREAK_HOT = [30, 26, 18] as const;
+/** A sight's lines: in sight, hidden at the stub, beyond reach; and the ghost of a relay the light reaches there or not. */
+const SEEN = [0.85, 0.9, 1] as const;
+const BLOCKED = [2.4, 0.35, 0.12] as const;
+const FAR = [0.6, 0.7, 1] as const;
+const GHOST = [1.4, 1, 0.5] as const;
+const DARK = [0.6, 0.8, 1.1] as const;
+const UNFIT = [0.9, 0.22, 0.1] as const;
+/** How dark a rim is against its core: a link at rest or a sight's line, and a lit route. */
+const RIM = 0.06;
+const ROUTE_RIM = 0.15;
+const STREAK = [6, 5, 3.4] as const;
+/** How far towards the eye the light running over a link is drawn, as a share of its distance, so it lies on top. */
+const PULL = 0.003;
+/** A relay's lamp at each step from its source, 1 to `LAST`: brighter nearer. */
+const STEPS = [16, 10, 6, 3.5] as const;
+
+/**
+ * A link at rest: an opaque ribbon, drawn into depth so the sky drawn after it cannot cover it, with
+ * a core of its colour and a rim darkened to `color.w` of it, so the rim shows against bright sky
+ * and the core against dark land.
+ */
+const banded = (fragment: lines.Fragment) => {
+  'use gpu';
+  const rim = std.smoothstep(0.3, 0.65, std.abs(fragment.across));
+  const color = fragment.color.xyz * std.mix(1, fragment.color.w, rim);
+  return d.vec4f(color * fragment.coverage, fragment.coverage);
+};
+/** A dashed line at rest, banded as a link, three cells on and three off. */
+const dashing = (fragment: lines.Fragment) => {
+  'use gpu';
+  const rim = std.smoothstep(0.3, 0.65, std.abs(fragment.across));
+  const alpha = fragment.coverage * lines.dash(fragment, 3, 3);
+  return d.vec4f(fragment.color.xyz * std.mix(1, fragment.color.w, rim) * alpha, alpha);
+};
+/** Light running over the links, added onto them, brightest along its middle with a soft edge. */
+const glowing = (fragment: lines.Fragment) => {
+  'use gpu';
+  const core = 1 - fragment.across * fragment.across;
+  const alpha = fragment.coverage * (0.3 + 0.7 * core * core);
+  return d.vec4f(fragment.color.xyz * alpha, alpha);
+};
+
+const Light = instances.define('MonumentLight', {
+  host: { glow: d.f32, tint: d.vec3f },
+  material: (_point, light) => {
+    'use gpu';
+    return materials.glow(light.tint, light.glow);
+  },
+});
+
+type V3 = [number, number, number];
+
+export interface Monument {
+  /** The column at the middle of its core. */
+  x: number;
+  z: number;
+  /** The height of its top surface, and of the lowest cell it fills. */
+  top: number;
+  base: number;
+  /** The stars set into it, 1 to 3, which set its reach. */
+  stars: number;
+}
+
+/** A place the light can reach: a monument, or a relay with the cells it filled. */
+interface Node {
+  /** Where its light hangs, which its links run between. */
+  at: V3;
+  range: number;
+  monument?: Monument;
+  cells?: V3[];
+  /** A relay's foot cell, under the middle of its pillar. */
+  foot?: V3;
+  /** How bright it flares over its glow, falling back to none, and whether the light's last search reached it. */
+  flare: number;
+  reached: boolean;
+  /** Its step from the nearest monument over the links as they stand, 0 for a monument, Infinity where no light reaches. */
+  step: number;
+  /** The step the last dawn's light gave it, Infinity where it did not reach. */
+  lit: number;
+  /** When it shows as joined to the light, Infinity while it is not, and whether it does now. */
+  warmAt: number;
+  warm: boolean;
+}
+
+interface Link {
+  /** The node it grew from and the one it reached. */
+  a: Node;
+  b: Node;
+  length: number;
+  /** When it began to grow, -Infinity for one that stood at once, and whether it has reached `b`. */
+  born: number;
+  arrived: boolean;
+}
+
+/** A light running along a link from `from` towards `to`, from `start` seconds into a search, as far as `reach`. */
+interface Pulse {
+  link: Link;
+  from: Node;
+  to: Node;
+  start: number;
+  reach: number;
+  /** When it arrives or dies. */
+  ends: number;
+  /** Whether it reaches `to` first and lights it on, rather than dying on the way or as it arrives. */
+  wins: boolean;
+  ended: boolean;
+  /** Whether `to` sends light on; a light that wins into a dead end gutters there. */
+  leads: boolean;
+}
+
+/** A fallen star: its crater's middle, its wisps and its core, lying, carried or set. */
+interface Star {
+  at: V3;
+  wisps: { at: V3; lift: number; caught: boolean }[];
+  /** Where the core lies, or undefined once set into a monument. */
+  core?: V3;
+  /** Whether lava was poured into the crater, once the player came near, and when its heights are read again. */
+  poured: boolean;
+  readIn: number;
+}
+
+/** A star on its way down: the crater it leaves, where its streak starts, and when it lands and is heard. */
+interface Falling {
+  star: Star;
+  from: V3;
+  start: number;
+  burst: () => void;
+  landed: boolean;
+  heard: number;
+}
+
+export interface Needs {
+  blocks: Blocks;
+  player: Player;
+  wisps: { readonly found: number };
+  effects: Effects;
+  day: { hour: number; readonly night: number };
+  terrain: Pick<Terrain, 'heightAt' | 'landAt'>;
+  /** Puts a kind into a cell as the game does, so a lamp lights. */
+  put: (x: number, y: number, z: number, kind: number) => void;
+  /** Shapes a big crater at a point, burst by the function it returns. */
+  fall: (at: readonly number[]) => () => void;
+  /** Pours cooling lava into a crater. */
+  pour: (at: readonly number[]) => void;
+  tell: (words: string) => void;
+  spawn: readonly number[];
+}
+
+/** The world's seed, as a whole number for the stars' falls. */
+const SEEDED = (Math.imul(Math.round(SEED.x), 73856093) ^ Math.imul(Math.round(SEED.y), 19349663)) >>> 0;
+
+/** Creates the toy: its first monument stands once the land round the spawn is known. */
+export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, put, fall, pour, tell, spawn }: Needs) {
+  const core = meshes.icosphere({ radius: 1, segments: 1 });
+  const pool = meshPool.create(root, meshPool.roomFor([core]));
+  const ball = pool.add(core);
+  const set = instances.create(root, pool, { kind: Light, capacity: MONUMENTS + RELAYS + BALLS + GLEAMS + CORES });
+  const lights = Array.from({ length: MONUMENTS + RELAYS }, () => set.add(ball, { scale: 0 }));
+  const balls = Array.from({ length: BALLS }, () => set.add(ball, { scale: 0 }));
+  const gleams = Array.from({ length: GLEAMS }, () => set.add(ball, { scale: 0 }));
+  const cores = Array.from({ length: CORES }, () => set.add(ball, { scale: 0 }));
+  const ribbons = lines.create(root, { capacity: RIBBONS, length: BENDS, units: 'points', blend: 'opaque', shade: banded, label: 'light links' });
+  const glows = lines.create(root, { capacity: GLOWS, length: BENDS, units: 'points', blend: 'add', shade: glowing, label: 'light runs' });
+  const dashes = lines.create(root, { capacity: DASHES, length: 2, units: 'points', blend: 'opaque', shade: dashing, startCap: lines.caps.butt, endCap: lines.caps.butt, label: 'light reach' });
+  const positions = new Float32Array(BENDS * 3);
+  const widths = new Float32Array(BENDS);
+  const tint = new Float32Array(4);
+  const tints = new Float32Array(BENDS * 4);
+
+  /** The land's height at a column: the volume's ground where it holds the column, else the levels'. */
+  const groundOf = (x: number, z: number) => {
+    const [cx, cz] = [Math.floor(x), Math.floor(z)];
+    return blocks.holds(cx, cz) ? blocks.ground(cx, cz) : terrain.heightAt(x, z);
+  };
+  const landOf = (x: number, z: number) => groundOf(x, z) ?? 0;
+  const rings = ringsOf(root, landOf);
+
+  const monuments: Monument[] = [];
+  const nodes: Node[] = [];
+  let links: Link[] = [];
+  /** The links the last dawn's light ran along, which carry a glider and lift it over their relays. */
+  let route = new Set<Link>();
+  /** What a relay set at `from` would see, and the step it would light at. */
+  let sight: { foot: V3; from: V3; seen: { to: V3; clear: boolean }[]; far: V3[]; fits: boolean; step: number } | undefined;
+  let sighting = false;
+  let sighted = 0;
+  /** The relay E would take back now, if any. */
+  let aimed: Node | undefined;
+  /** The search under way: its lights, how far into it, and the links its light has run along. */
+  let search: { time: number; pulses: Pulse[]; ends: number; lit: Set<Link> } | undefined;
+  /** The ride under way: the link's nodes it runs from and towards, its speed, and how long it has been held back. */
+  let ride: { from: Node; to: Node; speed: number; stuck: number; along: number } | undefined;
+  /** Whether the glider let go or coasted out and has not yet left every stream, which keeps them from catching it. */
+  let loose = false;
+  /** When the glider was last carried or checked for a stream; a glide that starts later starts afresh. */
+  let checked = -Infinity;
+  let hour = day.hour;
+  let time = 0;
+  let given = 0;
+  /** The first monument's stamp, waiting to be laid with the player held on its top. */
+  let raising: { top: V3; laid: boolean } | undefined;
+  let sited = false;
+  /** The stars that fell, the one falling, the one carried, the nights begun and the hour tonight's falls. */
+  const stars: Star[] = [];
+  let falling: Falling | undefined;
+  let carrying: Star | undefined;
+  let nights = 0;
+  let due: number | undefined;
+  /** Whether a star was called before tonight's dusk, which then sends none of its own. */
+  let called = false;
+  let fell = 0;
+  /** The keys used once, after which their prompts no longer show. */
+  const used = { sight: false, place: false, take: false, dawn: false, star: false };
+  const audio = thumper();
+
+  const relays = () => nodes.filter((node) => node.cells);
+  const carried = () => START + given + wisps.found - relays().length;
+  const apart = (a: readonly number[], b: readonly number[]) => Math.hypot(b[0]! - a[0]!, b[1]! - a[1]!, b[2]! - a[2]!);
+  const toward = (a: readonly number[], b: readonly number[], t: number): V3 => [a[0]! + (b[0]! - a[0]!) * t, a[1]! + (b[1]! - a[1]!) * t, a[2]! + (b[2]! - a[2]!) * t];
+  const other = (one: Link, node: Node) => (one.a === node ? one.b : one.b === node ? one.a : undefined);
+  const reachOf = (a: Node | number, b: Node) => Math.min(typeof a === 'number' ? a : a.range, b.range);
+  const linkOf = (a: Node, b: Node) => links.find((one) => (one.a === a && one.b === b) || (one.a === b && one.b === a));
+  /** Whether a node sends the light on: a monument, or a relay short of the last step. */
+  const passes = (node: Node) => node.monument !== undefined || node.step < LAST;
+  /** Whether a link carries a glider: the last dawn's light, or this one's, ran along it. */
+  const rideable = (one: Link) => route.has(one) || (search?.lit.has(one) ?? false);
+  /** A point `RIDE.over` above a node's light, where its streams meet. */
+  const over = (node: Node): V3 => [node.at[0], node.at[1] + RIDE.over, node.at[2]];
+  const unit = (v: readonly number[]) => {
+    const length = Math.hypot(v[0]!, v[1]!, v[2]!) || 1;
+    return v.map((x) => x / length) as V3;
+  };
+  const dot = (a: readonly number[], b: readonly number[]) => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
+  const minus = (a: readonly number[], b: readonly number[]): V3 => [a[0]! - b[0]!, a[1]! - b[1]!, a[2]! - b[2]!];
+
+  /** The first monument: on the best footing `NEAR` cells from the spawn, once the volume holds it. */
+  function site() {
+    const [sx, sz] = [Math.floor(spawn[0]!), Math.floor(spawn[2]!)];
+    if (!blocks.ready || terrain.landAt(sx, sz) === undefined) return;
+    const half = (BOX - 1) / 2;
+    let best = { x: sx, z: sz, low: -Infinity };
+    for (let dz = -NEAR[1]; dz <= NEAR[1]; dz += 4) {
+      for (let dx = -NEAR[1]; dx <= NEAR[1]; dx += 4) {
+        const out = Math.hypot(dx, dz);
+        if (out < NEAR[0] || out > NEAR[1]) continue;
+        let low = Infinity;
+        for (let z = -4; z <= 4 && low > best.low; z++) for (let x = -4; x <= 4; x++) low = Math.min(low, terrain.landAt(sx + dx + x, sz + dz + z) ?? -Infinity);
+        if (low > best.low) best = { x: sx + dx, z: sz + dz, low };
+      }
+    }
+    if (best.low === -Infinity) return;
+    sited = true;
+    const ring = (lx: number, lz: number) => terrain.landAt(best.x + lx - half, best.z + lz - half) ?? best.low;
+    raise(best.x, best.z, ring, TALL.first);
+    raising = { top: [best.x + 0.5, monuments[0]!.top, best.z + 0.5], laid: false };
+  }
+
+  /**
+   * Raises a monument with one star at a column, `tall` over the highest ground under its core,
+   * its base under the lowest of its box; `ring` gives the ground at a cell of the 11 by 11 box.
+   * Its links grow out once it stands.
+   */
+  function raise(x: number, z: number, ring: (lx: number, lz: number) => number, tall: number) {
+    const inset = (BOX - CORE) / 2;
+    let [high, low] = [-Infinity, Infinity];
+    for (let lz = 0; lz < BOX; lz++) {
+      for (let lx = 0; lx < BOX; lx++) {
+        const h = ring(lx, lz);
+        low = Math.min(low, h);
+        if (lx >= inset && lx < BOX - inset && lz >= inset && lz < BOX - inset) high = Math.max(high, h);
+      }
+    }
+    const monument: Monument = { x, z, top: high + tall, base: low - 6, stars: 1 };
+    monuments.push(monument);
+    const node: Node = {
+      at: [x + 0.5, monument.top + BEACON, z + 0.5],
+      range: RANGE.monument[0],
+      monument,
+      flare: 1,
+      reached: false,
+      step: 0,
+      lit: 0,
+      warmAt: -Infinity,
+      warm: true,
+    };
+    nodes.push(node);
+    blocks.stamp([shapeOf(x, z, monument.base, monument.top, ring)], () => {
+      if (raising) raising.laid = true;
+      warmFrom(node, link(node, time + RISE));
+      rings.start([x + 0.5, monument.top, z + 0.5]);
+      effects.burst(node.at, { count: 600, scatter: 50, color: [7, 4.5, 1.8, 1], size: 1, life: 2.6 });
+    });
+    return monument;
+  }
+
+  /** The stream a glider at `position` falls into, heading the way it moves, or the way it looks when it moves across. */
+  function caught(position: readonly number[], velocity: readonly number[], view: readonly number[]) {
+    let best: { from: Node; to: Node; off: number; along: number } | undefined;
+    for (const one of links) {
+      if (!rideable(one)) continue;
+      const [a, b] = [over(one.a), over(one.b)];
+      const u = unit(minus(b, a));
+      const length = apart(a, b);
+      const s = dot(minus(position, a), u);
+      if (s < 0 || s > length) continue;
+      const off = apart(position, toward(a, b, s / length));
+      if (off > RIDE.radius || (best && off > best.off)) continue;
+      const moving = dot(velocity, u);
+      const forward = Math.abs(moving) > 0.25 * Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) ? moving > 0 : dot(view, u) >= 0;
+      best = forward ? { from: one.a, to: one.b, off, along: s } : { from: one.b, to: one.a, off, along: length - s };
+    }
+    if (loose) {
+      loose = best !== undefined;
+      return undefined;
+    }
+    return best && { from: best.from, to: best.to, speed: Math.max(12, Math.abs(dot(velocity, unit(minus(over(best.to), over(best.from)))))), stuck: 0, along: best.along };
+  }
+
+  /**
+   * Carries a glider one step along the ride, catching it first if it falls into a stream: it is
+   * drawn to the line and sped along it, takes the link nearest its view at a node, and lets go on
+   * a tap of Space, keeping its speed, or when the link goes or the land holds it back.
+   */
+  function carry(position: readonly number[], velocity: number[], view: readonly number[], dt: number, tapped: boolean) {
+    if (time - checked > 0.1) [ride, loose] = [undefined, false];
+    checked = time;
+    if (ride && (tapped || !linkOf(ride.from, ride.to))) {
+      loose = true;
+      ride = undefined;
+      return tapped ? ('released' as const) : undefined;
+    }
+    if (!ride) {
+      ride = caught(position, velocity, view);
+      if (!ride) return undefined;
+    }
+    let [a, b] = [over(ride.from), over(ride.to)];
+    let u = unit(minus(b, a));
+    let length = apart(a, b);
+    let s = dot(minus(position, a), u);
+    // At either end the stream hands the glider to the lit link nearest its view, or lets it coast out
+    if ((s >= length && ride.speed > 0) || (s <= 0 && ride.speed < 0)) {
+      const node = ride.speed > 0 ? ride.to : ride.from;
+      const behind = ride.speed > 0 ? ride.from : ride.to;
+      let next: { far: Node; score: number } | undefined;
+      for (const one of links) {
+        const far = other(one, node);
+        if (!far || far === behind || !rideable(one)) continue;
+        const score = dot(unit(minus(far.at, node.at)), view);
+        if (score >= RIDE.cone && (!next || score > next.score)) next = { far, score };
+      }
+      const heading = ride.speed > 0 ? u : (u.map((v) => -v) as V3);
+      if (!next) {
+        for (let axis = 0; axis < 3; axis++) velocity[axis] = heading[axis]! * Math.abs(ride.speed);
+        loose = true;
+        ride = undefined;
+        return undefined;
+      }
+      // A glider backing up under S keeps backing up: the link runs towards the node it came along
+      ride = ride.speed > 0 ? { from: node, to: next.far, speed: ride.speed, stuck: 0, along: 0 } : { from: next.far, to: node, speed: ride.speed, stuck: 0, along: 0 };
+      [a, b] = [over(ride.from), over(ride.to)];
+      u = unit(minus(b, a));
+      length = apart(a, b);
+      s = dot(minus(position, a), u);
+    }
+    const braking = player.keys.has('KeyS');
+    // A glider that backed up under S carries on the way it now goes once S is let go
+    if (!braking && ride.speed < 0) {
+      ride = { from: ride.to, to: ride.from, speed: -ride.speed, stuck: 0, along: length - s };
+      [a, b] = [b, a];
+      u = u.map((v) => -v) as V3;
+      s = length - s;
+    }
+    const target = braking ? -0.5 * RIDE.top : RIDE.top;
+    ride.speed += Math.max(-RIDE.brakes * dt, Math.min(RIDE.speeds * dt, target - ride.speed));
+    // Held back by the land: the glider moved much less along the line than it was carried
+    ride.stuck = Math.abs(s - ride.along) < Math.abs(ride.speed) * dt * 0.25 && Math.abs(ride.speed) > 8 ? ride.stuck + dt : 0;
+    ride.along = s;
+    if (ride.stuck > 0.4) {
+      loose = true;
+      ride = undefined;
+      return undefined;
+    }
+    const closest = toward(a, b, Math.max(0, Math.min(length, s)) / length);
+    const off = minus(closest, position);
+    const reach = Math.min(1, 30 / Math.max(1e-3, Math.hypot(...off) * RIDE.pull));
+    for (let axis = 0; axis < 3; axis++) velocity[axis] = u[axis]! * ride.speed + off[axis]! * RIDE.pull * reach;
+    return 'carried' as const;
+  }
+
+  /** Where the land first stands over the line from `from` to `to`, or undefined when it is clear; `skip` cells off each end are the nodes' own. */
+  function blocking(from: readonly number[], to: readonly number[], skip: [number, number]) {
+    const length = Math.hypot(to[0]! - from[0]!, to[2]! - from[2]!);
+    // Long lines read the land every two cells, as coarsely as the far maps hold it
+    const stride = length > 600 ? 2 : 1;
+    for (let along = skip[0]; along < length - skip[1]; along += stride) {
+      const [x, y, z] = toward(from, to, along / length);
+      if (landOf(x, z) > y + GRAZE) return [x, y, z] as V3;
+    }
+    return undefined;
+  }
+  const skipOf = (node: Node) => (node.monument ? 8 : 3);
+
+  /** Links a node to every node in range of both and in sight, the new links growing from it from `born` seconds on, `STAGGER` apart. */
+  function link(node: Node, born = -Infinity) {
+    links = links.filter((one) => one.a !== node && one.b !== node);
+    const made: Link[] = [];
+    for (const far of nodes) {
+      if (far === node) continue;
+      const length = apart(node.at, far.at);
+      if (length > reachOf(node, far)) continue;
+      if (!blocking(node.at, far.at, [skipOf(node), skipOf(far)])) made.push({ a: node, b: far, length, born, arrived: born === -Infinity });
+    }
+    // The lit network first, so the payoff comes with the first link, then the nearest
+    made.sort((p, q) => Number(q.b.warm) - Number(p.b.warm) || p.length - q.length);
+    made.forEach((one, n) => (one.born = born + n * STAGGER));
+    links.push(...made);
+    restep();
+    return made;
+  }
+
+  /** Each node's step from the nearest monument over the links as they stand: the light passes on from each node short of the last. */
+  function restep() {
+    for (const node of nodes) node.step = node.monument ? 0 : Infinity;
+    const open = nodes.filter((node) => node.monument);
+    while (open.length) {
+      const node = open.shift()!;
+      if (!passes(node)) continue;
+      for (const one of links) {
+        const far = other(one, node);
+        if (far && far.step > node.step + 1) {
+          far.step = node.step + 1;
+          open.push(far);
+        }
+      }
+    }
+  }
+  const joined = (node: Node) => node.step < Infinity;
+
+  /** Warms the nodes the light reaches at once and cools the rest. */
+  function rewarm() {
+    for (const node of nodes) {
+      if (!joined(node)) node.warmAt = Infinity;
+      else if (node.warmAt === Infinity) node.warmAt = time;
+    }
+  }
+
+  /**
+   * After a node stands: it warms as its first link to the light arrives, and the nodes it newly
+   * joins to the light warm after it, out along the links as fast as `WAVE`.
+   */
+  function warmFrom(node: Node, made: Link[]) {
+    rewarm();
+    if (!joined(node)) return;
+    for (const one of made) if (one.b.warmAt < Infinity) node.warmAt = Math.min(node.warmAt, Math.max(one.b.warmAt, one.born + GROW));
+    const open = [node];
+    while (open.length) {
+      const from = open.shift()!;
+      for (const one of links) {
+        const far = other(one, from);
+        if (!far || !joined(far) || far.monument) continue;
+        const at = Math.max(from.warmAt + one.length / WAVE, one.born + GROW);
+        if (at < far.warmAt) {
+          far.warmAt = at;
+          open.push(far);
+        }
+      }
+    }
+  }
+
+  /** The relay the player stands on, or the one they look at within `TAKES` cells, roughly. */
+  function aiming() {
+    const [px, py, pz] = player.position as unknown as V3;
+    const eye = player.eye;
+    const ray = facing(player.yaw, player.pitch);
+    let best: { node: Node; t: number } | undefined;
+    for (const node of relays()) {
+      const [fx, fy, fz] = node.foot!;
+      if (Math.abs(px - fx - 0.5) < 1.8 && Math.abs(pz - fz - 0.5) < 1.8 && py >= fy + STONE && py < fy + STONE + 3) return node;
+      // The nearest approach of the view to the relay's upright, a cell and a half wide and wider far off
+      const [cx, cz] = [fx + 0.5 - eye[0], fz + 0.5 - eye[2]];
+      const flat = Math.hypot(ray[0], ray[2]);
+      const t = flat > 1e-4 ? (cx * ray[0] + cz * ray[2]) / (flat * flat) : 0;
+      if (t <= 0 || t > TAKES) continue;
+      const y = Math.min(fy + RELAY_EYE, Math.max(fy, eye[1] + ray[1] * t));
+      const off = Math.hypot(eye[0] + ray[0] * t - fx - 0.5, eye[1] + ray[1] * t - y, eye[2] + ray[2] * t - fz - 0.5);
+      if (off < 1.6 + t * 0.03 && (!best || t < best.t)) best = { node, t };
+    }
+    return best?.node;
+  }
+
+  /** Reads the land from where the player stands, or from the ground under them in the air, as a relay set there would. */
+  function look() {
+    const [x, feet, z] = player.position.map(Math.floor) as V3;
+    const y = blocks.solid(x, feet - 1, z) ? feet : Math.round(landOf(x, z));
+    const from: V3 = [x + 0.5, y + RELAY_EYE, z + 0.5];
+    const seen: { to: V3; clear: boolean }[] = [];
+    const far: V3[] = [];
+    let step = Infinity;
+    for (const node of nodes) {
+      const away = apart(from, node.at);
+      const reach = reachOf(RANGE.relay, node);
+      if (away < 4 || away > reach * 2) continue;
+      if (away > reach) {
+        far.push(toward(from, node.at, reach / away));
+        continue;
+      }
+      const hidden = blocking(from, node.at, [3, skipOf(node)]);
+      seen.push({ to: hidden ?? node.at, clear: !hidden });
+      if (!hidden && passes(node)) step = Math.min(step, node.step + 1);
+    }
+    const fits = !search && carried() > 0 && relays().length < RELAYS && y === feet && blocks.solid(x, y - 1, z) && !aimed;
+    sight = { foot: [x, y, z], from, seen, far, fits, step };
+  }
+
+  /** Sets the light out from every monument through the network, every link at once, and plans its run. */
+  function dawn() {
+    for (const node of nodes) link(node);
+    rewarm();
+    for (const node of nodes) node.reached = false;
+    // Each node is reached first along its quickest path from a monument; a light from every node
+    // it reaches that passes it on runs out along each of its other links
+    const sources = nodes.filter((node) => node.monument);
+    const reached = new Map<Node, { at: number; by?: Node }>(sources.map((node) => [node, { at: 0 }]));
+    const open = [...sources];
+    while (open.length) {
+      open.sort((a, b) => reached.get(a)!.at - reached.get(b)!.at);
+      const node = open.shift()!;
+      if (!passes(node)) continue;
+      const { at } = reached.get(node)!;
+      for (const one of links) {
+        const far = other(one, node);
+        if (!far) continue;
+        const arrives = at + one.length / PULSE;
+        const known = reached.get(far);
+        if (known && known.at <= arrives) continue;
+        reached.set(far, { at: arrives, by: node });
+        if (!open.includes(far)) open.push(far);
+      }
+    }
+    const pulses: Pulse[] = [];
+    for (const [node, { at, by }] of reached) {
+      for (const one of links) {
+        const far = other(one, node);
+        if (!far || far === by) continue;
+        if (!passes(node)) {
+          // The last relay lights but passes nothing on: a little light runs out and dies
+          const reach = Math.min(one.length * DRY.share, DRY.most);
+          pulses.push({ link: one, from: node, to: far, start: at, reach, ends: at + reach / PULSE, wins: false, ended: false, leads: false });
+          continue;
+        }
+        const back = reached.get(far)!;
+        const wins = back.by === node;
+        // Two lights running at each other along a link die where they meet
+        const meets = wins ? one.length : (one.length + (back.at - at) * PULSE) / 2;
+        const reach = Math.max(0, Math.min(one.length, meets));
+        pulses.push({ link: one, from: node, to: far, start: at, reach, ends: at + reach / PULSE, wins, ended: false, leads: false });
+      }
+    }
+    for (const pulse of pulses) pulse.leads = pulse.to.monument !== undefined || pulses.some((next) => next.from === pulse.to);
+    const ends = Math.max(0, ...pulses.map((pulse) => pulse.ends)) + FADES;
+    search = { time: 0, pulses, ends, lit: new Set() };
+    for (const node of sources) {
+      node.flare = 1;
+      node.reached = true;
+      effects.burst(node.at, { count: 300, scatter: 30, color: [6, 4, 1.6, 1], size: 0.7, life: 1.4 });
+    }
+  }
+
+  /** A light arriving: the node it reaches flares. */
+  function arrive(node: Node) {
+    node.reached = true;
+    node.flare = 1;
+    effects.burst(node.at, { count: node.monument ? 160 : 80, scatter: node.monument ? 20 : 10, color: [5, 3.6, 1.6, 1], size: 0.35, life: 0.9 });
+  }
+
+  /** Sets a relay where the player stands and stands them on its top, its links growing out from it. */
+  function place() {
+    const [x, y, z] = player.position.map(Math.floor) as V3;
+    if (search || carried() < 1 || relays().length >= RELAYS || !blocks.solid(x, y - 1, z)) return;
+    player.position[1] = y + STONE + 1;
+    const cells: V3[] = [];
+    for (let up = 0; up <= STONE; up++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const lamp = up === STONE;
+          if (lamp && (dx || dz)) continue;
+          if (blocks.get(x + dx, y + up, z + dz) !== Kind.air) continue;
+          put(x + dx, y + up, z + dz, lamp ? Kind.lamp : Kind.stone);
+          cells.push([x + dx, y + up, z + dz]);
+        }
+      }
+    }
+    const node: Node = { at: [x + 0.5, y + RELAY_EYE, z + 0.5], range: RANGE.relay, cells, foot: [x, y, z], flare: 0.8, reached: false, step: Infinity, lit: Infinity, warmAt: Infinity, warm: false };
+    nodes.push(node);
+    warmFrom(node, link(node, time + RISE));
+    used.place = true;
+    effects.burst([x + 0.5, y + 1, z + 0.5], { count: 70, scatter: 3, color: [1.4, 1.6, 2, 1], size: 0.25, life: 0.6 });
+  }
+
+  /** Takes a relay back: its cells go, its wisp returns and what it joined to the light cools. */
+  function take(node: Node) {
+    if (ride && (ride.from === node || ride.to === node)) ride = undefined;
+    for (const [x, y, z] of node.cells!) put(x, y, z, Kind.air);
+    nodes.splice(nodes.indexOf(node), 1);
+    links = links.filter((one) => one.a !== node && one.b !== node);
+    route = new Set([...route].filter((one) => one.a !== node && one.b !== node));
+    restep();
+    rewarm();
+    used.take = true;
+    effects.burst(node.at, { count: 90, scatter: 4, color: [1.2, 1.6, 2.4, 1], size: 0.3, life: 0.7 });
+  }
+
+  /**
+   * Where tonight's `n`th star falls from where the player is: `STAR.away` from them, on land,
+   * clear of every monument and the spawn, as the world's seed and the night pick it.
+   */
+  function landingOf(n: number): V3 | undefined {
+    const next = sequence(SEEDED ^ Math.imul(n + 1, 0x9e3779b1));
+    const [px, , pz] = player.position;
+    for (let tries = 0; tries < 64; tries++) {
+      const bearing = next() * Math.PI * 2;
+      const away = STAR.away[0] + next() * (STAR.away[1] - STAR.away[0]);
+      const [x, z] = [Math.floor(px + Math.sin(bearing) * away), Math.floor(pz + Math.cos(bearing) * away)];
+      const height = terrain.heightAt(x, z);
+      if (height === undefined || height <= SEA + 2) continue;
+      if (Math.hypot(x - spawn[0]!, z - spawn[2]!) < STAR.clear) continue;
+      if (monuments.some((one) => Math.hypot(x - one.x, z - one.z) < STAR.clear)) continue;
+      // The far maps' height may stand on the crowns of a wood: the burst goes in a little under it
+      return [x + 0.5, height - 4, z + 0.5];
+    }
+    return undefined;
+  }
+
+  /** Sends a star down: its streak from the sky, its crater shaped from now. */
+  function starfall() {
+    if (falling) return;
+    const at = landingOf(fell++);
+    if (!at) return;
+    const next = sequence(SEEDED ^ Math.imul(fell, 0x85ebca6b));
+    const lean = next() * Math.PI * 2;
+    const from: V3 = [at[0] + Math.sin(lean) * STAR.lean, at[1] + STAR.high, at[2] + Math.cos(lean) * STAR.lean];
+    const star: Star = {
+      at,
+      wisps: Array.from({ length: CRATER.wisps }, () => {
+        const [turn, out] = [next() * Math.PI * 2, CRATER.ring[0] + Math.sqrt(next()) * (CRATER.ring[1] - CRATER.ring[0])];
+        return { at: [at[0] + Math.cos(turn) * out, at[1] + 2, at[2] + Math.sin(turn) * out] as V3, lift: 1.4 + next() * 3, caught: false };
+      }),
+      core: [at[0], at[1], at[2]],
+      poured: false,
+      readIn: 0,
+    };
+    falling = { star, from, start: time, burst: fall(at), landed: false, heard: Infinity };
+  }
+
+  /** Reads a crater's wisps and lying core onto the land again, as the crater is carved and the maps refine. */
+  function settle(star: Star) {
+    for (const wisp of star.wisps) {
+      const ground = groundOf(wisp.at[0], wisp.at[2]);
+      if (ground !== undefined) wisp.at[1] = ground + wisp.lift;
+    }
+    if (star.core && star !== carrying) {
+      const ground = groundOf(star.core[0], star.core[2]);
+      if (ground !== undefined) star.core[1] = ground + 1.2;
+    }
+  }
+
+  /** Lifts the core lying nearest the player within `LIFTS` cells, or sets the carried one down. */
+  function haul() {
+    if (carrying) {
+      setDown(carrying);
+      return;
+    }
+    const body = [player.position[0], player.position[1] + 0.9, player.position[2]];
+    const star = stars.find((one) => one.core && apart(one.core, body) < LIFTS);
+    if (!star) return;
+    carrying = star;
+    player.heavy = true;
+    if (player.flying) player.toggleFlying();
+    effects.burst(star.core!, { count: 200, scatter: 6, color: [6, 5, 3, 1], size: 0.35, life: 1 });
+    tell('The star is heavy: only thermals, lifts and links carry you up');
+  }
+
+  /**
+   * Sets the carried core down: into a monument within `INTO` cells, stretching its reach; on the
+   * ground where the player stands, raising a monument; in the air it falls to the land under them.
+   */
+  function setDown(star: Star) {
+    const [x, y, z] = player.position.map(Math.floor) as V3;
+    const near = monuments.find((one) => Math.max(Math.abs(x - one.x), Math.abs(z - one.z)) <= INTO && y >= one.base - 4 && y <= one.top + 8);
+    if (near) {
+      if (near.stars >= RANGE.monument.length) {
+        tell('This monument holds three stars');
+        return;
+      }
+      near.stars++;
+      const node = nodes.find((one) => one.monument === near)!;
+      node.range = RANGE.monument[near.stars - 1]!;
+      node.flare = 1.4;
+      warmFrom(node, link(node, time + RISE));
+      rings.start([near.x + 0.5, near.top, near.z + 0.5]);
+      effects.burst(node.at, { count: 600, scatter: 50, color: [7, 4.5, 1.8, 1], size: 1, life: 2.6 });
+      tell(`The monument holds ${near.stars} stars: its links reach ${node.range} cells`);
+    } else if (player.grounded && blocks.solid(x, y - 1, z)) {
+      if (monuments.length >= MONUMENTS) {
+        tell('No more monuments in this toy');
+        return;
+      }
+      const half = (BOX - 1) / 2;
+      const monument = raise(x, z, (lx, lz) => blocks.ground(x + lx - half, z + lz - half), TALL.raised);
+      raising = { top: [x + 0.5, monument.top, z + 0.5], laid: false };
+      tell(`A monument rises: monument ${monuments.length}`);
+    } else {
+      // Let go in the air, it falls and lies on the land below
+      star.core = [x + 0.5, landOf(x, z) + 1.2, z + 0.5];
+      carrying = undefined;
+      player.heavy = false;
+      return;
+    }
+    star.core = undefined;
+    carrying = undefined;
+    player.heavy = false;
+  }
+
+  /**
+   * Writes line `n` of `into` from `from` to `to`, at least `least` points wide and `WORLD` cells
+   * wide near the eye, `pull` of the way towards the eye; a comet brightens and widens towards `hot`.
+   */
+  function stroke(into: Lines, n: number, from: readonly number[], to: readonly number[], eye: readonly number[], color: readonly number[], w: number, least: number, bends: number, pull: number, hot?: readonly number[]) {
+    for (let k = 0; k < bends; k++) {
+      const t = k / (bends - 1);
+      const point = toward(toward(from, to, t), eye, pull);
+      positions.set(point, k * 3);
+      const grow = hot ? 1 + t * t : 1;
+      widths[k] = Math.min(least * 3, Math.max(least, (WORLD * SPREAD) / Math.max(apart(point, eye), 1))) * grow;
+      tints.set([...(hot ? mix(color, hot, t * t) : color.slice(0, 3)), w], k * 4);
+    }
+    into.write(n, positions.subarray(0, bends * 3), { width: widths.subarray(0, bends), color: tints.subarray(0, bends * 4) });
+  }
+  /** A link at rest, or a sight's line, opaque with a rim `rim` dark. */
+  let ribboned = 0;
+  function ribbon(from: readonly number[], to: readonly number[], eye: readonly number[], color: readonly number[], least: number, bends = BENDS, rim = RIM) {
+    if (ribboned < RIBBONS) stroke(ribbons, ribboned++, from, to, eye, color, rim, least, bends, 0);
+  }
+  /** Light running over a link, added on top of it. */
+  let glowed = 0;
+  function glow(from: readonly number[], to: readonly number[], eye: readonly number[], color: readonly number[], least: number, hot?: readonly number[]) {
+    if (glowed < GLOWS) stroke(glows, glowed++, from, to, eye, color, 1, least, BENDS, PULL, hot);
+  }
+  let dashed = 0;
+  function dash(from: readonly number[], to: readonly number[], color: readonly number[]) {
+    if (dashed >= DASHES) return;
+    tint.set([color[0]!, color[1]!, color[2]!, RIM]);
+    dashes.write(dashed++, [...from, ...to], { width: 3, color: tint });
+  }
+  let balled = 0;
+  function bead(position: readonly number[], eye: readonly number[], glow: number, color: readonly number[], size = 0.008) {
+    if (balled < BALLS) set.write(balls[balled++]!, { position: position as V3, scale: Math.max(0.5, apart(position, eye) * size), glow, tint: color as V3 });
+  }
+  /** The ghost of a relay set at `foot`: the outline of its pillar. */
+  function ghost([x, y, z]: V3, eye: readonly number[], color: readonly number[]) {
+    const [x0, x1, z0, z1, y1] = [x - 1, x + 2, z - 1, z + 2, y + STONE];
+    for (const level of [y, y1]) {
+      ribbon([x0, level, z0], [x1, level, z0], eye, color, 2.5, 2);
+      ribbon([x1, level, z0], [x1, level, z1], eye, color, 2.5, 2);
+      ribbon([x1, level, z1], [x0, level, z1], eye, color, 2.5, 2);
+      ribbon([x0, level, z1], [x0, level, z0], eye, color, 2.5, 2);
+    }
+    for (const [cx, cz] of [[x0, z0], [x1, z0], [x1, z1], [x0, z1]] as const) ribbon([cx, y, cz], [cx, y1, cz], eye, color, 2.5, 2);
+  }
+  const mix = (a: readonly number[], b: readonly number[], t: number) => a.map((v, n) => v + (b[n]! - v) * t);
+  const ease = (t: number) => 1 - (1 - t) ** 3;
+  /** Whether the hour went past `at` since the last frame, however it came past it. */
+  const past = (was: number, now: number, at: number) => (now >= was ? was < at && now >= at : was < at || now >= at);
+
+  /** Moves the night on: counts nights, and on every second one sends a star down at its hour. */
+  function night(was: number, now: number) {
+    if (past(was, now, DUSK)) {
+      nights++;
+      const next = sequence(SEEDED ^ Math.imul(nights, 0x27d4eb2d));
+      due = nights % 2 === 1 && !called ? (STAR.hours[0] + next() * (STAR.hours[1] - STAR.hours[0])) % 24 : undefined;
+      called = false;
+    }
+    if (due !== undefined && past(was, now, due)) {
+      due = undefined;
+      starfall();
+    }
+  }
+
+  /** The falling star: its streak, the burst and flash where it lands, and the thump that follows. */
+  function drawFall(eye: readonly number[]) {
+    if (!falling) return;
+    const { star, from } = falling;
+    const t = (time - falling.start) / STAR.streak;
+    if (t < 1) {
+      const head = toward(from, star.at, t * t);
+      glow(toward(from, star.at, Math.max(0, t - 0.3) ** 2), head, eye, STREAK_LIGHT, 2.5, STREAK_HOT);
+      bead(head, eye, 600, WHITE, 0.003);
+      return;
+    }
+    if (!falling.landed) {
+      falling.landed = true;
+      falling.burst();
+      stars.push(star);
+      falling.heard = time + apart(star.at, eye) / STAR.sound;
+    }
+    const k = (time - falling.start - STAR.streak) / STAR.flash;
+    if (k < 1) bead([star.at[0], star.at[1] + 30, star.at[2]], eye, 3000 * (1 - k) ** 2, STARRY, 0.02 * (1 + k));
+    if (time >= falling.heard) {
+      audio.thump(Math.min(1, Math.max(0.25, 1800 / Math.max(1, apart(star.at, eye)))));
+      falling = undefined;
+    }
+  }
+
+  /** The craters' wisps and the stars' cores: caught or lifted near the player, drawn near the eye. */
+  function drawStars(dt: number, eye: readonly number[]) {
+    const body = [player.position[0], player.position[1] + 0.9, player.position[2]];
+    let gleamed = 0;
+    let cored = 0;
+    for (const star of stars) {
+      const away = Math.hypot(star.at[0] - eye[0]!, star.at[2] - eye[2]!);
+      if (away < CRATER.near && (star.readIn -= dt) <= 0) {
+        star.readIn = CRATER.every;
+        settle(star);
+      }
+      if (!star.poured && away < 300) {
+        star.poured = true;
+        pour(star.at);
+      }
+      for (const wisp of star.wisps) {
+        if (wisp.caught || Math.hypot(wisp.at[0] - eye[0]!, wisp.at[2] - eye[2]!) > CRATER.near) continue;
+        if (apart(wisp.at, body) < CATCH) {
+          wisp.caught = true;
+          given++;
+          player.boost();
+          effects.caught(wisp.at, player.eye, player.gliding ? player.velocity : [0, 0, 0]);
+          continue;
+        }
+        if (gleamed >= GLEAMS) continue;
+        const bob = Math.sin(time * 1.3 + wisp.lift * 9) * 0.4;
+        set.write(gleams[gleamed++]!, { position: [wisp.at[0], wisp.at[1] + bob, wisp.at[2]], scale: 0.55, glow: 5 + Math.sin(time * 3 + wisp.lift * 5) * 1.5, tint: WISPY as unknown as V3 });
+      }
+      if (!star.core || cored >= CORES) continue;
+      if (star === carrying) {
+        const ahead = facing(player.yaw, Math.min(0, player.pitch));
+        star.core.splice(0, 3, eye[0]! + ahead[0] * 1.4, eye[1]! + ahead[1] * 1.4 - 0.7, eye[2]! + ahead[2] * 1.4);
+      }
+      const near = apart(star.core, eye);
+      const pulse = 1 + 0.15 * Math.sin(time * 4);
+      set.write(cores[cored++]!, {
+        position: star.core,
+        scale: star === carrying ? 0.32 : Math.max(0.9, near * 0.004),
+        glow: (star === carrying ? 14 : 90) * pulse,
+        tint: STARRY as unknown as V3,
+      });
+    }
+    for (let n = gleamed; n < GLEAMS; n++) set.write(gleams[n]!, { scale: 0 });
+    for (let n = cored; n < CORES; n++) set.write(cores[n]!, { scale: 0 });
+  }
+
+  return {
+    monuments,
+    nodes,
+    renderer: set.renderer(),
+    ribbons: [ribbons.drawing, dashes.drawing, glows.drawing, rings.drawing],
+
+    /** How fast the air rises at a point over a monument or a lit relay, in cells a second. */
+    updraft(x: number, y: number, z: number) {
+      let rise = 0;
+      for (const monument of monuments) {
+        const off = Math.hypot(x - monument.x - 0.5, z - monument.z - 0.5) / THERMAL.radius;
+        const above = y - monument.top;
+        if (off >= 1 || y < monument.base || above > THERMAL.over + THERMAL.fades) continue;
+        rise = Math.max(rise, THERMAL.rise * (1 - off * off) * Math.min(1, (THERMAL.over + THERMAL.fades - above) / THERMAL.fades));
+      }
+      // A gentler lift over each relay the last dawn lit, so the light's reach can be flown
+      for (const node of nodes) {
+        if (!node.foot || node.lit === Infinity) continue;
+        const [fx, fy, fz] = node.foot;
+        const off = Math.hypot(x - fx - 0.5, z - fz - 0.5) / LIFT.radius;
+        const above = y - fy - STONE - 1;
+        if (off >= 1 || y < fy || above > LIFT.over + LIFT.fades) continue;
+        rise = Math.max(rise, LIFT.rise * (1 - off * off) * Math.min(1, (LIFT.over + LIFT.fades - above) / LIFT.fades));
+      }
+      return rise;
+    },
+
+    carry,
+
+    /** Takes back the relay the player stands on or looks at from close; else sets one where they stand. */
+    use() {
+      if (search) return;
+      const node = aiming();
+      if (node) take(node);
+      else place();
+    },
+
+    /** Lifts a star's core lying near the player, or sets the carried one down. */
+    haul,
+
+    /** Whether the player carries a star's core. */
+    get carrying() {
+      return carrying !== undefined;
+    },
+
+    /** Holds or lets go of the sight: what a relay set here would see. */
+    sight(held: boolean) {
+      sighting = held;
+      sighted = 0;
+      if (held) used.sight = true;
+      else sight = undefined;
+    },
+
+    /** Calls the next first light at once. */
+    dawn() {
+      if (search) return;
+      used.dawn = true;
+      day.hour = FIRST_LIGHT - 0.01;
+    },
+
+    /** Sends a star down at once, from the dark: a debug key. Says whether one falls. */
+    star() {
+      if (falling) return false;
+      used.star = true;
+      // A star called tonight is tonight's star
+      if (day.night < 0.5) {
+        day.hour = 23.4;
+        called = true;
+      }
+      due = undefined;
+      starfall();
+      return falling !== undefined;
+    },
+
+    /** The wisps the player carries, for the pips in the corner. */
+    get wisps() {
+      return carried();
+    },
+
+    /** A line for the corner: what the sight says a relay here would get. */
+    get note() {
+      if (carrying) return '★ carrying a star';
+      if (!sight) return '';
+      if (!sight.fits) return sight.step < Infinity ? `light here: step ${sight.step} of ${LAST}` : 'no light reaches here';
+      return sight.step <= LAST ? `a relay here: step ${sight.step} of ${LAST}${sight.step === LAST ? ', the last' : ''}` : 'a relay here: no light reaches it';
+    },
+
+    /** A line for a test or the console. */
+    get status() {
+      return `Monuments ${monuments.length} (${monuments.map((one) => one.stars).join(', ')} stars) · wisps ${carried()} · relays ${relays().length} · stars ${stars.length}`;
+    },
+
+    /** A key the player needs now and has not used yet, as a short line, or none. */
+    get prompt() {
+      if (carrying) return 'C  set the star down';
+      const body = [player.position[0], player.position[1] + 0.9, player.position[2]];
+      if (stars.some((one) => one.core && apart(one.core, body) < LIFTS)) return 'C  lift the star';
+      if (aimed && !used.take) return 'E  take back';
+      if (!used.sight) return 'Hold X  sight';
+      if (!used.place && carried() > 0) return 'E  place a relay';
+      if (!used.dawn && relays().length > 0) return 'N  call the dawn';
+      if (!used.star && used.dawn) return 'Y  call a star';
+      return '';
+    },
+
+    update(dt: number, eye: readonly number[]) {
+      time += dt;
+      if (!sited) site();
+      if (raising) {
+        // The player stands on the monument's top until its cells are laid under them
+        player.position.splice(0, 3, ...raising.top);
+        player.velocity.fill(0);
+        if (raising.laid) raising = undefined;
+      }
+      // First light sets the search out, however the hour came past it; dusk counts the nights
+      const now = day.hour;
+      const passed = past(hour, now, FIRST_LIGHT);
+      night(hour, now);
+      hour = now;
+      if (passed && !search && nodes.length) dawn();
+      aimed = search ? undefined : aiming();
+      if (sighting && (sighted -= dt) <= 0) {
+        sighted = 0.1;
+        look();
+      }
+
+      ribboned = glowed = dashed = balled = 0;
+      // Nodes turning warm flare as they join the light
+      for (const node of nodes) {
+        const warm = time >= node.warmAt;
+        if (warm && !node.warm && node.cells) {
+          node.flare = 1;
+          effects.burst(node.at, { count: 120, scatter: 5, color: [6, 3.6, 1.2, 1], size: 0.35, life: 0.8 });
+        }
+        node.warm = warm;
+      }
+      // The network: each link grown out from where it was made, cold, reached by the light or run along by it
+      for (const one of links) {
+        const grown = one.born === -Infinity ? 1 : ease(Math.min(1, Math.max(0, (time - one.born) / GROW)));
+        if (grown <= 0) continue;
+        if (!one.arrived && grown >= 1) {
+          one.arrived = true;
+          one.b.flare = Math.max(one.b.flare, 0.5);
+          effects.burst(one.b.at, { count: 40, scatter: 3, color: one.b.warm ? [5, 3, 1.2, 1] : [2, 2.6, 4, 1], size: 0.3, life: 0.5 });
+        }
+        const end = toward(one.a.at, one.b.at, grown);
+        const onRoute = rideable(one);
+        // While the light searches, the links at rest dim so its runs stand out
+        const rest = onRoute ? ROUTE : (one.a.warm && one.b.warm && (passes(one.a) || passes(one.b)) ? JOINED : COLD_LINK).map((v) => (search ? v * 0.5 : v));
+        const fresh = one.born === -Infinity ? 1 : Math.min(1, Math.max(0, (time - one.born - GROW) / 0.5));
+        ribbon(one.a.at, end, eye, mix(FRESH, rest, fresh), onRoute ? 4.5 : 3.5, BENDS, onRoute ? ROUTE_RIM : RIM);
+        if (grown < 1) bead(end, eye, 120, WHITE, 0.006);
+      }
+      // What a relay set here would see, and its ghost, warm where the light would reach it
+      if (sight) {
+        ghost(sight.foot, eye, !sight.fits ? UNFIT : sight.step <= LAST ? GHOST : DARK);
+        for (const { to, clear } of sight.seen) {
+          ribbon(sight.from, to, eye, clear ? SEEN : BLOCKED, 3);
+          if (!clear) bead(to, eye, 40, RED, 0.004);
+        }
+        for (const to of sight.far) dash(sight.from, to, FAR);
+      }
+
+      // The ride shows: the stream brightens ahead of the glider, streaks fixed along it rush past, and a soft light rides with it
+      if (ride) {
+        const [a, b] = [over(ride.from), over(ride.to)];
+        const length = apart(a, b);
+        const s = Math.max(0, Math.min(length, ride.along));
+        const at = toward(ride.from.at, ride.to.at, s / length);
+        const ahead = ride.speed >= 0 ? Math.min(length, s + 70) : Math.max(0, s - 70);
+        glow(toward(ride.from.at, ride.to.at, ahead / length), at, eye, TRAIL.map((v) => v * 0.4), 4, HOT);
+        for (let mark = Math.ceil((s - 90) / 14) * 14; mark < s + 90; mark += 14) {
+          if (mark < 0 || mark + 5 > length) continue;
+          glow(toward(ride.from.at, ride.to.at, mark / length), toward(ride.from.at, ride.to.at, (mark + 5) / length), eye, STREAK, 2.5);
+        }
+        bead(at, eye, 30 + 20 * Math.sin(time * 7), WARM, 0.005);
+      }
+
+      if (search) {
+        search.time += dt;
+        for (const pulse of search.pulses) {
+          const along = (search.time - pulse.start) * PULSE;
+          if (along < 0) continue;
+          const position = toward(pulse.from.at, pulse.to.at, Math.min(along, pulse.reach) / pulse.link.length);
+          if (along >= pulse.reach && !pulse.ended) {
+            pulse.ended = true;
+            if (pulse.wins) {
+              search.lit.add(pulse.link);
+              arrive(pulse.to);
+            } else effects.burst(position, { count: 30, scatter: 4, color: [3, 1, 0.3, 1], size: 0.3, life: 0.7 });
+          }
+          // The run behind the light: a run that reached its node stays, the rest fade once they end
+          const fade = pulse.ended && !pulse.wins ? 1 - (search.time - pulse.ends) / FADES : 1;
+          if (fade > 0) glow(pulse.from.at, position, eye, TRAIL.map((v) => v * fade), 3.5);
+          if (!pulse.ended) {
+            // The light's head and the comet behind it
+            glow(toward(pulse.from.at, pulse.to.at, Math.max(0, along - COMET) / pulse.link.length), position, eye, TRAIL, 3.5, HOT);
+            bead(position, eye, 120, WHITE, 0.006);
+          } else if (!pulse.wins || !pulse.leads) {
+            // A light that dies gutters out where it stops
+            const k = (search.time - pulse.ends) / GUTTER;
+            if (k < 1) bead(position, eye, 120 * (1 - k) ** 2 * (0.55 + 0.45 * Math.sin(time * 47 + pulse.start * 13)), mix(WHITE, EMBER, k), 0.006 * (1 - 0.5 * k));
+          }
+        }
+        if (search.time > search.ends) {
+          route = search.lit;
+          for (const node of nodes) node.lit = node.reached ? node.step : Infinity;
+          search = undefined;
+        }
+      }
+      rings.update(dt);
+      drawFall(eye);
+      drawStars(dt, eye);
+
+      // Each node's light: a monument burns, a relay as bright as its step from the last dawn,
+      // faint where the light will reach it, cold where it will not; the one E would take back shimmers
+      nodes.forEach((node, n) => {
+        node.flare = Math.max(0, node.flare - dt * 1.2);
+        const away = apart(node.at, eye);
+        const shimmer = node === aimed ? 0.5 + 0.5 * Math.sin(time * 12) : 0;
+        const glow = node.monument ? 40 + 10 * node.monument.stars : node.lit < Infinity ? STEPS[Math.min(LAST, node.lit) - 1]! : node.warm ? 1.8 : 2.5;
+        const radius = node.monument ? Math.max(1.4, away * 0.006) * (0.8 + 0.2 * node.monument.stars) : Math.max(0.35, away * 0.0025);
+        set.write(lights[n]!, {
+          position: node.at,
+          scale: radius * (1 + 1.5 * node.flare + 0.6 * shimmer),
+          glow: glow * (1 + 10 * node.flare * node.flare) + 30 * shimmer,
+          tint: node.monument ? (WARM as unknown as V3) : node === aimed ? (WHITE as unknown as V3) : node.lit < Infinity || node.warm ? (WARM as unknown as V3) : (DIM as unknown as V3),
+        });
+      });
+      for (let n = nodes.length; n < lights.length; n++) set.write(lights[n]!, { scale: 0 });
+      for (let n = balled; n < BALLS; n++) set.write(balls[n]!, { scale: 0 });
+      set.flush();
+      ribbons.shown = ribboned;
+      glows.shown = glowed;
+      dashes.shown = dashed;
+
+      // Rising motes in the thermals of the monuments near the eye
+      for (let n = 0; n < MONUMENTS; n++) {
+        const monument = monuments[n];
+        const near = monument !== undefined && Math.hypot(monument.x - eye[0]!, monument.z - eye[2]!) < 600;
+        effects.column(n, monument ? [monument.x + 0.5, monument.top + THERMAL.over / 2, monument.z + 0.5] : [0, 0, 0], near ? 90 : 0);
+      }
+    },
+
+    /** Whether a stream carries the player now, and how fast. */
+    get riding() {
+      return ride && { from: nodes.indexOf(ride.from), to: nodes.indexOf(ride.to), speed: ride.speed };
+    },
+
+    /** Hands over wisps, for a test or the console. */
+    give(count: number) {
+      given += count;
+    },
+
+    /** The network and the search, for a look from the console or a test. */
+    debug: () => ({
+      links: links.map(({ a, b, length }) => ({ a: nodes.indexOf(a), b: nodes.indexOf(b), length: Math.round(length) })),
+      steps: nodes.map((node) => node.step),
+      lit: nodes.map((node) => node.lit),
+      searching: search !== undefined,
+      route: [...route].map(({ a, b }) => [nodes.indexOf(a), nodes.indexOf(b)]),
+      stars: stars.map((star) => ({ at: star.at.map(Math.round), core: star.core?.map(Math.round), wisps: star.wisps.filter((wisp) => !wisp.caught).length })),
+      falling: falling && { at: falling.star.at.map(Math.round), landed: falling.landed },
+      nights,
+      due,
+    }),
+
+    destroy() {
+      set.destroy();
+      pool.destroy();
+      ribbons.destroy();
+      glows.destroy();
+      dashes.destroy();
+      rings.destroy();
+      audio.close();
+    },
+  };
+}
+
+/**
+ * A deep thump, made on the spot with Web Audio: a falling sine and a burst of low noise, as loud
+ * as `gain`. The context starts on its first thump, after the player has pressed a key.
+ */
+function thumper() {
+  let context: AudioContext | undefined;
+  return {
+    thump(gain: number) {
+      context ??= new AudioContext();
+      void context.resume();
+      const now = context.currentTime;
+      const level = context.createGain();
+      level.gain.setValueAtTime(0, now);
+      level.gain.linearRampToValueAtTime(0.9 * gain, now + 0.02);
+      level.gain.exponentialRampToValueAtTime(0.001, now + 2.2);
+      level.connect(context.destination);
+      const tone = context.createOscillator();
+      tone.frequency.setValueAtTime(70, now);
+      tone.frequency.exponentialRampToValueAtTime(28, now + 1.2);
+      tone.connect(level);
+      tone.start(now);
+      tone.stop(now + 2.3);
+      const samples = context.createBuffer(1, context.sampleRate * 2, context.sampleRate);
+      const data = samples.getChannelData(0);
+      for (let n = 0; n < data.length; n++) data[n] = (Math.random() * 2 - 1) * Math.exp(-n / (context.sampleRate * 0.5));
+      const noise = context.createBufferSource();
+      noise.buffer = samples;
+      const low = context.createBiquadFilter();
+      low.type = 'lowpass';
+      low.frequency.value = 180;
+      noise.connect(low).connect(level);
+      noise.start(now);
+    },
+    close() {
+      void context?.close();
+    },
+  };
+}
+
+/**
+ * Rings of light spreading over the land from a point and fading, each over `landAt`: a stand-in for
+ * the land waking round a monument as it rises.
+ */
+function ringsOf(root: TgpuRoot, landAt: (x: number, z: number) => number) {
+  const set = lines.create(root, { capacity: MONUMENTS, length: ROUND, closed: true, units: 'points', blend: 'add', shade: glowing, label: 'monument rings' });
+  const positions = new Float32Array(ROUND * 3);
+  let going: { at: V3; start: number }[] = [];
+  let time = 0;
+  return {
+    drawing: set.drawing,
+    start(at: V3) {
+      going.push({ at, start: time });
+      going = going.slice(-MONUMENTS);
+    },
+    update(dt: number) {
+      time += dt;
+      going = going.filter((ring) => time - ring.start < RING.lasts);
+      going.forEach(({ at, start }, n) => {
+        const t = (time - start) / RING.lasts;
+        const radius = RING.radius * (1 - (1 - t) ** 3);
+        for (let k = 0; k < ROUND; k++) {
+          const angle = (k / ROUND) * Math.PI * 2;
+          const [x, z] = [at[0] + Math.cos(angle) * radius, at[2] + Math.sin(angle) * radius];
+          positions.set([x, landAt(x, z) + 1.5, z], k * 3);
+        }
+        const fade = (1 - t) ** 1.5;
+        set.write(n, positions, { width: 3 + 6 * (1 - t), color: [8 * fade, 5 * fade, 1.8 * fade, 1] });
+      });
+      set.shown = going.length;
+    },
+    destroy: () => set.destroy(),
+  };
+}
+
+/**
+ * A monument's stamp: a stone core from `base` to `top`, with a stair of single cells round its ring
+ * from the highest ground beside it to the top. `ring` gives the ground at a cell of the 11 by 11 box.
+ */
+function shapeOf(x: number, z: number, base: number, top: number, ring: (lx: number, lz: number) => number): Shape {
+  const half = (BOX - 1) / 2;
+  const tall = top - base;
+  const bits = new Uint32Array(Math.ceil((BOX * BOX * tall) / 32));
+  const mark = (lx: number, y: number, lz: number) => {
+    const bit = lx + BOX * (lz + BOX * (y - base));
+    bits[bit >> 5]! |= 1 << (bit & 31);
+  };
+  const inset = (BOX - CORE) / 2;
+  for (let y = base; y < top; y++) for (let lz = inset; lz < BOX - inset; lz++) for (let lx = inset; lx < BOX - inset; lx++) mark(lx, y, lz);
+  // The ring of cells around the core, in order round it
+  const around: [number, number][] = [];
+  for (let n = 0; n < BOX - 1; n++) around.push([n, 0]);
+  for (let n = 0; n < BOX - 1; n++) around.push([BOX - 1, n]);
+  for (let n = BOX - 1; n > 0; n--) around.push([n, BOX - 1]);
+  for (let n = BOX - 1; n > 0; n--) around.push([0, n]);
+  let first = 0;
+  around.forEach(([lx, lz], n) => {
+    if (ring(lx, lz) > ring(...around[first]!)) first = n;
+  });
+  const foot = Math.max(base, ring(...around[first]!));
+  for (let step = 0; foot + step < top; step++) {
+    const [lx, lz] = around[(first + step) % around.length]!;
+    mark(lx, foot + step, lz);
+  }
+  return { min: [x - half, base, z - half], size: [BOX, tall, BOX], kind: Kind.stone, mode: Mode.all, bits };
+}

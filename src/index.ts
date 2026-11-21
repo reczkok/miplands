@@ -47,6 +47,18 @@ const blocks = await Promise.all(
 
 const ui = await uiOf.create(blocks);
 ui.select(Kind.soil);
+/** With `?light`: the First Light toy, and its corner: the wisps carried as pips, a note, and the one prompt needed now. */
+const lightToy = query.has('light');
+const corner = document.createElement('p');
+corner.style.cssText = 'position:fixed;top:10px;right:14px;margin:0;font-size:15px;line-height:1.5;text-align:right;white-space:pre;pointer-events:none;color:#fff;text-shadow:0 1px 3px #000';
+const pips = corner.appendChild(document.createElement('span'));
+pips.style.cssText = 'display:block;letter-spacing:4px;font-size:18px';
+const noted = corner.appendChild(document.createElement('span'));
+noted.style.display = 'block';
+const needed = corner.appendChild(document.createElement('span'));
+needed.style.display = 'block';
+if (lightToy) document.body.append(corner);
+let cheated = false;
 /** The hour a day begins, the days begun, the hour last frame and the wisps told of. */
 const DAWN = 6;
 let days = 1;
@@ -60,7 +72,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { blocks, upscale, stats, treeBench: query.get('bench') === 'trees', without: quality?.without, tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -71,7 +83,7 @@ web.host(
       if (load) load.scene = performance.now();
       const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
       session = recorder;
-      if (query.has('debug')) Object.assign(window, { loam: stage });
+      if (query.has('debug') || scene.light) Object.assign(window, { loam: stage });
       if (profiling && watching && timing) {
         Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
       }
@@ -156,6 +168,28 @@ web.host(
             scene.player.keys.add(event.code);
           }
           if (event.repeat) return;
+          const { light } = scene;
+          if (light && !brushes.on) {
+            // The toy's keys: E relays, held X the sight, N the dawn, C the star's core, Y a star, F flight a cheat
+            if (event.code === 'KeyE') return light.use();
+            if (event.code === 'KeyX') return light.sight(true);
+            if (event.code === 'KeyC') return light.haul();
+            if (event.code === 'KeyY') {
+              if (!light.star()) ui.tell('No star can fall now');
+              return scene.settle();
+            }
+            if (event.code === 'KeyN') {
+              light.dawn();
+              return scene.settle();
+            }
+            if (event.code === 'KeyF') {
+              if (light.carrying) return ui.tell('Too heavy to fly');
+              if (!scene.player.flying && !cheated) {
+                cheated = true;
+                ui.tell('Free flight is cheating in this toy');
+              }
+            }
+          }
           const command = actions[event.code];
           if (command) {
             const [act, run] = command;
@@ -185,6 +219,7 @@ web.host(
         'keyup',
         (event) => {
           scene.player.keys.delete(event.code);
+          if (event.code === 'KeyX') scene.light?.sight(false);
         },
         listen,
       );
@@ -221,7 +256,12 @@ web.host(
       dawned = hour;
       if (scene.wisps.found > wisps) {
         wisps = scene.wisps.found;
-        ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
+        ui.tell(scene.light ? 'A wisp' : wisps === 1 ? 'A wisp' : `${wisps} wisps`);
+      }
+      if (scene.light && frame.index % 10 === 0) {
+        pips.textContent = '•'.repeat(scene.light.wisps);
+        noted.textContent = scene.light.note;
+        needed.textContent = scene.light.prompt;
       }
 
       if (load) {

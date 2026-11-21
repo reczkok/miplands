@@ -4,13 +4,13 @@ import { expect, it, onTestFinished } from 'vitest';
 import * as blocksOf from '../src/blocks.ts';
 import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
 import * as editorOf from '../src/editor.ts';
-import { createScene } from '../src/scene.ts';
+import { createScene, QUALITY, type Options } from '../src/scene.ts';
 import * as terrainOf from '../src/terrain.ts';
 
-async function recordedScene() {
+async function recordedScene(options?: Options) {
   const { root, log } = recordingRoot();
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
-  const loam = await createScene(root, surface);
+  const loam = await createScene(root, surface, options);
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let frame = 0;
   /** Runs frames, and returns how many dispatches they recorded. */
@@ -93,6 +93,48 @@ it('creates nothing and waits on nothing while it flies fast over new land', asy
   expect(Math.hypot(player.position[0] - fromX, player.position[2] - fromZ)).toBeGreaterThan(400);
   expect(log.counts()).toEqual(counts);
   expect([log.pipelines, log.blocking]).toEqual([pipelines, blocking]);
+});
+
+it('changes Medium’s flight viewport without creating GPU objects', async () => {
+  const scene = await recordedScene(QUALITY.medium);
+  const { loam, log, run } = scene;
+  warmRings(scene);
+  const { player, screen, blocks } = loam;
+  const [x, , z] = player.position.map(Math.floor) as [number, number, number];
+  blocks.adopt(new Uint8Array(VOLUME * VOLUME * STOREYS), x - VOLUME / 2, 0, z - VOLUME / 2);
+  // Hold the camera still so this isolates viewport changes from streaming work.
+  player.update = () => {};
+  const region = screen.regions.hdr;
+  const drawn = () => [region.width, region.height];
+  player.openWings([400, 0, 0]);
+  run(24);
+  expect(drawn()).toEqual([43, 24]);
+  player.toggleFlying();
+  player.velocity[0] = 310;
+  run(24);
+  expect(drawn()).toEqual([43, 24]);
+  const before = log.counts();
+  const { pipelines, blocking } = log;
+  const submitted = log.submissions;
+
+  player.velocity[0] = 350;
+  run(9);
+  expect(region.width).toBeLessThan(43);
+  expect(region.width).toBeGreaterThan(32);
+  run(15);
+  expect(drawn()).toEqual([32, 18]);
+  player.velocity[0] = 310;
+  run(24);
+  expect(drawn()).toEqual([32, 18]);
+  player.velocity[0] = 280;
+  run(24);
+  expect(drawn()).toEqual([43, 24]);
+  player.openWings([400, 0, 0]);
+  run(24);
+  expect(drawn()).toEqual([43, 24]);
+  expect(log.counts()).toEqual(before);
+  expect([log.pipelines, log.blocking]).toEqual([pipelines, blocking]);
+  expect(log.submissions).toBe(submitted + 96);
 });
 
 it("relists the rings over the coarser maps when an edit patches level 0's", () => {

@@ -9,6 +9,8 @@ const SWARM = 16;
 const LIFE = 7;
 /** Lamps whose warm air shows as rising motes, and the motes each sheds a second. */
 const WARMED = 16;
+/** The monuments' thermals that show motes at once. */
+const COLUMNS = 8;
 const MOTES = 5;
 /** Wind streaks a second, per cell a second of speed past `STREAKING`. */
 const STREAKING = 16;
@@ -214,6 +216,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     size: 0.06,
     life: 0.45,
   });
+  // Thermals over the monuments of `?light`: motes rising through each column
+  const columns = Array.from({ length: COLUMNS }, () => {
+    const at: [number, number, number] = [0, 0, 0];
+    const motes = glints.stream(0, { position: at, area: [18, 150, 18], velocity: [0, 16, 0], scatter: 1, color: [2.6, 1.7, 0.7, 1], size: 0.35, life: 3 });
+    return { at, motes };
+  });
   const around: [number, number, number] = [0, 0, 0];
   const flies = glints.stream(0, {
     position: around,
@@ -285,6 +293,19 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         size: 0.05,
         life: 0.4,
       });
+    },
+
+    /** Sends motes up thermal `n`'s column round a point, so many a second. */
+    column(n: number, at: readonly number[], rate: number) {
+      const column = columns[n];
+      if (!column) return;
+      column.motes.rate = rate;
+      column.at.splice(0, 3, at[0]!, at[1]!, at[2]!);
+    },
+
+    /** A burst of glowing sparks at a point. */
+    burst(at: readonly number[], options: { count: number; scatter: number; color: [number, number, number, number]; size: number; life: number }) {
+      glints.burst({ ...options, position: [at[0]!, at[1]!, at[2]!] });
     },
 
     /**
@@ -382,3 +403,5 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
   };
 }
+
+export type Effects = ReturnType<typeof create>;

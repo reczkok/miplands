@@ -178,7 +178,7 @@ export const mixLooks = (look: d.Infer<typeof Look>, other: d.Infer<typeof Look>
 };
 
 /** Where the world's one seed places the origin in the noise. */
-const SEED = d.vec2f(1830, -2440);
+export const SEED = d.vec2f(1830, -2440);
 
 /** A point's land: its height, surface kind, dryness and woods, and the depth of a pond over it. */
 const Ground = d.struct({ height: d.f32, kind: d.u32, dry: d.f32, forest: d.f32, pond: d.f32, lakes: d.f32, warm: d.f32 });
@@ -207,6 +207,18 @@ export const kept = (wavelength: number, spacing: number) => {
  * how many steps a canyon's walls climb in, and how far out per cell of depth they reach.
  */
 const CANYONS = { table: 210, tier: 30, steps: 4, spread: 0.3 };
+/**
+ * Red rock bares where the dry country's shelves or the canyon tableland stand at least this many
+ * cells over the land they rose from, give or take `feather` cells with the patches.
+ */
+const CLAY = { stands: 12, feather: 4 };
+/**
+ * Old lava fills the low ground round a cinder cone up to this many cells over the lowland's floor
+ * at its foot, shallower out to `reach` of its radii, give or take `feather` cells with the patches
+ * and `broken` with a finer field, whose highs over `pockets` keep their turf; trees take it at
+ * `wooded` of their share on grass.
+ */
+const BASALT = { level: 40, reach: 6, feather: 3, broken: 8, pockets: 0.2, wooded: 0.2 };
 const VOLCANO_CELL = 2048;
 const FEATURE_CELL = 896;
 /** On a canyon's floor, one boulder may lie in each square this wide, a shrub in each `SHRUB`, a spire in each `SPIRE`. */
@@ -674,6 +686,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   const highland = std.smoothstep(0.35, 0.65, country.x * inland) * (1 - range.foot);
   const tableland = strata(SEA + CANYONS.table + 70 * perlin2d.sample(q / 2000 + 4.1) + 20 * perlin2d.sample(q / 500 + 1.1), d.f32(CANYONS.tier));
   height = std.mix(height, std.max(height, tableland), highland);
+  const risen = height - lower;
 
   // Canyons: the zero line of a warped field, its distance in cells from its gradient; floors
   // stay dry above the sea
@@ -764,6 +777,8 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     }
   }
   const featureCell = std.floor(p / FEATURE_CELL);
+  // How near the nearest cinder cone stands, in its radii
+  let vent = d.f32(BASALT.reach);
   for (let n = 0; n < 9; n++) {
     const cell = featureCell + d.vec2f(d.f32(n % 3) - 1, d.f32(std.intdiv(n, 3)) - 1);
     randf.seed3(d.vec3f(cell, 29.7));
@@ -772,6 +787,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     const radius = 70 + 70 * randf.sample();
     const top = SEA + 64 + 48 * randf.sample();
     const off = std.distance(p, centre) / radius;
+    if (roll >= 0.22 && roll < 0.7 && country.w > 0.05) vent = std.min(vent, off);
     if (roll < 0.22 && off < 1.6) {
       // A lone mesa: a flat top on cliffs over a skirt of fallen rock
       const cliff = std.smoothstep(1, 0.9, off);
@@ -811,7 +827,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   // Surfaces: beaches, bare heights, red rock in dry country and dark ash; snow and scree follow
   // the slopes in `terrain`
   const bare = height > ALPINE.bare + patchy * 70;
-  const red = ((plateau > 0.25 || highland > 0.5) && height > SEA + 14) || (wall + shoulder * 0.6) * (0.4 + dry) > 0.3 || mesa > 0.5;
+  const red = (risen > CLAY.stands + patchy * CLAY.feather && height > SEA + 14) || (wall + shoulder * 0.6) * (0.4 + dry) > 0.3 || mesa > 0.5;
   let kind = d.u32(Kind.grass);
   if (height < SEA + 1.6 + patchy * 1.5) kind = Kind.sand;
   if (height < SEA - 7) kind = Kind.soil;
@@ -827,8 +843,15 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     kind = shrub;
   }
   if (ash > 0.5 && height > SEA + 3) kind = Kind.ash;
-  // A volcanic field's lowland lies on dark flows of old lava
-  if (country.w * inland * (1 - table) * (1 - range.foot) > 0.5 && kind === Kind.grass && patchy + perlin2d.sample(q / 420 + 6.6) > 0.1) kind = Kind.basalt;
+  // Old lava runs out from a volcanic field's cinder cones into the low ground round them, shallower
+  // further out: the lowland's height over its floor, its swells, hills and knolls, against a level,
+  // broken by pockets of turf
+  const reach = (1 - std.smoothstep(1, BASALT.reach, vent)) * std.saturate(country.w * inland * (1 - table) * (1 - range.foot) * 2);
+  if (kind === Kind.grass && reach > 0) {
+    const over = low.x - (SEA - 10 + inland * 12) + inland * knoll * 4;
+    const pocket = perlin2d.sample(q / 31 + 6.6);
+    if (pocket < BASALT.pockets && over + pocket * BASALT.broken < BASALT.level * reach + patchy * BASALT.feather) kind = Kind.basalt;
+  }
   if (pond > 0) kind = Kind.sand;
 
   // Woods fill the wet valleys and thin out up the slopes; on the ranges they cloak the flanks up to
@@ -843,7 +866,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
     height: std.floor(height),
     kind,
     dry: std.saturate(dry * 0.8 + climbing + patchy * 0.3),
-    forest: (0.02 + woods * (0.65 + clumps * 0.35) * valley) * treeline * std.select(d.f32(1), 0, pond > 0),
+    forest: (0.02 + woods * (0.65 + clumps * 0.35) * valley) * treeline * std.select(d.f32(1), 0, pond > 0) * std.select(d.f32(1), BASALT.wooded, kind === Kind.basalt),
     pond,
     lakes: country.z,
     warm: std.max(country.x, country.z),
@@ -1053,7 +1076,7 @@ const worldTreeOf = (trunk: d.v2i, roll: number, under: d.Infer<typeof Ground>) 
   'use gpu';
   if (under.pond > 0) return d.i32(0);
   if ((under.kind === Kind.sand || under.kind === Kind.grass) && under.height >= SEA && under.height < SEA + 6 && under.warm > 0.3) return std.select(d.i32(-1), d.i32(PALM_TALL), roll < PALMS);
-  if (under.kind !== Kind.grass || under.lakes < 0.5 || under.height >= SEA + 60) return d.i32(0);
+  if ((under.kind !== Kind.grass && under.kind !== Kind.basalt) || under.lakes < 0.5 || under.height >= SEA + 60) return d.i32(0);
   const square = std.bitShiftRight(trunk, d.vec2u(5));
   const own = giantIn(square);
   let grown = own.z === 1 && std.all(std.eq(own.xy, trunk));
@@ -1232,7 +1255,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   if (spacing > GROVE) {
     const world = worldTreeOf(grove.trunk, grove.roll, ground);
     const crowns = grove.roll < densityOf(ground.forest, centre) * CROWN * standing * (1 - barren);
-    if (burnt >= BURNT.charred && world >= 0 && ((kind === Kind.grass && crowns) || world === PALM_TALL || world === GIANT_TALL)) {
+    if (burnt >= BURNT.charred && world >= 0 && (((kind === Kind.grass || kind === Kind.basalt) && crowns) || world === PALM_TALL || world === GIANT_TALL)) {
       const tree = zoned(grove, ground.height, ground.forest);
       height += d.u32(farTopOf(tree, world));
       kind = std.select(std.select(tree.leaf, d.u32(Kind.frond), world === PALM_TALL), d.u32(Kind.rust), fringe);
@@ -1243,7 +1266,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
     if (spacing !== 1) under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
     const growing = densityOf(under.forest, d.vec2f(grove.trunk)) * standing;
     const world = worldTreeOf(grove.trunk, grove.roll, under);
-    const grows = under.kind === Kind.grass && grove.roll < growing;
+    const grows = (under.kind === Kind.grass || under.kind === Kind.basalt) && grove.roll < growing;
     if (burnt >= BURNT.bare && world >= 0 && (grows || world === PALM_TALL || world === GIANT_TALL)) {
       const zone = zoned(grove, under.height, under.forest);
       let tall = zone.tall;

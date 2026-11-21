@@ -14,6 +14,12 @@ export interface World {
   surface?(x: number, z: number): number | undefined;
   /** Whether a cell holds what fast flight cannot pass: the land and what was built, not its trees. Default `solid`. */
   firm?(x: number, y: number, z: number): boolean;
+  /**
+   * Something that may carry open wings along, asked each step while they glide: it sets
+   * `velocity` and answers `'carried'` to move the body by it alone, `'released'` when a tap of
+   * Space let the body go, which then glides on, or nothing to leave the wings to fly.
+   */
+  carry?(position: readonly number[], velocity: number[], view: readonly number[], dt: number, tapped: boolean): 'carried' | 'released' | undefined;
 }
 
 export interface Target {
@@ -156,6 +162,13 @@ const PUSH = 34;
 const SPRINT = 1.1;
 const SPRING = 0.45;
 const FADES = 0.8;
+/**
+ * Carrying something heavy: open wings fall `HEAVY_SINK` times as fast as they would and drag
+ * `HEAVY_DRAG` times harder, so a dive's speed climbs back less; feet walk at `HEAVY_WALK`.
+ */
+const HEAVY_SINK = 2;
+const HEAVY_DRAG = 1.5;
+const HEAVY_WALK = 0.6;
 
 /** The direction a yaw and a pitch look along: yaw 0 faces -z, and a rising yaw turns left. */
 export function facing(yaw: number, pitch: number, out: [number, number, number] = [0, 0, 0]) {
@@ -194,6 +207,8 @@ export function create(world: World) {
   const piece: [number, number, number] = [0, 0, 0];
   const course: [number, number, number] = [0, 0, 0];
   let spaceWas = false;
+  /** Whether the body carries something heavy: no wisp lifts it, and its wings sink faster. */
+  let heavy = false;
   /** How fast the view turns, smoothed, for the camera to bank with, and the turn since the last update. */
   let turning = 0;
   let turned = 0;
@@ -262,6 +277,13 @@ export function create(world: World) {
     }
 
     swimming = world.wet(position[0], position[1] + 0.6, position[2]);
+    const carriedBy = gliding ? world.carry?.(position, velocity, facing(yaw, pitch), dt, keys.has('Space') && !spaceWas) : undefined;
+    if (carriedBy) spaceWas = keys.has('Space');
+    if (carriedBy === 'carried') {
+      const stopped = travel([velocity[0] * dt, velocity[1] * dt, velocity[2] * dt]);
+      for (let axis = 0; axis < 3; axis++) if (stopped & (1 << axis)) velocity[axis] = 0;
+      return;
+    }
     // Space in a fall opens the wings; again, closes them
     const space = keys.has('Space');
     const tapped = space && !spaceWas;
@@ -286,7 +308,7 @@ export function create(world: World) {
       return;
     }
 
-    const speed = ((swimming ? SWIM : WALK) * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
+    const speed = ((swimming ? SWIM : WALK) * (heavy ? HEAVY_WALK : 1) * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
     if (grounded && keys.has('Space')) rising = JUMP * (1 + surge * SPRING);
     if (swimming) rising = keys.has('Space') ? 2.3 : Math.max(-1.2, rising - 3 * dt);
     else rising -= GRAVITY * dt;
@@ -503,7 +525,7 @@ export function create(world: World) {
         const b = Math.sin(turn) / sin;
         for (let axis = 0; axis < 3; axis++) velocity[axis] = (course[axis]! * a + want[axis]! * b) * speed;
       }
-      let drag = DRAG * speed + DRAG_SQUARED * speed * speed;
+      let drag = (DRAG * speed + DRAG_SQUARED * speed * speed) * (heavy ? HEAVY_DRAG : 1);
       // A stoop's tucked wings drag less
       if (carried > 0) drag *= 1 - carried * (1 - TUCK_DRAG);
       const slowed = Math.max(0, speed - drag * dt) / speed;
@@ -512,7 +534,7 @@ export function create(world: World) {
     // The wings fly through the air, and rising air carries them up with it, as far as the ceiling
     const lift = position[1] < CEILING ? (world.updraft?.(position[0], position[1], position[2]) ?? 0) : 0;
     move[0] = velocity[0] * dt;
-    move[1] = (velocity[1] + lift) * dt;
+    move[1] = ((heavy && velocity[1] < 0 ? velocity[1] * HEAVY_SINK : velocity[1]) + lift) * dt;
     move[2] = velocity[2] * dt;
     const stopped = travel(move);
     for (let axis = 0; axis < 3; axis++) if (stopped & (1 << axis)) velocity[axis] = 0;
@@ -565,6 +587,10 @@ export function create(world: World) {
     get gliding() {
       return gliding;
     },
+    /** Whether the body stood on the ground at its last step. */
+    get grounded() {
+      return grounded && !gliding && !flying;
+    },
     /** Whether the body swam at its last step. */
     get swimming() {
       return swimming;
@@ -584,8 +610,18 @@ export function create(world: World) {
       return tuck;
     },
 
+    /** Whether the body carries something heavy: its wings sink about twice as fast and no wisp lifts it. */
+    get heavy() {
+      return heavy;
+    },
+    set heavy(value: boolean) {
+      heavy = value;
+      if (heavy) surge = 0;
+    },
+
     /** A caught wisp: a kick along the view on open wings, a sprint and a higher jump on foot. */
     boost() {
+      if (heavy) return;
       surge = 1;
       if (!gliding) return;
       const want = facing(yaw, pitch, direction);
