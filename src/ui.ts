@@ -1,3 +1,4 @@
+import { Kind } from './cells.ts';
 import { COLORS } from './land.ts';
 
 /** What keys 1 to 7 place, by kind. */
@@ -28,16 +29,16 @@ export async function create(patterns: readonly ImageBitmap[]) {
   const canvas = new OffscreenCanvas(SIDE, SIDE);
   const context = canvas.getContext('2d', { willReadFrequently: true })!;
 
+  const wood = css(Kind.wood, 3);
   const slots = await Promise.all(
     NAMES.map(async (name, n) => {
-      const kind = n + 1;
+      const kind = n + Kind.soil;
       context.drawImage(patterns[kind]!, 0, 0, SIDE, SIDE);
       const image = context.getImageData(0, 0, SIDE, SIDE);
-      const tint = css(kind, kind === 5 ? 1.4 : 3);
-      const wood = css(6, 3);
+      const tint = css(kind, kind === Kind.lamp ? 1.4 : 3);
       for (let at = 0; at < image.data.length; at += 4) {
         const detail = Math.max(0.35, 1 + ((image.data[at]! / 255) * 2 - 1) * 1.6);
-        const glass = kind === 5 ? image.data[at + 1]! / 255 : 1;
+        const glass = kind === Kind.lamp ? image.data[at + 1]! / 255 : 1;
         for (let c = 0; c < 3; c++) {
           image.data[at + c] = (tint[c]! * glass + wood[c]! * (1 - glass)) * detail;
         }
@@ -69,7 +70,7 @@ export async function create(patterns: readonly ImageBitmap[]) {
   return {
     /** Marks the slot of the kind that placing puts down. */
     select(kind: number) {
-      slots.forEach((slot, n) => slot.classList.toggle('chosen', n + 1 === kind));
+      slots.forEach((slot, n) => slot.classList.toggle('chosen', n + Kind.soil === kind));
       // The bar shows itself as the choice changes, then steps back
       bar.classList.remove('idle');
       clearTimeout(rested);

@@ -94,7 +94,7 @@ export const heatOf = (t: number) => {
 };
 
 /** How many seconds a second a mushroom of `scale` lives through: slower the larger it is. It runs on the CPU too. */
-export const clockOf = (scale: number) => {
+const clockOf = (scale: number) => {
   'use gpu';
   return 1 / std.sqrt(scale / CLOCKED);
 };
@@ -292,7 +292,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const bake = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= BILLOWS || id.y >= BILLOWS) return;
       const at = ((d.vec2f(id.xy) + 0.5) / BILLOWS) * TILE;
       const t = at / TILE;
       // Each copy's value and gradient in x, y; the blend's weights change across the tile too
@@ -327,7 +326,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   };
   const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 16 });
   const bursts = Array.from({ length: PLUMES }, () => ({ origin: d.vec3f(), scale: 1, radius: 0, at: -1e9 }));
-  const heights = new Float32Array(RING * PLUMES);
+  const heights = new Float32Array(RING);
   const ways = new Float32Array(WAYS * STEPS);
   let now = 0;
   let next = 0;
@@ -378,7 +377,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       in: { id: d.builtin.globalInvocationId },
     })(({ id }) => {
       'use gpu';
-      if (id.x >= ALL) return;
       const plume = std.intdiv(id.x, EACH);
       const slot = id.x % EACH;
       const nth = d.f32(slot);
@@ -391,11 +389,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       if (t >= 0 && slot >= PUFFS + RING && shockOf(t) < SHOCKS + 200) puff = shocked(burst.origin, burst.scale, slot - PUFFS - RING, t, plume * WAYS * STEPS);
       // A puff fades as the eye comes into it and is gone before the eye is inside it, so flying
       // through the cloud never fills the view with puffs
-      const near = std.smoothstep(0.7, 1.6, std.distance(puff.position, cameras.current.$.position) / std.max(puff.size, 1e-3));
+      const distance = std.distance(puff.position, cameras.current.$.position);
+      const near = std.smoothstep(0.7, 1.6, distance / std.max(puff.size, 1e-3));
       puff.alpha *= near;
       if (puff.alpha < 0.004) puff.size = 0;
       placed.$[id.x] = Puff(puff);
-      keyed.$[id.x] = std.select(d.f32(0), std.distance(puff.position, cameras.current.$.position), puff.size > 0);
+      keyed.$[id.x] = std.select(d.f32(0), distance, puff.size > 0);
     }),
   });
 
@@ -412,7 +411,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     })(({ id }) => {
       'use gpu';
       const plume = id.y;
-      if (id.x >= PUFFS + RING || plume >= PLUMES) return;
       const index = plume * EACH + id.x;
       const puff = placed.$[index];
       if (puff.size <= 0 || puff.alpha <= 0) return;
@@ -483,7 +481,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     }
     // Round as a ball facing the eye, bent towards where the puff faces in its plume, and bumped by its billows
     const facingEye = std.cross(corner.right, corner.up);
-    const ball = corner.right * corner.local.x + corner.up * corner.local.y + facingEye * std.sqrt(std.max(1 - across * across, 0));
+    const facing = std.sqrt(std.max(1 - across * across, 0));
+    const ball = corner.right * corner.local.x + corner.up * corner.local.y + facingEye * facing;
     const bumped = std.clamp(slope, d.vec2f(-3), d.vec2f(3)) * BUMPY;
     const normal = std.normalize(corner.normal + ball * 0.8 - corner.right * bumped.x - corner.up * bumped.y);
     // Smoke lets light wrap a little past its edge; the hollows between billows see less sky
@@ -491,7 +490,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     const hollow = 0.85 + 0.15 * std.saturate(billow * 2 + 0.5);
     // Rolling fire: white hot where the plume faces the eye, cooling through orange to red on its
     // silhouette and underside, with a dull glow lingering inside it
-    const facing = std.sqrt(std.max(1 - across * across, 0));
     const plumeFacing = std.saturate(std.dot(corner.normal, facingEye));
     const core = plumeFacing * plumeFacing * std.mix(0.6, 1, facing) * (1 - 0.6 * std.saturate(-normal.y)) * (0.75 + 0.5 * lump);
     const heat = std.saturate(corner.heat * (0.5 + 4.5 * core));
@@ -555,11 +553,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   return {
     cores,
     drawing,
-    /** Whether a plume or its ring is in the air. */
-    get shown() {
-      return shown();
-    },
-
     /**
      * Raises a plume of a blast's `scale` and its ring from the burst at `at` of a crater `radius`
      * wide, in place of the oldest. `heightAt` gives the land's height where the ring's dust
@@ -569,12 +562,14 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       for (let index = 0; index < RING; index++) {
         const angle = index * GOLDEN;
         const front = DUST.ends * ((index + 0.5) / RING) * RING_FRONT.reach * radius;
-        heights[next * RING + index] = heightAt(at[0]! + Math.cos(angle) * front, at[2]! + Math.sin(angle) * front) ?? -1e9;
+        heights[index] = heightAt(at[0]! + Math.cos(angle) * front, at[2]! + Math.sin(angle) * front) ?? -1e9;
       }
-      grounds.write(Array.from(heights));
+      grounds.write(heights, { startOffset: next * heights.byteLength });
       for (let way = 0; way < WAYS; way++) {
         const angle = ((way + 0.5) * Math.PI * 2) / WAYS;
-        for (let step = 0; step < STEPS; step++) ways[way * STEPS + step] = heightAt(at[0]! + Math.cos(angle) * step * STEP, at[2]! + Math.sin(angle) * step * STEP) ?? -1e9;
+        const x = Math.cos(angle);
+        const z = Math.sin(angle);
+        for (let step = 0; step < STEPS; step++) ways[way * STEPS + step] = heightAt(at[0]! + x * step * STEP, at[2]! + z * step * STEP) ?? -1e9;
       }
       shockHeights.write(ways.buffer, { startOffset: next * WAYS * STEPS * 4, endOffset: (next + 1) * WAYS * STEPS * 4 });
       bursts[next] = { origin: d.vec3f(at[0]!, at[1]!, at[2]!), scale, radius, at: now };
@@ -589,8 +584,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const pass = frame.encoder.beginComputePass();
       if (!baked) bake.with(pass).dispatchWorkgroups(BILLOWS / 8, BILLOWS / 8);
       baked = true;
-      place.with(pass).dispatchWorkgroups(Math.ceil(ALL / 64));
-      hide.with(pass).dispatchWorkgroups(Math.ceil((PUFFS + RING) / 64), PLUMES);
+      place.with(pass).dispatchWorkgroups(ALL / 64);
+      hide.with(pass).dispatchWorkgroups((PUFFS + RING) / 64, PLUMES);
       sort.sort(pass);
       pass.end();
     },
@@ -608,5 +603,3 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
   };
 }
-
-export type Plume = ReturnType<typeof create>;

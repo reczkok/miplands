@@ -163,7 +163,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
   const plumes = plumeOf.create(root, view);
-  const heavy = [shells];
   /** The seconds the effects have run, and until when a big charge's are about. */
   let clockTime = 0;
   let heavyUntil = -1;
@@ -176,6 +175,9 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     shade: air,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
+  const ordinary = [chips, dust, vapours, glints, winds];
+  const withShells = [...ordinary, shells];
+  const owned = [plumes, ...withShells];
   const gustAt: [number, number, number] = [0, 0, 0];
   const gustSpeed: [number, number, number] = [0, 0, 0];
   const gusts = winds.stream(0, {
@@ -363,7 +365,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       flies.rate = night ? SWARM : 0;
       clockTime += frame.dt;
       const pass = frame.encoder.beginComputePass();
-      const systems = clockTime <= heavyUntil ? [chips, dust, vapours, glints, winds, ...heavy] : [chips, dust, vapours, glints, winds];
+      const systems = clockTime <= heavyUntil ? withShells : ordinary;
       for (const system of systems) system.spawn(pass);
       for (let steps = sim.advance(frame.dt); steps > 0; steps--) {
         for (const system of systems) system.step(pass);
@@ -373,10 +375,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       plumes.record(frame);
     },
 
-    initAsync: () => Promise.all([plumes, chips, dust, vapours, glints, winds, ...heavy].map((system) => system.initAsync())),
+    initAsync: () => Promise.all(owned.map((system) => system.initAsync())),
 
     destroy() {
-      for (const system of [plumes, chips, dust, vapours, glints, winds, ...heavy]) system.destroy();
+      for (const system of owned) system.destroy();
     },
   };
 }

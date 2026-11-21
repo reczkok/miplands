@@ -4,7 +4,9 @@ import { EYE, facing, type Player } from './player.ts';
 import { SPAWN, type Loam } from './scene.ts';
 import { HOURS, towards } from './sky.ts';
 
-export const [DAWN, NOON, GOLDEN, NIGHT] = HOURS;
+const [DAWN, NOON, GOLDEN, NIGHT] = HOURS;
+export { DAWN, GOLDEN };
+
 export interface View {
   name: string;
   hour: number;
@@ -42,8 +44,32 @@ const HOMEWARD = Math.atan2(-(HOME_X - SUMMIT[0]), -(HOME_Z - SUMMIT[1]));
 const MOON = towards(NIGHT);
 const MOONWARD = Math.atan2(-MOON.x, -MOON.z);
 /** Towards the low sun at golden hour, through the trees behind the start. */
-const SUN = towards(17.6);
+const SUN = towards(GOLDEN);
 const SUNWARD = Math.atan2(-SUN.x, -SUN.z);
+
+const lavaBank = {
+  at: BANK,
+  yaw: SPAWN.yaw + 0.3,
+  lift: 8,
+  pitch: -0.45,
+  before(loam, x, _y, z) {
+    loam.fluid.pour(x + AHEAD_X * 9, z + AHEAD_Z * 9, { lava: 3, reach: 1.5, seconds: 8 });
+  },
+} satisfies Omit<View, 'name' | 'hour'>;
+
+const vent = { at: [CRATER[0] + 45, CRATER[1]], lift: 6, yaw: Math.PI / 2, pitch: -0.35, wait: 12 } as const;
+
+const flank = {
+  hour: 17,
+  at: [CRATER[0] + 150, CRATER[1]],
+  lift: 14,
+  yaw: Math.PI / 2,
+  pitch: -0.2,
+  before(loam, x, _y, z) {
+    const [bx, bz] = [x - 26, z];
+    loam.blast([bx + 0.5, loam.blocks.ground(bx, bz), bz + 0.5], 6);
+  },
+} satisfies Omit<View, 'name'>;
 
 export const VIEWS: View[] = [
   { name: 'hero-dawn', hour: DAWN },
@@ -101,62 +127,12 @@ export const VIEWS: View[] = [
     },
     wait: 12,
   },
-  {
-    name: 'lava-shore',
-    hour: GOLDEN,
-    at: BANK,
-    yaw: SPAWN.yaw + 0.3,
-    lift: 8,
-    pitch: -0.45,
-    before(loam, x, _y, z) {
-      // Lava welling on the bank a few cells from the water, running down into it
-      loam.fluid.pour(x + AHEAD_X * 9, z + AHEAD_Z * 9, { lava: 3, reach: 1.5, seconds: 8 });
-    },
-    wait: 6,
-  },
-  {
-    name: 'lava-night',
-    hour: NIGHT,
-    at: BANK,
-    yaw: SPAWN.yaw + 0.3,
-    lift: 8,
-    pitch: -0.45,
-    before(loam, x, _y, z) {
-      loam.fluid.pour(x + AHEAD_X * 9, z + AHEAD_Z * 9, { lava: 3, reach: 1.5, seconds: 8 });
-    },
-    wait: 8,
-  },
-  // Into the volcano's crater from its wall, the vent's lava spread over the floor
-  { name: 'vent', hour: GOLDEN, at: [CRATER[0] + 45, CRATER[1]], lift: 6, yaw: Math.PI / 2, pitch: -0.35, wait: 12 },
-  { name: 'vent-night', hour: NIGHT, at: [CRATER[0] + 45, CRATER[1]], lift: 6, yaw: Math.PI / 2, pitch: -0.35, wait: 12 },
-  {
-    // A charge blasted into the volcano's flank, lava welling out of the hole and down the slope
-    name: 'flank',
-    hour: 17,
-    at: [CRATER[0] + 150, CRATER[1]],
-    lift: 14,
-    yaw: Math.PI / 2,
-    pitch: -0.2,
-    before(loam, x, _y, z) {
-      const [bx, bz] = [x - 26, z];
-      loam.blast([bx + 0.5, loam.blocks.ground(bx, bz), bz + 0.5], 6);
-    },
-    wait: 8,
-  },
-  {
-    // The same flow half a minute on: stalled, crusted from its edges and setting into rock
-    name: 'flank-cooled',
-    hour: 17,
-    at: [CRATER[0] + 150, CRATER[1]],
-    lift: 14,
-    yaw: Math.PI / 2,
-    pitch: -0.2,
-    before(loam, x, _y, z) {
-      const [bx, bz] = [x - 26, z];
-      loam.blast([bx + 0.5, loam.blocks.ground(bx, bz), bz + 0.5], 6);
-    },
-    wait: 35,
-  },
+  { ...lavaBank, name: 'lava-shore', hour: GOLDEN, wait: 6 },
+  { ...lavaBank, name: 'lava-night', hour: NIGHT, wait: 8 },
+  { ...vent, name: 'vent', hour: GOLDEN },
+  { ...vent, name: 'vent-night', hour: NIGHT },
+  { ...flank, name: 'flank', wait: 8 },
+  { ...flank, name: 'flank-cooled', wait: 35 },
   {
     // Down in a big crater blasted into the flank twenty cells uphill, looking up its far wall:
     // the rock it undercuts and the slope past the hand-over stand whole, no sky through them
@@ -213,7 +189,7 @@ export const VIEWS: View[] = [
     hour: NIGHT,
     lift: 1,
     pitch: -0.2,
-    before(loam, x, y, z) {
+    before(loam, x, _y, z) {
       const [ax, az] = [x - 7, z - 5];
       const at = loam.blocks.ground(ax, az);
       loam.put(ax, at, az, Kind.wood);
@@ -302,7 +278,7 @@ export const VIEWS: View[] = [
   // Long shadows of trees over the meadow, where the first cascade gives way to the second
   { name: 'cascade-edge', hour: 17.3, lift: 6, yaw: SPAWN.yaw + 0.6, pitch: -0.3, crop: [0.5, 0.47] },
   // Light shafts through the trees towards the setting sun
-  { name: 'shafts', hour: 17.6, lift: 1, yaw: SUNWARD, pitch: Math.asin(SUN.y) * 0.7, wait: 0.5 },
+  { name: 'shafts', hour: GOLDEN, lift: 1, yaw: SUNWARD, pitch: Math.asin(SUN.y) * 0.7, wait: 0.5 },
   // Standing in the grass, looking straight down and half way down
   { name: 'look-down', hour: GOLDEN, pitch: -1.55 },
   { name: 'look-slant', hour: NOON, pitch: -0.79 },

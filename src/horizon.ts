@@ -45,7 +45,6 @@ const Aim = d.struct({
   way: d.vec2f,
   climb: d.f32,
   /** Casters nearer than this the cascades hold; the second answer leaves them out. */
-  near: d.f32,
   levels: d.u32,
   /** Each level's column (0, 0) when it was last traced, which its casters keep. */
   origins: d.arrayOf(d.vec4i, LEVELS),
@@ -130,8 +129,8 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
       in: { id: d.builtin.globalInvocationId },
     })(({ id }) => {
       'use gpu';
-      if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
       if (((aim.$.levels >>> id.z) & 1) === 0) return;
+      const reach = d.f32(near);
       const level = d.i32(id.z);
       const spacing = d.f32(d.i32(1) << id.z);
       const from = d.vec2f(aim.$.origins[level].xy) + (d.vec2f(id.xy) + 0.5) * spacing;
@@ -226,7 +225,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
               allBand = band;
               allAt = start;
             }
-            if (along >= aim.$.near && fit > farFit) {
+            if (along >= reach && fit > farFit) {
               farFit = fit;
               farBand = band;
               farAt = start;
@@ -236,9 +235,9 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         last = std.copy(crossed);
         const shade = land - along * climb;
         if (shade > all.x - all.y * climb) all = d.vec2f(land, along);
-        if (along >= aim.$.near && shade > far.x - far.y * climb) far = d.vec2f(land, along);
+        if (along >= reach && shade > far.x - far.y * climb) far = d.vec2f(land, along);
         // Nothing farther can rise over the shade found past the cascades' reach
-        if (along >= aim.$.near && CEILING - along * climb < far.x - far.y * climb) break;
+        if (along >= reach && CEILING - along * climb < far.x - far.y * climb) break;
         along += step;
       }
       written.$[own] = Column({
@@ -346,7 +345,7 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   let next = 0;
   let frames = 0;
   let travel = 0;
-  let pending = levels;
+  let first = true;
   /** The levels refilled since they were last traced. */
   let waiting = 0;
   const sun = [0, 0, 0];
@@ -364,11 +363,11 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
      */
     record(frame: Frame, towards: ArrayLike<number>, refilled: number) {
       const moved = Math.hypot(towards[0]! - sun[0]!, towards[1]! - sun[1]!, towards[2]! - sun[2]!);
-      if (moved > JUMP) pending = levels;
       for (let axis = 0; axis < 3; axis++) sun[axis] = towards[axis]!;
       travel = Math.min(travel + moved, TRAVEL * LEVELS);
       const due = refilled === 0 || (waiting & refilled) !== 0 ? waiting : 0;
-      let traced = (due | pending) & levels;
+      let traced = first || moved > JUMP ? levels : due & levels;
+      first = false;
       const turns = Math.max(Math.floor(travel / TRAVEL), ++frames >= EVERY ? 1 : 0);
       if (turns > 0) {
         for (let turn = 0; turn < turns; turn++) traced |= 1 << ((next + turn) % LEVELS);
@@ -376,7 +375,6 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         travel = Math.max(travel - turns * TRAVEL, 0);
         frames = 0;
       }
-      pending = 0;
       waiting = (waiting | refilled) & ~traced;
       if (traced === 0) return;
       for (let level = 0; level < LEVELS; level++) {
@@ -388,7 +386,6 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
       aim.write({
         way: d.vec2f(towards[0]! / across, towards[2]! / across),
         climb: towards[1]! / across,
-        near,
         levels: traced,
         origins,
       });
@@ -404,5 +401,3 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
     },
   };
 }
-
-export type Horizon = ReturnType<typeof create>;

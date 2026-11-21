@@ -16,8 +16,51 @@ export interface World {
   firm?(x: number, y: number, z: number): boolean;
 }
 
+export interface Target {
+  x: number;
+  y: number;
+  z: number;
+  nx: number;
+  ny: number;
+  nz: number;
+}
+
+const firstAxis = (next: readonly number[]) => next.indexOf(Math.min(...next));
+const lastAxis = ([x, y, z]: readonly number[]) => x! < y! ? (x! < z! ? 0 : 2) : y! < z! ? 1 : 2;
+
+export function aimAlong(
+  from: readonly number[],
+  direction: readonly number[],
+  reach: number,
+  world: Pick<World, 'solid'>,
+  hit: Target & { found: boolean },
+  tie: 'first' | 'last' = 'first',
+) {
+  const axisOf = tie === 'first' ? firstAxis : lastAxis;
+  const cell = from.map(Math.floor);
+  const side = direction.map((along) => (along >= 0 ? 1 : -1));
+  const stride = direction.map((along) => Math.abs(1 / along));
+  const next = from.map((at, axis) => (side[axis]! > 0 ? cell[axis]! + 1 - at : at - cell[axis]!) * stride[axis]!);
+  let entered = -1;
+  hit.found = false;
+  for (let distance = 0; distance <= reach; ) {
+    if (world.solid(cell[0]!, cell[1]!, cell[2]!)) {
+      [hit.x, hit.y, hit.z] = cell as [number, number, number];
+      hit.nx = entered === 0 ? -side[0]! : 0;
+      hit.ny = entered === 1 ? -side[1]! : 0;
+      hit.nz = entered === 2 ? -side[2]! : 0;
+      hit.found = true;
+      return;
+    }
+    entered = axisOf(next);
+    distance = next[entered]!;
+    next[entered]! += stride[entered]!;
+    cell[entered]! += side[entered]!;
+  }
+}
+
 /** How far the player reaches to dig and place, in cells. */
-export const REACH = 5;
+const REACH = 5;
 const RADIUS = 0.28;
 const HEIGHT = 1.75;
 export const EYE = 1.6;
@@ -100,11 +143,13 @@ const SPRING = 0.45;
 const FADES = 0.8;
 
 /** The direction a yaw and a pitch look along: yaw 0 faces -z, and a rising yaw turns left. */
-export const facing = (yaw: number, pitch: number): [number, number, number] => [
-  -Math.sin(yaw) * Math.cos(pitch),
-  Math.sin(pitch),
-  -Math.cos(yaw) * Math.cos(pitch),
-];
+export function facing(yaw: number, pitch: number, out: [number, number, number] = [0, 0, 0]) {
+  const level = Math.cos(pitch);
+  out[0] = -Math.sin(yaw) * level;
+  out[1] = Math.sin(pitch);
+  out[2] = -Math.cos(yaw) * level;
+  return out;
+}
 
 /**
  * Creates the player: a body that walks, jumps, swims and flies through `world`, and the cell it
@@ -112,6 +157,7 @@ export const facing = (yaw: number, pitch: number): [number, number, number] => 
  */
 export function create(world: World) {
   const position: [number, number, number] = [0, 0, 0];
+  const direction: [number, number, number] = [0, 0, 0];
   const keys = new Set<string>();
   /** The filled cell in reach along the view, and the side of it that faces the eye. */
   const aim = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
@@ -185,7 +231,8 @@ export function create(world: World) {
     const alongX = right * Math.cos(yaw) - forward * Math.sin(yaw);
     const alongZ = -right * Math.sin(yaw) - forward * Math.cos(yaw);
     if (flying) {
-      fly(dt, alongX / Math.max(1, Math.hypot(forward, right)), alongZ / Math.max(1, Math.hypot(forward, right)));
+      const scale = Math.max(1, Math.hypot(forward, right));
+      fly(dt, alongX / scale, alongZ / scale);
       rising = 0;
       swimming = false;
       return;
@@ -204,7 +251,7 @@ export function create(world: World) {
       pushZ = velocity[2];
     } else if (tapped && !grounded && !swimming && rising < -3) {
       gliding = true;
-      const [dx, , dz] = facing(yaw, 0);
+      const [dx, , dz] = facing(yaw, 0, direction);
       const ahead = Math.max(OPENING, Math.hypot(pushX + alongX * WALK, pushZ + alongZ * WALK));
       velocity.splice(0, 3, dx * ahead, rising, dz * ahead);
     }
@@ -406,7 +453,7 @@ export function create(world: World) {
    */
   function glide(dt: number) {
     velocity[1] -= GRAVITY * dt;
-    const want = facing(yaw, pitch);
+    const want = facing(yaw, pitch, direction);
     for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * PUSH * surge * dt;
     const speed = Math.hypot(...velocity);
     if (speed > 1e-4) {
@@ -445,32 +492,9 @@ export function create(world: World) {
     }
   }
 
-  /** Walks the cells along the view from the eye until a filled one. */
   function look() {
     const eye = [position[0], position[1] + eyeHeight(), position[2]];
-    const direction = facing(yaw, pitch);
-    const cell = eye.map(Math.floor);
-    const side = direction.map((along) => (along >= 0 ? 1 : -1));
-    const stride = direction.map((along) => Math.abs(1 / along));
-    const next = eye.map(
-      (at, axis) => (side[axis]! > 0 ? cell[axis]! + 1 - at : at - cell[axis]!) * stride[axis]!,
-    );
-    let entered = -1;
-    aim.found = false;
-    for (let distance = 0; distance <= REACH; ) {
-      if (world.solid(cell[0]!, cell[1]!, cell[2]!)) {
-        [aim.x, aim.y, aim.z] = cell as [number, number, number];
-        aim.nx = entered === 0 ? -side[0]! : 0;
-        aim.ny = entered === 1 ? -side[1]! : 0;
-        aim.nz = entered === 2 ? -side[2]! : 0;
-        aim.found = true;
-        return;
-      }
-      entered = next.indexOf(Math.min(...next));
-      distance = next[entered]!;
-      next[entered] += stride[entered]!;
-      cell[entered] += side[entered]!;
-    }
+    aimAlong(eye, facing(yaw, pitch, direction), REACH, world, aim);
   }
 
   return {
@@ -528,7 +552,7 @@ export function create(world: World) {
     boost() {
       surge = 1;
       if (!gliding) return;
-      const want = facing(yaw, pitch);
+      const want = facing(yaw, pitch, direction);
       for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * KICK;
     },
 

@@ -1,5 +1,5 @@
 import { HEIGHT_MASK, VOLUME } from '../src/cells.ts';
-import { LEVEL } from '../src/land.ts';
+import { LEVEL } from '../src/cells.ts';
 import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';
 import type { stage } from './shoot.ts';
 
@@ -63,7 +63,7 @@ export async function farFaults(shot: Shot, was?: Awaited<ReturnType<typeof word
         if (examples.length < 12) {
           const [x, z] = [window[0]! + wx, window[1]! + wz];
           const held = Number.isNaN(mean) ? 'past the window' : `window depth ${mean.toFixed(2)}`;
-          examples.push(`    level ${level} at ${x}, ${z}: kind ${word & 3}, share ${((word >>> 2) & 0xff) / 255}, surface ${surface.toFixed(2)}, bed ${bed}, ${held}, tile slot ${terrain.poolOf(Math.floor(x / 16), Math.floor(z / 16))}`);
+          examples.push(`    level ${level} at ${x}, ${z}: kind ${word & 3}, surface ${surface.toFixed(2)}, bed ${bed}, ${held}, tile slot ${terrain.poolOf(Math.floor(x / 16), Math.floor(z / 16))}`);
         }
       }
     }

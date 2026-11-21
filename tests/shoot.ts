@@ -160,7 +160,10 @@ function blocks() {
   }));
 }
 
-/** A scene on dawn.node drawing into a texture, stepped by hand. */
+export function withoutOf(value: string | undefined): Options['without'] {
+  return value?.split(',').filter((part) => part === 'twigs' || part === 'leaves');
+}
+
 /**
  * With `SEEDED=1`, fixes what a run takes from outside the frames: `Math.random` restarts from one
  * seed and `performance.now` advances 0.05 ms a call, so time-budgeted work does as much each frame.

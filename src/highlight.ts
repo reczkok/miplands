@@ -2,7 +2,7 @@ import { cameras, passes } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { AXES, cornerOf, sidesOf, towards } from './faces.ts';
 
-const Edge = d.struct({ position: d.vec4f, world: d.vec3f, across: d.vec2f });
+const Edge = d.struct({ position: d.vec4f, across: d.vec2f });
 const Seen = d.struct({ color: d.vec4f });
 
 /** Creates the outline of the cell the player aims at: dark edges just over the block's own. */
@@ -32,7 +32,6 @@ export function create(root: TgpuRoot) {
         const world = cell.$.xyz + 0.5 + (out - 0.5) * 1.006;
         return Edge({
           position: cameras.current.$.viewProjection * d.vec4f(world, 1) * cell.$.w,
-          world,
           across,
         });
       },

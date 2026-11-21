@@ -4,7 +4,7 @@ import { BENCH } from '../src/recipes.ts';
 import { stage } from './shoot.ts';
 
 // The bench's trees from under their crowns at eye height, a few cells from the trunk, looking up
-// into the wood and sideways along the roots, at noon and at dusk. Saved under shots/bench/ as
+// into the wood and sideways at the trunk's foot, at noon and at dusk. Saved under shots/bench/ as
 // under-{species}-{up|side}-{noon|dusk}. ONLY names trees to shoot, such as ONLY=giant.
 const [W, H] = [1280, 720];
 const VIEWS = {
@@ -15,7 +15,7 @@ const VIEWS = {
 
 it('shoots the bench from under its crowns', async () => {
   mkdirSync('shots/bench', { recursive: true });
-  const shot = await stage(W, H, { bench: 'trees', aim: false });
+  const shot = await stage(W, H, { treeBench: true, aim: false });
   const { loam } = shot;
   const { player, blocks } = loam;
   player.toggleFlying();

@@ -1,11 +1,11 @@
 import { cameras, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
-import { barky, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME } from './cells.ts';
+import { barky, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
 import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
-import { ALPINE, bareSlopeAt, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, recipeTrees, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
+import { ALPINE, bareSlopeAt, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
 /** Tiles whose water the GPU keeps: 8 MiB, and as much again for their water at rest. */
 export const POOLS = 8192;
@@ -29,7 +29,7 @@ export const SHELVES = 0x3f;
  * fastest, then from `RESTS` on each slot's water at rest; then the store of the slots' records,
  * a slot's block from its first words, and its counters.
  */
-export const Pools = d.struct({
+const Pools = d.struct({
   depths: d.arrayOf(d.f32, 2 * RESTS),
   heap: heapOf(RECORDED.blocks.length),
   words: d.arrayOf(d.u32, wordsFor(0, POOLS, RECORDED)),
@@ -66,7 +66,7 @@ const TREETOP = 16;
  * most 12 columns from the eye and its side reaches 128, so what it serves lies well inside it
  * wherever it stands, and a point is read from the same level before and after a level moves.
  */
-export const SERVES = 40;
+const SERVES = 40;
 /** Words of four voxels along the volume's x. */
 const ROW = VOLUME / 4;
 /** The shelter field's texels: one to every second column, and to every fourth cell up. */
@@ -165,7 +165,7 @@ export interface Editing {
   readonly recipes: Recipes;
 }
 /** What an editor puts into the volume and maps this frame, for the terrain's `Where`. */
-export interface Edits {
+interface Edits {
   edits: number;
   /** How many places of the edited land fill again and are laid again over the maps, as they changed. */
   patches: number;
@@ -247,12 +247,6 @@ export interface Editor {
   initAsync(): Promise<unknown>;
   destroy(): void;
 }
-
-/** Whether a kind is a tree's: its trunk, bark or leaves. */
-export const treeKind = (kind: number) => {
-  'use gpu';
-  return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark) || barky(kind) || kind === Kind.frond;
-};
 
 /**
  * How far an offset from the eye reaches for the levels: square across the land, so each level's
@@ -395,7 +389,7 @@ function recordsOver(pool: TgpuMutable<typeof Pools>, store: Runs) {
 
   return { store, blockOf, entryOf, firstIn, countIn, roofIn, floorOf, ceilingOf, valueOf, setValue, flowsOf, setFlows };
 }
-export type Records = ReturnType<typeof recordsOver>;
+type Records = ReturnType<typeof recordsOver>;
 
 /**
  * Creates the terrain's data: a map of packed columns per clipmap level and a volume of voxels
@@ -461,8 +455,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const oaksFrom = tgpu.workgroupVar(d.vec2i);
   /** The highest cell over the ground any of the workgroup's oaks reaches, from 0 as a workgroup's memory starts. */
   const oaksTop = tgpu.workgroupVar(d.atomic(d.i32));
-  // The map's own fills read whether it grows recipe trees
-  const grower = root.with(recipeTrees, recipes.world);
   const recipeKindsAt = recipes.kindsAtWith((square) => {
     'use gpu';
     const at = square - oaksFrom.$;
@@ -471,7 +463,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   /** Reads the world's oaks that the workgroup `wid` of a fill reaches into `oaks`, one to a thread `lid`, before its threads read them. */
   const gatherOaks = (wid: d.v3u, lid: number) => {
     'use gpu';
-    if (!recipes.world) return;
     const first = where.$.levels[0].xy + MARGIN + d.vec2i(d.i32(wid.x * 16), d.i32(wid.y * 8));
     const from = std.bitShiftRight(first, d.vec2u(3)) - 2;
     if (lid === 0) oaksFrom.$ = d.vec2i(from);
@@ -532,7 +523,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     return std.clamp(d.vec2i(column) + side, d.vec2i(), d.vec2i(SPAN - 1));
   };
 
-  const fillMaps = grower.createComputePipeline({
+  const fillMaps = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [8, 8],
       in: { id: d.builtin.globalInvocationId },
@@ -557,7 +548,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const crown = recipes.crownIn(cell, spacing);
         if (d.i32(crown.x) > heightOf(column)) {
           column = (column & KEPT_UNDER_CROWN) | crown.x | (crown.y << KIND_SHIFT);
-          seen = std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(treeColorOf(crown.y, std.floor(d.vec2f(cell) / GROVE)))), 1));
+          seen = packLookColor(treeColorOf(crown.y, std.floor(d.vec2f(cell) / GROVE)), 1);
         }
       }
       filling.$[(id.z * SPAN + id.y) * SPAN + id.x] = column;
@@ -578,7 +569,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
    * a neighbour, so cliffs show stone, and high slopes lie in scree; then finishes each cell's look
    * from its neighbours.
    */
-  const shape = grower.createComputePipeline({
+  const shape = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [8, 8],
       in: { id: d.builtin.globalInvocationId },
@@ -609,7 +600,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         kind = kindOf(shaped);
         // A snowfield's look keeps the rock under it: the far land lays snow per pixel
         const bare = groundColorOf(std.select(kind, d.u32(Kind.stone), kind === Kind.snow), dryOf(column), d.f32(0), d.f32(top), xz, d.f32(spacing));
-        first = std.pack4x8unorm(d.vec4f(std.sqrt(std.saturate(bare)), std.unpack4x8unorm(first).w));
+        first = packLookColor(bare, std.unpack4x8unorm(first).w);
       }
       look.$[at] = packLook(lookOf(first, kind, top, around, d.f32(spacing)));
       if (id.z === 0) base.$[at] = shaped;
@@ -620,7 +611,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const leaving = root.createUniform(d.arrayOf(d.vec4i, LEVELS));
   const leavingWords = new Int32Array(LEVELS * 4);
   /** Gives back the run lists and wet lists of the cells a scroll moves off their level's map. */
-  const release = grower.createComputePipeline({
+  const release = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [8, 8],
       in: { id: d.builtin.globalInvocationId },
@@ -648,10 +639,12 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     const first = d.vec2i(d.i32(id.x * 4), d.i32(id.y));
     const y = where.$.floor + d.i32(id.z);
     let word = d.u32(0);
+    const tops = d.vec4i();
     for (let k = 0; k < 4; k++) {
       const at = first + d.vec2i(k, 0);
       const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
       const top = heightOf(column);
+      tops[k] = top;
       if (y < top) word |= groundKind(kindOf(column), top - 1 - y) << d.u32(k * 8);
     }
     const groves = grovesNear(corner + first);
@@ -661,31 +654,23 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       // A grove's tree that a world oak stands for grows nothing of its own
       if (treeOf(under).tall === 0 || recipes.replaces(under)) continue;
       for (let k = 0; k < 4; k++) {
-        const at = first + d.vec2i(k, 0);
-        const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
-        if (y < heightOf(column)) continue;
-        const kind = grownFrom((word >>> d.u32(k * 8)) & 0xff, at + corner, y, trunk + corner, under);
+        if (y < tops[k]) continue;
+        const kind = grownFrom((word >>> d.u32(k * 8)) & 0xff, first + d.vec2i(k, 0) + corner, y, trunk + corner, under);
         word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (kind << d.u32(k * 8));
       }
     }
     // The recipes' trees: wood over anything, leaves into air. A word under the ground in all four
     // columns, or far over it, takes none
-    let lowest = d.i32(1 << 20);
-    let highest = d.i32(-(1 << 20));
-    for (let k = 0; k < 4; k++) {
-      const top = heightOf(unedited.$[d.u32((first.y + MARGIN) * SPAN + first.x + k + MARGIN)]);
-      lowest = std.min(lowest, top);
-      highest = std.max(highest, top);
+    const lowest = std.min(std.min(tops.x, tops.y), std.min(tops.z, tops.w));
+    let ceiling = std.atomicLoad(oaksTop.$);
+    if (recipes.rows.length > 0) {
+      const highest = std.max(std.max(tops.x, tops.y), std.max(tops.z, tops.w));
+      ceiling = std.max(ceiling, highest + recipes.highest + REACH_SLOPE);
     }
-    let ceiling = d.i32(-(1 << 20));
-    if (recipes.world) ceiling = std.atomicLoad(oaksTop.$);
-    if (recipes.rows.length > 0) ceiling = std.max(ceiling, highest + recipes.highest + REACH_SLOPE);
     if (y < lowest || y >= ceiling) return word;
     const grows = recipeKindsAt(d.vec3i(first.x + corner.x, y, first.y + corner.y));
     for (let k = 0; k < 4; k++) {
-      const at = first + d.vec2i(k, 0);
-      const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
-      if (y < heightOf(column)) continue;
+      if (y < tops[k]) continue;
       const grown = grows[k];
       const have = (word >>> d.u32(k * 8)) & 0xff;
       if (grown === 0 || (have !== 0 && !barky(grown))) continue;
@@ -695,7 +680,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   };
 
   // The fills dispatch whole workgroups over the volume, so every thread meets the barrier
-  const fillVolume = grower.createComputePipeline({
+  const fillVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 8, 8],
       in: { id: d.builtin.globalInvocationId, wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -717,7 +702,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const generatedBefore = generated.as('readonly');
   /** How far the volume moved since it was generated, in words along x and rows along z. */
   const slide = root.createUniform(d.vec2i);
-  const scrollVolume = grower.createComputePipeline({
+  const scrollVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 8, 8],
       in: { id: d.builtin.globalInvocationId, wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -767,7 +752,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const sheltered = shelters.createView(d.texture3d(d.f32));
   const blend = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
 
-  const raise = grower.createComputePipeline({
+  const raise = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [8, 8],
       in: { id: d.builtin.globalInvocationId },
@@ -787,7 +772,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const kind = voxelAt(d.vec3i(d.i32(id.x), y, d.i32(id.y)));
         if (kind !== Kind.air && top === 0 && !leafy(kind)) top = floor + y + 1;
         if (kind !== Kind.air && top === 0 && crown === 0) crown = floor + y + 1;
-        if (kind === Kind.air || treeKind(kind)) {
+        if (kind === Kind.air || woody(kind)) {
           stretch = -1;
           continue;
         }
@@ -836,7 +821,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
    * beside it, the band it spans. A texel inside rock stands for the air over it, so a surface
    * between two texels reads its own air from both.
    */
-  const shelter = grower.createComputePipeline({
+  const shelter = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 4, 4],
       in: { id: d.builtin.globalInvocationId },
@@ -1084,7 +1069,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       origin.y = centres[level]![1]! - half;
     }
     // The felled trees' bits reach as far as level 3, the farthest that grows them by word
-    if (recipes.world) recipes.centre(centres[3]![0]!, centres[3]![1]!);
+    recipes.centre(centres[3]![0]!, centres[3]![1]!);
     return moved;
   }
 
@@ -1225,7 +1210,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       }
       let top = 0;
       for (let tz = z0; tz <= z1; tz++) for (let tx = x0; tx <= x1; tx++) top = Math.max(top, tileTops[(level * TILES + tz) * TILES + tx]!);
-      return Math.max(top + Math.max(TREETOP, recipes.templateCount > 0 ? recipes.tallest + REACH_SLOPE : 0), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
+      return Math.max(top + Math.max(TREETOP, recipes.tallest + REACH_SLOPE), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
     },
 
     poolOf: (bx: number, bz: number) => editor?.poolOf(bx, bz) ?? -1,
@@ -1279,7 +1264,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      * levels that hold it, and the volume with level 0, fill again without it at the next frame.
      */
     fell(x: number, z: number) {
-      if (!recipes.world) return;
       recipes.fell(x, z);
       const reach = 24;
       editor?.regenerated(x - reach, z - reach, x + reach, z + reach);

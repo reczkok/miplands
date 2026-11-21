@@ -46,7 +46,7 @@ export const leafColorOf = (crown: d.v3f, shade: number) => {
 };
 
 /** The crown's way out at a face turned `normal`, `height` up the crown from 0 to 1: up near its top, down under it. */
-export const wayOf = (normal: d.v3f, height: number) => {
+const wayOf = (normal: d.v3f, height: number) => {
   'use gpu';
   return std.normalize(normal + d.vec3f(0, std.mix(-0.7, 0.45, std.smoothstep(0, 0.45, height)), 0));
 };
@@ -57,21 +57,6 @@ export const trunkAround = (xz: d.v2f, n: number) => {
   const k = d.u32(n);
   return d.vec2f(trunkOf((d.vec2i(std.floor(xz / GROVE - 0.5)) + d.vec2i(d.i32(k & 1), d.i32(k >>> 1))) * GROVE)) + 0.5;
 };
-/** Which of the four groves round `xz` has the nearest trunk: the crown a place of leaves belongs to. */
-export const aroundNear = (xz: d.v2f) => {
-  'use gpu';
-  let best = d.u32(0);
-  let near = std.distance(trunkAround(xz, 0), xz);
-  for (let n = d.u32(1); n < 4; n++) {
-    const far = std.distance(trunkAround(xz, n), xz);
-    if (far < near) {
-      near = far;
-      best = n;
-    }
-  }
-  return best;
-};
-
 /**
  * The crown's way out at `world`, `height` up the crown round `trunk`: out
  * from the trunk's column, a fifth of the place's own `normal` kept, so light turns round the
@@ -85,7 +70,7 @@ export const crownWayAt = (world: d.v3f, trunk: d.v2f, normal: d.v3f, height: nu
 };
 
 /** The share of the sky a leaf `height` up its crown sees, `shelter` being what reaches the crown there. */
-export const skyOf = (height: number, shelter: number) => {
+const skyOf = (height: number, shelter: number) => {
   'use gpu';
   return shelter * std.mix(0.15, 1, std.smoothstep(0, 1, height));
 };
@@ -96,7 +81,7 @@ export const skyOf = (height: number, shelter: number) => {
  * block to block, where the sky the air sees runs smoothly through the crown; further off a
  * crown's height keeps its lit cap and dark underside.
  */
-export const CLOSE = [42, 16] as const;
+const CLOSE = [42, 16] as const;
 /**
  * Where a leaf at `world` lies in its crown for its light, `height` up the crown by its drawing's
  * measure and `shelter` the sky the air there sees: the height its way turns by, and its sky.
@@ -125,7 +110,7 @@ const THICK = 0.45;
 const OPEN = [0.35, 0.7] as const;
 
 /** The sun on the crown over the cell centred at `cell`, `top` cells under the crown's top there. */
-export type CrownSunHook = (cell: d.v3f, top: number) => number;
+type CrownSunHook = (cell: d.v3f, top: number) => number;
 /** The sun on a crown, for the light through it: the scene fills it with its read at `overOf`, one for the crown. */
 export const crownSun = tgpu.slot<CrownSunHook>();
 

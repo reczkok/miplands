@@ -1,14 +1,14 @@
 import { mkdirSync } from 'node:fs';
 import { it } from 'vitest';
 import { SEA } from '../src/cells.ts';
-import { stage } from './shoot.ts';
+import { stage, withoutOf } from './shoot.ts';
 
 // The bench's stands: each at eye height from outside it, the oaks and palms from the sea, at noon
 // and at dusk; each stand from 200 cells and from 60 on the same sightline, high enough to clear
 // the groves; the whole bench from 60 and 200 cells; and the jungle across the volume's hand-over to the first
 // ring and across ring 2 to 3. Saved under shots/bench/stand-*. ONLY names views to shoot, such as
-// ONLY=oaks,jungle, and NOON shoots noon alone. TREES=recipes grows the world's oaks too, and
-// NOBENCH leaves the bench out; either saves its stills under shots/bench/world-*. A view `on` another stands `distance` cells from
+// ONLY=oaks,jungle, and NOON shoots noon alone. NOBENCH leaves the bench out and saves stills
+// under shots/bench/world-*. A view `on` another stands `distance` cells from
 // the point both look at, on the other's line of sight, so the pair shows one approach.
 const [W, H] = [1280, 720];
 /** Where each view stands, how high over the ground, and the point it looks at: x and z, and its height over the ground there. */
@@ -34,7 +34,7 @@ const VIEWS: Record<string, View> = {
   'handover-56': { from: [3753, -2724], lift: 4, at: [3713, 14, -2764] },
   'ring-430': { from: [4017, -2460], lift: 40, at: [3713, 14, -2764] },
   'ring-490': { from: [4059, -2418], lift: 40, at: [3713, 14, -2764] },
-  // The world's stands with TREES=recipes: a grown giant across a lake, a warm shore of palms and
+  // The world's stands: a grown giant across a lake, a warm shore of palms and
   // a wood's edge where oaks stand among firs
   lakes: { from: [2900, 3228], lift: 0, at: [2935, 14, 3188] },
   'lakes-200': { from: [2803, 3339], lift: 45, at: [2935, 14, 3188] },
@@ -69,8 +69,8 @@ const VIEWS: Record<string, View> = {
 
 it('shoots the bench stands', async () => {
   mkdirSync('shots/bench', { recursive: true });
-  const shot = await stage(W, H, { bench: process.env.NOBENCH ? null : 'trees', trees: process.env.TREES ?? null, aim: false, without: process.env.WITHOUT?.split(',') } as Parameters<typeof stage>[2]);
-  const prefix = process.env.TREES || process.env.NOBENCH ? 'world-' : 'stand-';
+  const shot = await stage(W, H, { treeBench: !process.env.NOBENCH, aim: false, without: withoutOf(process.env.WITHOUT) });
+  const prefix = process.env.NOBENCH ? 'world-' : 'stand-';
   const { loam } = shot;
   const { player, blocks } = loam;
   player.toggleFlying();

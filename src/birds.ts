@@ -55,7 +55,7 @@ export function create(root: TgpuRoot, air: Air) {
     /** Moves the birds on around the warm columns near a point. */
     update(dt: number, x: number, z: number) {
       time += dt;
-      const columns = air.thermals(x, z).slice(0, COLUMNS);
+      const columns = air.thermals(x, z);
       birds.forEach((bird, i) => {
         const column = columns[Math.floor(i / FLOCK)];
         // A bird whose column changes fades out, and in again over the new one

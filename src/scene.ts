@@ -115,26 +115,20 @@ const BLEEDS = { rate: 2.5, seconds: 10 };
 export const FAR = 40000;
 /** How many times per side TAA resolves the drawn world up when it is not drawn at full size. */
 export const UPSCALE = 1.5;
+const PIXELS = 2560 * 1440;
 
-/** What a graphics preset draws: the options of the same names, which, given, win field by field. */
-export interface Quality {
-  readonly upscale: number;
-  readonly smooth: boolean;
-  readonly without: Options['without'];
-}
-
-/** The fine detail the lower presets leave out of the same world: twigs and falling leaves. */
-const DETAIL = ['twigs', 'twig shadows', 'leaves'] as const;
+/** The fine detail the lower presets leave out of the same world: fine twigs and falling leaves. */
+const DETAIL = ['twigs', 'leaves'] as const;
 
 /**
  * The graphics presets, each the same world in less detail. `max` draws everything at full size;
  * `medium` draws it `UPSCALE` times smaller per side without `DETAIL`; `low` half the size per side.
  */
 export const QUALITY = {
-  low: { upscale: 2, smooth: true, without: DETAIL },
-  medium: { upscale: UPSCALE, smooth: true, without: DETAIL },
-  max: { upscale: 1, smooth: true, without: [] },
-} as const satisfies Record<string, Quality>;
+  low: { upscale: 2, without: DETAIL },
+  medium: { upscale: UPSCALE, without: DETAIL },
+  max: { upscale: 1, without: [] },
+} as const satisfies Record<string, Pick<Options, 'upscale' | 'without'>>;
 
 /** The cells of noise the drawn noise repeats over. */
 const GRADIENTS = 256;
@@ -147,7 +141,6 @@ const NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0,
 const TREE_TALL = 24;
 const PIECE = 4000;
 /** Whether a kind is a tree's: its wood, leaves or a kind of tree's crown or bark. */
-const grown = woody;
 /**
  * Where the player starts, on the south shore of a lake, and the way they face: across the water to
  * a range of mountains, the low sun to their left. They stand on the ground there once it is known.
@@ -162,6 +155,13 @@ const glowing = (color: d.v3f) => {
   'use gpu';
   return bloom.threshold(color / (1 + std.max(color.x, std.max(color.y, color.z)) / 256));
 };
+
+/**
+ * The canopy over the eye, looked for in the columns `reach` round it `step` apart, up to `height`
+ * cells over it, every `every` frames; under a closed one the exposure aims for `key` of its
+ * usual brightness.
+ */
+const CANOPY = { reach: 6, step: 3, height: 32, every: 6, key: 0.4 } as const;
 
 /** The hue of open shade, moss under a pale sky, and of the lights, the sun's warmth, at a luminance of 1. */
 const MOSS = d.vec3f(0.82, 1.08, 1.02);
@@ -187,19 +187,11 @@ const grade = (color: d.v3f, _uv: d.v2f) => {
 export interface Options {
   /** Tells the player something, as a line on the screen. Default nothing. */
   readonly tell?: (words: string) => void;
-  /** A graphics preset from `QUALITY`, whose fields the options of the same names override. Default today's: none of them set. */
-  readonly quality?: Quality;
+  readonly stats?: boolean;
   /** Smooths edges over time. Default true. */
   readonly smooth?: boolean;
   /** The blocks' patterns, the layers of `public/blocks.png`. Default plain faces. */
   readonly blocks?: readonly images.Picture[];
-  /**
-   * The most pixels the world is drawn at; a larger surface, such as a high-density display
-   * filled, takes the world at that many and TAA's picture scaled up. Default 2560 by 1440's.
-   */
-  readonly pixels?: number;
-  /** Fills the air analytically and unshadowed instead of from its volume, a reference for tests. Default the volume. */
-  readonly referenceAir?: boolean;
   /** Records the fades' coverage after the land, into `probeMin` and `probeSum`, for tests. Default off. */
   readonly coverage?: boolean;
   /**
@@ -209,17 +201,14 @@ export interface Options {
   readonly upscale?: number;
   /** How many edited tiles the editor's pool holds at once, for tests. Default the editor's. */
   readonly pooled?: number;
-  /** `trees` grows the recipe bench's three trees by the shore and starts the player before them. Default the world alone. */
-  readonly bench?: string | null;
-  /** `stock` grows the world's broadleaf and amber groves as the groves' own trees, `recipes` as recipe oaks. Default recipes. */
-  readonly trees?: string | null;
+  /** Plants the recipe bench and starts the player there. */
+  readonly treeBench?: boolean;
   /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
   readonly aim?: boolean;
   /**
-   * Leaves out the recipes' twigs and vines, their shadows or the falling leaves, to cost them or
-   * see the world without them. Default none.
+   * Omits fine twigs and vines or falling leaves. Carrying wood remains visible.
    */
-  readonly without?: readonly ('twigs' | 'twig shadows' | 'leaves')[];
+  readonly without?: readonly ('twigs' | 'leaves')[];
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -264,25 +253,22 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const mapped = terrain.heightAt(x, z);
     return blocks.holds(cx, cz) ? Math.max(blocks.roof(cx, cz) ?? 0, mapped ?? 0) : mapped;
   };
-  const player = playerOf.create({ solid, wet, updraft, surface: skimmed, firm: (x, y, z) => solid(x, y, z) && !grown(blocks.get(x, y, z)) });
+  const player = playerOf.create({ solid, wet, updraft, surface: skimmed, firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)) });
   let editor: ReturnType<typeof editorOf.create> | undefined;
-  const benched = options.bench === 'trees';
-  const { quality } = options;
-  const left = new Set(options.without ?? quality?.without);
-  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : [], { world: options.trees !== 'stock' });
+  const benched = options.treeBench;
+  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : []);
   const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
   const falls = fallsOf.create(root, fluid, time);
-  const pixels = options.pixels ?? 2560 * 1440;
   /** How many times smaller per side the world is drawn than TAA resolves it. */
-  let upscale = options.upscale ?? quality?.upscale ?? 1;
+  let upscale = options.upscale ?? 1;
   /**
-   * The share of each side the world is drawn at: at most `pixels`, `upscale` times smaller, and a
+   * The share of each side the world is drawn at: at most `PIXELS`, `upscale` times smaller, and a
    * large surface never smaller than TAA resolves up from.
    */
-  const drawn = () => Math.max(1 / Math.max(UPSCALE, upscale), Math.min(1 / upscale, Math.sqrt(pixels / (surface.width * surface.height))));
+  const drawn = () => Math.max(1 / Math.max(UPSCALE, upscale), Math.min(1 / upscale, Math.sqrt(PIXELS / (surface.width * surface.height))));
   /** What TAA resolves the world to: the surface, or `UPSCALE` times a world drawn smaller still, which the finish scales up. */
   const resolve = targets.scaled(surface, () => Math.min(1, drawn() * UPSCALE));
   const screen = targets.create(
@@ -305,7 +291,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   const faces = facesOf.create(root, terrain, shown, view, screen.textures.nearest, options.blocks);
   const fadesRead = bindings.share(root, { nearest: faces.nearest });
-  const aimed = highlightOf.create(root);
+  const aimed = options.aim === false ? undefined : highlightOf.create(root);
   const lamps = table.create(root, lighting.PointLight, {
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
@@ -329,10 +315,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     view,
     sheet.weather,
     { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt: sheet.shadowAt, skyAt: airSky },
-    { referenceAir: options.referenceAir },
   );
   const { light } = day;
-  const air = airOf.create(terrain.surfaceAt, () => 1 - day.night);
+  const air = airOf.create(terrain, () => 1 - day.night);
   const grass = grassOf.create(terrain, time, shown);
   const pebbles = pebblesOf.create(terrain);
   const effects = effectsOf.create(root, view);
@@ -346,15 +331,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const surface = std.max(still, flowing);
     return d.vec2f(std.max(held.x, surface), std.select(d.f32(0), d.f32(1), surface > held.x));
   };
-  const leaves = leavesOf.create(root, view, faces, terrain, time, restAt);
+  const leaves = options.without?.includes('leaves') ? undefined : leavesOf.create(root, view, faces, terrain, time, restAt);
   const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: (x, z) => fluid.depthsAt(x, z)?.water }, (x, y, z, size) =>
     bodies.ripple(x, y, z, size),
   );
   const bodies = bodiesOf.create(root, stilts);
-  const wisps = wispsOf.create(root, terrain.surfaceAt);
+  const wisps = wispsOf.create(root, terrain);
   const brushes = brushesOf.create(root, {
     blocks,
-    landAt: (x, z) => terrain.landAt(x, z),
+    solid,
     kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
     waterAt: (x, z) => fluid.depthsAt(x, z)?.water,
     clear: (x, y, z) => player.overlaps(x, y, z),
@@ -378,10 +363,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     // far shores, which otherwise change from frame to frame on a still view
     settings: { blend: 0.07, spread: 1.4 },
   });
-  let smooth = options.smooth ?? quality?.smooth ?? true;
-  aa.enable(smooth);
+  if (options.smooth === false) aa.enable(false);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline, nearest: screen.textures.nearest });
-  const sea = waterOf.create(root, land(), terrain, time, { mirrored: sheet.mirrored, over: sheetOf.layer(sheet).over }, fluid, shown, faces);
+  const sea = waterOf.create(root, land(), terrain, time, sheet, fluid, shown, faces);
   // What the land, lava, sea and vapour draw reads noise's gradients from, not hashes, repeating
   // every so many cells of noise
   const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
@@ -427,28 +411,40 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(left.has('twigs') ? [] : [scene.add(faces.twigs), scene.add(faces.woodTwigs)])] },
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     { name: 'bodies', drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)] },
-    { name: 'sky', drawn: [scene.add(day.background), scene.add(aimed.drawing)] },
+    { name: 'sky', drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : [])] },
   ];
-  /** The main pass's drawings with the part at each index left out, and at the end with none. */
-  const without = [...parts.keys(), -1].map((left) => parts.flatMap((part, n) => (n === left ? [] : part.drawn)));
-  let omitted = parts.length;
-  let split = false;
+  const main = parts.flatMap((part) => part.drawn);
+  let mainDrawn = main;
   const nearestOf = [nearest.add(faces.nearestDepth[0]), nearest.add(faces.nearestDepth[1])];
   const fading = [fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
   const waves = [boxed.add(fluid.water), boxed.add(fluid.shelves), boxed.add(sea.tops)];
-  const coverage = options.coverage && {
-    nearest: passes.create(root, screen, { probeMin: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
-    counted: passes.create(root, screen, { probeSum: passes.color, depth: passes.depth }, { jitter: aa.jitter, shared: fadesRead }).pipe(view.inject()),
-  };
-  const covered = coverage && {
-    nearest: [coverage.nearest.add(faces.coverage.nearest[0]), coverage.nearest.add(faces.coverage.nearest[1])],
-    counted: [coverage.counted.add(faces.coverage.counted[0]), coverage.counted.add(faces.coverage.counted[1])],
-  };
+  function createFadeProbe() {
+    const config = { jitter: aa.jitter, shared: fadesRead };
+    const min = passes.create(root, screen, { probeMin: passes.color, depth: passes.depth }, config).pipe(view.inject());
+    const sum = passes.create(root, screen, { probeSum: passes.color, depth: passes.depth }, config).pipe(view.inject());
+    const { nearest, counted } = faces.coverage;
+    const least = [min.add(nearest[0]), min.add(nearest[1])];
+    const counts = [sum.add(counted[0]), sum.add(counted[1])];
+    const clearMin = { clear: ['probeMin'] } as const;
+    const clearSum = { clear: ['probeSum'] } as const;
+    return {
+      initAsync: () => Promise.all([min.initAsync(), sum.initAsync()]),
+      record(frame: Frame) {
+        min.record(frame, least, clearMin);
+        sum.record(frame, counts, clearSum);
+      },
+      destroy() {
+        min.destroy();
+        sum.destroy();
+      },
+    };
+  }
+  const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...(left.has('leaves') ? [] : [aloft.add(leaves.drawing)])];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -456,13 +452,37 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const rushing = [overlay.add(effects.overlay)];
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
-  const still = [...faces.casters.map((caster) => shadow.add(caster)), ...(left.has('twig shadows') ? [] : [shadow.add(faces.twigCaster), shadow.add(faces.woodTwigCaster)])];
+  const still = [...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster));
   const moving = [shadow.add(bodies.renderer)];
 
   const glow = bloom.create(root, { source: aa, bright: glowing });
   const adapted = exposure.create(root, { source: aa, settings: { lowest: 0.05, highest: 24 } });
   /** The night the exposure was last set for: a dark scene keeps a low key and a capped exposure. */
   let keyed = -1;
+  /** How much of the sky over the eye the canopy hides, as last looked, and as the exposure was last set for. */
+  let shaded = 0;
+  let keyedShade = 0;
+  let canopyIn = 0;
+  /**
+   * How much of the sky over the eye the canopy hides, from 0 in the open to 1 under a closed
+   * one: the share of the columns round the eye with a tree over it.
+   */
+  const canopyOver = (at: readonly number[]) => {
+    let covered = 0;
+    const [x, y, z] = at.map(Math.floor) as [number, number, number];
+    for (let dx = -CANOPY.reach; dx <= CANOPY.reach; dx += CANOPY.step) {
+      for (let dz = -CANOPY.reach; dz <= CANOPY.reach; dz += CANOPY.step) {
+        for (let up = 1; up <= CANOPY.height; up++) {
+          if (woody(blocks.get(x + dx, y + up, z + dz))) {
+            covered++;
+            break;
+          }
+        }
+      }
+    }
+    const side = (2 * CANOPY.reach) / CANOPY.step + 1;
+    return covered / (side * side);
+  };
   /** How white a big charge's burst turns the picture, from 0 to 1. */
   const whiteout = root.createUniform(d.f32);
   let whitened = 0;
@@ -478,9 +498,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     settings: { vignette: 0.22, glowIntensity: 0.1 },
   });
 
-  const compiling = performance.now();
-  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, leaves, nearest, fades, scene, boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
-  const compiled = performance.now() - compiling;
+  const compiling = options.stats ? performance.now() : 0;
+  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  const compiled = options.stats ? performance.now() - compiling : 0;
 
   const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
   player.position.splice(0, 3, ...spawn.position);
@@ -500,14 +520,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** The frame's eye, the point it looks at and its up, written in place. */
   const eye: [number, number, number] = [0, 0, 0];
   const ahead = [0, 0, 0];
+  const direction: [number, number, number] = [0, 0, 0];
   const up = [0, 1, 0];
   /** The wind's velocity past the eye, and none. */
   const gust = [0, 0, 0];
   const calm = [0, 0, 0] as const;
   /** The direction towards the light at an hour, the frame's own from the day's last update. */
   const towardsAt = (hour: number) => (hour === day.hour ? day.towards : skyOf.towards(hour));
-  const showing = { drawn: [0, 0] as [number, number], focal: 1, resolved: 1, depths: [0, 0] as [number, number] };
-  const cleared = { hdr: { clear: ['hdr'] }, probeMin: { clear: ['probeMin'] }, probeSum: { clear: ['probeSum'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
+  const showing = { drawn: [0, 0] as [number, number], focal: 1, resolved: 1, depths: [0, 0] as [number, number], twigs: options.without?.includes('twigs') ? 0 : 1 };
+  const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
   let roll = 0;
   /** The blasts' flashes still fading, and how hard the view shakes. */
@@ -519,7 +540,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let carving = 0;
   /** Big charges' bursts: where, how long ago, and whether their shock front has reached the eye. */
   const bursts: { at: readonly number[]; age: number; reached: boolean; white: number }[] = [];
-  /** The newest burst's light and shock front, as the weather takes them. */
   /** The big blasts' footprints burnt into the land, oldest first. */
   const burns: terrainOf.Burn[] = [];
   const shining = { blast: d.vec4f(), front: d.vec4f() };
@@ -535,7 +555,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // Out of the volume a charge lands on the land's height
   const blasts = blastsOf.create(
     { solid },
-    (at, radius, charge) => (charge.big ? burstBig(at, charge) : explode(at, radius)),
+    (charge) => (charge.big ? burstBig(charge) : explode(charge.position, charge.radius)),
   );
 
   /**
@@ -572,9 +592,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
    * mushroom, a ring of dust races out over the land and the crater goes in under it all, shaped
    * on the cell the charge rests in.
    */
-  function burstBig(at: readonly number[], charge: blastsOf.Charge) {
-    const cell = at.map(Math.floor);
-    const prepared = shaping.get(charge) ?? { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) };
+  function burstBig(charge: Readonly<blastsOf.Charge>) {
+    const cell = charge.position.map(Math.floor);
+    const prepared = shaping.get(charge)!;
     shaping.delete(charge);
     const placed = (shapes: readonly blocksOf.Shape[]) =>
       shapes.map((shape) => ({ ...shape, min: [shape.min[0] + cell[0]!, shape.min[1] + cell[1]!, shape.min[2] + cell[2]!] as const }));
@@ -663,7 +683,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       for (let x = x0; x < x0 + sx; x++) {
         if (!blocks.holds(x, z)) continue;
         for (let y = y0; y < y0 + sy + TREE_TALL; y++) {
-          if (!grown(blocks.get(x, y, z)) || blocks.get(x, y - 1, z) !== Kind.air || seen.has(`${x},${y},${z}`)) continue;
+          if (!woody(blocks.get(x, y, z)) || blocks.get(x, y - 1, z) !== Kind.air || seen.has(`${x},${y},${z}`)) continue;
           // The piece of trees this cell belongs to, and whether any of it rests on the ground
           const piece = [[x, y, z]];
           seen.add(`${x},${y},${z}`);
@@ -671,10 +691,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           for (let n = 0; n < piece.length && piece.length < PIECE; n++) {
             const [cx, cy, cz] = piece[n] as [number, number, number];
             const under = blocks.get(cx, cy - 1, cz);
-            if (under !== Kind.air && !grown(under)) rooted = true;
+            if (under !== Kind.air && !woody(under)) rooted = true;
             for (const [dx, dy, dz] of NEIGHBOURS) {
               const key = `${cx + dx},${cy + dy},${cz + dz}`;
-              if (seen.has(key) || !grown(blocks.get(cx + dx, cy + dy, cz + dz))) continue;
+              if (seen.has(key) || !woody(blocks.get(cx + dx, cy + dy, cz + dz))) continue;
               seen.add(key);
               piece.push([cx + dx, cy + dy, cz + dz]);
             }
@@ -756,13 +776,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     if (event === fluidOf.Event.cool) {
       const kind = blocks.get(x, y, z);
-      if (kind !== Kind.basalt && kind !== Kind.glass && kind !== Kind.lamp && !grown(kind)) put(x, y, z, Kind.basalt);
+      if (kind !== Kind.basalt && kind !== Kind.glass && kind !== Kind.lamp && !woody(kind)) put(x, y, z, Kind.basalt);
       return;
     }
     if (blocks.get(x, y - 1, z) === Kind.grass) put(x, y - 1, z, Kind.ash);
     // A tree whose trunk stands in the column burns whole
     for (let up = y; up < y + 3; up++) {
-      if (grown(blocks.get(x, up, z))) {
+      if (woody(blocks.get(x, up, z))) {
         fell(x, up, z);
         break;
       }
@@ -782,14 +802,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       for (let cz = fz + row.low.z; cz < fz + row.high.z; cz++) {
         for (let cx = fx + row.low.x; cx < fx + row.high.x; cx++) {
           if (!blocks.holds(cx, cz)) continue;
-          for (let cy = foot + row.low.y; cy < foot + row.high.y; cy++) if (grown(blocks.get(cx, cy, cz))) put(cx, cy, cz, Kind.air);
+          for (let cy = foot + row.low.y; cy < foot + row.high.y; cy++) if (woody(blocks.get(cx, cy, cz))) put(cx, cy, cz, Kind.air);
         }
       }
       return;
     }
     // A world recipe tree goes whole where it burns at its foot, from the next fill on: the tree
     // whose trunk the bark round the cell, in its layer, stands on
-    if (barky(blocks.get(x, y, z)) && recipes.world) {
+    if (barky(blocks.get(x, y, z))) {
       const [tx, tz] = boleAt(x, y, z);
       terrain.fell(tx, tz);
       blocks.renew();
@@ -803,7 +823,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       for (const [dx, dy, dz] of NEIGHBOURS) {
         const [nx, ny, nz] = [cx + dx, cy + dy, cz + dz];
         const key = `${nx},${ny},${nz}`;
-        if (reached.has(key) || !grown(blocks.get(nx, ny, nz)) || Math.max(Math.abs(nx - x), Math.abs(nz - z), Math.abs(ny - y) / 3) > FELLED) continue;
+        if (reached.has(key) || !woody(blocks.get(nx, ny, nz)) || Math.max(Math.abs(nx - x), Math.abs(nz - z), Math.abs(ny - y) / 3) > FELLED) continue;
         reached.add(key);
         open.push([nx, ny, nz]);
       }
@@ -862,6 +882,162 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (kind === Kind.lamp && lit.size < 16) {
       lit.set(cell, lamps.add({ position: [x + 0.5, y + 0.5, z + 0.5] }));
     }
+  }
+
+  function recordFrame(frame: Frame) {
+    if (screen.fit()) {
+      sea.part.replace(land());
+      sea.beds.replace({ depth: screen.textures.depth, land: screen.textures.hdr, nearest: screen.textures.nearest });
+      faces.nearest.replace({ nearest: screen.textures.nearest });
+    }
+    // Flight needs only the terrain's read-back land, not the blocks
+    if (!blocks.ready && player.flying) player.update(frame.dt);
+    if (blocks.ready) {
+      if (!started) {
+        const [x, , z] = player.position.map(Math.floor) as [number, number, number];
+        player.position[1] = blocks.ground(x, z);
+      }
+      started = true;
+      player.update(frame.dt);
+      blasts.update(frame.dt);
+      for (const charge of blasts.burning) {
+        if (!charge.big) effects.fizz(charge.position);
+        else {
+          effects.shell(charge.position, charge.resting ? calm : charge.velocity);
+          if (!quietens(charge)) effects.fizz(charge.position, true);
+        }
+      }
+    }
+    spreadBursts(frame.dt);
+    for (let n = flashes.length - 1; n >= 0; n--) {
+      const flash = flashes[n]!;
+      flash.left -= frame.dt;
+      const fading = flash.heat ? heatOf(flash.fades - flash.left) : (flash.left / flash.fades) ** 3;
+      if (flash.left > 0) lamps.write(flash.row, { intensity: flash.intensity * fading });
+      else {
+        lamps.remove(flash.row);
+        flashes.splice(n, 1);
+      }
+    }
+    const dark = day.dark;
+    stilts.daylight(dark);
+    stilts.update(frame.dt, player.eye);
+    bodies.update(frame.dt, player.eye);
+    const caught = wisps.update(frame.dt, player.position);
+    if (caught) {
+      player.boost();
+      const course = player.gliding ? player.velocity : playerOf.facing(player.yaw, 0).map((v) => v * 6);
+      effects.caught(caught, player.eye, course);
+    }
+    aimed?.aim(player.aim);
+    time.write(frame.time);
+    // The levels' shared dither moves on with each frame TAA blends, and holds still without it
+    if (aa.enabled) shown.patch({ frame: (blended = (blended + 1) % 64) });
+
+    // On open wings the view widens with speed and banks into turns
+    const { gliding, velocity } = player;
+    // A blast shakes the view, hard at first and dying fast, and a big one's ring
+    shake *= Math.exp(-SHAKE.dies * frame.dt);
+    quake *= Math.exp(-SHAKE.dies * 0.6 * frame.dt);
+    const jolt = shake * shake * SHAKE.reach;
+    const t = frame.time;
+    const rocked = quake * quake * SHAKE.reach * 2.5;
+    for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? player.eyeHeight : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
+    const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
+    const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
+    const kick = player.surge * (gliding ? KICK[0] : KICK[1]);
+    fov += (FOV + RUSH * rush + kick - TUCK_NARROWS * player.tuck - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
+    const bank = gliding ? Math.max(-BANKED, Math.min(BANKED, -player.turning * BANK)) : 0;
+    roll += (bank - roll) * (1 - Math.exp(-4 * frame.dt));
+    const [dx, dy, dz] = playerOf.facing(player.yaw, player.pitch, direction);
+    // Up leans towards the view's right as the camera banks right
+    const side = Math.hypot(dx, dz) || 1;
+    const lean = Math.sin(roll);
+    up[0] = (-dz / side) * lean;
+    up[1] = Math.cos(roll);
+    up[2] = (dx / side) * lean;
+    ahead[0] = eye[0] + dx;
+    ahead[1] = eye[1] + dy;
+    ahead[2] = eye[2] + dz;
+    if (brushes.on) brushes.show(eye, direction, surface.width, surface.height);
+    const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
+    const near = nearFor(clearance);
+    mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
+    mat4.lookAt(eye, ahead, up, looking);
+    view.write(looking, projection);
+    const { width, height } = screen.regions.hdr;
+    showing.drawn[0] = width;
+    showing.drawn[1] = height;
+    showing.focal = height / 2 / Math.tan(fov / 2);
+    showing.resolved = width / resolve.width;
+    showing.depths[0] = -near / (FAR - near);
+    showing.depths[1] = (-near * FAR) / (FAR - near);
+    shown.patch(showing);
+
+    for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + SURGE_GUST * player.surge);
+    effects.wind(eye, gliding ? gust : calm, skimmed);
+    effects.trail(eye, gliding ? velocity : calm, player.surge);
+    birds.update(frame.dt, eye[0], eye[2]);
+    effects.record(frame, player.position, dark);
+    leaves?.record(frame);
+    day.update(frozen.hour ? paused(frame) : frame);
+    if (--canopyIn <= 0) {
+      canopyIn = CANOPY.every;
+      shaded = canopyOver(eye);
+    }
+    const night = day.night;
+    if (Math.abs(night - keyed) > 0.01 || shaded !== keyedShade) {
+      keyed = night;
+      keyedShade = shaded;
+      // Under a canopy by day the eye keeps a lower key, so a wood stays darker than the open
+      const under = 1 - (1 - CANOPY.key) * shaded * (1 - keyed);
+      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, highest: 24 - 21 * keyed });
+      glow.settings.patch({ threshold: 1 - 0.75 * keyed });
+    }
+    if ((poolsIn -= frame.dt) <= 0) {
+      poolsIn = POOL_LIGHT.every;
+      glowOverPools();
+    }
+    sprayOverFalls(frame.dt, eye);
+    lamps.flush();
+    blocks.work(carving > 0 ? BIG.carving : STAMPING);
+    // A volume that moved holds more of the big craters, whose trees are swept again
+    if (blocks.adopted !== adopted) {
+      adopted = blocks.adopted;
+      for (const bowl of bowls) {
+        // The volume lies about the player, so it holds some of the bowl if it holds the bowl's column nearest them
+        const near = [0, 2].map((axis) => Math.min(bowl.min[axis]! + bowl.size[axis]! - 1, Math.max(bowl.min[axis]!, Math.floor(player.position[axis]!))));
+        if (blocks.holds(near[0]!, near[1]!)) sweeps.push(sweep(bowl));
+      }
+    }
+    if (!blocks.working && sweeps.length) {
+      const began = performance.now();
+      while (sweeps.length && performance.now() - began < STAMPING) if (sweeps[0]!.next().done) sweeps.shift();
+    }
+    if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
+    const { stale, moved, wet, edited } = terrain.record(frame, eye[0], eye[1], eye[2]);
+    fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
+    faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
+    sea.record(frame, wet, moved, eye);
+    const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
+    const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
+    sheet.record(frame, eye, frame.time);
+    shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
+    day.record(frame);
+    nearest.record(frame, nearestOf);
+    fades.record(frame, fading);
+    scene.record(frame, mainDrawn, cleared.hdr);
+    fadeProbe?.record(frame);
+    falls.record(frame);
+    boxed.record(frame, waves, cleared.waves);
+    over.record(frame, water);
+    level.record(frame, surfaced, kept);
+    aloft.record(frame, effects.heavy ? heavyAirborne : airborne, kept);
+    aa.record(frame);
+    glow.record(frame);
+    adapted.record(frame);
+    final.record(frame, surface.view(frame));
+    overlay.record(frame, brushes.on ? ringed : rushing, kept);
   }
 
   return {
@@ -947,7 +1123,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       blocksOf.eachMarked(shape, (x, y, z) => {
         if (player.overlaps(x, y, z)) {
           const [sx, , sz] = shape.size;
-          const bit = x - shape.min[0] + sx * (z - shape.min[2] + sz * (y - shape.min[1]));
+          const bit = blocksOf.stampIndex(x - shape.min[0], y - shape.min[1], z - shape.min[2], sx, sz);
           shape.bits[bit >> 5]! &= ~(1 << (bit & 31));
         }
       });
@@ -983,9 +1159,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
     /** Turns TAA off or on again, and says which. */
     toggleSmooth() {
-      smooth = !smooth;
-      aa.enable(smooth);
-      return smooth;
+      aa.enable(!aa.enabled);
+      return aa.enabled;
     },
 
     /** Lets the finer or the coarser level alone fill each band where two levels trade pixels, or both again. */
@@ -997,22 +1172,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
     stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached }),
 
-    /**
-     * Records the main pass as a pass per part, for a measure to time the terrain, far land,
-     * lava, detail, bodies and sky apart. Each part stores the picture and the next loads it, so
-     * split parts add up to more than the whole pass.
-     */
-    splitMain(on: boolean) {
-      split = on;
-    },
-
     /** The names of the main pass's parts, in drawing order. */
     parts: parts.map((part) => part.name),
 
     /** Leaves the main pass's part of this name out of every frame, for a measure to time the frame without it, or none. */
     omitPart(name?: string) {
-      omitted = name === undefined ? parts.length : parts.findIndex((part) => part.name === name);
-      if (omitted < 0) throw new Error(`No part of the main pass is called ${name}`);
+      if (name === undefined) {
+        mainDrawn = main;
+        return;
+      }
+      const omitted = parts.find((part) => part.name === name);
+      if (!omitted) throw new Error(`No part of the main pass is called ${name}`);
+      mainDrawn = parts.flatMap((part) => (part === omitted ? [] : part.drawn));
     },
 
     /** Takes the picture as it is at once, after a jump of place or hour. */
@@ -1021,174 +1192,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       adapted.reset();
     },
 
-    frame(frame: Frame) {
-      const began = performance.now();
-      if (screen.fit()) {
-        sea.part.replace(land());
-        sea.beds.replace({ depth: screen.textures.depth, land: screen.textures.hdr, nearest: screen.textures.nearest });
-        faces.nearest.replace({ nearest: screen.textures.nearest });
-      }
-      // Flight needs only the terrain's read-back land, not the blocks
-      if (!blocks.ready && player.flying) player.update(frame.dt);
-      if (blocks.ready) {
-        if (!started) {
-          const [x, , z] = player.position.map(Math.floor) as [number, number, number];
-          player.position[1] = blocks.ground(x, z);
+    frame: options.stats
+      ? (frame: Frame) => {
+          const began = performance.now();
+          recordFrame(frame);
+          cpu += (performance.now() - began - cpu) * 0.05;
         }
-        started = true;
-        player.update(frame.dt);
-        blasts.update(frame.dt);
-        for (const charge of blasts.burning) {
-          if (!charge.big) effects.fizz(charge.position);
-          else {
-            effects.shell(charge.position, charge.resting ? calm : charge.velocity);
-            if (!quietens(charge)) effects.fizz(charge.position, true);
-          }
-        }
-      }
-      spreadBursts(frame.dt);
-      for (let n = flashes.length - 1; n >= 0; n--) {
-        const flash = flashes[n]!;
-        flash.left -= frame.dt;
-        const fading = flash.heat ? heatOf(flash.fades - flash.left) : (flash.left / flash.fades) ** 3;
-        if (flash.left > 0) lamps.write(flash.row, { intensity: flash.intensity * fading });
-        else {
-          lamps.remove(flash.row);
-          flashes.splice(n, 1);
-        }
-      }
-      stilts.daylight(day.dark);
-      stilts.update(frame.dt, player.eye);
-      bodies.update(frame.dt, player.eye);
-      const caught = wisps.update(frame.dt, player.position);
-      if (caught) {
-        player.boost();
-        const course = player.gliding ? player.velocity : playerOf.facing(player.yaw, 0).map((v) => v * 6);
-        effects.caught(caught, player.eye, course);
-      }
-      aimed.aim(options.aim === false ? { ...player.aim, found: false } : player.aim);
-      time.write(frame.time);
-      // The levels' shared dither moves on with each frame TAA blends, and holds still without it
-      if (aa.enabled) shown.patch({ frame: (blended = (blended + 1) % 64) });
-
-      // On open wings the view widens with speed and banks into turns
-      const { gliding, velocity } = player;
-      // A blast shakes the view, hard at first and dying fast, and a big one's ring
-      shake *= Math.exp(-SHAKE.dies * frame.dt);
-      quake *= Math.exp(-SHAKE.dies * 0.6 * frame.dt);
-      const jolt = shake * shake * SHAKE.reach;
-      const t = frame.time;
-      const rocked = quake * quake * SHAKE.reach * 2.5;
-      for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? player.eyeHeight : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
-      const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
-      const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
-      const kick = player.surge * (gliding ? KICK[0] : KICK[1]);
-      fov += (FOV + RUSH * rush + kick - TUCK_NARROWS * player.tuck - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
-      const bank = gliding ? Math.max(-BANKED, Math.min(BANKED, -player.turning * BANK)) : 0;
-      roll += (bank - roll) * (1 - Math.exp(-4 * frame.dt));
-      // As `playerOf.facing`, with no array
-      const { yaw, pitch } = player;
-      const dx = -Math.sin(yaw) * Math.cos(pitch);
-      const dy = Math.sin(pitch);
-      const dz = -Math.cos(yaw) * Math.cos(pitch);
-      // Up leans towards the view's right as the camera banks right
-      const side = Math.hypot(dx, dz) || 1;
-      up[0] = (-dz / side) * Math.sin(roll);
-      up[1] = Math.cos(roll);
-      up[2] = (dx / side) * Math.sin(roll);
-      ahead[0] = eye[0] + dx;
-      ahead[1] = eye[1] + dy;
-      ahead[2] = eye[2] + dz;
-      if (brushes.on) brushes.show(eye, [dx, dy, dz], surface.width, surface.height);
-      const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
-      const near = nearFor(clearance);
-      mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
-      mat4.lookAt(eye, ahead, up, looking);
-      view.write(looking, projection);
-      const { width, height } = screen.regions.hdr;
-      showing.drawn[0] = width;
-      showing.drawn[1] = height;
-      showing.focal = height / 2 / Math.tan(fov / 2);
-      showing.resolved = width / resolve.width;
-      showing.depths[0] = -near / (FAR - near);
-      showing.depths[1] = (-near * FAR) / (FAR - near);
-      shown.patch(showing);
-
-      for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + SURGE_GUST * player.surge);
-      effects.wind(eye, gliding ? gust : calm, skimmed);
-      effects.trail(eye, gliding ? velocity : calm, player.surge);
-      birds.update(frame.dt, eye[0], eye[2]);
-      effects.record(frame, player.position, day.dark);
-      if (!left.has('leaves')) leaves.record(frame);
-      day.update(frozen.hour ? paused(frame) : frame);
-      if (Math.abs(day.night - keyed) > 0.01) {
-        keyed = day.night;
-        adapted.settings.patch({ key: 0.18 - 0.15 * keyed, highest: 24 - 21 * keyed });
-        glow.settings.patch({ threshold: 1 - 0.75 * keyed });
-      }
-      if ((poolsIn -= frame.dt) <= 0) {
-        poolsIn = POOL_LIGHT.every;
-        glowOverPools();
-      }
-      sprayOverFalls(frame.dt, eye);
-      lamps.flush();
-      blocks.work(carving > 0 ? BIG.carving : STAMPING);
-      // A volume that moved holds more of the big craters, whose trees are swept again
-      if (blocks.adopted !== adopted) {
-        adopted = blocks.adopted;
-        for (const bowl of bowls) {
-          // The volume lies about the player, so it holds some of the bowl if it holds the bowl's column nearest them
-          const near = [0, 2].map((axis) => Math.min(bowl.min[axis]! + bowl.size[axis]! - 1, Math.max(bowl.min[axis]!, Math.floor(player.position[axis]!))));
-          if (blocks.holds(near[0]!, near[1]!)) sweeps.push(sweep(bowl));
-        }
-      }
-      if (!blocks.working && sweeps.length) {
-        const began = performance.now();
-        while (sweeps.length && performance.now() - began < STAMPING) if (sweeps[0]!.next().done) sweeps.shift();
-      }
-      if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
-      const { stale, moved, wet, edited } = terrain.record(frame, eye[0], eye[1], eye[2]);
-      fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!);
-      faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
-      sea.record(frame, wet, moved, eye);
-      const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
-      const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
-      sheet.record(frame, eye, frame.time);
-      shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
-      day.record(frame);
-      nearest.record(frame, nearestOf);
-      fades.record(frame, fading);
-      if (split) {
-        const encoder = root.unwrap(frame.encoder);
-        let first = true;
-        for (const [n, part] of parts.entries()) {
-          if (n === omitted) continue;
-          encoder.pushDebugGroup(part.name);
-          scene.record(frame, part.drawn, first ? cleared.hdr : kept);
-          encoder.popDebugGroup();
-          first = false;
-        }
-      } else scene.record(frame, without[omitted]!, cleared.hdr);
-      if (coverage && covered) {
-        coverage.nearest.record(frame, covered.nearest, cleared.probeMin);
-        coverage.counted.record(frame, covered.counted, cleared.probeSum);
-      }
-      falls.record(frame);
-      boxed.record(frame, waves, cleared.waves);
-      over.record(frame, water);
-      level.record(frame, surfaced, kept);
-      aloft.record(frame, effects.heavy ? heavyAirborne : airborne, kept);
-      aa.record(frame);
-      glow.record(frame);
-      adapted.record(frame);
-      final.record(frame, surface.view(frame));
-      overlay.record(frame, brushes.on ? ringed : rushing, kept);
-      cpu += (performance.now() - began - cpu) * 0.05;
-    },
+      : recordFrame,
 
     destroy() {
-      for (const made of [glow, adapted, aa, level, over, boxed, overlay, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
-        made.destroy();
+      for (const made of [glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+        made?.destroy();
       }
     },
   };

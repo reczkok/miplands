@@ -10,6 +10,9 @@ export const barky = (kind: number) => {
 };
 /** The sea's surface: a column lower than this stands in water. */
 export const SEA = 40;
+/** The water sits below a sea-level block's top, leaving a lip at the shore. */
+export const DRAFT = 0.15;
+export const LEVEL = SEA - DRAFT;
 /** Columns end below this height, within their 11 bits: the tallest peaks stand some 1,500 cells over the sea. */
 export const CEILING = 2040;
 /** The view's near plane on the ground, the nearest it comes. */
@@ -43,13 +46,13 @@ export const Kind = {
   /** The rough dark rock lava cools into. */
   basalt: 16,
   /** A recipe oak's grey-brown bark. */
-  oakBark: 18,
+  oakBark: 17,
   /** A jungle giant's pale grey bark. */
-  giantBark: 19,
+  giantBark: 18,
   /** A palm's ringed tan bark. */
-  palmBark: 20,
+  palmBark: 19,
   /** A palm's fronds: a lighter, yellower green than a fir's. */
-  frond: 21,
+  frond: 20,
 } as const;
 
 /**

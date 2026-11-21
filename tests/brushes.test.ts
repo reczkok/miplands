@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import * as blocksOf from '../src/blocks.ts';
 import { BRUSHES, columnsOf, historyOf, type Land, type Stroke, type Tick } from '../src/brushes.ts';
 import { Kind } from '../src/cells.ts';
+import { aimAlong } from '../src/player.ts';
 
 it('raises a column a cell only as its fractional top crosses the cell’s middle', () => {
   let met = 0;
@@ -29,4 +30,15 @@ it('keeps the newest strokes, undoes them newest first and forgets redo on a new
   history.push(99);
   expect(history.redo()).toBeUndefined();
   expect([history.undo(), history.undo()]).toEqual([99, 4]);
+});
+
+it('keeps the player and brush priorities when a ray enters at a corner', () => {
+  const hit = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
+  const world = { solid: (x: number, y: number, z: number) => x === 1 || y === 1 || z === 1 };
+  aimAlong([0.5, 0.5, 0.5], [1, 1, 1], 1, world, hit);
+  expect(hit).toEqual({ x: 1, y: 0, z: 0, nx: -1, ny: 0, nz: 0, found: true });
+  aimAlong([0.5, 0.5, 0.5], [1, 1, 1], 1, world, hit, 'last');
+  expect(hit).toEqual({ x: 0, y: 0, z: 1, nx: 0, ny: 0, nz: -1, found: true });
+  aimAlong([1, 0.5, 0.5], [1, 0, 0], 1, world, hit);
+  expect(hit).toEqual({ x: 1, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: true });
 });

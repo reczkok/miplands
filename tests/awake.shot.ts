@@ -1,9 +1,8 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
-import { SEA, VOLUME } from '../src/cells.ts';
+import { LEVEL, SEA, VOLUME } from '../src/cells.ts';
 import { APART, FADE, FADING, QUARTERED } from '../src/faces.ts';
-import { LEVEL } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import { FAR, FOV, nearFor, SPAWN } from '../src/scene.ts';
 import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';

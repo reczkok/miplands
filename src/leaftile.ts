@@ -1,5 +1,5 @@
 /** Texels along a stored leaf tile's side, so it rides as a layer of the blocks' patterns. */
-export const TILE = 128;
+const TILE = 128;
 /**
  * The leaf tile as drawn, one cell's face of a leaf block, wrapping at its sides: tones from dark
  * `a` to light `d`, and `.` a hole through it.
@@ -36,7 +36,7 @@ export const BRIGHTEST = 1.25;
  * nearest a leaf first, so they shrink rather than blink.
  */
 export function leafTile() {
-  const holes: { x: number; y: number; near: number }[] = [];
+  const holes: { index: number; near: number }[] = [];
   for (let y = 0; y < PIXELS; y++) {
     for (let x = 0; x < PIXELS; x++) {
       if (ART[y]![x] !== '.') continue;
@@ -50,11 +50,13 @@ export function leafTile() {
         }
       }
       // Ties close in a scattered order, by the golden ratio over the texel's place
-      holes.push({ x, y, near: near + (((y * PIXELS + x) * 0.618034) % 1) * 0.5 });
+      const index = y * PIXELS + x;
+      holes.push({ index, near: near + ((index * 0.618034) % 1) * 0.5 });
     }
   }
   holes.sort((a, b) => a.near - b.near);
-  const closes = new Map(holes.map((hole, n) => [hole.y * PIXELS + hole.x, (n + 1) / holes.length]));
+  const closes = new Uint8Array(PIXELS * PIXELS);
+  for (const [n, hole] of holes.entries()) closes[hole.index] = Math.round(((n + 1) / holes.length) * 255);
   const pixels = new Uint8Array(TILE * TILE * 4);
   const scale = TILE / PIXELS;
   for (let y = 0; y < TILE; y++) {
@@ -62,7 +64,7 @@ export function leafTile() {
       const [u, v] = [Math.floor(x / scale), Math.floor(y / scale)];
       const at = (y * TILE + x) * 4;
       pixels[at] = Math.round(((TONES[ART[v]![u]!] ?? DEPTH) / BRIGHTEST) * 255);
-      pixels[at + 1] = Math.round((closes.get(v * PIXELS + u) ?? 0) * 255);
+      pixels[at + 1] = closes[v * PIXELS + u]!;
       pixels[at + 2] = 255;
       pixels[at + 3] = 255;
     }

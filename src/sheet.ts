@@ -3,7 +3,7 @@ import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot, type TgpuUniform } from 'typegpu';
 
 /** The high sheet's level, far over the peaks, and the radius that bends it down to meet the horizon. */
-export const HIGH = 6500;
+const HIGH = 6500;
 const BENDS = 400000;
 /**
  * The sheet's heaps. Their lengths and drift are set as for a layer `K` times nearer, some 720
@@ -159,10 +159,27 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
     return d.vec4f(seen.xyz, seen.w * std.exp(-reach / 40000));
   };
 
+  const over = (uv: d.v2f, depth: number) => {
+    'use gpu';
+    if (depth !== cameras.farDepth()) return d.vec4f(0, 0, 0, 1);
+    const view = cameras.current.$;
+    const ray = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
+    const reach = reachOf(ray.origin, ray.direction);
+    // The horizon's reach, where the bent level meets a level ray: the sheet fades out before it
+    const horizon = std.sqrt((2 * BENDS * std.max(HIGH - ray.origin.y, 1)) / std.max(std.dot(ray.direction.xz, ray.direction.xz), 1e-4));
+    const seen = seenAlong(ray.origin, ray.direction, reach);
+    const far = reach / horizon;
+    const covers = seen.w * (1 - std.smoothstep(0.65, 0.95, far));
+    if (covers <= 0) return d.vec4f(0, 0, 0, 1);
+    // It lies in the sky as the sky's own light does, through the air the sky already holds, and
+    // far off it sinks into the sky's colour at the horizon
+    const hazed = std.mix(seen.xyz, environment.backdrop(ray.direction), std.smoothstep(0.4, 0.9, far));
+    return d.vec4f(hazed * covers, 1 - covers);
+  };
+
   return {
     weather,
-    reachOf,
-    seenAlong,
+    over,
     shadowAt,
     mirrored,
 
@@ -183,31 +200,4 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
       heaps.destroy();
     },
   };
-}
-
-export type Sheet = ReturnType<typeof create>;
-
-/**
- * The sheet over the open sky of the picture, drawn per pixel where nothing else is: the pixel's
- * ray meets the level once.
- */
-export function layer(sheet: Sheet) {
-  const over = (pixel: d.v2f, uv: d.v2f, depth: number) => {
-    'use gpu';
-    if (depth !== cameras.farDepth()) return d.vec4f(0, 0, 0, 1);
-    const view = cameras.current.$;
-    const ray = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
-    const reach = sheet.reachOf(ray.origin, ray.direction);
-    // The horizon's reach, where the bent level meets a level ray: the sheet fades out before it
-    const horizon = std.sqrt((2 * BENDS * std.max(HIGH - ray.origin.y, 1)) / std.max(std.dot(ray.direction.xz, ray.direction.xz), 1e-4));
-    const seen = sheet.seenAlong(ray.origin, ray.direction, reach);
-    const far = reach / horizon;
-    const covers = seen.w * (1 - std.smoothstep(0.65, 0.95, far));
-    if (covers <= 0) return d.vec4f(0, 0, 0, 1);
-    // It lies in the sky as the sky's own light does, through the air the sky already holds, and
-    // far off it sinks into the sky's colour at the horizon
-    const hazed = std.mix(seen.xyz, environment.backdrop(ray.direction), std.smoothstep(0.4, 0.9, far));
-    return d.vec4f(hazed * covers, 1 - covers);
-  };
-  return { over };
 }

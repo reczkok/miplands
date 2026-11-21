@@ -3,12 +3,12 @@ import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { sequence } from './blasts.ts';
 import { FALL } from './falls.ts';
-import { placeOf, SIDE, tileKey } from './bricks.ts';
-import { Kind, SEA, STOREYS, VOLUME } from './cells.ts';
-import { heightOf, LEVEL, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
-import { AWAKE, MARGIN, RECORD, RESTS, SKY, SPAN, treeKind, WATERS, type Terrain } from './terrain.ts';
+import { placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tileKey } from './bricks.ts';
+import { Kind, LEVEL, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { heightOf, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
+import { AWAKE, MARGIN, RECORD, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
 /** The sim's step, how hard a difference of surfaces drives a flow, and how much of a flow lasts a step. */
-export const STEP = 1 / 60;
+const STEP = 1 / 60;
 const PULL = 30;
 const KEEPS = 0.985;
 /**
@@ -100,7 +100,7 @@ const Tiles = d.struct({
   leaving: d.arrayOf(d.vec4u, (TILES * TILES) / 4),
 });
 /** Tiles of the window whose water moved or that took a slot, to write into their slots: each one's least column over 16 and its slot. */
-const Stored = d.struct({ count: d.u32, tiles: d.arrayOf(d.vec4i, TILES * TILES) });
+const Stored = d.arrayOf(d.vec4i, TILES * TILES);
 /**
  * What lies past an awake tile's side, or past the window's edge, besides another awake tile by
  * its index: the window, a tile no one touched, which holds the generator's water and gives the
@@ -113,21 +113,18 @@ const UNTOUCHED = 0xfffffffe;
 const ASLEEP = SHUT;
 /**
  * An awake tile: where it is, its water's slot in the pools, or `SHUT` where the index is free,
- * whether it just woke, `FRESH` with no flows yet or `HANDED` the flows of the window's columns
- * it took, what lies past its sides, +x, -x, +z and -z, and the slot of the water past each side
- * that is not awake, or `SHUT` where that water is the generator's.
+ * whether its flows need clearing, what lies past its sides, and the slot of the water past each
+ * side that is not awake, or `SHUT` where that water is the generator's.
  */
 const Awake = d.struct({ tile: d.vec2i, slot: d.u32, fresh: d.u32, sides: d.vec4u, slots: d.vec4u, edited: d.u32 });
 /** Of `Awake.edited`: a bit for each side whose tile's land was edited, then one for the tile's own. */
 const EDITED = 16;
-const FRESH = 1;
-const HANDED = 2;
 const Far = d.struct({ tiles: d.arrayOf(Awake, AWAKE) });
 /** The window's tiles with one more each way, by their place from its least tile less one. */
 const AROUND = TILES + 2;
 /** What lies past each tile about the window, as `Awake.sides` gives it, and its water's slot where it has one. */
 const Ring = d.struct({
-  codes: d.arrayOf(d.vec4u, AROUND * AROUND),
+  codes: d.arrayOf(d.vec3u, AROUND * AROUND),
   /** A bit for each tile of the window whose land was edited. */
   edited: d.vec2u,
 });
@@ -241,7 +238,6 @@ const Pours = d.struct({ count: d.u32, items: d.arrayOf(Pour, POURS) });
 
 /** The columns at the window's edge over which its water's drift fades to the far water's none. */
 const EDGE_RUNS = 8;
-const SIDES = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(1, 0), d.vec2i(-1, 0), d.vec2i(0, 1), d.vec2i(0, -1)]);
 
 /** Which component of a side's flows is the side's, by its index in `SIDES`. */
 const sideOf = (side: number) => {
@@ -251,11 +247,109 @@ const sideOf = (side: number) => {
 /** The flow along a side of `flows`, by the side's index in `SIDES`. */
 const along = (flows: d.v4f, side: number) => {
   'use gpu';
-  return std.select(std.select(flows.w, flows.z, side === 2), std.select(flows.y, flows.x, side === 0), side < 2);
+  return flows[side];
 };
 
-/** A quad's corners as two triangles, as offsets from its column. */
-const QUAD = tgpu.const(d.arrayOf(d.vec2i, 6), [d.vec2i(0, 0), d.vec2i(0, 1), d.vec2i(1, 0), d.vec2i(1, 0), d.vec2i(0, 1), d.vec2i(1, 1)]);
+/**
+ * How much of a flux from a space between `floor` and `ceiling` with its water's top at `top`
+ * goes into a space of the column past the face: the height of the opening between the two its
+ * water stands in, times how far it stands over the other's top; -1 where the two do not meet
+ * or the other is full, which takes no share.
+ */
+const weightOf = (floor: number, ceiling: number, top: number, gap: d.v3f) => {
+  'use gpu';
+  const low = std.max(floor, gap.x);
+  const high = std.min(ceiling, gap.y);
+  if (low >= high || gap.z >= gap.y) return d.f32(-1);
+  return std.max(std.min(high, top) - low, 0) * std.max(top - gap.z, 0);
+};
+function spaceFlows<Column>(
+  countOf: (column: Column) => number,
+  gapOf: (column: Column, at: number, k: number, now: boolean) => d.v3f,
+  outOf: (column: Column, at: number, k: number) => d.v4f,
+  scaleOf: (column: Column, at: number, k: number) => number,
+) {
+  /**
+   * The share of a space's flux across a face, the space `gap`, that goes into space `to` of the
+   * column past it. If no space stands under its water, the lowest one it meets takes all of it.
+   */
+  const shareOf = (gap: d.v3f, column: Column, at: number, count: number, to: number) => {
+    'use gpu';
+    let total = d.f32(0);
+    let mine = d.f32(0);
+    let lowest = d.i32(-1);
+    let floor = d.f32(1e9);
+    for (let k = d.i32(0); k <= d.i32(count); k++) {
+      const other = gapOf(column, at, d.u32(k), false);
+      const weight = weightOf(gap.x, gap.y, gap.z, other);
+      if (weight < 0) continue;
+      // The ground's space stands over the others where they lie under an overhang
+      if (other.x < floor) {
+        lowest = k;
+        floor = other.x;
+      }
+      total += weight;
+      if (k === d.i32(to)) mine = weight;
+    }
+    if (total > 0) return mine / total;
+    return std.select(d.f32(0), d.f32(1), lowest === d.i32(to));
+  };
+  /** What space k sends across a side after the spaces past it accept their shares. */
+  const sentOf = (column: Column, at: number, k: number, side: number, there: Column, beside: number) => {
+    'use gpu';
+    const gap = gapOf(column, at, k, false);
+    const out = along(outOf(column, at, k), side);
+    const count = countOf(there);
+    let sent = d.f32(0);
+    for (let j = d.u32(0); j <= count; j++) {
+      const share = shareOf(gap, there, beside, count, j);
+      if (share > 0) sent += out * share * scaleOf(there, beside, j);
+    }
+    return sent;
+  };
+  /**
+   * How far a space between `floor` and `ceiling`, its water's top at `top`, stands over the
+   * spaces it meets of the next column: most over any, and 1 where it meets one.
+   */
+  const fallOf = (floor: number, ceiling: number, top: number, column: Column, at: number) => {
+    'use gpu';
+    const count = countOf(column);
+    let fall = d.f32(-1e9);
+    let meets = d.f32(0);
+    for (let k = d.u32(0); k <= count; k++) {
+      const gap = gapOf(column, at, k, true);
+      if (weightOf(floor, ceiling, top, gap) < 0) continue;
+      meets = 1;
+      fall = std.max(fall, top - gap.z);
+    }
+    return d.vec2f(fall, meets);
+  };
+
+  /**
+   * The space of a column a pour at height `y` fills: -1 none, 0 the ground's, then its others,
+   * by the space `y` lies in or the one whose floor it lies less than a cell under.
+   */
+  const pouredInto = (column: Column, at: number, y: number) => {
+    'use gpu';
+    const count = countOf(column);
+    for (let k = d.u32(0); k <= count; k++) {
+      const gap = gapOf(column, at, k, false);
+      if (gap.x - 1 <= y && y < gap.y) return d.i32(k);
+    }
+    return d.i32(-1);
+  };
+
+  return { shareOf, sentOf, fallOf, pouredInto };
+}
+
+const limitedFlow = (out: d.v4f, water: number) => {
+  'use gpu';
+  return out * std.min(1, water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6));
+};
+
+const QUAD_CORNERS = [[0, 0], [0, 1], [1, 0], [1, 0], [0, 1], [1, 1]] as const;
+const QUAD = tgpu.const(d.arrayOf(d.vec2i, 6), QUAD_CORNERS.map(([x, z]) => d.vec2i(x, z)));
+export const boxCorners = tgpu.const(d.arrayOf(d.vec2f, 6), QUAD_CORNERS.map(([x, z]) => d.vec2f(x, z)));
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 
 /** A corner of the water's surface, from the eye, with its normal and what the water does there. */
@@ -354,14 +448,8 @@ interface Running {
 }
 
 /**
- * Creates the water and lava over the volume's columns: each column holds a depth of each,
- * flowing to its four neighbours as their surfaces differ, the water freely and the lava thickly,
- * at a fixed step on the GPU. A column coming into the window takes the water its tile holds, or
- * the generator's still water over the land as it was, and gives it back to its tile as it leaves,
- * if its tile holds its own; a tile gets its own water once water near it moved. Past the window's
- * edge the sea stands at its level and anything else holds still. Volcano craters well with lava;
- * lava that meets water sets to rock, and lava burns what grows where it runs. A column keeps its
- * slot as the window moves, a slot being its world column wrapped to the window's size.
+ * A column keeps its slot as the window moves, by wrapping its world coordinates to the window.
+ * Water and flows cross the window edge into awake tiles; lava is cached until its column returns.
  */
 export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32>) {
   const sim = clock.fixedStep({ step: STEP, maxSteps: 3 });
@@ -372,11 +460,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   let raised = -1;
   const events = root.createBuffer(Events).$usage('storage');
   const pours = root.createBuffer(Pours).$usage('storage');
-  /**
-   * Each column's water, lava, the lava's heat and its churn by its slot, for the CPU to know
-   * where the player swims and lava glows and where water moved, then the window's corner they
-   * belong to.
-   */
+  // Water, lava, heat and churn by slot, followed by the shelf overflow flag in z.
   const depths = root.createBuffer(d.arrayOf(d.vec4f, VOLUME * VOLUME + 1)).$usage('storage');
   const keeps = root.createBuffer(d.arrayOf(Kept, KEPT * KEPT)).$usage('storage');
   const keep = keeps.as('mutable');
@@ -494,7 +578,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** The slot of the water of a world column's tile, in the window by its least tile `corner`, `half` 0 for the old window and 1 for this one. */
   const poolOf = (column: d.v2i, corner: d.v2i, half: number) => {
     'use gpu';
-    const tile = std.bitShiftRight(column, d.vec2u(4)) - corner;
+    const tile = std.bitShiftRight(column, d.vec2u(SIDE_SHIFT)) - corner;
     if (std.any(std.lt(tile, d.vec2i())) || std.any(std.ge(tile, d.vec2i(TILES)))) return d.u32(SHUT);
     const n = d.u32(half * TILES * TILES + tile.y * TILES + tile.x);
     return tiled.$.slots[n >>> 2][n & 3];
@@ -512,14 +596,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** The place about the window of the tile of a world column just past its edge. */
   const ringAt = (column: d.v2i) => {
     'use gpu';
-    const tile = std.bitShiftRight(column, d.vec2u(4)) - std.bitShiftRight(cornerOf(), d.vec2u(4)) + 1;
+    const tile = std.bitShiftRight(column, d.vec2u(SIDE_SHIFT)) - std.bitShiftRight(cornerOf(), d.vec2u(SIDE_SHIFT)) + 1;
     return d.u32(tile.y * AROUND + tile.x);
   };
   /** The column across side `side` of a column at `local` in its tile, as a place in its own tile. */
   const acrossOf = (local: d.v2i, side: number) => {
     'use gpu';
-    const next = local + SIDES.$[side];
-    return d.u32((next.y & (SIDE - 1)) * SIDE + (next.x & (SIDE - 1)));
+    return inTile(local + SIDES.$[side]);
   };
 
   /** The water at rest over a column of the window, as the generator left it: its still water over the land and lava. */
@@ -551,72 +634,22 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     const space = Space(cell.$.spaces[firstOf(cell.$.columns[slot].shelves) + d.u32(k) - 1]);
     return d.vec3f(space.floor, space.ceiling, std.select(space.top, space.floor + space.water, now));
   };
-  /**
-   * How much of a flux from a space between `floor` and `ceiling` with its water's top at `top`
-   * goes into a space of the column past the face: the height of the opening between the two its
-   * water stands in, times how far it stands over the other's top; -1 where the two do not meet
-   * or the other is full, which takes no share.
-   */
-  const weightOf = (floor: number, ceiling: number, top: number, gap: d.v3f) => {
-    'use gpu';
-    const low = std.max(floor, gap.x);
-    const high = std.min(ceiling, gap.y);
-    if (low >= high || gap.z >= gap.y) return d.f32(-1);
-    return std.max(std.min(high, top) - low, 0) * std.max(top - gap.z, 0);
-  };
-  /**
-   * The share of a space's flux across a face, the space `gap`, that goes into space `to` of the
-   * column past it, at `slot` on `ground` with `count` other spaces: by `weightOf`, all of it to
-   * the lowest it meets where none stands under its water. Both columns find the same share.
-   */
-  const shareOf = (gap: d.v3f, slot: number, ground: number, count: number, to: number) => {
-    'use gpu';
-    let total = d.f32(0);
-    let mine = d.f32(0);
-    let lowest = d.i32(-1);
-    let floor = d.f32(1e9);
-    for (let k = d.i32(0); k <= d.i32(count); k++) {
-      const other = gapOf(slot, ground, d.u32(k), false);
-      const weight = weightOf(gap.x, gap.y, gap.z, other);
-      if (weight < 0) continue;
-      // The ground's space stands over the others where they lie under an overhang
-      if (other.x < floor) {
-        lowest = k;
-        floor = other.x;
-      }
-      total += weight;
-      if (k === d.i32(to)) mine = weight;
-    }
-    if (total > 0) return mine / total;
-    return std.select(d.f32(0), d.f32(1), lowest === d.i32(to));
-  };
   /** The flows space `k` of the column at `slot` would send, and the share of what comes into it that it takes. */
-  const outOf = (slot: number, k: number) => {
+  const outOf = (slot: number, _ground: number, k: number) => {
     'use gpu';
     if (k === 0) return d.vec4f(cell.$.columns[slot].waterOut);
     return d.vec4f(cell.$.spaces[firstOf(cell.$.columns[slot].shelves) + d.u32(k) - 1].out);
   };
-  const scaleOf = (slot: number, k: number) => {
+  const scaleOf = (slot: number, _ground: number, k: number) => {
     'use gpu';
     if (k === 0) return cell.$.columns[slot].scale;
     return cell.$.spaces[firstOf(cell.$.columns[slot].shelves) + d.u32(k) - 1].scale;
   };
-  /**
-   * What space `k` of the column at `slot`, on `ground`, sends across side `side` as the spaces
-   * past it take it, the side's way, the column past it at `next` in the window.
-   */
-  const sentOf = (slot: number, ground: number, k: number, side: number, there: number, beside: number) => {
+  const windowCount = (slot: number) => {
     'use gpu';
-    const gap = gapOf(slot, ground, k, false);
-    const out = along(outOf(slot, k), side);
-    const count = countOf(cell.$.columns[there].shelves);
-    let sent = d.f32(0);
-    for (let j = d.u32(0); j <= count; j++) {
-      const share = shareOf(gap, there, beside, count, j);
-      if (share > 0) sent += out * share * scaleOf(there, j);
-    }
-    return sent;
+    return countOf(cell.$.columns[slot].shelves);
   };
+  const { shareOf, sentOf, fallOf, pouredInto } = spaceFlows(windowCount, gapOf, outOf, scaleOf);
   /**
    * What comes into space `k` of the column at `slot`, on `ground`, across side `side` from the
    * spaces of the column past it at `there`, on `beside`, before it takes its share: as `x`, and
@@ -624,33 +657,19 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    */
   const comingOf = (slot: number, ground: number, k: number, side: number, there: number, beside: number, scale: number) => {
     'use gpu';
-    const own = countOf(cell.$.columns[slot].shelves);
+    const own = windowCount(slot);
     const top = gapOf(slot, ground, k, true).z;
-    const count = countOf(cell.$.columns[there].shelves);
+    const count = windowCount(there);
     let coming = d.vec2f();
     for (let j = d.u32(0); j <= count; j++) {
       const gap = gapOf(there, beside, j, false);
       const share = shareOf(gap, slot, ground, own, k);
       if (share <= 0) continue;
-      const inflow = along(outOf(there, j), side ^ 1) * share * scale;
+      const inflow = along(outOf(there, beside, j), side ^ 1) * share * scale;
       coming += d.vec2f(inflow, inflow * std.max(gap.z - top - CHURNS.drop, 0));
     }
     return coming;
   };
-  /**
-   * The space of a column a pour at height `y` fills: -1 none, 0 the ground's, then its others,
-   * by the space `y` lies in or the one whose floor it lies less than a cell under.
-   */
-  const pouredInto = (slot: number, ground: number, y: number) => {
-    'use gpu';
-    const count = countOf(cell.$.columns[slot].shelves);
-    for (let k = d.u32(0); k <= count; k++) {
-      const gap = gapOf(slot, ground, k, false);
-      if (gap.x - 1 <= y && y < gap.y) return d.i32(k);
-    }
-    return d.i32(-1);
-  };
-
   /**
    * The thread's column: the world column its slot holds while the window stands where it does,
    * then that column's place in the window.
@@ -670,8 +689,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const admit = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= VOLUME || id.y >= VOLUME) return;
-      if (id.x === 0 && id.y === 0) depth.$[VOLUME * VOLUME] = d.vec4f(d.vec2f(cornerOf()), 0, 0);
+      if (id.x === 0 && id.y === 0) depth.$[VOLUME * VOLUME] = d.vec4f();
       const thread = threadOf(id);
       const slot = id.y * VOLUME + id.x;
       const leaving = Cell(cell.$.columns[slot]);
@@ -722,7 +740,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           }
         }
         // The tile it leaves for takes its flows with its depths
-        const gone = std.bitShiftRight(leaving.owner, d.vec2u(4)) - tiled.$.before;
+        const gone = std.bitShiftRight(leaving.owner, d.vec2u(SIDE_SHIFT)) - tiled.$.before;
         if (std.all(std.ge(gone, d.vec2i())) && std.all(std.lt(gone, d.vec2i(TILES)))) {
           const m = d.u32(gone.y * TILES + gone.x);
           const index = tiled.$.leaving[m >>> 2][m & 3];
@@ -745,7 +763,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const into = poolOf(thread.xy, tiled.$.after, 1);
       let water = restAt(thread.zw, ground, lava);
       if (into !== SHUT) water = pool.$.depths[into * COLUMNS + inTile(thread.xy)];
-      const tile = std.bitShiftRight(thread.xy, d.vec2u(4)) - tiled.$.after;
+      const tile = std.bitShiftRight(thread.xy, d.vec2u(SIDE_SHIFT)) - tiled.$.after;
       const n = d.u32(tile.y * TILES + tile.x);
       const woke = tiled.$.awake[n >>> 2][n & 3];
       let waterOut = d.vec4f();
@@ -786,7 +804,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const openAt = (local: d.v2i, storey: number) => {
     'use gpu';
     const kind = terrain.voxelAt(d.vec3i(local.x, storey, local.y));
-    return kind === Kind.air || treeKind(kind);
+    return kind === Kind.air || woody(kind);
   };
   /** Whether a run of open cells from `start`, a storey or -1 from under the volume's floor, is the ground's space. */
   const isGround = (start: number, floor: number, ground: number) => {
@@ -824,7 +842,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const want = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= VOLUME || id.y >= VOLUME) return;
       if (id.x === 0 && id.y === 0) shelfCount.$.toward = SPACES - cell.$.base;
       const thread = threadOf(id);
       std.atomicAdd(shelfCount.$.wanted, d.u32(spacesIn(thread.zw, groundAt(thread.zw), terrain.where.$.floor).y));
@@ -843,7 +860,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const remap = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= VOLUME || id.y >= VOLUME) return;
       const wanted = std.atomicLoad(shelfCount.$.wanted);
       const fits = wanted <= SPACES;
       if (id.x === 0 && id.y === 0) {
@@ -979,7 +995,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const accept = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= VOLUME || id.y >= VOLUME) return;
       const thread = threadOf(id);
       const slot = id.y * VOLUME + id.x;
       const ground = groundAt(thread.zw);
@@ -1006,9 +1021,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const store = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
-      if (wid.x >= storing.$.count) return;
-      const tile = storing.$.tiles[wid.x];
-      const column = tile.xy * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4));
+      const tile = storing.$[wid.x];
+      const column = tile.xy * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const slot = slotOf(column);
       if (std.any(std.ne(cell.$.columns[slot].owner, column))) return;
       pool.$.depths[d.u32(tile.z) * COLUMNS + lid] = cell.$.columns[slot].water;
@@ -1024,8 +1038,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const differ = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
-      if (wid.x >= TILES * TILES) return;
-      const local = d.vec2i(d.i32(wid.x % TILES), d.i32(std.intdiv(wid.x, TILES))) * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4));
+      const local = d.vec2i(d.i32(wid.x % TILES), d.i32(std.intdiv(wid.x, TILES))) * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const here = held.$.columns[slotOf(cornerOf() + local)];
       if (std.abs(here.water - restAt(local, groundAt(local), here.lava)) > WET) std.atomicOr(marking.$, 1);
       if (here.water > WET) std.atomicOr(marking.$, 2);
@@ -1054,29 +1067,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }),
   });
 
-  /**
-   * How far a space between `floor` and `ceiling`, its water's top at `top`, stands over the
-   * spaces it meets of the column at `slot`, on `ground`: most over any, and 1 where it meets one.
-   */
-  const fallOf = (floor: number, ceiling: number, top: number, slot: number, ground: number) => {
-    'use gpu';
-    const count = countOf(cell.$.columns[slot].shelves);
-    let fall = d.f32(-1e9);
-    let meets = d.f32(0);
-    for (let k = d.u32(0); k <= count; k++) {
-      const gap = gapOf(slot, ground, k, true);
-      if (weightOf(floor, ceiling, top, gap) < 0) continue;
-      meets = 1;
-      fall = std.max(fall, top - gap.z);
-    }
-    return d.vec2f(fall, meets);
-  };
-
   /** Sets each column's flows out from how far its surfaces stand over its neighbours'. */
   const flow = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= VOLUME || id.y >= VOLUME) return;
       const thread = threadOf(id);
       const slot = id.y * VOLUME + id.x;
       const here = Cell(cell.$.columns[slot]);
@@ -1097,7 +1091,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       let waits = d.vec4f();
       let wakes = d.u32(0);
       const top = ground + here.lava + here.water;
-      const own = std.bitShiftRight(thread.zw, d.vec2u(4));
+      const own = std.bitShiftRight(thread.zw, d.vec2u(SIDE_SHIFT));
       const ownAt = d.u32(own.y * TILES + own.x);
       const offHere = ((ringed.$.edited[ownAt >>> 5] >>> (ownAt & 31)) & 1) !== 0 || std.abs(here.water - restAt(thread.zw, ground, here.lava)) > WET;
       for (let side = 0; side < 4; side++) {
@@ -1153,7 +1147,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       const lavaOut = std.max(here.lavaOut * LAVA_KEEPS + slides * (STEP * PULL * pull), d.vec4f());
       // No column gives more than it holds, nor lava its film; the sea gives as much as is drawn
-      cell.$.columns[slot].waterOut = waterOut * std.min(1, here.water / std.max(std.dot(waterOut, d.vec4f(STEP)), 1e-6)) + std.min(flows, d.vec4f()) * fed + here.waterOut * waits;
+      cell.$.columns[slot].waterOut = limitedFlow(waterOut, here.water) + std.min(flows, d.vec4f()) * fed + here.waterOut * waits;
       cell.$.columns[slot].lavaOut = lavaOut * std.min(1, std.max(here.lava - film, 0) / std.max(std.dot(lavaOut, d.vec4f(STEP)), 1e-6));
       cell.$.columns[slot].melted = here.melt;
       cell.$.columns[slot].top = top;
@@ -1179,7 +1173,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           meets += mask * fall.y;
         }
         const out = std.max((space.kept * KEEPS + rises * (STEP * PULL)) * meets, d.vec4f());
-        cell.$.spaces[index].out = out * std.min(1, space.water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6));
+        cell.$.spaces[index].out = limitedFlow(out, space.water);
         cell.$.spaces[index].top = surface;
       }
     }),
@@ -1200,7 +1194,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const move = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      if (id.x >= VOLUME || id.y >= VOLUME) return;
       const thread = threadOf(id);
       const slot = id.y * VOLUME + id.x;
       const here = Cell(cell.$.columns[slot]);
@@ -1332,7 +1325,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const prime = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
-      if (far.$.tiles[wid.x].fresh !== FRESH) return;
+      if (far.$.tiles[wid.x].fresh === 0) return;
       flowed.$[wid.x * COLUMNS + lid] = d.vec4f();
       flowed.$[MOVED + wid.x * COLUMNS + lid] = d.vec4f();
     }),
@@ -1342,9 +1335,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const seaRing = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
-      if (wid.x >= AROUND * AROUND) return;
       const tile = d.vec2i(d.i32(wid.x % AROUND), d.i32(std.intdiv(wid.x, AROUND))) - 1;
-      const local = tile * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4));
+      const local = tile * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const at = mapped(local);
       if (stills.$[at] !== SEA || heightOf(map.$[at]) >= SEA) std.atomicOr(marking.$, 1);
       std.workgroupBarrier();
@@ -1388,72 +1380,22 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     if (k === 0) return flowed.$[SET + column.x * COLUMNS + at].y;
     return records.valueOf(records.firstIn(column.z, column.w) + (k - 1) * RECORD, 3);
   };
-  /** The share of a space's flux across a face that goes into space `to` of the awake column past it, as `shareOf` finds it. */
-  const farShareOf = (gap: d.v3f, there: d.v4u, at: number, to: number) => {
+  const farCount = (column: d.v4u) => {
     'use gpu';
-    let total = d.f32(0);
-    let mine = d.f32(0);
-    let lowest = d.i32(-1);
-    let floor = d.f32(1e9);
-    for (let k = d.i32(0); k <= d.i32(records.countIn(there.w)); k++) {
-      const other = farGapOf(there, at, d.u32(k), false);
-      const weight = weightOf(gap.x, gap.y, gap.z, other);
-      if (weight < 0) continue;
-      if (other.x < floor) {
-        lowest = k;
-        floor = other.x;
-      }
-      total += weight;
-      if (k === d.i32(to)) mine = weight;
-    }
-    if (total > 0) return mine / total;
-    return std.select(d.f32(0), d.f32(1), lowest === d.i32(to));
+    return records.countIn(column.w);
   };
-  /** What space `k` of an awake column sends across side `side` as the spaces of the awake column past it take it. */
-  const farSentOf = (column: d.v4u, at: number, k: number, side: number, there: d.v4u, across: number) => {
-    'use gpu';
-    const gap = farGapOf(column, at, k, false);
-    const out = along(farOutOf(column, at, k), side);
-    let sent = d.f32(0);
-    for (let j = d.u32(0); j <= records.countIn(there.w); j++) {
-      const share = farShareOf(gap, there, across, j);
-      if (share > 0) sent += out * share * farScaleOf(there, across, j);
-    }
-    return sent;
-  };
+  const { shareOf: farShareOf, sentOf: farSentOf, fallOf: farFallOf, pouredInto: farPouredInto } = spaceFlows(farCount, farGapOf, farOutOf, farScaleOf);
   /** What comes into space `k` of an awake column across side `side` from the awake column past it, at the share `scale` it takes. */
   const farComingOf = (column: d.v4u, at: number, k: number, side: number, there: d.v4u, across: number, scale: number) => {
     'use gpu';
+    const own = farCount(column);
     let coming = d.f32(0);
     for (let j = d.u32(0); j <= records.countIn(there.w); j++) {
-      const share = farShareOf(farGapOf(there, across, j, false), column, at, k);
+      const share = farShareOf(farGapOf(there, across, j, false), column, at, own, k);
       if (share > 0) coming += along(farOutOf(there, across, j), side ^ 1) * share * scale;
     }
     return coming;
   };
-  /** How far a space stands over the spaces it meets of the awake column past a side, as `fallOf` finds it. */
-  const farFallOf = (floor: number, ceiling: number, top: number, there: d.v4u, across: number) => {
-    'use gpu';
-    let fall = d.f32(-1e9);
-    let meets = d.f32(0);
-    for (let k = d.u32(0); k <= records.countIn(there.w); k++) {
-      const gap = farGapOf(there, across, k, true);
-      if (weightOf(floor, ceiling, top, gap) < 0) continue;
-      meets = 1;
-      fall = std.max(fall, top - gap.z);
-    }
-    return d.vec2f(fall, meets);
-  };
-  /** The space of an awake column a pour at height `y` fills, as `pouredInto` finds the window's. */
-  const farPouredInto = (column: d.v4u, at: number, y: number) => {
-    'use gpu';
-    for (let k = d.u32(0); k <= records.countIn(column.w); k++) {
-      const gap = farGapOf(column, at, k, false);
-      if (gap.x - 1 <= y && y < gap.y) return d.i32(k);
-    }
-    return d.i32(-1);
-  };
-
   /**
    * Sets the flows of the awake tiles' columns as `flow` sets the window's, a workgroup to a tile:
    * across a side, another awake tile and the window trade water, an untouched tile wholly the sea
@@ -1466,7 +1408,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       'use gpu';
       const me = Awake(far.$.tiles[wid.x]);
       if (me.slot === SHUT) return;
-      const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4));
+      const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const column = me.tile * SIDE + local;
       const own = farColumnOf(wid.x, lid);
       const water = pool.$.depths[me.slot * COLUMNS + lid];
@@ -1523,7 +1465,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       // As the window's, the flows build on what moved at the last step, not on what was offered
       const flows = (flowed.$[MOVED + wid.x * COLUMNS + lid] * KEEPS + falls * (STEP * PULL)) * open;
       const out = std.max(flows, d.vec4f());
-      const flux = out * std.min(1, water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6)) + std.min(flows, d.vec4f()) * fed + flowed.$[wid.x * COLUMNS + lid] * waits;
+      const flux = limitedFlow(out, water) + std.min(flows, d.vec4f()) * fed + flowed.$[wid.x * COLUMNS + lid] * waits;
       flowed.$[wid.x * COLUMNS + lid] = d.vec4f(flux);
       flowed.$[SET + wid.x * COLUMNS + lid] = d.vec4f(top, 1, 0, 0);
       let fastest = std.max(std.max(std.abs(flux.x), std.abs(flux.y)), std.max(std.abs(flux.z), std.abs(flux.w)));
@@ -1553,7 +1495,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           }
         }
         const sends = std.max((records.flowsOf(record, 8) * KEEPS + rises * (STEP * PULL)) * meets, d.vec4f());
-        const sent = sends * std.min(1, holds / std.max(std.dot(sends, d.vec4f(STEP)), 1e-6));
+        const sent = limitedFlow(sends, holds);
         records.setFlows(record, 4, sent);
         records.setValue(record, 2, surface);
         fastest = std.max(fastest, std.max(std.max(sent.x, sent.y), std.max(sent.z, sent.w)));
@@ -1573,7 +1515,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       'use gpu';
       const me = Awake(far.$.tiles[wid.x]);
       if (me.slot === SHUT) return;
-      const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4));
+      const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const own = farColumnOf(wid.x, lid);
       for (let k = d.u32(0); k <= records.countIn(own.w); k++) {
         let coming = d.f32(0);
@@ -1602,7 +1544,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       'use gpu';
       const me = Awake(far.$.tiles[wid.x]);
       if (me.slot === SHUT) return;
-      const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> 4));
+      const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const column = me.tile * SIDE + local;
       const own = farColumnOf(wid.x, lid);
       const was = pool.$.depths[me.slot * COLUMNS + lid];
@@ -1704,7 +1646,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const farBesideOf = (index: number, at: number, side: number) => {
     'use gpu';
     const me = Awake(far.$.tiles[index]);
-    const local = d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> 4));
+    const local = d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
     const next = local + SIDES.$[side];
     const inside = next.x >= 0 && next.y >= 0 && next.x < SIDE && next.y < SIDE;
     return d.vec2u(std.select(me.sides[side], index, inside), acrossOf(local, side));
@@ -1752,7 +1694,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const placeAt = (column: d.v2i) => {
     'use gpu';
     if (within(column - cornerOf())) return d.vec4i(column, -1, 0);
-    const tile = std.bitShiftRight(column, d.vec2u(4)) - std.bitShiftRight(cornerOf(), d.vec2u(4)) + 1;
+    const tile = std.bitShiftRight(column, d.vec2u(SIDE_SHIFT)) - std.bitShiftRight(cornerOf(), d.vec2u(SIDE_SHIFT)) + 1;
     if (std.any(std.lt(tile, d.vec2i())) || std.any(std.ge(tile, d.vec2i(AROUND)))) return d.vec4i(column, -2, 0);
     const code = ringed.$.codes[ringAt(column)].x;
     return d.vec4i(column, std.select(d.i32(-2), d.i32(code), code < AWAKE), d.i32(inTile(column)));
@@ -2044,20 +1986,18 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const generations = new Uint32Array(AWAKE);
   const awakeOf = new Map<number, number>();
   const farTiles = Array.from({ length: AWAKE }, () => ({ tile: d.vec2i(), slot: SHUT, fresh: 0, sides: d.vec4u(ASLEEP), slots: d.vec4u(SHUT), edited: 0 }));
-  const ringCodes = Array.from({ length: AROUND * AROUND }, () => d.vec4u(ASLEEP, SHUT, 0, 0));
+  const ringCodes = Array.from({ length: AROUND * AROUND }, () => d.vec3u(ASLEEP, SHUT, 0));
   const tileAwake = new Uint32Array(TILES * TILES).fill(SHUT);
   const tileLeaving = new Uint32Array(TILES * TILES).fill(SHUT);
-  /** Whether the awake tiles changed since the GPU last took them, the indices it steps, the frames so far and the window's moves. */
+  /** Whether the awake tiles changed since the GPU last took them, the indices it steps and the window's moves. */
   let farChanged = false;
   let high = 0;
-  let frames = 0;
   let moves = 0;
   /**
    * The packet the steps add to, and the one copied out and not yet read: the generations and
-   * window moves as it began, and the frame it was copied out in. Frames to keep finding which
-   * tiles about the window are the sea after it moves, while their maps fill.
+   * window moves as it began.
    */
-  let filling = { generations: generations.slice(), moves, frame: 0 };
+  let filling = { generations: generations.slice(), moves };
   let copied: typeof filling | undefined;
   let packetAt = 0;
   /** Packets in a row each window tile with a slot was at rest with none beside it off its rest. */
@@ -2065,7 +2005,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   let seaFrames = 0;
   const SEA_FRAMES = 30;
 
-  /** The tiles waiting past the `AWAKE` awake at once. */
   const queue = new Set<number>();
   let serving = false;
   /** Wakes the waiting tiles into the free entries, nearest the eye first. */
@@ -2171,9 +2110,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const marks = act[index * 2 + 1]!;
       // A head at a tile waiting for an entry keeps nothing awake: the tile asked, and the entry
       // it waits for is freed by a sleep
-      const ways: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
       let heads = marks & 15;
-      ways.forEach(([dx, dz], side) => {
+      SIDE_OFFSETS.forEach(([dx, dz], side) => {
         if (queue.has(tileKey(bx + dx, bz + dz))) heads &= ~(1 << side);
       });
       let loud = (marks & FLOWING) !== 0 || heads !== 0 || terrain.bedding(index) || sourced(bx, bz);
@@ -2182,7 +2120,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         sinceLaid[index] = 0;
         loud = true;
       } else sinceLaid[index]! += moved;
-      ways.forEach(([dx, dz], side) => {
+      SIDE_OFFSETS.forEach(([dx, dz], side) => {
         if (marks & (1 << side)) wake(bx + dx, bz + dz);
       });
       quiet[index] = loud ? 0 : quiet[index]! + 1;
@@ -2204,7 +2142,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const [tx, tz] = [corner[0] + (n % TILES), corner[1] + Math.floor(n / TILES)];
       stirring.add(tileKey(tx, tz));
       claimFor(tx, tz);
-      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+      for (const [dx, dz] of SIDE_OFFSETS) {
         const [mx, mz] = [n % TILES + dx, Math.floor(n / TILES) + dz];
         if (mx < 0 || mz < 0 || mx >= TILES || mz >= TILES) continue;
         stirring.add(tileKey(tx + dx, tz + dz));
@@ -2247,12 +2185,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   return {
     cells,
     columnAt,
-    /** Where a world column of the window sends its water, in cells a second towards +x, -x, +z and -z. */
-    outAt: (column: d.v2i) => {
-      'use gpu';
-      if (!within(column - cornerOf())) return d.vec4f();
-      return d.vec4f(held.$.columns[slotOf(column)].kept);
-    },
     /** The ceiling over a world column's ground in the window, `SKY` where none stands. */
     ceilingOf: (column: d.v2i) => {
       'use gpu';
@@ -2303,9 +2235,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     farTileOf,
     farSpacesOf,
     farFloorOf,
-    farBesideOf,
     farFallOver,
-    placeAt,
     placeBeside,
     groundOf,
     sentFrom,
@@ -2463,7 +2393,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      * of glass and rock and the burned columns the GPU told of since the last read, and reads back
      * the columns about `x`, `z`, where the player stands.
      */
-    record(frame: Frame, told: (kind: number, x: number, y: number, z: number) => void, x: number, z: number) {
+    record(frame: Frame, told: (kind: number, x: number, y: number, z: number) => void, x: number, z: number, mapChanged: boolean) {
       const bytes = eventReader.take();
       if (bytes) {
         const written = bytes[0]!;
@@ -2484,14 +2414,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const steps = sim.advance(frame.dt);
       // A tile a pour reaches stays awake past the window, which may have left it since it began
       if (steps > 0) for (const pour of running) sourcedTiles(pour, wake);
-      frames++;
-      // Tiles bedded in this frame's upload come awake, with the window's flows or still ones
       for (const [index, key] of terrain.bedded) {
         if (awakeKeys[index] !== key || ready[index]) continue;
         ready[index] = 1;
         quiet[index] = 0;
         generations[index]!++;
-        farTiles[index]!.fresh = handed[index] ? HANDED : FRESH;
+        farTiles[index]!.fresh = handed[index] ? 0 : 1;
         farChanged = true;
       }
       // A tile whose bed was refused, the pools full, sleeps again, so that no face holds for it
@@ -2582,17 +2510,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         farTiles.forEach((tile, index) => {
           if (!ready[index]) return;
           const [bx, bz] = placeOf(awakeKeys[index]!);
-          const sides = [pastOf(bx + 1, bz), pastOf(bx - 1, bz), pastOf(bx, bz + 1), pastOf(bx, bz - 1)];
+          const sides = SIDE_OFFSETS.map(([dx, dz]) => pastOf(bx + dx, bz + dz));
           tile.sides = d.vec4u(...(sides.map(([code]) => code) as [number, number, number, number]));
           tile.slots = d.vec4u(...(sides.map(([, slot]) => slot) as [number, number, number, number]));
-          const around = [[bx + 1, bz], [bx - 1, bz], [bx, bz + 1], [bx, bz - 1]] as const;
-          tile.edited = around.reduce((bits, [x, z], side) => bits | (terrain.touched(x, z) ? 1 << side : 0), terrain.touched(bx, bz) ? EDITED : 0);
+          tile.edited = SIDE_OFFSETS.reduce((bits, [dx, dz], side) => bits | (terrain.touched(bx + dx, bz + dz) ? 1 << side : 0), terrain.touched(bx, bz) ? EDITED : 0);
         });
         far.write({ tiles: farTiles });
         for (let n = 0; n < AROUND * AROUND; n++) {
           const [bx, bz] = [now[0] + (n % AROUND) - 1, now[1] + Math.floor(n / AROUND) - 1];
           const [past, slot] = inWindow(bx, bz) ? [ASLEEP, SHUT] : pastOf(bx, bz);
-          ringCodes[n] = d.vec4u(past, slot, terrain.touched(bx, bz) ? 1 : 0, 0);
+          ringCodes[n] = d.vec3u(past, slot, terrain.touched(bx, bz) ? 1 : 0);
         }
         const edited = [0, 0];
         for (let n = 0; n < TILES * TILES; n++) if (terrain.touched(now[0] + (n % TILES), now[1] + Math.floor(n / TILES))) edited[n >>> 5]! |= 1 << (n & 31);
@@ -2644,7 +2571,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         terrain.watered(tx, tz);
       }
       writes.clear();
-      if (writing > 0) storing.write({ count: writing, tiles: stored });
+      if (writing > 0) storing.write(stored);
       const priming = farTiles.some((tile) => tile.fresh !== 0);
       const packing = !copied && frame.time - packetAt >= PACKET;
       // The volume filled again or was edited: the spaces are listed anew into the other half
@@ -2657,8 +2584,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         want.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         remap.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
       }
+      // During the post-move window, the classification stays valid until level 0 changes.
       if (seaFrames > 0) {
-        seaRing.with(pass).dispatchWorkgroups(AROUND * AROUND);
+        if (moved || mapChanged) seaRing.with(pass).dispatchWorkgroups(AROUND * AROUND);
         seaFrames--;
       }
       if (priming && high > 0) prime.with(pass).dispatchWorkgroups(high);
@@ -2671,11 +2599,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         move.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         if (high > 0) farMove.with(pass).dispatchWorkgroups(high);
       }
-      // A tile just woken is primed once
-      if (priming) {
-        for (const tile of farTiles) tile.fresh = 0;
-        farChanged = true;
-      }
+      if (priming) for (const tile of farTiles) tile.fresh = 0;
       if (writing > 0) store.with(pass).dispatchWorkgroups(writing);
       if (packing) differ.with(pass).dispatchWorkgroups(TILES * TILES);
       probe.with(pass).dispatchWorkgroups(1);
@@ -2685,8 +2609,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const raw = root.unwrap(frame.encoder);
         raw.copyBufferToBuffer(root.unwrap(activities), 0, root.unwrap(packets), 0, ACTIVITY * 4);
         raw.clearBuffer(root.unwrap(activities));
-        copied = { ...filling, frame: frames };
-        filling = { generations: generations.slice(), moves, frame: frames };
+        copied = filling;
+        filling = { generations: generations.slice(), moves };
         packetAt = frame.time;
         activityReader.request();
       }

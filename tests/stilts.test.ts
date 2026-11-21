@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DRAFT } from '../src/blocks.ts';
-import { SEA } from '../src/cells.ts';
+import { LEVEL, SEA } from '../src/cells.ts';
 import * as stiltsOf from '../src/stilts.ts';
 
 /** A round lake about the origin: dry land, a ring of shallows one and two cells deep, then deep water. */
@@ -12,7 +11,7 @@ const lake: stiltsOf.Shore = {
   waterAt: () => undefined,
 };
 const seeded = (seed = 7) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-const depth = (x: number, z: number) => SEA - DRAFT - lake.landAt(x, z)!;
+const depth = (x: number, z: number) => LEVEL - lake.landAt(x, z)!;
 
 function populated(eye: readonly number[]) {
   const stilts = stiltsOf.create(lake, undefined, seeded());

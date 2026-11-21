@@ -1,11 +1,8 @@
 import * as bricksOf from './bricks.ts';
 import { answerOf, CELLS, LEAVE, lutOf, Mode, ruleOf, SIDE } from './bricks.ts';
-import { CEILING, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { CEILING, Kind, LEVEL, STOREYS, VOLUME, woody } from './cells.ts';
 
 export { Mode } from './bricks.ts';
-
-/** How far under a sea-level block's top the water lies, so a shore keeps a lip. */
-export const DRAFT = 0.15;
 
 /**
  * A shape put into the cells at once: a box from `min` whose cells it marks with a bit each, x
@@ -43,9 +40,11 @@ function outside(a: Box, b: Box): Box[] {
   return parts.filter((part) => part[0] < part[3] && part[1] < part[4] && part[2] < part[5]);
 }
 
+export const stampIndex = (x: number, y: number, z: number, width: number, depth: number) => x + width * (z + depth * y);
+
 /** Whether a shape marks the cell `x, y, z` of its box, counted from its least corner. */
 const marks = (shape: Shape, x: number, y: number, z: number) => {
-  const bit = x + shape.size[0] * (z + shape.size[2] * y);
+  const bit = stampIndex(x, y, z, shape.size[0], shape.size[2]);
   return ((shape.bits[bit >> 5]! >>> (bit & 31)) & 1) === 1;
 };
 
@@ -64,14 +63,6 @@ const CHUNK = 128;
 const chunkKey = (x: number, z: number) => (Math.floor(x / CHUNK) + REACH) * 2 * REACH + Math.floor(z / CHUNK) + REACH;
 
 type Edit = [x: number, y: number, z: number, kind: number];
-
-/** Runs a generator to its end a step at a time, yielding as it yields, and returns its value. */
-function* through<T>(steps: Iterator<void, T>) {
-  for (let step = steps.next(); ; step = steps.next()) {
-    if (step.done) return step.value;
-    yield;
-  }
-}
 
 /**
  * Creates the CPU's view of the cells near the player: the voxel volume as the GPU generated it,
@@ -120,11 +111,11 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     if (y >= CEILING || !voxels || !inside(x - cornerX, z - cornerZ)) return Kind.air;
     // Over and under the volume the land is solid up to its height
     if (y < floor || y >= floor + STOREYS) return y < (landAt(x, z) ?? floor) ? Kind.stone : Kind.air;
-    return voxels[x - cornerX + VOLUME * (z - cornerZ + VOLUME * (y - floor))]!;
+    return voxels[voxelOf(x, y, z)]!;
   }
 
   function put(x: number, y: number, z: number, kind: number) {
-    if (voxels && within(x, y, z)) voxels[x - cornerX + VOLUME * (z - cornerZ + VOLUME * (y - floor))] = kind;
+    if (voxels && within(x, y, z)) voxels[voxelOf(x, y, z)] = kind;
   }
 
   /** The place of a cell in the volume, which must hold it. */
@@ -293,7 +284,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     solid: (x: number, y: number, z: number) => get(x, y, z) !== Kind.air,
     /** Whether a point is in the sea: open, and under its surface. */
     wet: (x: number, y: number, z: number) =>
-      y < SEA - DRAFT && get(Math.floor(x), Math.floor(y), Math.floor(z)) === Kind.air,
+      y < LEVEL && get(Math.floor(x), Math.floor(y), Math.floor(z)) === Kind.air,
     /** Whether the volume around the player has arrived from the GPU. */
     get ready() {
       return voxels !== undefined;
@@ -328,10 +319,10 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
      * into the bricks and the volume a step at a time, as `work` runs. `then` hears them once they
      * are in. `shaping` may yield to spread its own work over the frames too.
      */
-    stamp(shaping: Iterator<void, readonly Shape[]> | readonly Shape[], then?: (shapes: readonly Shape[]) => void) {
+    stamp(shaping: Generator<void, readonly Shape[]> | readonly Shape[], then?: (shapes: readonly Shape[]) => void) {
       jobs.push(
         (function* () {
-          const shapes = Array.isArray(shaping) ? (shaping as readonly Shape[]) : yield* through(shaping as Iterator<void, readonly Shape[]>);
+          const shapes = 'next' in shaping ? yield* shaping : shaping;
           for (const shape of shapes) yield* laying(shape);
           for (const { min, size } of shapes) {
             for (let z = Math.floor(min[2] / CHUNK) * CHUNK; z < min[2] + size[2]; z += CHUNK) {

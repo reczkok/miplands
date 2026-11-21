@@ -1,4 +1,5 @@
-import { replay, type Session } from './replay.ts';
+import type { Session } from '../src/session.ts';
+import { replay } from './replay.ts';
 
 // Replays a session on the page, loaded with `?debug` and the session's own query: the host's
 // frames stop and the replay runs the loop itself, each recorded frame at its own dt. Frames at

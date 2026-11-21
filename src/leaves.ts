@@ -29,7 +29,7 @@ const Leaf = particles.schema('Leaf', { rest: d.f32 });
 const Rest = { falling: 0, ground: 1, water: 2 } as const;
 
 /** The height a falling leaf comes to rest at over a world column, and 1 where it floats on water there. */
-export type RestHook = (column: d.v2i) => d.v2f;
+type RestHook = (column: d.v2i) => d.v2f;
 
 /** A leaf's two axes across its blade: tumbling about its own axis as it falls, flat once it lies. */
 const Blade = d.struct({ u: d.vec3f, v: d.vec3f });
@@ -58,8 +58,7 @@ const place = (leaf: d.Infer<typeof Leaf>, corner: d.v2f) => {
 
 /**
  * Creates the falling leaves: a few a second from each recipe crown near the eye, more in gusts,
- * in its leaves' colour, tumbling down on the gusts that sway the crowns, to lie on the ground or
- * float on water, and fade. Palms keep their fronds.
+ * tumbling down to lie on the ground or float on water. Palms keep their fronds.
  */
 export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces, terrain: Terrain, time: TgpuUniform<d.F32>, restAt: RestHook) {
   const { recipes, shelterAt } = terrain;
@@ -125,7 +124,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
       const wood = faces.woods.read.$.nearTrees[t];
       const word = d.u32(wood.w);
       const template = recipes.table.$.templates[word & 0xff];
-      if (template.clusters.y === 0) return;
       const foot = d.vec3f(wood.xyz);
       const middle = foot + d.vec3f(0.5, d.f32(template.crown.x + template.crown.y) * 0.5, 0.5);
       if (std.distance(middle, cameras.current.$.position) > SHEDDING) return;
@@ -168,7 +166,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
       frames += 1;
       shedding.write(d.vec2f(Math.min(frame.dt, 0.1), frames));
       const pass = frame.encoder.beginComputePass();
-      if (recipes.world) shed.with(pass).dispatchWorkgroups(WOODS_NEAR / LANES);
+      shed.with(pass).dispatchWorkgroups(WOODS_NEAR / LANES);
       falling.spawn(pass);
       for (let steps = sim.advance(frame.dt); steps > 0; steps--) falling.step(pass);
       falling.compact(pass, sim.ahead);

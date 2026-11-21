@@ -1,9 +1,10 @@
 import { cameras, passes } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { cellNoise } from './blasts.ts';
-import { type Blocks, Mode, type Shape } from './blocks.ts';
+import { type Blocks, Mode, type Shape, stampIndex } from './blocks.ts';
 import { type Brick, SIDE } from './bricks.ts';
 import { CEILING, Kind } from './cells.ts';
+import { aimAlong, type Target } from './player.ts';
 
 /**
  * Brush mode: tools that shape the land where the eye looks, far past the player's reach. A
@@ -12,13 +13,13 @@ import { CEILING, Kind } from './cells.ts';
  */
 
 /** How far along the view the brushes reach, in cells. */
-export const REACH = 320;
+const REACH = 320;
 /** How many times a second a held stroke applies its brush, whatever the frame rate. */
 export const TICKS = 20;
 /** The most ticks a slow frame applies, past which a stroke loses time rather than catching up. */
 const CATCH_UP = 4;
 /** The strokes undo keeps. */
-export const KEPT = 20;
+const KEPT = 20;
 /** The radii and strengths the wheel moves between, and where they start. */
 const RADIUS = { least: 1, most: 48, start: 5 };
 const STRENGTH = { least: 0.05, most: 1, start: 0.5 };
@@ -30,16 +31,6 @@ const SETTLE = 6;
 const ROUGH = 3;
 /** Points around each of the ring's two loops: the footprint and the mark at the target. */
 const POINTS = 96;
-
-/** The solid cell a tick lands on, and the side of it that faces the eye. */
-export interface Target {
-  x: number;
-  y: number;
-  z: number;
-  nx: number;
-  ny: number;
-  nz: number;
-}
 
 /** One application of a brush: all a replay needs to do it again. */
 export interface Tick {
@@ -56,8 +47,7 @@ export interface Tick {
 /** What the brushes read of the world and tell it. */
 export interface Land {
   readonly blocks: Blocks;
-  /** The land's height at a column from the levels' maps, for where the volume does not reach. */
-  landAt(x: number, z: number): number | undefined;
+  solid(x: number, y: number, z: number): boolean;
   /** The kind of the land's top at a column from the levels' maps. */
   kindAt(x: number, z: number): number | undefined;
   /** The water's depth over a column where the CPU knows it. */
@@ -73,7 +63,7 @@ export interface Land {
 }
 
 /** A column's top as a stroke moves it: in cells, with a fraction; the whole cells it holds; and the kinds of its top and of what lies under it. */
-export interface Column {
+interface Column {
   height: number;
   cells: number;
   top: number;
@@ -105,7 +95,7 @@ export function columnsOf(meet: (x: number, z: number, y: number) => Column | un
   };
 }
 
-export type Columns = ReturnType<typeof columnsOf>;
+type Columns = ReturnType<typeof columnsOf>;
 
 /** The newest `most` things done, and those undone since the last new one, for undo and redo. */
 export function historyOf<T>(most: number) {
@@ -144,7 +134,7 @@ export interface Stroke {
 }
 
 /** A tool for the land: what one tick of a stroke lays. */
-export interface Brush {
+interface Brush {
   readonly name: string;
   shapes(tick: Tick, stroke: Stroke): Shape[];
 }
@@ -156,7 +146,7 @@ function marker(min: readonly [number, number, number], size: readonly [number, 
     mark(x: number, y: number, z: number, kind: number) {
       let marks = bits.get(kind);
       if (!marks) bits.set(kind, (marks = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32))));
-      const bit = x - min[0] + size[0] * (z - min[2] + size[2] * (y - min[1]));
+      const bit = stampIndex(x - min[0], y - min[1], z - min[2], size[0], size[2]);
       marks[bit >> 5]! |= 1 << (bit & 31);
     },
     shapes: (mode: number): Shape[] => [...bits].map(([kind, marks]) => ({ min, size, kind, mode, bits: marks })),
@@ -290,9 +280,7 @@ export function create(root: TgpuRoot, land: Land) {
    * the highest under it, so a ring aimed under a deck lies on the floor and one on the deck on the
    * deck; past it, the maps' highest top.
    */
-  const topAt = (x: number, z: number, y: number) => (blocks.holds(x, z) ? blocks.groundNear(x, z, y) : land.landAt(x, z));
-  const solid = (x: number, y: number, z: number) =>
-    blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (land.landAt(x, z) ?? Number.NEGATIVE_INFINITY);
+  const topAt = (x: number, z: number, y: number) => (blocks.holds(x, z) ? blocks.groundNear(x, z, y) : blocks.top(x, z));
 
   /** A column as a stroke first meets it by height `y`: its stretch's top and the kinds there, where the volume holds it, else from the maps. */
   function meet(x: number, z: number, y: number): Column | undefined {
@@ -305,30 +293,6 @@ export function create(root: TgpuRoot, land: Land) {
     const top = blocks.get(x, height - 1, z);
     const under = blocks.get(x, height - 2, z);
     return { height, cells: height, top: top === Kind.air ? Kind.soil : top, body: under === Kind.air ? top : under };
-  }
-
-  /** Walks the cells along a ray until a solid one, as far as `REACH`. */
-  function aim(from: readonly number[], along: readonly number[]) {
-    const cell = from.map(Math.floor);
-    const side = along.map((a) => (a >= 0 ? 1 : -1));
-    const stride = along.map((a) => Math.abs(1 / a));
-    const next = from.map((at, axis) => (side[axis]! > 0 ? cell[axis]! + 1 - at : at - cell[axis]!) * stride[axis]!);
-    let entered = -1;
-    target.found = false;
-    for (let distance = 0; distance <= REACH; ) {
-      if (solid(cell[0]!, cell[1]!, cell[2]!)) {
-        [target.x, target.y, target.z] = cell as [number, number, number];
-        target.nx = entered === 0 ? -side[0]! : 0;
-        target.ny = entered === 1 ? -side[1]! : 0;
-        target.nz = entered === 2 ? -side[2]! : 0;
-        target.found = true;
-        return;
-      }
-      entered = next[0]! < next[1]! ? (next[0]! < next[2]! ? 0 : 2) : next[1]! < next[2]! ? 1 : 2;
-      distance = next[entered]!;
-      next[entered]! += stride[entered]!;
-      cell[entered]! += side[entered]!;
-    }
   }
 
   /** Lays a loop of points around a centre: on the ground by height `near` under it, or flat at the centre's height `y`. */
@@ -374,18 +338,6 @@ export function create(root: TgpuRoot, land: Land) {
     get on() {
       return on;
     },
-    get brush() {
-      return BRUSHES[chosen]!;
-    },
-    get radius() {
-      return radius;
-    },
-    get strength() {
-      return strength;
-    },
-    /** The cell the view lands on while brush mode is on. */
-    target: target as Readonly<typeof target>,
-
     /** Turns brush mode on or off, and says which. */
     toggle() {
       this.lift();
@@ -430,7 +382,7 @@ export function create(root: TgpuRoot, land: Land) {
      * brush's footprint on the ground and a mark on the face it looks at.
      */
     show(eye: readonly number[], along: readonly number[], width: number, height: number) {
-      aim(eye, along);
+      aimAlong(eye, along, REACH, land, target, 'last');
       const [x, y, z] = [target.x + 0.5, target.y + 0.5, target.z + 0.5];
       if (target.found) {
         loop(0, x, undefined, z, radius, target.y);
@@ -544,5 +496,3 @@ export function create(root: TgpuRoot, land: Land) {
     }),
   };
 }
-
-export type Brushes = ReturnType<typeof create>;

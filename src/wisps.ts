@@ -4,7 +4,7 @@ import { d, type TgpuRoot } from 'typegpu';
 import { quat } from 'wgpu-matrix';
 import { rolls } from './air.ts';
 import { Kind, SEA } from './cells.ts';
-import type { Surface } from './terrain.ts';
+import type { Terrain } from './terrain.ts';
 
 /**
  * One wisp at most over each square of land this many cells wide, the squares this far around
@@ -41,7 +41,7 @@ const Wisp = instances.define('Wisp', {
  * the volcanoes' and mesas' rock, so that one leads to the next. Each is a faceted core in a turning
  * ring. `surfaceAt` reads the land, once it is known.
  */
-export function create(root: TgpuRoot, surfaceAt: (x: number, z: number) => Surface | undefined) {
+export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 'surfaceAt' | 'heightAt'>) {
   const core = meshes.icosphere({ radius: 0.55, segments: 1 });
   const ring = meshes.torus({ radius: 1.25, tube: 0.06, ringSegments: 32, tubeSegments: 6 });
   const pool = meshPool.create(root, meshPool.roomFor([core, ring]));
@@ -54,8 +54,6 @@ export function create(root: TgpuRoot, surfaceAt: (x: number, z: number) => Surf
   /** Where each shown wisp floats now, easing towards its spot when the spot is read again. */
   const floating = new Map<string, [number, number, number]>();
   let time = 0;
-
-  const heightAt = (x: number, z: number) => surfaceAt(x, z)?.height;
 
   /** How a spot serves a glide route, and where over it the wisp floats. */
   function judge(x: number, z: number) {
@@ -144,22 +142,23 @@ export function create(root: TgpuRoot, surfaceAt: (x: number, z: number) => Surf
       shown.forEach(([coreId, ringId], n) => {
         const x = squareX + (n % (AROUND * 2 + 1)) - AROUND;
         const z = squareZ + Math.floor(n / (AROUND * 2 + 1)) - AROUND;
-        const at = caught.has(`${x},${z}`) ? undefined : wispOf(x, z, body);
+        const key = `${x},${z}`;
+        const at = caught.has(key) ? undefined : wispOf(x, z, body);
         if (at && Math.hypot(at[0] - body[0]!, at[1] - body[1]! - 0.9, at[2] - body[2]!) < CATCH) {
-          caught.add(`${x},${z}`);
+          caught.add(key);
           found = at;
         }
         const away = at && Math.hypot(at[0] - body[0]!, at[2] - body[2]!);
         const shownBy = away === undefined ? 0 : Math.min(1, Math.max(0, (AROUND * SQUARE - away) / FADING));
         if (!at || found === at || shownBy === 0) {
-          floating.delete(`${x},${z}`);
+          floating.delete(key);
           set.write(coreId!, { scale: 0 });
           set.write(ringId!, { scale: 0 });
           return;
         }
-        const now = floating.get(`${x},${z}`) ?? [...at];
+        const now = floating.get(key) ?? [...at];
         for (let i = 0; i < 3; i++) now[i]! += (at[i]! - now[i]!) * (1 - Math.exp(-2 * dt));
-        floating.set(`${x},${z}`, now);
+        floating.set(key, now);
         const bob = Math.sin(time * 1.3 + n) * 0.4;
         const position: [number, number, number] = [now[0], now[1] + bob, now[2]];
         const pulse = (5 + Math.sin(time * 3 + n * 2) * 1.5) * shownBy;
@@ -176,5 +175,3 @@ export function create(root: TgpuRoot, surfaceAt: (x: number, z: number) => Surf
     },
   };
 }
-
-export type Wisps = ReturnType<typeof create>;

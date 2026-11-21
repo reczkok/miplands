@@ -12,7 +12,7 @@ const HEIGHTS = { oak: 16, giant: 42, palm: 13 } as const;
 
 it('shoots the recipe bench', async () => {
   mkdirSync('shots/bench', { recursive: true });
-  const shot = await stage(W, H, { bench: process.env.NOBENCH ? null : 'trees', aim: false });
+  const shot = await stage(W, H, { treeBench: !process.env.NOBENCH, aim: false });
   const { loam } = shot;
   const { player, blocks } = loam;
   player.toggleFlying();

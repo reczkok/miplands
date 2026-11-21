@@ -1,13 +1,14 @@
 import { appendFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { QUALITY } from '../src/scene.ts';
-import { place, stage } from './shoot.ts';
+import { towards } from '../src/sky.ts';
+import { place, stage, withoutOf } from './shoot.ts';
 
 /**
  * Frame cost at 2560×1440 at the recipe bench, held: the three trees from the bench's start at
  * 16:00, and the oaks from 20 cells at noon; and flying F at about 440 cells a second, as the
- * page's `fast` does, and held there; and the world's jungle and palm shore, held. BENCH=trees grows the bench, TREES=stock the groves' own trees,
- * WITHOUT leaves out parts as the scene's `without` names them, comma-separated, QUALITY=low, medium
+ * page's `fast` does, and held there; and the world's jungle and palm shore, and a wood of giants from inside, held. BENCH=trees grows the bench,
+ * WITHOUT=twigs,leaves omits those details, QUALITY=low, medium
  * or max draws a preset at its own size, VIEWS picks views;
  * LABEL names the line.
  */
@@ -23,13 +24,15 @@ const VIEWS = [
   { name: 'shore-still', hour: 12, at: [3440, 2640] as [number, number], height: 50, yaw: Math.atan2(3440 - 3420, 2640 - 2580), pitch: 0.05 },
   // A wood's edge where oaks stand among firs, at eye height
   { name: 'edge-still', hour: 12, at: [3585, -2670] as [number, number], lift: 0, yaw: Math.atan2(3585 - 3526, -2670 + 2674), pitch: 0.05 },
+  // Inside a wood of giants at eye height, towards the afternoon sun through its air
+  { name: 'wood-still', hour: 15.5, at: [3643, -2894] as [number, number], lift: 0, yaw: Math.atan2(-towards(15.5).x, -towards(15.5).z), pitch: 0.08 },
 ];
 /** The height a flight holds, over the tallest crowns on its way. */
 const FLIGHT = 330;
 
 it('costs a frame at the bench', async () => {
   const quality = QUALITY[process.env.QUALITY as keyof typeof QUALITY];
-  const shot = await stage(2560, 1440, { quality, bench: process.env.BENCH, trees: process.env.TREES, without: process.env.WITHOUT?.split(',') } as Parameters<typeof stage>[2]);
+  const shot = await stage(2560, 1440, { ...quality, treeBench: process.env.BENCH === 'trees', without: withoutOf(process.env.WITHOUT) ?? quality?.without });
   const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
   for (const view of VIEWS) {
     if (process.env.VIEWS && !process.env.VIEWS.split(',').includes(view.name)) continue;

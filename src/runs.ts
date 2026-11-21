@@ -35,7 +35,7 @@ const BLOCKS = [1 << 19, 1 << 18, 1 << 16, 1 << 14, 1 << 12, 1 << 10, 1 << 9, 1 
 const FREEABLE = 1 << 18;
 
 /** How a store's arena is cut: how many blocks of each class, and how many may be given back between two recycles. */
-export interface Shape {
+interface Shape {
   readonly blocks?: readonly number[];
   readonly freeable?: number;
 }
@@ -60,8 +60,6 @@ export const heapOf = (classes: number) =>
     failed: d.atomic(d.u32),
     lost: d.atomic(d.u32),
   });
-const Heap = heapOf(BLOCKS.length);
-export type Heap = typeof Heap;
 
 type Words = { $: number[] } | TgpuMutable<d.WgslArray<d.U32>>;
 type Counters = { readonly $: d.InferGPU<ReturnType<typeof heapOf>> };
@@ -71,10 +69,9 @@ interface Within {
   heap: number;
   words: number;
 }
-/** A store of run lists: its accessor, where its handles start, and how it allocates on the GPU. */
+/** A store of run lists: its accessor and how it allocates on the GPU. */
 export interface Runs {
   readonly runs: Words;
-  readonly handles: number;
   readonly take: (count: number) => number;
   readonly give: (block: number) => void;
   readonly recycle: TgpuComputePipeline;
@@ -183,6 +180,6 @@ export function create(
     }),
   });
 
-  const store: Runs = { runs, handles: at, take, give, recycle };
+  const store: Runs = { runs, take, give, recycle };
   return heap ? { ...store, heap } : store;
 }

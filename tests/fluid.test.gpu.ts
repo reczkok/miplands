@@ -1,8 +1,7 @@
 import { d, std, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
-import { Kind, SEA, VOLUME } from '../src/cells.ts';
+import { Kind, LEVEL, SEA, VOLUME } from '../src/cells.ts';
 import * as blastsOf from '../src/blasts.ts';
-import { LEVEL } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { MARGIN, SPAN } from '../src/terrain.ts';

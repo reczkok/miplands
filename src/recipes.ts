@@ -1,7 +1,7 @@
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { barky, Kind, SEA } from './cells.ts';
-import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL, recipeTrees, SMALL_GIANT_TALL, treeOf } from './land.ts';
+import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, treeOf } from './land.ts';
 
 /**
  * Trees built from a recipe: wood as axis-aligned runs with a radius in sixteenths of a cell, and
@@ -17,20 +17,19 @@ import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL,
 /**
  * A template of the library: a recipe built once, which the bench's trees and the world's stand as,
  * turned. Its cells' bounds from the foot, its runs and clusters by first and count, its leaves'
- * lowest and highest cell, its wood's kind, how far round its foot the groves' own trees give way to
- * it, its stamp's first word, how many of its runs, first, the rings draw, its wood as each ring
+ * lowest and highest cell, its wood's kind, its stamp's first word, how many of its runs, first,
+ * the rings draw, its wood as each ring
  * past the finest draws it, by first and count, and its leaves in a few boxes for the rings past the
  * finest, followed by fewer for the farthest: where they start, then how many of each, the first in
  * its low byte. A world tree's runs come thickest first, its trunk first of all.
  */
-export const Template = d.struct({
+const Template = d.struct({
   low: d.vec3i,
   high: d.vec3i,
   runs: d.vec2u,
   clusters: d.vec2u,
   crown: d.vec2i,
   wood: d.u32,
-  clear: d.f32,
   stamp: d.u32,
   boxed: d.u32,
   rings: d.arrayOf(d.vec2u, 4),
@@ -38,36 +37,32 @@ export const Template = d.struct({
 });
 /**
  * One of the bench's trees: its foot in the world, and its word, as `kindIn` takes it; then its
- * template's bounds, runs, clusters, crown, wood and clearing, which the rings and the twigs read.
+ * template's bounds, clusters, crown top and the distance at which it clears grove trees.
  */
-export const Recipe = d.struct({
+const Recipe = d.struct({
   foot: d.vec3i,
   word: d.u32,
   low: d.vec3i,
   high: d.vec3i,
-  runs: d.vec2u,
   clusters: d.vec2u,
-  crown: d.vec2i,
-  wood: d.u32,
+  crownTop: d.i32,
   clear: d.f32,
 });
 /** A run of wood, or a vine: a box from the tree's foot, its radius in sixteenths of a cell, its tree and kind. */
-export const Run = d.struct({ low: d.vec3f, high: d.vec3f, radius: d.f32, tree: d.u32, kind: d.u32 });
+const Run = d.struct({ low: d.vec3f, high: d.vec3f, radius: d.f32, tree: d.u32, kind: d.u32 });
 /** A cluster of leaves: a blob round `centre` as wide as `half` each way, or a solid box, and its kind. */
-export const Cluster = d.struct({ centre: d.vec3f, half: d.vec3f, box: d.u32, kind: d.u32 });
+const Cluster = d.struct({ centre: d.vec3f, half: d.vec3f, box: d.u32, kind: d.u32 });
 /** How many trees' feet one workgroup settles. */
 const SETTLING = 16;
 /** How many trees a square of the index holds at most. */
 export const SLOTS = 8;
-/** A square of the index, `SQUARE` cells a side: the square it holds now, and the trees reaching into it, -1 past the last. */
-const Square = d.struct({ key: d.vec2i, ids: d.arrayOf(d.i32, SLOTS) });
 const NONE = tgpu.const(d.arrayOf(d.i32, SLOTS), Array.from({ length: SLOTS }, () => -1));
 /** A box from `low` to `high`. */
 export const Bounds = d.struct({ low: d.vec3f, high: d.vec3f });
+const CellBox = d.struct({ low: d.vec3i, size: d.vec3i });
 
-/** The index's squares are 16 cells a side, 32 by 32 of them round the world, by their place modulo 32. */
-const SQUARE = 16;
-const SQUARES = 32;
+const SQUARE_SHIFT = 4;
+const SQUARE = 1 << SQUARE_SHIFT;
 const MAX_TREES = 32;
 /** A stamp holds a cell in two bits, sixteen to a word: air, wood, leaf, or a leaf the dents may take. */
 const [WOODEN, LEAFY, DENTED] = [1, 2, 3];
@@ -96,25 +91,16 @@ const FELLED_HALF = FELLED_SQUARES / 2;
 const Felled = d.struct({ centre: d.vec2i, bits: d.arrayOf(d.u32, (FELLED_SQUARES * FELLED_SQUARES) / 32) });
 /** Wood this thick and over is two cells wide. */
 const THICK = 16;
-/** Thin wood comes in two sizes, a branch and a twig, each well under a cell across. */
-const [BRANCH, TWIG] = [6, 3];
-/** Wood this thick and over the rings draw, a cell across where it is thinner. */
-export const RINGED = 5;
+/** A palm frond's strand at its tip, in sixteenths. */
+const TWIG = 3;
 /** A world tree's leaves past the finest ring stand in this many boxes. */
 const FAR_BOXES = 4;
-/** How far a buttress sinks into the ground, so none floats where the ground falls away from the trunk. */
+/** How far a trunk sinks into the ground, so none floats where the ground falls away from it. */
 const SINK = 2;
-/** How wide wood of `radius` stands: thin wood narrower than its radius says, so it never passes for a cell. */
-const widthOf = (radius: number) => (radius >= FULL ? radius / 8 : 0.15 + 0.07 * radius);
-const NOWHERE_KEY = -0x40000000;
 /** A blob's body is this many boxes, each this far out along each axis, in its half sizes. */
 export const LAYERS = 3;
 const LAYER_REACHES = [[1, 0.45, 1], [0.78, 0.7, 0.78], [0.48, 0.95, 0.48]] as const;
 const LAYER_REACH = tgpu.const(d.arrayOf(d.vec3f, LAYERS), LAYER_REACHES.map(([x, y, z]) => d.vec3f(x, y, z)));
-/** A root's thin wood, under the 5 the far rings draw, so they leave roots out. */
-const ROOT = 4;
-/** How far, in cells, a root's plate steps down from the one before, at most. */
-const RISER = 0.12;
 /** How far apart, in cells, the samples of a curve of thin wood lie. */
 const ROD_STEP = 0.4;
 /** How far, in cells, a palm frond runs out of the hub as a thin stalk before its leaves start. */
@@ -122,9 +108,9 @@ const STALK = 1.8;
 /** How far, in cells, one sample of a slanting curve of thin wood steps across and up, at most. */
 const ROD_TREAD = 0.15;
 
-export type Species = 'oak' | 'giant' | 'palm';
+type Species = 'oak' | 'giant' | 'palm';
 /** A tree to grow: its species, its seed and its trunk's column; its size, 1 when grown; and a palm's lean, from 0 to 1. */
-export interface Planted {
+interface Planted {
   readonly species: Species;
   readonly seed: number;
   readonly at: readonly [number, number];
@@ -134,7 +120,7 @@ export interface Planted {
 
 type V3 = [number, number, number];
 interface Built {
-  runs: { low: V3; high: V3; radius: number; kind: number; stem?: boolean }[];
+  runs: { low: V3; high: V3; radius: number; kind: number; stem?: boolean; carries?: boolean }[];
   /** A cluster `apart` keeps a far box of its own, so the far tree keeps the notch over it. */
   clusters: { centre: V3; half: V3; box: boolean; kind: number; apart?: boolean }[];
   wood: number;
@@ -151,24 +137,6 @@ const streamOf = (seed: number) => {
   };
 };
 
-/** The cells a line from `a` to `b` passes through, each sharing a face with the one before. */
-const walk = (a: V3, b: V3): V3[] => {
-  const cell: V3 = [Math.floor(a[0]), Math.floor(a[1]), Math.floor(a[2])];
-  const end: V3 = [Math.floor(b[0]), Math.floor(b[1]), Math.floor(b[2])];
-  const dir = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const step = dir.map(Math.sign);
-  const delta = dir.map((v) => (v === 0 ? Infinity : Math.abs(1 / v)));
-  const next = [0, 1, 2].map((k) => (dir[k] === 0 ? Infinity : (dir[k]! > 0 ? cell[k]! + 1 - a[k]! : a[k]! - cell[k]!) * delta[k]!));
-  const cells: V3[] = [[...cell]];
-  for (let n = 0; n < 512 && (cell[0] !== end[0] || cell[1] !== end[1] || cell[2] !== end[2]); n++) {
-    const k = next[0]! < next[1]! ? (next[0]! < next[2]! ? 0 : 2) : next[1]! < next[2]! ? 1 : 2;
-    cell[k] += step[k]!;
-    next[k] += delta[k]!;
-    cells.push([...cell]);
-  }
-  return cells;
-};
-
 /**
  * Grows recipes into runs and clusters. A path of cells becomes runs along their axes, a run
  * through each stretch the path keeps its axis and its radius, so each turn of a branch is a joint
@@ -179,15 +147,16 @@ const builderOf = (wood: number) => {
   /** A box of wood, or of `kind`, from `low` to `high`, `radius` sixteenths thick. */
   const box = (low: V3, high: V3, radius: number, kind = wood) => built.runs.push({ low, high, radius, kind });
   /**
-   * A branch through `cells`, its radius running from `from` to `to`, never growing outward. Thin
-   * runs reach half their width past the middles of their end cells, so the runs at a turn overlap
-   * in a joint as wide as the thicker.
+   * A branch through `cells`, its radius running from `from` to `to`, never growing outward, a post
+   * as wide as its radius says, in whole sixteenths under `FULL`. Thin runs reach half their width
+   * past the middles of their end cells, so the runs at a turn overlap in a joint as wide as the
+   * thicker.
    */
   const branch = (cells: V3[], from: number, to: number) => {
     const radiusAt = (n: number) => from + (to - from) * (cells.length < 2 ? 0 : n / (cells.length - 1));
-    const bucket = (r: number) => (r >= THICK ? THICK : r >= FULL ? FULL : r >= 4.5 ? BRANCH : TWIG);
+    const bucket = (r: number) => (r >= THICK ? THICK : r >= FULL ? FULL : Math.min(Math.max(Math.round(r), 1), FULL - 1));
     const lay = (first: number, last: number, r: number, axis: number) => {
-      const w = widthOf(r) / 2;
+      const w = r / 16;
       const a = cells[first]!;
       const b = cells[last]!;
       const low: V3 = [0, 0, 0];
@@ -237,57 +206,28 @@ const builderOf = (wood: number) => {
     for (let n = 0; n < count; n++) {
       const [a, b] = [at((n / count) * total), at(((n + 1) / count) * total)];
       const r = Math.min(from + (to - from) * ((n + 0.5) / count), FULL - 0.5);
-      const w = widthOf(r) / 2;
+      const w = (0.15 + 0.07 * r) / 2;
       box([Math.min(a[0], b[0]) - w, Math.min(a[1], b[1]) - w, Math.min(a[2], b[2]) - w], [Math.max(a[0], b[0]) + w, Math.max(a[1], b[1]) + w, Math.max(a[2], b[2]) + w], r, kind);
     }
   };
   /**
-   * A root from a trunk whose axis is `centre` and whose face is `from` cells out, along `angle` for
-   * `reach` cells and bending `swing` radians by its end: a plate `height` cells up the bole at the
-   * trunk that arches down into the soil, `thick` cells across at the trunk, losing width as it loses
-   * height and ending under the grass, all of it thin wood, so no whole cell stands upright out of it.
-   * A root that `forks` sends a lower, shorter one off to one side partway out.
+   * A limb through `points` in turn, each step squared into straight runs along x, then z, then up,
+   * so it turns only at joints, its radius running from `from` at its first point to `to` at its
+   * last: the way a limb carries less towards its tips.
    */
-  const root = (centre: V3, from: number, angle: number, reach: number, height: number, thick: number, swing: number, forks: boolean, random: () => number) => {
-    const at = (s: number) => {
-      const a = angle + swing * (s / reach) ** 2;
-      return [centre[0] + Math.cos(a) * (from + s), centre[2] + Math.sin(a) * (from + s)] as const;
-    };
-    const topAt = (s: number) => height * Math.pow(Math.max(0, 1 - s / reach), 1.6) - 0.3;
-    // Plates, overlapping, so the root curves through offsets smaller than a cell, each stepping
-    // down no more than `RISER`: thin wood under the far rings' notice. Where the ground falls away
-    // from the trunk, the plates follow it down as they are drawn
-    for (let s = 0; s < reach; ) {
-      const slope = height * 1.6 * Math.pow(Math.max(0, 1 - s / reach), 0.6) / reach;
-      // Low down, where the eye sees its treads from above, it steps finer still
-      const riser = topAt(s) < 1.5 ? RISER / 2 : RISER;
-      const step = Math.min(0.4, Math.max(0.05, riser / Math.max(slope, 1e-3)));
-      const top = topAt(s + step / 2);
-      if (top < 0) break;
-      const [p, q] = [at(s), at(s + step)];
-      const w = (thick / 2) * (0.25 + 0.75 * Math.pow(top / height, 0.5));
-      box([Math.min(p[0], q[0]) - w, -SINK, Math.min(p[1], q[1]) - w], [Math.max(p[0], q[0]) + w, top, Math.max(p[1], q[1]) + w], ROOT);
-      s += step;
+  const limb = (points: V3[], from: number, to: number) => {
+    const cells: V3[] = [cellOf(points[0]!)];
+    for (const point of points.slice(1)) {
+      const end = cellOf(point);
+      const cell: V3 = [...cells[cells.length - 1]!];
+      for (const k of [0, 2, 1]) {
+        while (cell[k] !== end[k]) {
+          cell[k] += Math.sign(end[k]! - cell[k]!);
+          cells.push([...cell]);
+        }
+      }
     }
-    if (!forks) return;
-    const split = reach * (0.35 + random() * 0.15);
-    const [x, z] = at(split);
-    root([x, 0, z], 0, angle + swing * (split / reach) ** 2 + (random() < 0.5 ? -1 : 1) * (0.5 + random() * 0.3), reach * (0.4 + random() * 0.2), topAt(split) + 0.3, thick * 0.7, (random() - 0.5) * 0.6, false, random);
-  };
-  /**
-   * A bough of whole cells from the cell `start` out along the axis way `way` of `WAYS`, in runs
-   * `runs` cells long, each a cell higher than the last and starting over its last cell, so every
-   * joint's end lies under the run after it. Returns its last cell.
-   */
-  const stairs = (start: V3, way: number, runs: readonly number[]) => {
-    const [dx, dz] = WAYS[way]!;
-    let at: V3 = [...start];
-    for (const [n, run] of runs.entries()) {
-      const end: V3 = [at[0] + dx * (run - 1), at[1], at[2] + dz * (run - 1)];
-      box([Math.min(at[0], end[0]), at[1], Math.min(at[2], end[2])], [Math.max(at[0], end[0]) + 1, at[1] + 1, Math.max(at[2], end[2]) + 1], FULL);
-      at = n === runs.length - 1 ? end : [end[0], end[1] + 1, end[2]];
-    }
-    return at;
+    branch(cells, from, to);
   };
   /** A thin hanging vine, `length` cells down from the top of the cell `at`. */
   const vine = (at: V3, length: number, kind: number) => {
@@ -302,7 +242,7 @@ const builderOf = (wood: number) => {
     grow();
     for (const run of built.runs.slice(from)) run.stem = true;
   };
-  return { built, box, branch, rod, root, stairs, vine, blob, leafBox, trunk };
+  return { built, box, rod, limb, vine, blob, leafBox, trunk };
 };
 
 const add = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -314,10 +254,10 @@ const bend = (a: V3, b: V3, c: V3, t: number): V3 => {
   const [u, v, w] = [(1 - t) * (1 - t), 2 * t * (1 - t), t * t];
   return [u * a[0] + v * b[0] + w * c[0], u * a[1] + v * b[1] + w * c[1], u * a[2] + v * b[2] + w * c[2]];
 };
-/** `count` + 1 points along a curve from `a` that leaves out level towards `c` and turns up into it. */
-const outThenUp = (a: V3, c: V3, count = 6): V3[] => {
+/** Three points along a curve from `a` that leaves out level towards `c` and turns up into it. */
+const outThenUp = (a: V3, c: V3): V3[] => {
   const knee: V3 = [a[0] + (c[0] - a[0]) * 0.75, a[1] + (c[1] - a[1]) * 0.15, a[2] + (c[2] - a[2]) * 0.75];
-  return Array.from({ length: count + 1 }, (_, n) => bend(a, knee, c, n / count));
+  return [a, bend(a, knee, c, 0.5), c];
 };
 
 /** The four ways out from a trunk along the axes, as x and z, at angles 0, a quarter, a half and three quarters of a turn. */
@@ -333,22 +273,9 @@ const wayNear = (angle: number) => (((Math.round(angle / (Math.PI / 2)) % 4) + 4
 /** Spreads `n` values over 0 to 1 evenly and shuffled by the golden ratio. */
 const spread = (n: number, random: () => number) => (n * 0.618034 + random() * 0.15) % 1;
 
-/** `count` headings round a trunk at uneven gaps, no two in one line: never side by side, parallel or opposite. */
-const rootWays = (count: number, random: () => number) => {
-  let ways: number[] = [];
-  for (let attempt = 0; attempt < 32; attempt++) {
-    const gaps = Array.from({ length: count }, () => 0.6 + random());
-    const sum = gaps.reduce((a, b) => a + b, 0);
-    let at = random() * Math.PI * 2;
-    ways = gaps.map((gap) => (at += (gap / sum) * Math.PI * 2));
-    if (ways.every((a, i) => ways.every((b, j) => i === j || Math.abs(Math.sin(a - b)) > 0.4))) break;
-  }
-  return ways;
-};
-
 /**
  * A broadleaf oak of `size` 1 when grown, younger under it, its low bough reaching towards `open`:
- * a trunk two cells wide, one when young, on two unequal roots. A grown oak's low bough leaves
+ * a trunk two cells wide, one when young. A grown oak's low bough leaves
  * one face of the trunk at its fork and runs out in long runs with few risers under a mass of its
  * own, with daylight under it and a notch of sky over it; the trunk narrows to a leader of one cell
  * that climbs into the dome, a thin daughter bending up off it higher up and a third bough leaving the trunk
@@ -357,16 +284,12 @@ const rootWays = (count: number, random: () => number) => {
  */
 const oak = (seed: number, size: number, open: number) => {
   const random = streamOf(seed);
-  const { built, box, rod, root, stairs, blob, trunk } = builderOf(Kind.oakBark);
+  const { built, box, limb, blob, trunk } = builderOf(Kind.oakBark);
   const grown = size >= 0.8;
   const fork = Math.max(3, Math.round((5 + random() * 2.5) * size));
   // A grown trunk stands on the cells' corner, a young one in its cell
   const middle = grown ? 0 : 0.5;
   const half = grown ? 1 : 0.5;
-  for (const [n, angle] of rootWays(2, random).entries()) {
-    const big = n === 0 ? 1 : 0.6;
-    root([middle, 0, middle], half, angle, ((1.8 + random()) * big * Math.max(size, 0.6) + 1.2), (1.8 + random() * 0.6) * big * Math.max(size, 0.6) + 0.5, grown ? 0.55 : 0.35, (random() - 0.5) * 0.8, false, random);
-  }
   // The dome the masses lie on, from wide and low to narrower and tall, leaning a little one way
   const shape = random();
   const wide = (10 - 3 * shape) * size;
@@ -379,48 +302,42 @@ const oak = (seed: number, size: number, open: number) => {
   let lowEnd: V3;
   /** Where the leader ends, in its own mass. */
   let top: V3 = add(dome, [0, high * 0.45 - 1.2, 0]);
+  let climbEnd: V3 = top;
   if (grown) {
     trunk(() => box([-1, -SINK, -1], [1, fork + 1, 1], 20));
     // The trunk's cells on a way's face, or either across it
     const sideOf = (d: number) => (d > 0 ? 0 : d < 0 ? -1 : random() < 0.5 ? -1 : 0);
     const facing = (way: number, y: number): V3 => [sideOf(WAYS[way]![0]), y, sideOf(WAYS[way]![1])];
     const back = (low + 2) % 4;
-    // The height: a leader of one cell off the trunk's back half that steps once further back as
-    // it climbs, leaning off the reach, into the top mass
-    const [bx, bz] = WAYS[back]!;
+    // The height: a leader of one cell off the trunk's back half, straight up into the top mass
     const leader = facing(back, fork + 1);
-    const jog = fork + 2 + Math.floor(random() * 2);
-    const crest = Math.max(jog + 4, Math.round(dome[1] + high * 0.2));
-    const leaned: V3 = [leader[0] + bx, jog, leader[2] + bz];
-    trunk(() => {
-      box(leader, [leader[0] + 1, jog + 1, leader[2] + 1], FULL);
-      box(leaned, [leaned[0] + 1, crest, leaned[2] + 1], FULL);
-    });
-    top = [leaned[0] + 0.5, crest - 0.5, leaned[2] + 0.5];
+    const crest = Math.max(fork + 6, Math.round(dome[1] + high * 0.2));
+    trunk(() => box(leader, [leader[0] + 1, crest, leader[2] + 1], FULL));
+    top = [leader[0] + 0.5, crest - 0.5, leader[2] + 0.5];
     boughs.push({ angle: reaches + Math.PI, end: top });
-    // The reach: a heavy limb off the low face three cells under the fork that rises as it leaves,
-    // in overlapping steps each a cell higher, then narrows to thin wood climbing on out at a
-    // third of a turn's slope into its own mass
-    const base = add(stairs(facing(low, fork - 3), low, [2, 2, 2]), [0.5, 0.5, 0.5]);
-    const out = Math.max(2, wide * 0.6 - 1.5);
-    lowEnd = add(base, along(reaches, out, out * 0.65));
-    rod([base, add(base, along(reaches, out * 0.5, out * 0.3)), lowEnd, add(lowEnd, along(reaches, 1.2, 1))], FULL - 0.5, BRANCH);
-    // The daughter climbs off the leader steeply, away from the low bough or across it, in thin
-    // wood that bends from out to up, so it never steps
+    // The reach: the heaviest limb, off the low face three cells under the fork, out level, up a
+    // cell, out and up again into its own mass, thinning as it goes
+    const [lx, lz] = WAYS[low]!;
+    const foot = facing(low, fork - 3);
+    const base: V3 = [foot[0] + lx + 0.5, foot[1] + 0.5, foot[2] + lz + 0.5];
+    const out = Math.max(2, wide * 0.6 - 1.5) + 3;
+    lowEnd = add(base, along(reaches, out, out * 0.5 + 1));
+    limb([base, add(base, along(reaches, out * 0.35, 0)), add(base, along(reaches, out * 0.35, 1)), add(base, along(reaches, out * 0.7, 1)), add(base, along(reaches, out * 0.7, out * 0.3 + 1)), lowEnd, add(lowEnd, along(reaches, 1.2, 1))], 7, 4);
+    // The daughter climbs off the leader steeply, away from the low bough or across it
     const daughter = random() < 0.5 ? back : (low + (random() < 0.5 ? 1 : 3)) % 4;
-    const up = Math.min(jog + 1 + Math.floor(random() * 2), crest - 2);
+    const up = Math.min(fork + 2 + Math.floor(random() * 2), crest - 2);
     const climb = 3 + Math.floor(random() * 2);
     const [wx, wz] = WAYS[daughter]!;
-    const start: V3 = [leaned[0] + 0.5, up + 0.5, leaned[2] + 0.5];
+    const start: V3 = [leader[0] + 0.5, up + 0.5, leader[2] + 0.5];
     const end = add(start, [wx * 2.5, climb, wz * 2.5]);
-    rod([start, add(start, [wx * 1.4, climb * 0.35, wz * 1.4]), end], FULL - 0.5, BRANCH);
+    limb([start, add(start, [wx * 1.4, 0, wz * 1.4]), add(start, [wx * 1.4, climb * 0.6, wz * 1.4]), end], 6, 4);
     boughs.push({ angle: (daughter * Math.PI) / 2, end });
-    // A third bough off another face between the two, bending up in thin wood
+    // A third bough off another face between the two, out and then up
     const third = [1, 3].map((k) => (low + k) % 4).find((way) => way !== daughter)!;
     const [tx, tz] = WAYS[third]!;
-    const side: V3 = add(facing(third, fork), [0.5 + tx * 0.5, 0.5, 0.5 + tz * 0.5]);
+    const side: V3 = add(facing(third, fork), [0.5 + tx, 0.5, 0.5 + tz]);
     const tip = add(side, [tx * 3, 2.5, tz * 3]);
-    rod([side, add(side, [tx * 2, 0.6, tz * 2]), tip], FULL - 0.5, BRANCH);
+    limb([side, add(side, [tx * 2, 0, tz * 2]), add(side, [tx * 2, 1.5, tz * 2]), tip], 6, 4);
     boughs.push({ angle: (third * Math.PI) / 2, end: tip });
   } else {
     trunk(() => box([0, -SINK, 0], [1, fork + 1, 1], FULL));
@@ -428,12 +345,12 @@ const oak = (seed: number, size: number, open: number) => {
     const bough = (angle: number, y: number, out: number, up: number, thick: boolean) => {
       const from: V3 = add([middle, y, middle], along(angle, half * 0.5, 0));
       const end = add(from, along(angle, out, up));
-      rod(outThenUp(from, end), thick ? BRANCH + 1.5 : BRANCH, BRANCH - 1);
+      limb(outThenUp(from, end), thick ? 6 : 5, 4);
       boughs.push({ angle, end });
       return end;
     };
     const climbs = reaches + Math.PI + (random() - 0.5) * 0.8;
-    bough(climbs, fork, wide * 0.15, high * 0.5 + 1.5, true);
+    climbEnd = bough(climbs, fork, wide * 0.15, high * 0.5 + 1.5, true);
     lowEnd = bough(reaches, fork - 1, wide * 0.75 + 1, 1 + random(), false);
     boughs.pop();
     bough(climbs + Math.PI / 2 + (random() - 0.5) * 0.4, fork, wide * 0.4, high * 0.35, false);
@@ -441,7 +358,10 @@ const oak = (seed: number, size: number, open: number) => {
   // The low bough's own mass, low and out round its tip; the far tree
   // keeps it apart, with the notch over it
   const lowHalf = (2.6 + random() * 0.6) * Math.max(size, 0.7);
-  blob(add(lowEnd, along(reaches, grown ? 1.2 : 1, grown ? 1.1 : 0.6)), [lowHalf, 1.3, lowHalf * (0.85 + random() * 0.3)], Kind.leaf, true);
+  const lowMass = add(lowEnd, along(reaches, grown ? 1.2 : 1, grown ? 1.1 : 0.6));
+  // A young tree's low bough runs on into its mass's middle, as the grown one's reach does
+  if (!grown) limb([lowEnd, lowMass], 4, 4);
+  blob(lowMass, [lowHalf, 1.3, lowHalf * (0.85 + random() * 0.3)], Kind.leaf, true);
   // The dome's masses, none low over the low bough, so sky shows over its mass
   const masses = Math.round((12 + random() * 4) * Math.min(1, size + 0.15));
   const turn = random() * Math.PI * 2;
@@ -452,11 +372,12 @@ const oak = (seed: number, size: number, open: number) => {
     const tip = add(dome, along(angle, wide * Math.cos(rise) * (0.6 + random() * 0.15), high * Math.sin(rise)));
     const near = boughs.reduce((best, b) => (Math.cos(b.angle - angle) > Math.cos(best.angle - angle) ? b : best));
     const width = (2.6 + random() * 0.8) * Math.max(size, 0.75);
-    // The twig starts inside its bough's last cell
-    rod(outThenUp(near.end, add(tip, [0, -0.6, 0]), 4), grown ? BRANCH : TWIG + 1, TWIG);
+    // The twig starts inside its bough's last cell and ends in its mass's middle
+    limb([near.end, add(tip, [0, 0.6, 0])], grown ? 5 : 4, 2);
     blob(add(tip, [0, 0.6, 0]), [width, 1.5 + random() * 0.4, width * (0.85 + random() * 0.3)], Kind.leaf);
   }
-  // The top mass, round the leader's end
+  // The top mass, round the leader's end, or a young tree's climbing bough run on into its middle
+  if (!grown) limb([climbEnd, add(top, [0, 1.2, 0])], 5, 4);
   blob(add(top, [0, 1.2, 0]), [3 * Math.max(size, 0.75), 2, 3 * Math.max(size, 0.75)], Kind.leaf);
   return built;
 };
@@ -464,8 +385,7 @@ const oak = (seed: number, size: number, open: number) => {
 /**
  * A jungle tree of `size` 1 for a giant, down to a third for the smaller trees of the canopy under
  * it, a crown's lobe taller or shorter than its neighbours: a bole three cells wide narrowing to two
- * high up, one cell for a small tree, on three to five buttress roots at uneven angles, some forking,
- * each arching down into the soil; a leader on up into the highest mass; and three or four forks
+ * high up, one cell for a small tree; a leader on up into the highest mass; and three or four forks
  * leaving the bole high on different faces at staggered heights, each a thick cell and a whole cell
  * stepping up off the bole, then thin wood that splits into a bough that climbs and one that
  * reaches, each ending inside its own mass, the reaching one's set lower. One fork grows lower, its masses deeper, with sky over them, and the
@@ -475,7 +395,7 @@ const oak = (seed: number, size: number, open: number) => {
  */
 const giant = (seed: number, size: number) => {
   const random = streamOf(seed);
-  const { built, box, branch, rod, root, vine, blob, trunk } = builderOf(Kind.giantBark);
+  const { built, box, rod, limb, vine, blob, trunk } = builderOf(Kind.giantBark);
   const grown = size >= 0.7;
   // Giants stand a crown's lobe apart in height, by their seed, so their crowns clear each other
   const tall = Math.max(9, Math.round((25 + 4 * ((seed >> 4) % 3) + random() * 5) * size));
@@ -489,16 +409,12 @@ const giant = (seed: number, size: number) => {
       box([0, narrows - 1, 0], [2, tall + 1, 2], 16);
     } else box([0, -SINK, 0], [1, tall + 1, 1], FULL);
   });
-  const roots = grown ? 3 + Math.floor(random() * 3) : 2 + Math.floor(random() * 2);
-  for (const angle of rootWays(roots, random)) {
-    root([0.5, 0, 0.5], grown ? 1.5 : 0.5, angle, grown ? 4 + random() * 2.5 : 1.8 + random(), grown ? 3.5 + random() : 1.4 + random() * 0.6, grown ? 0.7 : 0.4, (random() - 0.5) * 0.9, grown && random() < 0.6, random);
-  }
   const turn = random() * Math.PI * 2;
   // The leader, one cell of the bole on up into the highest mass
   const top: V3 = [middle, tall + (3 + random() * 3) * scale, middle];
   trunk(() => {
-    if (grown) box([0, tall, 0], [1, top[1], 1], FULL);
-    else rod([[0.5, tall + 0.5, 0.5], [0.5, top[1], 0.5]], BRANCH + 1, BRANCH);
+    if (grown) box([0, tall, 0], [1, top[1] + 1, 1], FULL);
+    else limb([[0.5, tall + 0.5, 0.5], [0.5, top[1], 0.5]], 6, 5);
   });
   blob(add(top, [0, 1, 0]), [4.4 * scale, 2, 4.4 * scale], Kind.leaf);
   const forks = grown ? 3 + Math.floor(random() * 2) : 2 + Math.floor(random() * 2);
@@ -526,19 +442,11 @@ const giant = (seed: number, size: number) => {
     const side = random() < 0.5 ? -1 : 1;
     const climb = add(split, along(angle + 0.4 * side, (2 + random()) * scale, (lower ? 1.5 : 3 + random()) * scale));
     const reach = add(split, along(angle - 0.6 * side, (3.5 + random()) * scale, (lower ? 1.5 : 1 + random()) * scale));
-    if (grown) {
-      // A thick cell off the bole and a whole cell a step up and out, then thin wood climbs through
-      // the split into both masses, so no square elbow or end shows against the sky
-      const elbow = add(from, along(angle, 1.2, 1));
-      branch(walk(from, add(from, along(angle, 0.6, 0))), THICK, THICK);
-      branch(walk(add(from, along(angle, 0.6, 0)), elbow), FULL, FULL);
-      rod([add(elbow, [0, 0.5, 0]), split, add(split, along(angle + 0.4 * side, 0.6, 1.2)), climb], FULL - 0.5, BRANCH);
-      rod([split, add(split, along(angle - 0.6 * side, 1.6, 0.4)), reach], BRANCH + 1, BRANCH);
-    } else {
-      rod([from, split], BRANCH + 1.5, BRANCH);
-      rod(outThenUp(split, climb, 4), BRANCH, TWIG + 1);
-      rod(outThenUp(split, reach, 4), BRANCH, TWIG + 1);
-    }
+    // A limb off the bole out level, then up to the split, where a bough climbs into one mass and
+    // one reaches into the other, each thinner than the limb
+    limb([from, add(from, along(angle, out * 0.5, 0)), add(from, along(angle, out * 0.5, rise * 0.6)), split], grown ? 7 : 6, grown ? 6 : 5);
+    limb([split, add(split, [0, (climb[1] - split[1]) * 0.4, 0]), climb], grown ? 6 : 5, grown ? 4 : 3);
+    limb([split, add(split, along(angle - 0.6 * side, 1.6, 0)), reach], grown ? 6 : 5, grown ? 4 : 3);
     mass(climb, false, false);
     mass(reach, lower, true);
   }
@@ -547,30 +455,26 @@ const giant = (seed: number, size: number) => {
     const angle = turn + Math.PI / forks;
     const from = add([middle, Math.round(tall * (0.45 + random() * 0.08)), middle], along(angle, 1.2, 0));
     const split = add(from, along(angle, 4 * scale, 3 * scale));
-    // As the forks: a thick cell off the bole, a whole cell a step on, then thin wood into both masses
-    const elbow = add(from, along(angle, 1.2, 1));
-    branch(walk(from, add(from, along(angle, 0.6, 0))), THICK, THICK);
-    branch(walk(add(from, along(angle, 0.6, 0)), elbow), FULL, FULL);
+    // As the forks: a limb off the bole to the split, then thinner boughs into both masses
     const tip = add(split, along(angle + 0.35, (4.5 + random()) * scale, 1.5 * scale));
-    rod([add(elbow, [0, 0.5, 0]), split, add(split, along(angle + 0.35, 2 * scale, 0.4 * scale)), tip], FULL - 0.5, BRANCH);
-    const climb = add(split, along(angle - 0.5, 2 * scale, 4 * scale));
-    rod([split, add(split, along(angle - 0.5, 0.8, 1.4)), climb], BRANCH + 1, BRANCH);
+    limb([from, add(from, along(angle, 2 * scale, 0)), add(from, along(angle, 2 * scale, 2 * scale)), split], 7, 6);
+    limb([split, add(split, along(angle + 0.35, 2 * scale, 0)), tip], 6, 4);
+    const climb = add(split, along(angle - 0.5, 2 * scale, 4 * scale + 1.2));
+    limb([split, add(split, [0, 2 * scale, 0]), climb], 6, 4);
     const crown: V3 = [(5 + random() * 0.8) * scale, 2.6, (4.6 + random() * 0.8) * scale];
     blob(add(tip, [0, 0.8, 0]), crown, Kind.leaf, true);
     placed.push({ centre: add(tip, [0, 0.8, 0]), half: crown });
-    blob(add(climb, [0, 1.2, 0]), [3.2 * scale, 1.8, 3.2 * scale], Kind.leaf);
+    blob(climb, [3.2 * scale, 1.8, 3.2 * scale], Kind.leaf);
   }
   const sides = sided ? 0 : 2;
   for (let n = 0; n < sides; n++) {
     const angle = turn + ((n * 2 + 1) / (forks * 2)) * Math.PI * 2 + n * Math.PI;
-    // A side limb leaves the bole a whole cell, then rises narrowing in thin wood into a small mass
-    // of its own, its tip inside it, so no square end shows against the sky
+    // A side limb leaves the bole level, then rises narrowing into a small mass of its own, its tip
+    // inside it
     const from = add([middle, tall - 11 - Math.floor(random() * 4), middle], along(angle, 1.2, 0));
     const reach = 2.5 + random();
     const tip = add(from, along(angle, reach + 3 + random(), 3.2));
-    const stub = add(from, along(angle, 1, 0));
-    branch(walk(from, stub), FULL, FULL);
-    rod([stub, add(from, along(angle, reach * 0.8 + 1, 0.5)), add(from, along(angle, reach + 2, 1.6)), tip], FULL - 0.5, BRANCH);
+    limb([from, add(from, along(angle, reach + 1, 0)), add(from, along(angle, reach + 1, 1.6)), tip], 6, 4);
     blob(add(tip, [0, 0.5, 0]), [2.4 + random() * 0.5, 1.5, 2.4 + random() * 0.5], Kind.leaf);
   }
   // Vines from the canopy's underside: the longest a thick strand that tapers, the rest thin
@@ -592,14 +496,12 @@ const CANOPY_FORMS = ['stacked', 'leaning', 'stems', 'flat', 'stacked', 'leaning
  * stacked tree's crown two or three rounded masses, each over and beside the last and smaller; a
  * leaning tree's stepped trunk out to one side under two masses; a many-stemmed tree's two or
  * three trunks parting from one foot, a mass on each; a flat one's wide flat mass over a smaller
- * one. Every trunk stands in whole cells, on two or three small roots, and about a third of the
- * trees trail vines.
+ * one. Every trunk stands in whole cells, and about a third of the trees trail vines.
  */
 const canopy = (seed: number, size: number, form: (typeof CANOPY_FORMS)[number]) => {
   const random = streamOf(seed);
-  const { built, box, branch, rod, root, vine, blob, trunk } = builderOf(Kind.giantBark);
+  const { built, box, limb, vine, blob, trunk } = builderOf(Kind.giantBark);
   const tall = Math.round((6 + random() * 3) * size);
-  for (const angle of rootWays(2 + Math.floor(random() * 2), random)) root([0.5, 0, 0.5], 0.5, angle, 1.8 + random(), 1.4 + random() * 0.6, 0.4, (random() - 0.5) * 0.9, false, random);
   const turn = random() * Math.PI * 2;
   const masses: { centre: V3; half: V3 }[] = [];
   /** A rounded mass round `centre`, `wide` cells out and `deep` high each way. */
@@ -608,15 +510,25 @@ const canopy = (seed: number, size: number, form: (typeof CANOPY_FORMS)[number])
     blob(centre, half, Kind.leaf);
     masses.push({ centre, half });
   };
-  /** A trunk of whole cells from the cell middle `a` to `b`, with a twig on into its mass. */
+  /**
+   * A trunk from the cell middle `a` to `b`, with a twig on into its mass: whole cells straight up,
+   * or a post that rises, turns out at a joint and rises again, on its own foot in the ground.
+   */
   const stem = (a: V3, b: V3) => {
-    const cells = walk(a, b);
-    trunk(() => branch(cells, FULL, FULL));
-    const last = cells[cells.length - 1]!;
-    rod([add(last, [0.5, 0.5, 0.5]), add(last, [0.5, 2.5, 0.5])], BRANCH, TWIG + 1);
+    const [x, y, z] = cellOf(a);
+    const last = cellOf(b);
+    if (x === last[0] && z === last[2]) {
+      trunk(() => {
+        box([0, -SINK, 0], [1, 2, 1], FULL);
+        box([x, Math.min(y, last[1]) + 0.01, z], [x + 1, Math.max(y, last[1]) + 0.99, z + 1], FULL);
+      });
+    } else {
+      const knee: V3 = [a[0], a[1] + (b[1] - a[1]) * 0.45, a[2]];
+      trunk(() => limb([[a[0], 0.5 - SINK, a[2]], knee, [b[0], knee[1], b[2]], b], 7, 6));
+    }
+    limb([add(last, [0.5, 0.5, 0.5]), add(last, [0.5, 2.5, 0.5])], 5, 3);
     return add(last, [0.5, 0.5, 0.5]);
   };
-  box([0, -SINK, 0], [1, 2, 1], FULL);
   if (form === 'stacked') {
     const top = stem([0.5, 1.5, 0.5], [0.5, tall + 0.5, 0.5]);
     const count = 2 + Math.floor(random() * 2);
@@ -624,14 +536,17 @@ const canopy = (seed: number, size: number, form: (typeof CANOPY_FORMS)[number])
     for (let n = 0; n < count; n++) {
       const shrink = 1 - n * 0.2;
       mass(at, (2.8 + random() * 0.6) * shrink, (2.4 + random() * 0.4) * shrink);
-      if (n > 0) rod([add(top, [0, -1, 0]), at], BRANCH, TWIG + 1);
+      if (n > 0) limb([add(top, [0, -1, 0]), at], 5, 3);
       at = add(at, along(turn + n * 2.3, 1 + random() * 0.8, (3 + random() * 0.6) * shrink));
     }
   } else if (form === 'leaning') {
     const out = (3 + random() * 2.5) * size;
     const top = stem([0.5, 1.5, 0.5], add([0.5, tall + 0.5, 0.5], along(turn, out, 0)));
     mass(add(top, [0, 1, 0]), 2.9 + random() * 0.5, 2.3 + random() * 0.3);
-    mass(add(top, along(turn + Math.PI * (0.7 + random() * 0.6), 2 + random(), -1.5)), 2.2 + random() * 0.4, 2);
+    // The lower mass hangs to one side on a limb of its own off the stem
+    const hung = add(top, along(turn + Math.PI * (0.7 + random() * 0.6), 2 + random(), -1.5));
+    limb([add(top, [0, -1.5, 0]), hung], 5, 3);
+    mass(hung, 2.2 + random() * 0.4, 2);
   } else if (form === 'stems') {
     const count = 2 + Math.floor(random() * 2);
     for (let n = 0; n < count; n++) {
@@ -656,8 +571,7 @@ const canopy = (seed: number, size: number, form: (typeof CANOPY_FORMS)[number])
 
 /**
  * A palm leaning `lean` of the way out towards `way`: a full cell at its foot, then thin wood that
- * leans a little more at each short step, narrowing to the hub, on a low flare towards its lean;
- * and six or seven fronds leaving the hub at staggered heights with gaps of sky between them, one
+ * leans a little more at each short step, narrowing to the hub; and six or seven fronds leaving the hub at staggered heights with gaps of sky between them, one
  * reaching long over the lean or to one side and the one across from it short, each rising briefly
  * and falling steeply far under the hub: a thin stalk out of the hub, then a cell wide, leaflets on
  * both sides of every other cell over the arch, then a strand thinner than a cell falling to its tip.
@@ -669,14 +583,10 @@ const palm = (seed: number, way: number, lean: number) => {
   const angle = way + (random() - 0.5) * 0.4;
   const sway = (2 + random() * 2) * (0.5 + lean);
   const at = (t: number): V3 => add([0.5, 0.6, 0.5], along(angle, sway * Math.pow(t, 1.8), (tall - 0.6) * t));
-  box([0, -SINK, 0], [1, 1, 1], FULL);
-  // A flare where the trunk meets the sand on the side it leans to, narrower than the trunk, and a
-  // lower one past it
-  for (const [out, half, top] of [[0.55, 0.4, 0.3], [0.95, 0.25, 0.08]] as const) {
-    const [x, z] = [0.5 + Math.cos(angle) * out, 0.5 + Math.sin(angle) * out];
-    box([x - half, -SINK, z - half], [x + half, top, z + half], FULL - 0.5);
-  }
-  trunk(() => rod(Array.from({ length: 25 }, (_, n) => at(n / 24)), FULL - 0.5, 4.5));
+  trunk(() => {
+    box([0, -SINK, 0], [1, 1, 1], FULL);
+    rod(Array.from({ length: 25 }, (_, n) => at(n / 24)), FULL - 0.5, 4.5);
+  });
   const hub = at(1);
   blob(add(hub, [0, 0.3, 0]), [0.6, 0.5, 0.6], Kind.frond);
   const laid = new Set<string>();
@@ -814,11 +724,6 @@ const farBoxesOf = (clusters: Built['clusters']) => {
   return { near: [...kept, ...groups.filter((group) => group.length).map(around)], farthest: [...kept, around(leaves)] };
 };
 
-/** The grid a world tree's wood stands on in the second ring past the finest, where its leaves stand in a few far boxes. */
-const COARSE = 4;
-/** How much of a blob's half a ring past the finest draws, its whole mass but a little. */
-const MASS = [0.95, 0.8, 0.95] as const;
-
 /** A box from `low` to `high`, a leaf box as a ring draws it. */
 type Box = { low: V3; high: V3 };
 /** The box round `centre` reaching `half` scaled by `reach` each way. */
@@ -826,36 +731,137 @@ const reaching = (centre: V3, half: V3, reach: readonly number[]): Box => ({
   low: centre.map((v, k) => v - half[k]! * reach[k]!) as V3,
   high: centre.map((v, k) => v + half[k]! * reach[k]!) as V3,
 });
+/** How far a blob reaches past the finest ring, each way, in its half sizes: one box of its whole mass. */
+export const MASS_REACH = [0.95, 0.8, 0.95] as const;
+/** The box a ring past the finest draws for `cluster`. */
+const massOf = (cluster: Built['clusters'][number]) => reaching(cluster.centre, cluster.half, cluster.box ? [1, 1, 1] : MASS_REACH);
+/** The boxes of `cluster` a blob's layers `reaches` draw. */
+const layersOf = (cluster: Built['clusters'][number], reaches: readonly (readonly number[])[]) =>
+  cluster.box ? [reaching(cluster.centre, cluster.half, [1, 1, 1])] : reaches.map((reach) => reaching(cluster.centre, cluster.half, reach));
+/**
+ * A leaf mass as one view draws it: its boxes, each the cells whose middles it holds. A palm's
+ * frond leaves, `chained`, are the frond itself, laid along it, each held by the one before it.
+ */
+export interface Mass {
+  boxes: Box[];
+  chained: boolean;
+}
+/** Whether wood `run` reaches into one of `mass`'s cells. */
+const enters = (run: Built['runs'][number], mass: Mass) => cellsIn(run).some((cell) => mass.boxes.some(({ low, high }) => cell.every((v, k) => v >= low[k]! && v < high[k]!)));
+
+const firstInside = (low: number) => Math.floor(low - 0.5) + 1;
+const endInside = (high: number) => Math.ceil(high - 0.5);
+
+/** The cells whose middles lie inside `run`, a cell across where thin wood is thinner than one. */
+const cellsIn = (run: Built['runs'][number]) => {
+  const [first, end] = [[0, 0, 0], [0, 0, 0]];
+  for (let k = 0; k < 3; k++) {
+    let [a, b] = [run.low[k]!, run.high[k]!];
+    if (run.radius < FULL && b - a < 1) [a, b] = [Math.floor((a + b) * 0.5), Math.floor((a + b) * 0.5) + 1];
+    [first[k], end[k]] = [firstInside(a), endInside(b)];
+  }
+  const cells: V3[] = [];
+  for (let y = first[1]!; y < end[1]!; y++) for (let z = first[2]!; z < end[2]!; z++) for (let x = first[0]!; x < end[0]!; x++) cells.push([x, y, z]);
+  return cells;
+};
 
 /**
- * A world tree's wood in the boxes a ring walks: the cells its whole wood but its stem's takes,
- * and its thin wood that the rings stand a cell across, but those its leaves' boxes `hidden` in
- * that ring fill, each cell of the `grid` that holds any of them, merged into boxes, so a rod's
- * many boxes are walked once, here.
+ * The first ring, of a world tree's four, whose cells are too coarse for a limb to show: from it
+ * a crown's wood is only what keeps its masses from floating, its stem and a way into each mass
+ * its other masses leave unheld.
  */
-const bakedWoodOf = (runs: Built['runs'], grid: number, hidden: Box[]) => {
+export const HELD = 2;
+/** How near, in cells, two boxes of a tree stand to read as one piece. */
+const JOINED = 0.3;
+/** Whether the boxes `a` and `b` stand within `JOINED` of each other. */
+export const joined = (a: Box, b: Box) => [0, 1, 2].every((k) => a.low[k]! <= b.high[k]! + JOINED && b.low[k]! <= a.high[k]! + JOINED);
+
+/**
+ * Which of `runs` carry one of `masses`: the stem, the whole wood, and every run on the shortest
+ * way of joined wood from the stem to a run that reaches into each mass, so wherever a mass draws,
+ * wood draws into it. Leaves carry nothing, but a palm's frond leaves hold the next along the frond.
+ * Where only the crown must not float, `held`, the stem alone carries, and the way into a mass
+ * only for each mass no wood carried so far reaches and no mass held so far meets face to face,
+ * the nearest first.
+ */
+const carryingOf = (runs: Built['runs'], masses: Mass[], held = false) => {
+  const pieces: Box[] = [...runs, ...masses.flatMap((mass) => (mass.chained ? mass.boxes : []))];
+  // Each piece listed in the cells its box reaches, to find the pieces it joins
+  const holding = new Map<string, number[]>();
+  const reached = pieces.map((piece, n) => {
+    const keys: string[] = [];
+    const [low, high] = [piece.low.map((v) => Math.floor(v - JOINED)), piece.high.map((v) => Math.floor(v + JOINED))];
+    for (let y = low[1]!; y <= high[1]!; y++) for (let z = low[2]!; z <= high[2]!; z++) for (let x = low[0]!; x <= high[0]!; x++) keys.push(`${x},${y},${z}`);
+    for (const key of keys) holding.set(key, [...(holding.get(key) ?? []), n]);
+    return keys;
+  });
+  const parent = pieces.map(() => -1);
+  const depth = pieces.map((_, n) => (n < runs.length && runs[n]!.stem ? 0 : Infinity));
+  const queue = runs.flatMap((run, n) => (run.stem ? [n] : []));
+  for (let head = 0; head < queue.length; head++) {
+    const n = queue[head]!;
+    for (const key of reached[n]!) {
+      for (const m of holding.get(key) ?? []) {
+        if (depth[m]! <= depth[n]! + 1 || !joined(pieces[n]!, pieces[m]!)) continue;
+        depth[m] = depth[n]! + 1;
+        parent[m] = n;
+        queue.push(m);
+      }
+    }
+  }
+  const carries = runs.map((run) => run.stem === true || (!held && run.radius >= FULL));
+  const mark = (from: number) => {
+    for (let n = from; n >= 0; n = parent[n]!) if (n < runs.length) carries[n] = true;
+  };
+  for (let n = runs.length; n < pieces.length; n++) mark(n);
+  const bests = masses.map((mass) => {
+    let best = -1;
+    for (const [n, run] of runs.entries()) if (depth[n]! < (best < 0 ? Infinity : depth[best]!) && enters(run, mass)) best = n;
+    return best;
+  });
+  if (!held) {
+    for (const [m, mass] of masses.entries()) if (!mass.chained) mark(bests[m]!);
+    return carries;
+  }
+  const up = masses.map(() => false);
+  for (;;) {
+    // The masses the wood carried so far reaches, and those they meet face to face
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const [m, mass] of masses.entries()) {
+        if (up[m] || !(runs.some((run, n) => carries[n] && enters(run, mass)) || masses.some((other, k) => up[k] && faced(mass, other)))) continue;
+        up[m] = grew = true;
+      }
+    }
+    let next = -1;
+    for (const [m, best] of bests.entries()) if (!up[m] && best >= 0 && (next < 0 || depth[best]! < depth[bests[next]!]!)) next = m;
+    if (next < 0) return carries;
+    mark(bests[next]!);
+    up[next] = true;
+  }
+};
+
+/** Whether two masses meet face to face, sharing more than an edge. */
+const faced = (a: Mass, b: Mass) =>
+  a.boxes.some((x) =>
+    b.boxes.some((y) => {
+      const overlaps = [0, 1, 2].map((k) => Math.min(x.high[k]!, y.high[k]!) - Math.max(x.low[k]!, y.low[k]!));
+      return overlaps.every((o) => o >= 0) && overlaps.filter((o) => o > 0).length >= 2;
+    }),
+  );
+
+/**
+ * A world tree's `runs` that carry in a ring, in the boxes the ring walks: the cells they take but
+ * those the leaf boxes `hidden` there fill, merged into boxes, so a rod's many boxes are walked
+ * once, here. The stem's whole wood stands as it is.
+ */
+const bakedWoodOf = (runs: Built['runs'], hidden: Box[]) => {
   const covered = (x: number, y: number, z: number) =>
     hidden.some(({ low, high }) => [x, y, z].every((v, k) => v + 0.5 > low[k]! && v + 0.5 < high[k]!));
   const cells = new Map<string, { at: V3; kind: number }>();
   for (const run of runs) {
-    const whole = run.radius >= FULL;
-    if (run.radius < RINGED || (whole && run.stem)) continue;
-    // The cells whose middles lie inside it, a cell across where thin wood is thinner than one
-    const [first, last] = [[0, 0, 0], [0, 0, 0]];
-    for (let k = 0; k < 3; k++) {
-      let [a, b] = [run.low[k]!, run.high[k]!];
-      if (!whole && b - a < 1) [a, b] = [Math.floor((a + b) * 0.5), Math.floor((a + b) * 0.5) + 1];
-      [first[k], last[k]] = [Math.floor(a - 0.5) + 1, Math.ceil(b - 0.5) - 1];
-    }
-    for (let y = first[1]!; y <= last[1]!; y++) {
-      for (let z = first[2]!; z <= last[2]!; z++) {
-        for (let x = first[0]!; x <= last[0]!; x++) {
-          if (covered(x, y, z)) continue;
-          const at: V3 = [Math.floor(x / grid), Math.floor(y / grid), Math.floor(z / grid)];
-          cells.set(`${at},${run.kind}`, { at, kind: run.kind });
-        }
-      }
-    }
+    if (run.radius >= FULL && run.stem) continue;
+    for (const at of cellsIn(run)) if (!covered(...at)) cells.set(`${at},${run.kind}`, { at, kind: run.kind });
   }
   // Each box grows from its lowest cell along x, then z, then y, while the cells it takes are free
   const taken = new Set<string>();
@@ -871,27 +877,58 @@ const bakedWoodOf = (runs: Built['runs'], grid: number, hidden: Box[]) => {
     while (row(z + l, y)) l++;
     while (Array.from({ length: l }, (_, j) => row(z + j, y + h)).every(Boolean)) h++;
     for (let yy = y; yy < y + h; yy++) for (let zz = z; zz < z + l; zz++) for (let xx = x; xx < x + w; xx++) taken.add(`${xx},${yy},${zz},${kind}`);
-    boxes.push({ low: [x * grid, y * grid, z * grid], high: [(x + w) * grid, (y + h) * grid, (z + l) * grid], radius: FULL, kind });
+    boxes.push({ low: [x, y, z], high: [x + w, y + h, z + l], radius: FULL, kind });
   }
   return boxes;
 };
 
 /**
- * A world tree's wood as each ring draws it, cells 1, 2, 4 and 8 or more wide, no finer than its
- * leaves there and none they hide: its stem, and its other wood baked from the boxes its leaves
- * stand in there; from a grove's spacing out its stem alone, a palm's trunk and stalks baked too.
+ * A tree's leaf masses as each view draws them: near, all of a blob's layers; in the finest ring a
+ * world tree's blob's wide base and tall core; past it one box for each cluster; then a world
+ * tree's far boxes.
  */
-const ringsWoodOf = (built: Built, far: { near: Built['clusters']; farthest: Built['clusters'] }, palm: boolean) => {
-  const stem = built.runs.filter((run) => run.radius >= FULL && run.stem);
-  const bodies = (clusters: Built['clusters'], reaches: readonly (readonly number[])[]) =>
-    clusters.flatMap((cluster) => (cluster.box ? [reaching(cluster.centre, cluster.half, [1, 1, 1])] : reaches.map((reach) => reaching(cluster.centre, cluster.half, reach))));
-  const finest = bodies(built.clusters, [LAYER_REACHES[0], LAYER_REACHES[2]]);
+const massesOf = (built: Built, far: ReturnType<typeof farBoxesOf>) => {
+  const snapped = ({ low, high }: Box): Box => ({ low: low.map(firstInside) as V3, high: high.map(endInside) as V3 });
+  const of = (clusters: Built['clusters'], boxes: (cluster: Built['clusters'][number]) => Box[]): Mass[] =>
+    clusters.map((cluster) => ({ boxes: boxes(cluster).map(snapped), chained: cluster.kind === Kind.frond }));
+  const whole = (clusters: Built['clusters']) => of(clusters.length ? clusters : built.clusters, (cluster) => [massOf(cluster)]);
   return [
-    [...stem, ...bakedWoodOf(built.runs, 1, finest)],
-    [...stem, ...bakedWoodOf(built.runs, palm ? 1 : 2, bodies(built.clusters, [MASS]))],
-    [...stem, ...bakedWoodOf(built.runs, palm ? 1 : COARSE, bodies(far.near, [MASS]))],
-    palm ? [...stem, ...bakedWoodOf(built.runs, 1, bodies(far.farthest, [MASS]))] : stem,
+    of(built.clusters, (cluster) => layersOf(cluster, LAYER_REACHES)),
+    of(built.clusters, (cluster) => layersOf(cluster, [LAYER_REACHES[0], LAYER_REACHES[2]])),
+    whole(built.clusters),
+    whole(far.near),
+    whole(far.farthest),
   ];
+};
+
+/**
+ * A template's runs as the table holds them, those that carry its masses near first; and for a
+ * `world` tree its far boxes, and its wood in each ring: its stem, and the wood that carries the
+ * ring's own leaf boxes a cell across but where they stand, so it reaches every mass the ring
+ * draws and never pokes through one.
+ */
+export const rowOf = (built: Built, world: boolean) => {
+  const far = world && built.clusters.length > 0 ? farBoxesOf(built.clusters) : { near: [], farthest: [] };
+  const [near, ...rings] = massesOf(built, far);
+  // Near, the wood that carries the masses as the volume draws them or as one box each, which a
+  // bench tree draws in every ring
+  const [layered, massed] = [carryingOf(built.runs, near!), carryingOf(built.runs, rings[1]!)];
+  for (const [n, run] of built.runs.entries()) run.carries = layered[n]! || massed[n]!;
+  // The stem first, from its foot up, then the whole wood, then the thin wood that carries a
+  // mass, each rod's boxes kept in turn so the rings take a rod cell by cell, then the fine twigs
+  const order = (run: Built['runs'][number]) => (run.stem ? 0 : run.radius >= FULL ? 1 : run.carries ? 2 : 3);
+  const runs = [...built.runs].sort((a, b) => order(a) - order(b));
+  const boxed = runs.filter((run) => run.carries).length;
+  if (!world) return { runs, boxed, rings: [[], [], [], []], far, near: near!, masses: rings, carried: [] };
+
+  const stem = built.runs.filter((run) => run.radius >= FULL && run.stem);
+  const palm = built.clusters.some((cluster) => cluster.kind === Kind.frond);
+  const carried = rings.map((masses, ring) => {
+    const carries = ring === 1 ? massed : carryingOf(built.runs, masses, ring >= HELD && !palm);
+    return built.runs.filter((_, n) => carries[n]);
+  });
+  const woods = rings.map((masses, ring) => [...stem, ...bakedWoodOf(carried[ring]!, masses.flatMap((mass) => mass.boxes))]);
+  return { runs, boxed, rings: woods, far, near: near!, masses: rings, carried };
 };
 
 /** Bounds, crown, clearing and stamp of a built recipe. */
@@ -919,11 +956,11 @@ const templateOf = (built: Built): Built2 => {
   const codes = new Uint8Array(size[0]! * size[1]! * size[2]!);
   const fill = (a: V3, b: V3, code: number) => {
     // The cells whose middles lie strictly inside the box
-    const first = a.map((v) => Math.floor(v - 0.5) + 1);
-    const last = b.map((v) => Math.ceil(v - 0.5) - 1);
-    for (let y = Math.max(first[1]!, low[1]); y <= Math.min(last[1]!, high[1] - 1); y++) {
-      for (let z = Math.max(first[2]!, low[2]); z <= Math.min(last[2]!, high[2] - 1); z++) {
-        for (let x = Math.max(first[0]!, low[0]); x <= Math.min(last[0]!, high[0] - 1); x++) {
+    const first = a.map(firstInside);
+    const end = b.map(endInside);
+    for (let y = Math.max(first[1]!, low[1]); y < Math.min(end[1]!, high[1]); y++) {
+      for (let z = Math.max(first[2]!, low[2]); z < Math.min(end[2]!, high[2]); z++) {
+        for (let x = Math.max(first[0]!, low[0]); x < Math.min(end[0]!, high[0]); x++) {
           const at = x - low[0] + size[0]! * (z - low[2] + size[2]! * (y - low[1]));
           const had = codes[at]!;
           if (had === WOODEN || had === code || (had === LEAFY && code === DENTED)) continue;
@@ -982,54 +1019,47 @@ const templateOf = (built: Built): Built2 => {
   return { built, low, high, crown: [crownLow, crownHigh], clear, stamp };
 };
 
-/** What `create` grows: the bench's trees, and with `world` the world's oaks in place of the groves' broadleaves. */
-export interface Growing {
-  readonly world?: boolean;
-}
+/**
+ * The template library: the bench's trees by row index, then the world's oaks, canopy trees,
+ * giants and palms. `OAKS` is the first world template.
+ */
+export const libraryOf = (planted: readonly Planted[]) => {
+  const templates = planted.slice(0, MAX_TREES).map((tree) => templateOf(grow(tree)));
+  const OAKS = templates.length;
+  for (const [bucket, size] of OAK_SIZES.entries()) {
+    for (let n = 0; n < OAK_SEEDS; n++) templates.push(templateOf(oak(0x5a0 + bucket * 0x101 + n * 0x9e3, size, 0)));
+  }
+  for (const [bucket, size] of GIANT_SIZES.entries()) {
+    // The canopy's small trees under the giants in all their forms, then the giants
+    for (let n = 0; n < GIANT_SEEDS; n++) templates.push(templateOf(size < 0.7 ? canopy(0x7b1 + bucket * 0x10 + n * 0x131, size / 0.4, CANOPY_FORMS[n]!) : giant(0x7b1 + bucket * 0x10 + n * 0x131, size)));
+  }
+  for (const [bucket, lean] of PALM_LEANS.entries()) {
+    for (let n = 0; n < PALM_SEEDS; n++) templates.push(templateOf(palm(0x3c5 + bucket * 0x17 + n * 0x2b9, 0, lean)));
+  }
+  return { templates, OAKS };
+};
 
 /**
  * Creates the template library and the table of `planted`'s trees. The bench's trees each stand as
- * a template of their own; with `world`, the world's broadleaf and amber groves stand as oaks
- * picked from the library by their square. Their feet settle on the ground on the GPU, from the
+ * a template of their own. The world picks its templates from the library by grove square. Their feet settle on the ground on the GPU, from the
  * land itself; everything else is built here, once.
  */
-export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing: Growing = {}) {
-  const world = growing.world === true;
-  // The bench's templates first, a tree's at its row's index, then the world's oaks
-  const templates = planted.slice(0, MAX_TREES).map((tree) => templateOf(grow(tree)));
-  const OAKS = templates.length;
+export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
+  const { templates, OAKS } = libraryOf(planted);
   const GIANTS = OAKS + OAK_SIZES.length * OAK_SEEDS;
   const PALMS = GIANTS + GIANT_SIZES.length * GIANT_SEEDS;
-  if (world) {
-    for (const [bucket, size] of OAK_SIZES.entries()) {
-      for (let n = 0; n < OAK_SEEDS; n++) templates.push(templateOf(oak(0x5a0 + bucket * 0x101 + n * 0x9e3, size, 0)));
-    }
-    for (const [bucket, size] of GIANT_SIZES.entries()) {
-      // The canopy's small trees under the giants in all their forms, then the giants
-      for (let n = 0; n < GIANT_SEEDS; n++) templates.push(templateOf(size < 0.7 ? canopy(0x7b1 + bucket * 0x10 + n * 0x131, size / 0.4, CANOPY_FORMS[n]!) : giant(0x7b1 + bucket * 0x10 + n * 0x131, size)));
-    }
-    for (const [bucket, lean] of PALM_LEANS.entries()) {
-      for (let n = 0; n < PALM_SEEDS; n++) templates.push(templateOf(palm(0x3c5 + bucket * 0x17 + n * 0x2b9, 0, lean)));
-    }
-  }
 
   const templateRows: d.Infer<typeof Template>[] = [];
   const runRows: d.Infer<typeof Run>[] = [];
   const clusterRows: d.Infer<typeof Cluster>[] = [];
   const stamps: number[] = [];
   for (const [id, template] of templates.entries()) {
-    const { built, low, high, crown, clear, stamp } = template;
+    const { built, low, high, crown, stamp } = template;
     // A bench template's runs name its tree, which the twigs read
     const tree = id < OAKS ? id : 0;
-    const far = id >= OAKS && built.clusters.length > 0 ? farBoxesOf(built.clusters) : { near: [], farthest: [] };
-    // A world tree's stem first, from its foot up, then its whole wood, then the thin wood that
-    // carries its masses, each rod's boxes kept in turn so the rings take a rod cell by cell, then
-    // its fine twigs
-    const order = (run: (typeof built.runs)[number]) => (run.stem ? 0 : run.radius >= FULL ? 1 : run.radius >= RINGED ? 2 : 3);
-    if (id >= OAKS) built.runs.sort((a, b) => order(a) - order(b));
-    const baked = id < OAKS ? [[], [], [], []] : ringsWoodOf(built, far, id >= PALMS);
+    const { runs, boxed, rings: baked, far } = rowOf(built, id >= OAKS);
     const firsts: number[] = [];
-    let next = runRows.length + built.runs.length;
+    let next = runRows.length + runs.length;
     for (const wood of baked) {
       firsts.push(next);
       next += wood.length;
@@ -1038,17 +1068,16 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     templateRows.push({
       low: d.vec3i(...low),
       high: d.vec3i(...high),
-      runs: d.vec2u(runRows.length, built.runs.length),
+      runs: d.vec2u(runRows.length, runs.length),
       clusters: d.vec2u(clusterRows.length, built.clusters.length),
       crown: d.vec2i(...crown),
       wood: built.wood,
-      clear,
       stamp: stamps.length,
-      boxed: id >= OAKS ? built.runs.filter((run) => run.stem || run.radius >= RINGED).length : built.runs.length,
+      boxed,
       rings,
       far: d.vec2u(clusterRows.length + built.clusters.length, far.near.length | (far.farthest.length << 8)),
     });
-    for (const run of [...built.runs, ...baked.flat()]) runRows.push({ low: d.vec3f(...run.low), high: d.vec3f(...run.high), radius: run.radius, tree, kind: run.kind });
+    for (const run of [...runs, ...baked.flat()]) runRows.push({ low: d.vec3f(...run.low), high: d.vec3f(...run.high), radius: run.radius, tree, kind: run.kind });
     for (const cluster of [...built.clusters, ...far.near, ...far.farthest]) clusterRows.push({ centre: d.vec3f(...cluster.centre), half: d.vec3f(...cluster.half), box: cluster.box ? 1 : 0, kind: cluster.kind });
     for (const word of stamp) stamps.push(word);
   }
@@ -1060,29 +1089,39 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
   const HIGHEST = Math.max(0, ...templateRows.slice(0, OAKS).map((row) => row.high.y));
 
   const table: d.Infer<typeof Recipe>[] = [];
-  const index = Array.from({ length: SQUARES * SQUARES }, () => ({ key: d.vec2i(NOWHERE_KEY), ids: Array.from({ length: SLOTS }, () => -1) }));
   for (const [id, tree] of planted.slice(0, MAX_TREES).entries()) {
     const row = templateRows[id]!;
-    const leaf = templates[id]!.built.clusters[0]?.kind ?? Kind.leaf;
-    table.push({ foot: d.vec3i(tree.at[0], 0, tree.at[1]), word: id | (leaf << 11), low: row.low, high: row.high, runs: row.runs, clusters: row.clusters, crown: row.crown, wood: row.wood, clear: row.clear });
-    // The tree, and the groves it clears, reach every square they cover
-    const reach = Math.max(row.clear, -row.low.x, row.high.x, -row.low.z, row.high.z);
-    for (let z = Math.floor((tree.at[1] - reach) / SQUARE); z <= Math.floor((tree.at[1] + reach) / SQUARE); z++) {
-      for (let x = Math.floor((tree.at[0] - reach) / SQUARE); x <= Math.floor((tree.at[0] + reach) / SQUARE); x++) {
-        const slot = (((z % SQUARES) + SQUARES) % SQUARES) * SQUARES + (((x % SQUARES) + SQUARES) % SQUARES);
-        const entry = index[slot]!;
-        if (entry.key.x !== x || entry.key.y !== z) Object.assign(entry, { key: d.vec2i(x, z), ids: Array.from({ length: SLOTS }, () => -1) });
-        const free = entry.ids.indexOf(-1);
+    const { built, clear } = templates[id]!;
+    const leaf = built.clusters[0]?.kind ?? Kind.leaf;
+    table.push({ foot: d.vec3i(tree.at[0], 0, tree.at[1]), word: id | (leaf << 11), low: row.low, high: row.high, clusters: row.clusters, crownTop: row.crown.y, clear });
+  }
+
+  const footprints = table.map(({ foot, clear }) => ({
+    left: Math.floor((foot.x - clear) / SQUARE),
+    right: Math.floor((foot.x + clear) / SQUARE),
+    back: Math.floor((foot.z - clear) / SQUARE),
+    front: Math.floor((foot.z + clear) / SQUARE),
+  }));
+  const left = OAKS ? Math.min(...footprints.map((box) => box.left)) : 0;
+  const back = OAKS ? Math.min(...footprints.map((box) => box.back)) : 0;
+  const width = OAKS ? Math.max(...footprints.map((box) => box.right)) - left + 1 : 1;
+  const height = OAKS ? Math.max(...footprints.map((box) => box.front)) - back + 1 : 1;
+  const index = Array.from({ length: width * height }, () => Array<number>(SLOTS).fill(-1));
+  for (const [id, footprint] of footprints.entries()) {
+    for (let z = footprint.back; z <= footprint.front; z++) {
+      for (let x = footprint.left; x <= footprint.right; x++) {
+        const ids = index[(z - back) * width + x - left]!;
+        const free = ids.indexOf(-1);
         if (free < 0) throw new Error(`More than ${SLOTS} trees reach the square at ${x * SQUARE}, ${z * SQUARE}`);
-        entry.ids[free] = id;
+        ids[free] = id;
       }
     }
   }
 
   /** The bench's rows, the index's squares, the library's templates, and the runs, clusters and stamps the templates hold. */
   const Table = d.struct({
-    trees: d.arrayOf(Recipe, MAX_TREES),
-    squares: d.arrayOf(Square, SQUARES * SQUARES),
+    trees: d.arrayOf(Recipe, Math.max(OAKS, 1)),
+    squares: d.arrayOf(d.arrayOf(d.i32, SLOTS), index.length),
     templates: d.arrayOf(Template, Math.max(templateRows.length, 1)),
     runs: d.arrayOf(Run, Math.max(runRows.length, 1)),
     clusters: d.arrayOf(Cluster, Math.max(clusterRows.length, 1)),
@@ -1092,9 +1131,9 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
   const held = root.createBuffer(Table).$usage('storage');
   const padded = <T>(rows: T[], length: number, empty: T) => [...rows, ...Array.from({ length: length - rows.length }, () => empty)];
   held.write({
-    trees: padded(table, MAX_TREES, { foot: d.vec3i(), word: 0, low: d.vec3i(), high: d.vec3i(), runs: d.vec2u(), clusters: d.vec2u(), crown: d.vec2i(), wood: 0, clear: 0 }),
+    trees: padded(table, Math.max(OAKS, 1), { foot: d.vec3i(), word: 0, low: d.vec3i(), high: d.vec3i(), clusters: d.vec2u(), crownTop: 0, clear: 0 }),
     squares: index,
-    templates: padded(templateRows, Math.max(templateRows.length, 1), { low: d.vec3i(), high: d.vec3i(), runs: d.vec2u(), clusters: d.vec2u(), crown: d.vec2i(), wood: 0, clear: 0, stamp: 0, boxed: 0, rings: [d.vec2u(), d.vec2u(), d.vec2u(), d.vec2u()], far: d.vec2u() }),
+    templates: padded(templateRows, Math.max(templateRows.length, 1), { low: d.vec3i(), high: d.vec3i(), runs: d.vec2u(), clusters: d.vec2u(), crown: d.vec2i(), wood: 0, stamp: 0, boxed: 0, rings: [d.vec2u(), d.vec2u(), d.vec2u(), d.vec2u()], far: d.vec2u() }),
     runs: padded(runRows, Math.max(runRows.length, 1), { low: d.vec3f(), high: d.vec3f(), radius: 0, tree: 0, kind: 0 }),
     clusters: padded(clusterRows, Math.max(clusterRows.length, 1), { centre: d.vec3f(), half: d.vec3f(), box: 0, kind: 0 }),
     stamps: padded(stamps, Math.max(stamps.length, 1), 0),
@@ -1129,7 +1168,6 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
   if (table.length) {
     const settled = held.as('mutable');
     root
-      .with(recipeTrees, world)
       .createComputePipeline({
         compute: tgpu.computeFn({ workgroupSize: [SETTLING], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
           'use gpu';
@@ -1144,10 +1182,10 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
   /** The trees reaching into the square of the index over `xz`, -1 for none. */
   const idsAt = (xz: d.v2i) => {
     'use gpu';
-    const square = std.bitShiftRight(xz, d.vec2u(4));
-    const entry = read.$.squares[d.u32((square.y & (SQUARES - 1)) * SQUARES + (square.x & (SQUARES - 1)))];
-    if (std.all(std.eq(entry.key, square))) return std.copy(entry.ids);
-    return std.copy(NONE.$);
+    if (OAKS === 0) return std.copy(NONE.$);
+    const square = std.bitShiftRight(xz, d.vec2u(SQUARE_SHIFT)) - d.vec2i(left, back);
+    if (std.any(std.lt(square, d.vec2i())) || std.any(std.ge(square, d.vec2i(width, height)))) return std.copy(NONE.$);
+    return std.copy(read.$.squares[square.y * width + square.x]);
   };
   /** Whether a point `q` from a tree's foot lies inside a box from `low` to `high`. */
   const inside = (q: d.v3f, low: d.v3f, high: d.v3f) => {
@@ -1164,7 +1202,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     for (let id = d.u32(0); id < d.u32(table.length); id++) {
       const tree = read.$.trees[id];
       if (std.any(std.lt(tree.foot.xz, cell)) || std.any(std.ge(tree.foot.xz, cell + spacing))) continue;
-      const top = d.u32(tree.foot.y + tree.crown.y);
+      const top = d.u32(tree.foot.y + tree.crownTop);
       if (top > crown.x) crown = d.vec2u(top, read.$.clusters[tree.clusters.x].kind);
     }
     return crown;
@@ -1241,14 +1279,13 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
 
   /**
    * The word of the world's recipe tree standing for the grove's tree of the packed column `under`
-   * at its trunk `trunk`, or 0 where the tree is none of the world's, or the world grows none: a
+   * at its trunk `trunk`, or 0 for a felled tree or one without a recipe. The recipes grow a
    * palm leaning down the land, a giant, grown where it is its square's, or an oak. Its size follows
    * the tree's height or a roll, its seed its square, so that no two neighbours share one, and its
    * turn a roll of its square.
    */
   const wordOf = (trunk: d.v2i, under: number) => {
     'use gpu';
-    if (!world) return d.u32(0);
     const tree = treeOf(under);
     if (tree.tall === 0 || (tree.leaf !== Kind.leaf && tree.leaf !== Kind.rust) || felledAt(trunk)) return d.u32(0);
     const square = std.bitShiftRight(trunk, d.vec2u(3));
@@ -1261,7 +1298,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
       const lean = std.select(d.u32(pick * 3.99), d.u32(PALM_LEANS.length - 1), heightOf(under) < SEA + 2);
       template = d.u32(PALMS) + lean * PALM_SEEDS + d.u32((((square.x * 3 + square.y) % PALM_SEEDS) + PALM_SEEDS) % PALM_SEEDS);
       turn = downhillOf(trunk);
-    } else if (tree.leaf === Kind.leaf && (tree.tall === GIANT_TALL || tree.tall === SMALL_GIANT_TALL)) {
+    } else if ((tree.leaf === Kind.leaf && tree.tall === GIANT_TALL) || tree.tall === SMALL_GIANT_TALL) {
       const grown = tree.tall === GIANT_TALL;
       template = d.u32(GIANTS) + (d.u32(pick * 1.99) + std.select(d.u32(0), d.u32(2), grown)) * GIANT_SEEDS + d.u32((((square.x * 5 + square.y * 3) % GIANT_SEEDS) + GIANT_SEEDS) % GIANT_SEEDS);
     }
@@ -1270,7 +1307,6 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
   /** Whether a grove's tree, of the packed column `under`, gives way to a world recipe tree. */
   const replaces = (under: number) => {
     'use gpu';
-    if (!world) return false;
     const tree = treeOf(under);
     return tree.tall > 0 && (tree.leaf === Kind.leaf || tree.leaf === Kind.rust);
   };
@@ -1312,7 +1348,6 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     'use gpu';
     let kinds = d.vec4u();
     for (let k = 0; k < 4; k++) kinds[k] = benchKindAt(cell + d.vec3i(k, 0, 0));
-    if (!world) return kinds;
     const square = std.bitShiftRight(cell.xz, d.vec2u(3));
     for (let n = 0; n < 25; n++) {
       const oak = oakNear(square + d.vec2i(n % 5, std.intdiv(n, 5)) - 2);
@@ -1369,16 +1404,15 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     return centre;
   };
 
-  /** The first cell and the count of cells, as `low` and `high`, whose middles lie strictly inside a box from `low` to `high`. */
+  /** The integer box of cells whose middles lie strictly inside `low` and `high`. */
   const cellsOf = (low: d.v3f, high: d.v3f) => {
     'use gpu';
     const first = d.vec3i(std.floor(low - 0.5)) + 1;
-    const last = d.vec3i(std.ceil(high - 0.5)) - 1;
-    return Bounds({ low: d.vec3f(first), high: d.vec3f(std.max(last - first + 1, d.vec3i())) });
+    const end = d.vec3i(std.ceil(high - 0.5));
+    return CellBox({ low: d.vec3i(first), size: std.max(end - first, d.vec3i()) });
   };
 
   return {
-    planted,
     /** The bench's rows as built, their feet before they settle. */
     rows: table,
     /** The bench's rows, and the library's templates, runs, clusters and stamps, for the rings and the twigs. */
@@ -1396,10 +1430,6 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], growing
     turnedBounds,
     /** How many runs the bench's trees hold, thin and full. */
     runCount: benchRuns,
-    /** How many templates the library holds, the bench's and the world's. */
-    templateCount: templateRows.length,
-    /** Whether the world's groves stand as recipe oaks. */
-    world,
     /** How many cells over its foot the bench's tallest tree reaches. */
     highest: HIGHEST,
     /** How many cells over its foot the library's tallest tree reaches, the bench's or the world's. */

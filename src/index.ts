@@ -1,27 +1,11 @@
 import * as web from '@typegpu/kit/web';
+import { Kind } from './cells.ts';
 import { PATTERNS } from './faces.ts';
-import { createScene, type Options, QUALITY, UPSCALE } from './scene.ts';
+import { createScene, QUALITY, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as uiOf from './ui.ts';
 
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'];
-
-/** The keys that act on the world or the view, as the session records them. */
-const ACTS: Record<string, sessionOf.Act> = {
-  KeyF: 'toggleFlying',
-  KeyT: 'skip',
-  KeyG: 'throwCharge',
-  KeyB: 'setCharge',
-  KeyM: 'throwBig',
-  KeyQ: 'raise',
-  KeyR: 'spring',
-  KeyU: 'toggleUpscale',
-  KeyV: 'toggleSmooth',
-  KeyL: 'toggleLevels',
-  KeyN: 'freezeWater',
-  KeyJ: 'freezeHour',
-  Tab: 'toggleBrushes',
-};
 
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
@@ -41,7 +25,7 @@ const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '
 const stats = profiling || query.has('stats');
 readout.hidden = !stats;
 /** When each part of the load ended, in milliseconds since the navigation. */
-const load = { script: performance.now(), scene: 0, world: 0, mirror: 0 };
+const load = stats ? { script: performance.now(), scene: 0, world: 0, mirror: 0 } : undefined;
 
 const debug = profiling ? (await import('@typegpu/kit/debug')).gpuDebug : undefined;
 const watching = debug?.install();
@@ -62,7 +46,7 @@ const blocks = await Promise.all(
 );
 
 const ui = await uiOf.create(blocks);
-ui.select(1);
+ui.select(Kind.soil);
 /** The hour a day begins, the days begun, the hour last frame and the wisps told of. */
 const DAWN = 6;
 let days = 1;
@@ -76,7 +60,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { blocks, quality, upscale, bench: query.get('bench'), trees: query.get('trees'), without: query.get('without')?.split(',') as Options['without'], tell: (words: string) => ui.tell(words) },
+  { blocks, upscale, stats, treeBench: query.get('bench') === 'trees', without: quality?.without, tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -84,16 +68,13 @@ web.host(
 
     attach(stage) {
       const { scene } = stage;
-      load.scene = performance.now();
+      if (load) load.scene = performance.now();
       const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
       session = recorder;
-      // With `?debug`, the stage and the session's record on `window`, for scripts that drive or replay a session
-      if (query.has('debug')) Object.assign(window, { loam: stage, loamSession: recorder });
+      if (query.has('debug')) Object.assign(window, { loam: stage });
       if (profiling && watching && timing) {
         Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
       }
-      // With `?parts` the main pass is a pass per part, so the GPU debug panel's measure times them apart
-      scene.splitMain(query.has('parts'));
       const abort = new AbortController();
       const listen = { signal: abort.signal };
       const locked = () => document.pointerLockElement === canvas;
@@ -103,6 +84,24 @@ web.host(
         if (!brushes.stroking) return;
         recorder.act('lift');
         brushes.lift();
+      };
+      const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
+        KeyF: ['toggleFlying', () => scene.player.toggleFlying()],
+        KeyT: ['skip', () => scene.day.skip()],
+        KeyG: ['throwCharge', () => scene.throwCharge()],
+        KeyB: ['setCharge', () => scene.setCharge()],
+        KeyM: ['throwBig', () => scene.throwBig()],
+        KeyQ: ['raise', () => scene.raise()],
+        KeyR: ['spring', () => scene.spring()],
+        KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn 1/${upscale}`)],
+        KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
+        KeyL: ['toggleLevels', () => scene.toggleLevels()],
+        KeyN: ['freezeWater', () => ui.tell(scene.freezeWater() ? 'Water still' : 'Water runs')],
+        KeyJ: ['freezeHour', () => ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs')],
+        Tab: ['toggleBrushes', () => {
+          lift();
+          ui.tell(brushes.toggle() ? 'Brushes' : 'Brushes off');
+        }],
       };
       canvas.addEventListener(
         'mousedown',
@@ -157,23 +156,11 @@ web.host(
             scene.player.keys.add(event.code);
           }
           if (event.repeat) return;
-          const act = ACTS[event.code];
-          if (act) recorder.act(act);
-          if (event.code === 'KeyF') scene.player.toggleFlying();
-          if (event.code === 'KeyT') scene.day.skip();
-          if (event.code === 'KeyL') scene.toggleLevels();
-          if (event.code === 'KeyV') ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off');
-          if (event.code === 'KeyU') ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn 1/${upscale}`);
-          if (event.code === 'KeyG') scene.throwCharge();
-          if (event.code === 'KeyB') scene.setCharge();
-          if (event.code === 'KeyM') scene.throwBig();
-          if (event.code === 'KeyQ') scene.raise();
-          if (event.code === 'KeyR') scene.spring();
-          if (event.code === 'KeyN') ui.tell(scene.freezeWater() ? 'Water still' : 'Water runs');
-          if (event.code === 'KeyJ') ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs');
-          if (event.code === 'Tab') {
-            lift();
-            ui.tell(brushes.toggle() ? 'Brushes' : 'Brushes off');
+          const command = actions[event.code];
+          if (command) {
+            const [act, run] = command;
+            recorder.act(act);
+            run();
           }
           if (brushes.on && event.code === 'KeyX') {
             lift();
@@ -186,7 +173,7 @@ web.host(
             if (!(redo ? brushes.redo() : brushes.undo())) ui.tell(redo ? 'Nothing to redo' : 'Nothing to undo');
           }
           const kind = Number(event.key);
-          if (kind >= 1 && kind <= 7) {
+          if (kind >= Kind.soil && kind <= Kind.leaf) {
             recorder.act('select', kind);
             scene.select(kind);
             ui.select(kind);
@@ -237,11 +224,13 @@ web.host(
         ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
       }
 
-      if (load.world === 0) {
-        load.world = -1;
-        void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
+      if (load) {
+        if (load.world === 0) {
+          load.world = -1;
+          void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
+        }
+        if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
       }
-      if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
       const { brushes } = scene;
       if (brushes.on) {
         for (const tick of brushes.ticks(frame.dt, scene.selected)) {
@@ -252,7 +241,7 @@ web.host(
       if (session!.on) {
         const stopped = session!.frame(frame);
         if (stopped) said = { words: stopped, until: performance.now() + 8000 };
-      } else session!.now = frame;
+      } else session!.now = frame.time;
       if (frame.index % 15 !== 0) return;
       const { player } = scene;
       const speed = player.flying ? Math.round(player.speed) : 0;
@@ -265,7 +254,7 @@ web.host(
         ? `${brushes.describe()}${frozen.water ? ' · ❄ water' : ''}${frozen.hour ? ' · ❄ hour' : ''} · `
         : `${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
       readout.hidden = !stats && !recording && !note && !editing && !flight;
-      if (!stats) {
+      if (!load) {
         readout.textContent = `${recording}${note}${flight}${editing}`.slice(0, -3);
         return;
       }

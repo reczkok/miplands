@@ -34,7 +34,7 @@ const standAt = async (shot: Awaited<ReturnType<typeof stage>>, x: number, z: nu
 };
 
 it('grows every bench tree on the ground at its foot', async () => {
-  const shot = await stage(320, 180, { bench: 'trees' });
+  const shot = await stage(320, 180, { treeBench: true });
   shot.loam.player.toggleFlying();
   const bark = { oak: Kind.oakBark, giant: Kind.giantBark, palm: Kind.palmBark } as const;
   const bare: number[] = [];
@@ -47,7 +47,7 @@ it('grows every bench tree on the ground at its foot', async () => {
 }, 240_000);
 
 it('keeps a recipe tree and its cleared grove through edits beside it and a refill', async () => {
-  const shot = await stage(320, 180, { bench: 'trees' });
+  const shot = await stage(320, 180, { treeBench: true });
   shot.loam.player.toggleFlying();
   const oak = 0;
   const [x, z] = BENCH[oak]!.at;
@@ -73,7 +73,7 @@ it('keeps a recipe tree and its cleared grove through edits beside it and a refi
 }, 240_000);
 
 it('burns a recipe tree whole where lava reaches its foot', async () => {
-  const shot = await stage(320, 180, { bench: 'trees' });
+  const shot = await stage(320, 180, { treeBench: true });
   shot.loam.player.toggleFlying();
   const giant = BENCH.findIndex((tree) => tree.species === 'giant');
   const [x, z] = BENCH[giant]!.at;
@@ -96,7 +96,7 @@ it('burns a recipe tree whole where lava reaches its foot', async () => {
 }, 240_000);
 
 it('burns a world giant whole where lava reaches its foot, from every ring', async () => {
-  const shot = await stage(320, 180, { bench: null });
+  const shot = await stage(320, 180);
   shot.loam.player.toggleFlying();
   // A grown giant of the lake district north-east of the spawn
   const [x, z] = [2843, 3037];

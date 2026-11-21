@@ -14,23 +14,14 @@ it('costs a frame', async () => {
     const shot = await stage(2560, 1440);
     await place(shot, { name: 'cost', hour, lift: 12, pitch: -0.06, yaw, wait: 4 });
     const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
-    const measure = async (label: string) => {
-      await shot.run(120);
-      const [cpu, gpu]: number[][] = [[], []];
-      for (let n = 0; n < 360; n++) {
-        const [c, g] = await shot.timed();
-        cpu.push(c);
-        gpu.push(g);
-      }
-      notes.push(`${process.env.LABEL}${label} ${hour}:00 record ${median(cpu).toFixed(2)} ms, gpu ${median(gpu).toFixed(2)} ms`);
-    };
-    await measure('');
-    // The same view with every stilt let go, where the build has them
-    const loam = shot.loam as { stilts?: { stilts: { home: number }[] } };
-    if (loam.stilts) {
-      for (const stilt of loam.stilts.stilts) stilt.home = -1;
-      await measure(' hidden');
+    await shot.run(120);
+    const [cpu, gpu]: number[][] = [[], []];
+    for (let n = 0; n < 360; n++) {
+      const [c, g] = await shot.timed();
+      cpu.push(c);
+      gpu.push(g);
     }
+    notes.push(`${process.env.LABEL} ${hour}:00 record ${median(cpu).toFixed(2)} ms, gpu ${median(gpu).toFixed(2)} ms`);
     shot.destroy();
   }
   writeFileSync(`shots/cost-${process.env.LABEL}.txt`, notes.join('\n') + '\n');

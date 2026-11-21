@@ -1,21 +1,12 @@
 import { expect, it } from 'vitest';
-import { EYE } from '../src/player.ts';
 import { FOV } from '../src/scene.ts';
 import { depthsOf, halvesOf, stage } from './shoot.ts';
 
 /** How far across, in cells, land under a downward ray must show. */
 const WITHIN = 11000;
 
-/**
- * Per sequence, the most pixels over all its frames and in one frame where the fading land's
- * nearest fragment is dropped by every level ("neither keeps", the dither's own gaps, which TAA
- * fills), and where two or more fading fragments pass the colour pass's `equal` test, so two
- * levels shade and the later one wins. The limits sit about a tenth over what `PUSH` gives:
- * both 2,349 and 59 over the low flight, 24,715 and 53 over the high, 10,070 and 45 and 9,689
- * and 47 over the ascents. With the colour pass's cutout they were 1,806 and 74, 1,447 and 12,
- * 478 and 16 and 636 and 60; with a push of 2 ulps instead of 512, 673,558 and 4,169 over the low
- * flight. A change to the push or the depth format shows here first.
- */
+// Limits across each sequence and in its worst frame guard the fade's depth precision.
+// TAA fills the dither gaps. When both levels pass the depth test, the later draw wins.
 const LIMITS = {
   'flight low': { neither: [250_000, 1_500], both: [2_600, 70] },
   'flight high': { neither: [17_000, 80], both: [27_000, 60] },
@@ -43,11 +34,11 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
     const r = [Math.cos(yaw), 0, -Math.sin(yaw)] as const;
     const u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]] as const;
     const t = Math.tan(FOV / 2);
-    const height = player.position[1] + EYE - 40;
+    const height = player.eye[1]! - 40;
     for (let y = 0; y < h; y++) {
       const v = (1 - ((y + 0.5) / h) * 2) * t;
       for (let x = 0; x < w; x++) {
-        if (depths[y * w + x]! < 1) continue;
+        if (depths[y * w + x] !== 0) continue;
         const s = (((x + 0.5) / w) * 2 - 1) * t * (w / h);
         const dy = f[1] + r[1] * s + u[1] * v;
         if (dy < 0 && (height / -dy) * Math.hypot(f[0] + r[0] * s + u[0] * v, f[2] + r[2] * s + u[2] * v) < WITHIN) tally.holes++;

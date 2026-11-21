@@ -1,8 +1,12 @@
-import { d } from 'typegpu';
+import { d, tgpu } from 'typegpu';
 import { Kind, woody } from './cells.ts';
 
 /** A brick's side in cells, the step the volume moves by, so it always holds whole bricks. */
 export const SIDE = 16;
+export const SIDE_SHIFT = Math.log2(SIDE);
+/** The order of a tile's sides in its flow and bed records. */
+export const SIDE_OFFSETS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+export const SIDES = tgpu.const(d.arrayOf(d.vec2i, SIDE_OFFSETS.length), SIDE_OFFSETS.map(([x, z]) => d.vec2i(x, z)));
 /** A brick's cells, x fastest, then z, then y. */
 export const CELLS = SIDE * SIDE * SIDE;
 
@@ -20,7 +24,7 @@ export const Mode = { all: 0, coat: 1, fill: 2, open: 3 } as const;
 export const LEAVE = 31;
 const answers = (air: number, wood: number, other: number) => air | (wood << 5) | (other << 10);
 export const IDENTITY = answers(LEAVE, LEAVE, LEAVE);
-export const AIR = answers(Kind.air, Kind.air, Kind.air);
+const AIR = answers(Kind.air, Kind.air, Kind.air);
 
 /** The rule a shape of `kind` lays as `mode` says; `open` lays `all` and opens the columns over it. */
 export function ruleOf(kind: number, mode: number) {
@@ -29,17 +33,20 @@ export function ruleOf(kind: number, mode: number) {
   return answers(kind, kind, kind);
 }
 
-/** Which of a rule's answers a kind takes: 0 for air, 1 for a tree's, 2 for anything else. */
-export const classOf = (kind: number) => (kind === Kind.air ? 0 : woody(kind) ? 1 : 2);
-/** A rule's answer for a cell of `kind`, a kind or `LEAVE`. */
-export const answerOf = (rule: number, kind: number) => (rule >>> (5 * classOf(kind))) & LEAVE;
-/** What a cell of `kind` becomes under a rule. */
+/** The answers for air, a tree's kind and other kinds start at bits 0, 5 and 10. */
+const shiftOf = (kind: number) => {
+  'use gpu';
+  if (kind === Kind.air) return d.u32(0);
+  if (woody(kind)) return d.u32(5);
+  return d.u32(10);
+};
+export const answerOf = (rule: number, kind: number) => {
+  'use gpu';
+  return (rule >>> shiftOf(kind)) & LEAVE;
+};
 export const applied = (rule: number, kind: number) => {
   'use gpu';
-  let shift = d.u32(10);
-  if (kind === Kind.air) shift = 0;
-  else if (woody(kind)) shift = 5;
-  const answer = (rule >>> shift) & LEAVE;
+  const answer = answerOf(rule, kind);
   if (answer === LEAVE) return kind;
   return answer;
 };
@@ -48,8 +55,8 @@ export const applied = (rule: number, kind: number) => {
 export function compose(first: number, then: number) {
   let rule = 0;
   for (let c = 0; c < 3; c++) {
-    const made = (first >>> (5 * c)) & 31;
-    const next = (then >>> (5 * (made === LEAVE ? c : classOf(made)))) & 31;
+    const made = (first >>> (5 * c)) & LEAVE;
+    const next = made === LEAVE ? (then >>> (5 * c)) & LEAVE : answerOf(then, made);
     rule |= (next === LEAVE ? made : next) << (5 * c);
   }
   return rule;
@@ -93,7 +100,7 @@ export interface Tile {
 export const CLOSED = 0xffff;
 
 /** The bits a cell needs to tell `count` rules apart; 16 holds the rules themselves. */
-export const widthFor = (count: number) => (count <= 1 ? 0 : count <= 2 ? 1 : count <= 4 ? 2 : count <= 16 ? 4 : count <= 256 ? 8 : 16);
+const widthFor = (count: number) => (count <= 1 ? 0 : count <= 2 ? 1 : count <= 4 ? 2 : count <= 16 ? 4 : count <= 256 ? 8 : 16);
 
 const indexAt = (words: Uint32Array, width: number, i: number) => {
   const at = i * width;
@@ -106,7 +113,7 @@ const indexTo = (words: Uint32Array, width: number, i: number, index: number) =>
 };
 
 /** The rule of a brick's cell. */
-export function ruleIn(brick: Brick, i: number) {
+function ruleIn(brick: Brick, i: number) {
   if (brick.width === 0) return brick.palette[0]!;
   const index = indexAt(brick.words, brick.width, i);
   return brick.width === 16 ? index : brick.palette[index]!;
@@ -293,5 +300,3 @@ export function create() {
     },
   };
 }
-
-export type Bricks = ReturnType<typeof create>;

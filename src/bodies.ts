@@ -30,8 +30,8 @@ const RING = { life: 2.4, spread: 1.1, most: 192 };
 const add = (a: readonly number[], b: readonly number[], k = 1): V => [a[0]! + b[0]! * k, a[1]! + b[1]! * k, a[2]! + b[2]! * k];
 const mix = (a: readonly number[], b: readonly number[], t: number): V => [a[0]! + (b[0]! - a[0]!) * t, a[1]! + (b[1]! - a[1]!) * t, a[2]! + (b[2]! - a[2]!) * t];
 const length = (a: readonly number[]) => Math.hypot(a[0]!, a[1]!, a[2]!);
-const unit = (a: readonly number[]): V => {
-  const l = length(a) || 1;
+const unit = (a: readonly number[], magnitude = length(a)): V => {
+  const l = magnitude || 1;
   return [a[0]! / l, a[1]! / l, a[2]! / l];
 };
 const dot = (a: readonly number[], b: readonly number[]) => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
@@ -42,8 +42,9 @@ const dot = (a: readonly number[], b: readonly number[]) => a[0]! * b[0]! + a[1]
  */
 function joint(root: V, tip: V, a: number, b: number, bend: V): V {
   const towards = add(tip, root, -1);
-  const d = Math.min(Math.max(length(towards), 1e-3), a + b - 1e-3);
-  const along = unit(towards);
+  const reach = length(towards);
+  const d = Math.min(Math.max(reach, 1e-3), a + b - 1e-3);
+  const along = unit(towards, reach);
   const x = (a * a - b * b + d * d) / (2 * d);
   const h = Math.sqrt(Math.max(0, a * a - x * x));
   const side = unit(add(bend, along, -dot(bend, along)));
@@ -55,9 +56,11 @@ function joint(root: V, tip: V, a: number, b: number, bend: V): V {
  * reaching from the hips to where its feet stand, and the rings its feet and bill leave on the water.
  */
 export function create(root: TgpuRoot, stilts: Stilts) {
-  const pool = meshPool.create(root, meshPool.roomFor([meshes.box(), meshes.torus()]));
-  const cube = pool.add(meshes.box());
-  const hoop = pool.add(meshes.torus({ radius: 0.5, tube: 0.035, ringSegments: 40, tubeSegments: 6 }));
+  const box = meshes.box();
+  const torus = meshes.torus({ radius: 0.5, tube: 0.035, ringSegments: 40, tubeSegments: 6 });
+  const pool = meshPool.create(root, meshPool.roomFor([box, torus]));
+  const cube = pool.add(box);
+  const hoop = pool.add(torus);
   const count = stilts.stilts.length;
   const PARTS = 7 + FEET.length * 2;
   const set = instances.create(root, pool, { capacity: count * PARTS });
@@ -85,19 +88,19 @@ export function create(root: TgpuRoot, stilts: Stilts) {
   /** Writes one block from `from` to `to`, `width` thick. */
   function bone(id: Part, from: V, to: V, width: number) {
     const along = add(to, from, -1);
+    const reach = length(along);
     set.write(id, {
       position: mix(from, to, 0.5),
-      rotation: quat.rotationTo(UP, unit(along), quat.create()),
-      scale: [width, length(along) + width * 0.5, width],
+      rotation: quat.rotationTo(UP, unit(along, reach), quat.create()),
+      scale: [width, reach + width * 0.5, width],
     });
   }
 
-  function pose(stilt: Stilt, i: number, eye: readonly number[]) {
+  function pose(stilt: Stilt, i: number, far: number) {
     const ids = parts[i]!;
     const [c, s] = [Math.cos(stilt.heading), Math.sin(stilt.heading)];
     const fwd: V = [c, 0, s];
     const side: V = [-s, 0, c];
-    const far = Math.hypot(stilt.x - eye[0]!, stilt.z - eye[2]!);
     const thick = Math.min(THICKEST, Math.max(1, far / THICKEN));
     const { dip, alarm, fold } = stilt;
 
@@ -155,8 +158,10 @@ export function create(root: TgpuRoot, stilts: Stilts) {
     update(dt: number, eye: readonly number[]) {
       stilts.stilts.forEach((stilt, i) => {
         const shown = stilts.shown(i);
-        if (shown && (stilt.waited === 0 || Math.hypot(stilt.x - eye[0]!, stilt.z - eye[2]!) < NEAR)) pose(stilt, i, eye);
-        else if (!shown && drawn[i]) for (const id of parts[i]!) set.write(id, { scale: 0 });
+        if (shown) {
+          const far = Math.hypot(stilt.x - eye[0]!, stilt.z - eye[2]!);
+          if (stilt.waited === 0 || far < NEAR) pose(stilt, i, far);
+        } else if (drawn[i]) for (const id of parts[i]!) set.write(id, { scale: 0 });
         drawn[i] = shown;
       });
       for (const ring of rings) {

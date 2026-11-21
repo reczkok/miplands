@@ -11,11 +11,11 @@ import * as foliage from './foliage.ts';
 export const REACH = 40;
 const SIDE = REACH * 2;
 /** A thick lawn grows on the cells this near the eye, and a thinner one beyond. */
-const NEAR = LAWN;
-const NEAR_SIDE = NEAR * 2;
+const NEAR_SIDE = LAWN * 2;
 const NEAR_BLADES = 28;
 const FAR_BLADES = 7;
-const BLADES = NEAR_SIDE * NEAR_SIDE * NEAR_BLADES + SIDE * SIDE * FAR_BLADES;
+const LAWN_BLADES = NEAR_SIDE * NEAR_SIDE * NEAR_BLADES;
+const BLADES = LAWN_BLADES + SIDE * SIDE * FAR_BLADES;
 
 /** A blade's vertices as a strip, across it from -1 to 1 and along it from 0 to 1: five triangles narrowing to a tip. */
 const SHAPE = tgpu.const(d.arrayOf(d.vec2f, 7), [
@@ -54,6 +54,10 @@ const Blade = d.struct({
 const Seen = d.struct({ color: d.vec4f });
 /** Off the screen, where a blade that does not grow puts its vertices. */
 const NOWHERE = d.vec4f(0, 0, 2, 1);
+const hidden = (world: d.v3f) => {
+  'use gpu';
+  return Blade({ position: NOWHERE, world: d.vec3f(world), color: d.vec3f(), up: 0, side: 0, normal: d.vec3f(), petal: d.vec3f(), deep: 0, sunlit: 0, sky: 0 });
+};
 
 /** The blade's share of sunlight while its pixel shades, for the lighting's sun shadow to read. */
 const bladeSunlit = tgpu.privateVar(d.f32);
@@ -80,8 +84,8 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     'use gpu';
     const view = cameras.current.$;
     // The first blades fill the near square thickly, the rest the wider square thinly
-    const near = instanceIndex < NEAR_SIDE * NEAR_SIDE * NEAR_BLADES;
-    const index = std.select(instanceIndex - NEAR_SIDE * NEAR_SIDE * NEAR_BLADES, instanceIndex, near);
+    const near = instanceIndex < LAWN_BLADES;
+    const index = std.select(instanceIndex - LAWN_BLADES, instanceIndex, near);
     const per = std.select(d.u32(FAR_BLADES), d.u32(NEAR_BLADES), near);
     const side = std.select(d.u32(SIDE), d.u32(NEAR_SIDE), near);
     const tile = std.intdiv(index, per);
@@ -94,9 +98,7 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     // Only turf in sight grows blades: a cell outside the view's cone costs no more than this
     const turf = kindOf(column) === Kind.grass && column >>> TREE_SHIFT === 0;
     const seen = std.dot(toward, cameras.forwardOf(view)) > std.length(toward) * 0.55 - 1.5;
-    if (!turf || !seen) {
-      return Blade({ position: NOWHERE, world: centre, color: d.vec3f(), up: 0, side: 0, petal: d.vec3f(), deep: 0, sunlit: 0, sky: 0, normal: d.vec3f() });
-    }
+    if (!turf || !seen) return hidden(centre);
 
     randf.seed3(d.vec3f(d.vec2f(cell), d.f32(index % per) + std.select(0.5, 0, near)));
     const spot = d.vec2f(randf.sample(), randf.sample());
@@ -113,18 +115,17 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     const foot = centre + d.vec3f(spot.x - 0.5, 0, spot.y - 0.5);
     const away = std.distance(foot.xz, view.position.xz);
     // Fewer blades stand further out, and the thick lawn thins out over the thin one
-    const reach = std.select(REACH * (0.3 + 0.7 * far), NEAR * (0.45 + 0.55 * far), near);
+    const reach = std.select(REACH * (0.3 + 0.7 * far), LAWN * (0.45 + 0.55 * far), near);
     const grown = std.saturate((reach - away) * 0.3) * std.saturate((thick - shade * 0.5) * 3);
-    if (grown <= 0) {
-      return Blade({ position: NOWHERE, world: foot, color: d.vec3f(), up: 0, side: 0, petal: d.vec3f(), deep: 0, sunlit: 0, sky: 0, normal: d.vec3f() });
-    }
+    if (grown <= 0) return hidden(foot);
 
     // Only the few blades that might flower look for their colony, out from under the crowns
     const look = unpackLook(looked.$[local.y * SPAN + local.x]);
     let bloom = d.vec4f();
     if (blooms < BLOOMING) bloom = bloomOf(foot.xz);
     const shady = std.smoothstep(SHADY[0], SHADY[1], look.canopy);
-    const flower = blooms < bloom.w * BLOOMING * (1 - dryOf(column)) * (1 - shady);
+    const dry = dryOf(column);
+    const flower = blooms < bloom.w * BLOOMING * (1 - dry) * (1 - shady);
     const shape = SHAPE.$[vertexIndex];
     const gust = foliage.gustAt(foot.xz, time.$);
     const flutter = perlin2d.sample(foot.xz * 0.8 + time.$ * 1.9) * 0.07;
@@ -144,7 +145,7 @@ export function create(terrain: Terrain, time: TgpuUniform<d.F32>, shown: TgpuUn
     return Blade({
       position: view.viewProjection * d.vec4f(world, 1),
       world,
-      color: bladeOf(look.color, dryOf(column), shade),
+      color: bladeOf(look.color, dry, shade),
       up,
       side: shape.x,
       normal: std.normalize(std.normalize(std.cross(along, across)) + across * (shape.x * FOLD)),

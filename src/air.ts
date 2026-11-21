@@ -1,5 +1,5 @@
 import { Kind, SEA } from './cells.ts';
-import type { Surface } from './terrain.ts';
+import type { Terrain } from './terrain.ts';
 
 /** The way the wind blows over the land, along x and z, and how far upwind a slope is read. */
 export const WIND = [0.8, 0.6] as const;
@@ -40,8 +40,7 @@ export const rolls = (x: number, z: number, salt = 0) => {
  * dry rock and ash, strongest at noon. `surfaceAt` reads the land once it is known; `sun` says
  * how strongly the sun warms the ground, from 0 at night to 1.
  */
-export function create(surfaceAt: (x: number, z: number) => Surface | undefined, sun: () => number) {
-  const heightAt = (x: number, z: number) => surfaceAt(x, z)?.height;
+export function create({ surfaceAt, heightAt }: Pick<Terrain, 'surfaceAt' | 'heightAt'>, sun: () => number) {
   const squares = new Map<string, Thermal | null>();
 
   /** The warm column of a square, if it has one, once the land under it is known. */
@@ -96,7 +95,8 @@ export function create(surfaceAt: (x: number, z: number) => Surface | undefined,
     },
 
     /** The warm columns within `around` squares of a point, standing while the sun is up. */
-    thermals(x: number, z: number, around = 2) {
+    thermals(x: number, z: number) {
+      const around = 2;
       const found: Thermal[] = [];
       if (sun() <= 0) return found;
       const [squareX, squareZ] = [Math.floor(x / SQUARE), Math.floor(z / SQUARE)];

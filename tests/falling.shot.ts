@@ -12,8 +12,10 @@ const [x, z, lift, yaw, pitch] = (process.env.AT ?? '3684,-2836,0,2.19,0.18').sp
 
 it('shoots leaves falling', async () => {
   mkdirSync('shots/bench', { recursive: true });
-  const shot = await stage(W, H, { bench: null, aim: false } as Parameters<typeof stage>[2]);
+  const shot = await stage(W, H, { aim: false });
   const { loam } = shot;
+  const { leaves } = loam;
+  if (!leaves) throw new Error('Falling leaves must be enabled');
   const { player, blocks } = loam;
   player.toggleFlying();
   player.position.splice(0, 3, x, 120, z);
@@ -30,7 +32,7 @@ it('shoots leaves falling', async () => {
   await hold(WARM);
   for (let n = 0; n < STILLS; n++) {
     await shot.shoot(`bench/falling-${n}`);
-    console.log(`falling-${n}: ${await loam.leaves.count()} leaves`);
+    console.log(`falling-${n}: ${await leaves.count()} leaves`);
     await hold(1);
   }
   shot.destroy();

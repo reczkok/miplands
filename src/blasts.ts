@@ -1,4 +1,4 @@
-import { Mode, type Shape } from './blocks.ts';
+import { Mode, type Shape, stampIndex } from './blocks.ts';
 import { Kind } from './cells.ts';
 
 /** A charge's pull down, in cells a second squared, and how long one placed burns. */
@@ -51,7 +51,7 @@ function* shapesOf(
       for (let x = 0; x < side; x++) {
         const marked = which(min[0] + x + 0.5 - centre[0]!, min[1] + y + 0.5 - centre[1]!, min[2] + z + 0.5 - centre[2]!);
         if (marked < 0) continue;
-        const bit = x + side * (z + side * y);
+        const bit = stampIndex(x, y, z, side, side);
         bits[marked]![bit >> 5]! |= 1 << (bit & 31);
       }
     }
@@ -150,7 +150,7 @@ export function mound(at: readonly number[], radius: number, kind: number): Shap
   return shape!;
 }
 
-export interface World {
+interface World {
   solid(x: number, y: number, z: number): boolean;
 }
 
@@ -159,7 +159,6 @@ export interface Charge {
   position: number[];
   velocity: number[];
   fuse: number;
-  thrown: boolean;
   resting: boolean;
   radius: number;
   big: boolean;
@@ -169,7 +168,7 @@ export interface Charge {
  * Creates the charges: thrown along a direction to burst soon after they land, or set down to
  * burst after a fuse. `burst` takes each where it goes off.
  */
-export function create(world: World, burst: (at: readonly number[], radius: number, charge: Charge) => void) {
+export function create(world: World, burst: (charge: Readonly<Charge>) => void) {
   const charges: Charge[] = [];
 
   return {
@@ -180,7 +179,7 @@ export function create(world: World, burst: (at: readonly number[], radius: numb
 
     /** Throws a charge from a point along a direction. */
     throw(from: readonly number[], direction: readonly number[], radius = 6) {
-      charges.push({ position: [...from], velocity: direction.map((v, n) => v * THROW + (n === 1 ? 4 : 0)), fuse: 4, thrown: true, resting: false, radius, big: false });
+      charges.push({ position: [...from], velocity: direction.map((v, n) => v * THROW + (n === 1 ? 4 : 0)), fuse: 4, resting: false, radius, big: false });
     },
 
     /**
@@ -188,14 +187,14 @@ export function create(world: World, burst: (at: readonly number[], radius: numb
      * throws it: it burns for `HEAVY_FUSE` once it comes to rest, or bursts as it lands from high.
      */
     heave(from: readonly number[], direction: readonly number[], carried: readonly number[], radius: number) {
-      const charge = { position: [...from], velocity: direction.map((v, n) => v * THROW + carried[n]! + (n === 1 ? 4 : 0)), fuse: HEAVY_FUSE, thrown: true, resting: false, radius, big: true };
+      const charge = { position: [...from], velocity: direction.map((v, n) => v * THROW + carried[n]! + (n === 1 ? 4 : 0)), fuse: HEAVY_FUSE, resting: false, radius, big: true };
       charges.push(charge);
       return charge as Readonly<Charge>;
     },
 
     /** Sets a charge down on a cell's top. */
     place(x: number, y: number, z: number, radius = 8) {
-      charges.push({ position: [x + 0.5, y + 0.15, z + 0.5], velocity: [0, 0, 0], fuse: FUSE, thrown: false, resting: true, radius, big: false });
+      charges.push({ position: [x + 0.5, y + 0.15, z + 0.5], velocity: [0, 0, 0], fuse: FUSE, resting: true, radius, big: false });
     },
 
     update(dt: number) {
@@ -208,16 +207,14 @@ export function create(world: World, burst: (at: readonly number[], radius: numb
           if (world.solid(Math.floor(next[0]!), Math.floor(next[1]!), Math.floor(next[2]!))) {
             charge.resting = true;
             if (charge.big && Math.hypot(...charge.velocity) > IMPACT) charge.fuse = 0;
-            else if (charge.thrown && !charge.big) charge.fuse = Math.min(charge.fuse, LANDED);
+            else if (!charge.big) charge.fuse = Math.min(charge.fuse, LANDED);
           } else charge.position = next;
         }
         if (charge.fuse <= 0) {
           charges.splice(n, 1);
-          burst(charge.position, charge.radius, charge);
+          burst(charge);
         }
       }
     },
   };
 }
-
-export type Blasts = ReturnType<typeof create>;

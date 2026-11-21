@@ -63,8 +63,8 @@ const EDGE = [11800, 14800] as const;
  * Each frame a slice is lit at a place of its own along it and each pixel reads the volume a
  * little nearer or farther, so the steps between slices turn to grain TAA blends away.
  */
-export const FROXELS = [160, 90, 152] as const;
-export const SLICES = [2, 16000] as const;
+const FROXELS = [160, 90, 152] as const;
+const SLICES = [2, 16000] as const;
 const RATIO = Math.log(SLICES[1] / SLICES[0]);
 /**
  * The haze under a canopy per cell, where the air sees `WOODED[0]` of the sky or less, thinning
@@ -101,7 +101,10 @@ const moonAt = (hour: number) => environment.sunAt((hour + 12) % 24, LATITUDE, -
 const nightOf = (sun: d.v3f) => std.saturate((-0.03 - sun.y) * 8);
 
 /** The direction towards the light at an hour: the sun, or the moon once the sun is well down. */
-export const towards = (hour: number) => (sunAt(hour).y > DUSK ? sunAt(hour) : moonAt(hour));
+export function towards(hour: number) {
+  const sun = sunAt(hour);
+  return sun.y > DUSK ? sun : moonAt(hour);
+}
 
 /**
  * Creates the day: a sun that crosses the sky and a moon after it, the lighting they drive, shaded
@@ -125,21 +128,19 @@ export function create(
     /** How much of the sky a point of the air near the eye sees, 1 further out. */
     readonly skyAt: (position: d.v3f) => number;
   },
-  options: {
-    /** Fills the air analytically along the whole ray and unshadowed instead of from the volume, a reference for tests. */
-    readonly referenceAir?: boolean;
-  } = {},
 ) {
   const { sunlit, sunAt: reaches, warmthAt, cloudAt, skyAt } = shade;
-  const reference = options.referenceAir ?? false;
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
 
-  /** The sun's glow in sunlit air along a direction, by the haze's light. */
-  const glowingAlong = (direction: d.v3f) => {
+  const sunForward = (direction: d.v3f) => {
+    'use gpu';
+    return std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
+  };
+
+  const glowOf = (forward: number) => {
     'use gpu';
     const settings = shading.settings();
-    const forward = std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
     return settings.sunColor * (settings.sunIntensity * GLOW * forward);
   };
 
@@ -232,9 +233,9 @@ export function create(
     );
   };
 
-  /** The light the haze adds along a ray from the eye between two distances, analytically and unshadowed. */
-  const hazeBeyond = (direction: d.v3f, start: number, distance: number) => {
+  const hazeBeyond = (direction: d.v3f, distance: number) => {
     'use gpu';
+    const start = d.f32(SLICES[1]);
     const height = cameras.current.$.position.y;
     // The light let through as far as `start`, from its own depth: a ratio of the two far
     // transmittances is 0/0 once both run out
@@ -255,9 +256,6 @@ export function create(
     const direction = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2)).direction;
     const depth = depthAlong(view.position.y, direction.y, distance);
     const through = std.exp(std.neg(opticalDepth(depth)));
-    if (reference) {
-      return shading.Air({ added: hazeBeyond(direction, d.f32(0), distance), through });
-    }
     // Read between the slices, up to half a slice nearer or farther a pixel and a frame; the last
     // slice holds the glow, so the woods' air stops at the one before it
     randf.seed3(d.vec3f(std.floor(uv * d.vec2f(4096, 2304)), d.f32(held.$.frame % 4096)));
@@ -279,10 +277,10 @@ export function create(
       }
       added +=
         std.exp(std.neg(depth.xyz)) *
-        (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowingAlong(direction) * lit) *
+        (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(sunForward(direction)) * lit) *
         (misted * std.saturate(misted / MIST_SEEN - 1));
     }
-    if (distance > SLICES[1]) added += hazeBeyond(direction, d.f32(SLICES[1]), distance);
+    if (distance > SLICES[1]) added += hazeBeyond(direction, distance);
     return shading.Air({ added, through: passed });
   };
 
@@ -327,8 +325,6 @@ export function create(
     settings: {
       skyTop: [0.0035, 0.006, 0.016],
       skyBottom: [0.002, 0.003, 0.007],
-      fogDensity: 0.0011,
-      fogFalloff: 0.011,
     },
     shading: { ambient: tgpu.fn(ambient).pipe(sky.inject()), fog: tgpu.fn(air).pipe(sky.inject()), sunShadow: clouded },
     points: { table: lamps },
@@ -338,9 +334,8 @@ export function create(
   // each time the sky is baked rather than at every pixel that shows the sheet
   const written = weather.as('mutable');
   const lightSheet = root.pipe(sky.inject()).createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [1], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
-      if (id.x > 0) return;
       written.$.skyLight = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
     }),
   });
@@ -358,13 +353,12 @@ export function create(
     .createComputePipeline({
       compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
         'use gpu';
-        if (id.x >= FROXELS[0] || id.y >= FROXELS[1]) return;
+        if (id.y >= FROXELS[1]) return;
         const uv = (d.vec2f(id.xy) + 0.5) / d.vec2f(FROXELS[0], FROXELS[1]);
         const ray = cameras.rayOf(cameras.current.$, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
         const behind = hazeAlong(ray.direction);
-        const sun = shading.towardsSun();
-        const forward = std.pow(std.saturate(std.dot(ray.direction, sun)), NARROW);
-        const glowing = glowingAlong(ray.direction);
+        const forward = sunForward(ray.direction);
+        const glowing = glowOf(forward);
         let added = d.vec3f();
         let through = d.vec3f(1);
         let hazed = d.vec3f(1);
@@ -526,5 +520,3 @@ export function create(
     },
   };
 }
-
-export type Sky = ReturnType<typeof create>;

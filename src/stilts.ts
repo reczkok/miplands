@@ -1,6 +1,5 @@
 import * as machines from '@typegpu/kit/machines';
-import { DRAFT } from './blocks.ts';
-import { SEA } from './cells.ts';
+import { LEVEL, SEA } from './cells.ts';
 
 /** What the stilts read of the world: the land's top at a column, and the water over it where it is known closely. */
 export interface Shore {
@@ -20,18 +19,17 @@ const MOST = 96;
 /** Within this far of the eye a stilt steps foot by foot every frame; further off it is moved now and then. */
 export const NEAR = 120;
 const SELDOM = 0.4;
-/** Cells a second, wading and fleeing, and how far a stride carries a foot. */
-const PACE = { wade: 0.55, flee: 1.7 } as const;
+const GAIT = {
+  wade: { speed: 0.55, step: 0.55, turn: 0.8, feet: 1 },
+  flee: { speed: 1.7, step: 0.3, turn: 2.4, feet: 2 },
+} as const;
 const STRIDE = 1.5;
-/** Seconds a foot is off the ground for a step, wading and fleeing. */
-const STEP = { wade: 0.55, flee: 0.3 } as const;
 /** How near the player comes before a stilt freezes, and how far it wades from home and flees. */
 const SHY = 15;
 const ROAM = 16;
 const FLEE = [10, 22] as const;
-/** The hips' height over the bed, standing, and the turn in radians a second. */
+/** The hips' height over the bed while standing. */
 export const HIP = 3.75;
-const TURN = { wade: 0.8, flee: 2.4 } as const;
 /** Where each foot rests from the body's middle, in a body facing +x: left back, left front, right back, right front, the order they step in. */
 export const FEET = [
   [-0.55, 0.42],
@@ -40,7 +38,7 @@ export const FEET = [
   [0.6, -0.42],
 ] as const;
 
-export interface Foot {
+interface Foot {
   x: number;
   y: number;
   z: number;
@@ -50,9 +48,15 @@ export interface Foot {
   t: number;
 }
 
+interface Home {
+  x: number;
+  z: number;
+  members: number[];
+}
+
 /** A stilt: where it stands and how it holds itself, for its body to draw. */
 export interface Stilt {
-  home: number;
+  home: Home | undefined;
   x: number;
   z: number;
   /** The bed under its middle and the water's surface over it. */
@@ -61,7 +65,7 @@ export interface Stilt {
   /** The way it faces, as `atan2(z, x)`, and where it is heading. */
   heading: number;
   to: number[];
-  pace: 'wade' | 'flee';
+  pace: keyof typeof GAIT;
   feet: Foot[];
   /** Its head lowered to the water from 0 to 1, raised in alarm from 0 to 1, and how far folded down for the night. */
   dip: number;
@@ -92,7 +96,7 @@ export function create(
   random = Math.random,
 ) {
   const stilts: Stilt[] = Array.from({ length: MOST }, () => ({
-    home: -1,
+    home: undefined,
     x: 0,
     z: 0,
     bed: 0,
@@ -110,7 +114,7 @@ export function create(
     waited: 0,
   }));
   /** The squares read so far by their key, each with its home in the shallows or none, and the stilts there. */
-  const homes = new Map<string, { x: number; z: number; members: number[] } | null>();
+  const homes = new Map<string, Home | null>();
   const eye = [0, 0, 0];
   let night = false;
 
@@ -119,7 +123,7 @@ export function create(
     const water = shore.waterAt(x, z);
     if (water !== undefined) return water;
     const land = shore.landAt(x, z);
-    return land === undefined ? undefined : SEA - DRAFT - land;
+    return land === undefined ? undefined : LEVEL - land;
   }
   const shallow = (x: number, z: number) => {
     const depth = depthAt(x, z);
@@ -174,12 +178,12 @@ export function create(
         if (about > best[0]!) best = [about, k, j];
       }
     }
-    const size = Math.min(4, 2 + (count > 14 ? 1 : 0) + (count > 40 ? 1 : 0));
+    const size = 2 + Number(count > 14) + Number(count > 40);
     return { x: sx * SQUARE + (best[1]! + 0.5) * SAMPLE, z: sz * SQUARE + (best[2]! + 0.5) * SAMPLE, size };
   }
 
   /** Stands a free stilt in the shallows by a home, its feet planted. */
-  function settle(i: number, home: number, x: number, z: number) {
+  function settle(i: number, home: Home, x: number, z: number) {
     const stilt = stilts[i]!;
     Object.assign(stilt, { home, x, z, heading: random() * Math.PI * 2, dip: 0, alarm: 0, fold: night ? 1 : 0, look: 0, waited: 0 });
     stilt.to = [x, z];
@@ -210,7 +214,7 @@ export function create(
       const [sx, sz] = key.split(',').map(Number) as [number, number];
       if (Math.max(Math.abs(sx - cx), Math.abs(sz - cz)) <= AROUND + 1) continue;
       for (const i of home?.members ?? []) {
-        stilts[i]!.home = -1;
+        stilts[i]!.home = undefined;
         runner.start(i, Wader.gone);
       }
       homes.delete(key);
@@ -228,14 +232,13 @@ export function create(
             homes.set(`${sx},${sz}`, null);
             continue;
           }
-          const index = homes.size;
-          const home = { x: found.x, z: found.z, members: [] as number[] };
+          const home: Home = { x: found.x, z: found.z, members: [] };
           homes.set(`${sx},${sz}`, home);
           for (let n = 0; n < found.size; n++) {
-            const i = stilts.findIndex((stilt) => stilt.home < 0);
+            const i = stilts.findIndex((stilt) => stilt.home === undefined);
             const at = n === 0 ? [found.x, found.z] : spot(found.x, found.z, 2, 9);
             if (i < 0 || !at) break;
-            settle(i, index, at[0]!, at[1]!);
+            settle(i, home, at[0]!, at[1]!);
             home.members.push(i);
           }
         }
@@ -243,15 +246,10 @@ export function create(
     }
   }
 
-  const homeOf = (i: number) => {
-    for (const home of homes.values()) if (home?.members.includes(i)) return home;
-    return undefined;
-  };
-
   /** Sets a stilt off for shallows: about its home, about where it stands if stranded, or away from the player. */
   function setOff(i: number, fleeing: boolean) {
     const stilt = stilts[i]!;
-    const home = homeOf(i) ?? stilt;
+    const home = stilt.home ?? stilt;
     const stranded = !bears(i);
     const at = fleeing
       ? spot(stilt.x, stilt.z, FLEE[0], FLEE[1], true)
@@ -306,12 +304,13 @@ export function create(
     const [dx, dz] = [stilt.to[0]! - stilt.x, stilt.to[1]! - stilt.z];
     const left = Math.hypot(dx, dz);
     let moved = 0;
+    const gait = GAIT[stilt.pace];
     if (left > 0.3) {
       const turn = wrap(Math.atan2(dz, dx) - stilt.heading);
-      const most = TURN[stilt.pace] * dt;
+      const most = gait.turn * dt;
       stilt.heading = wrap(stilt.heading + Math.max(-most, Math.min(most, turn)));
       // It turns on the spot before it walks, and slows as it nears
-      if (Math.abs(turn) < 0.5) moved = Math.min(left, PACE[stilt.pace] * dt * Math.min(1, left / 1.5 + 0.3));
+      if (Math.abs(turn) < 0.5) moved = Math.min(left, gait.speed * dt * Math.min(1, left / 1.5 + 0.3));
       stilt.x += Math.cos(stilt.heading) * moved;
       stilt.z += Math.sin(stilt.heading) * moved;
     }
@@ -320,19 +319,22 @@ export function create(
       return;
     }
     const [c, s] = [Math.cos(stilt.heading), Math.sin(stilt.heading)];
-    const steps = STEP[stilt.pace];
-    const lifted = stilt.feet.filter((foot) => foot.t < 1).length;
+    let lifted = 0;
     // The foot furthest behind its rest steps next, one at a time wading, two fleeing
     let worst = -1;
     let far = left > 0.3 ? STRIDE * 0.45 : 0.35;
-    FEET.forEach(([fx, fz], n) => {
+    for (let n = 0; n < FEET.length; n++) {
       const foot = stilt.feet[n]!;
-      if (foot.t < 1) return;
+      if (foot.t < 1) {
+        lifted++;
+        continue;
+      }
+      const [fx, fz] = FEET[n]!;
       const [rx, rz] = [stilt.x + fx * c - fz * s, stilt.z + fx * s + fz * c];
       const off = Math.hypot(rx - foot.x, rz - foot.z);
       if (off > far) [worst, far] = [n, off];
-    });
-    if (worst >= 0 && lifted < (stilt.pace === 'flee' ? 2 : 1)) {
+    }
+    if (worst >= 0 && lifted < gait.feet) {
       const foot = stilt.feet[worst]!;
       const [fx, fz] = FEET[worst]!;
       const lead = moved > 0 ? STRIDE * 0.45 : 0;
@@ -347,7 +349,7 @@ export function create(
         foot.y = bedAt(foot.x, foot.z);
         continue;
       }
-      foot.t = Math.min(1, foot.t + dt / steps);
+      foot.t = Math.min(1, foot.t + dt / gait.step);
       const along = ease(foot.t);
       foot.x = foot.from[0]! + (foot.to[0]! - foot.from[0]!) * along;
       foot.z = foot.from[2]! + (foot.to[2]! - foot.from[2]!) * along;
@@ -392,7 +394,7 @@ export function create(
     stilt.fold += (folded - stilt.fold) * rate(6);
   }
 
-  const shown = (i: number) => stilts[i]!.home >= 0;
+  const shown = (i: number) => stilts[i]!.home !== undefined;
 
   return {
     stilts,

@@ -1,7 +1,6 @@
 import type { Frame } from '@typegpu/kit';
 import type { Tick } from './brushes.ts';
-import { facing } from './player.ts';
-import { SPAWN, type Loam } from './scene.ts';
+import type { Loam } from './scene.ts';
 
 /**
  * A session's record for tests to replay: the eye's path frame by frame and every act on the
@@ -11,27 +10,22 @@ import { SPAWN, type Loam } from './scene.ts';
  */
 
 /** What each frame of the path holds, in order. */
-export const FIELDS = [
+const FIELDS = [
   'time',
   'dt',
   'eyeX',
   'eyeY',
   'eyeZ',
-  'lookX',
-  'lookY',
-  'lookZ',
   'playerX',
   'playerY',
   'playerZ',
   'playerYaw',
   'playerPitch',
   'flying',
-  'originX',
-  'originZ',
   'hour',
 ] as const;
 /** The longest recording, in seconds, and the most frames it keeps, at up to 240 a second. */
-export const LONGEST = 600;
+const LONGEST = 600;
 const ROOM = LONGEST * 240;
 
 /**
@@ -64,48 +58,46 @@ export type Act =
 /** An act with the frame's time and the state it was done from: a replay puts the state back and calls the same method. */
 export interface Done {
   act: Act;
-  /** Seconds since the page's first frame, and the frame's index. */
   time: number;
-  frame: number;
   /** Whether a recording ran when it was done. */
   recorded: boolean;
   kind?: number;
   /** A brush's tick, which a replay applies as it is, at its own target. */
   brush?: Tick;
-  hour: number;
   selected: number;
-  player: { position: number[]; eye: number[]; yaw: number; pitch: number; velocity: number[]; flying: boolean; gliding: boolean };
+  player: { position: number[]; yaw: number; pitch: number; flying: boolean };
   aim: { found: boolean; x: number; y: number; z: number; nx: number; ny: number; nz: number };
-  /** Where a throw leaves from and the way it goes, as the scene takes them. */
-  from: number[];
-  along: number[];
+}
+
+interface Start {
+  time: number;
+  state: { query: string; page: { width: number; height: number; devicePixelRatio: number; upscale: number } };
+}
+
+export interface Session {
+  start: Start;
+  fields: typeof FIELDS;
+  frames: number;
+  path: number[];
+  acts: Done[];
 }
 
 export function create(scene: Loam, page: { width: () => number; height: () => number; upscale: () => number }) {
   const done: Done[] = [];
   let path: Float64Array | undefined;
   let frames = 0;
-  let started: { time: number; frame: number; at: string; state: Record<string, unknown> } | undefined;
+  let started: Start | undefined;
 
   const round = (value: number) => Math.round(value * 1e4) / 1e4;
-  const view = () => ({ from: [...scene.player.eye], along: facing(scene.player.yaw, scene.player.pitch) });
 
-  function save(why: string) {
+  function save() {
     const stamp = new Date();
     const pad = (n: number) => String(n).padStart(2, '0');
     const name = `loam-session-${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())}-${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}.json`;
     const data: number[] = [];
     for (let i = 0; i < frames * FIELDS.length; i++) data.push(round(path![i]!));
-    const file = {
-      version: 1,
-      saved: stamp.toISOString(),
-      stopped: why,
-      notes: [
-        'The terrain is the same on every load: it has no seed. Math.random moves sprays, embers and the stilts only.',
-        'acts holds every act since the page loaded, before the recording too; each carries the state it was done from.',
-        'Time always runs: the hour moves on by each frame’s dt.',
-      ],
-      start: { ...started, spawn: SPAWN },
+    const file: Session = {
+      start: started!,
       fields: FIELDS,
       frames,
       path: data,
@@ -125,32 +117,26 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
     /** Whether a recording runs. */
     on: false,
     /** The frame acts are noted at: the host sets it each frame while no recording runs. */
-    now: { time: 0, index: 0 } as Pick<Frame, 'time' | 'index'>,
+    now: 0,
 
     /** Notes an act just before the scene does it. */
     act(act: Act, kind?: number, brush?: Tick) {
-      const { player, day } = scene;
+      const { player } = scene;
       const { aim } = player;
       done.push({
         act,
-        time: round(this.now.time),
-        frame: this.now.index,
+        time: round(this.now),
         recorded: this.on,
         kind,
         brush,
-        hour: round(day.hour),
         selected: scene.selected,
         player: {
           position: [...player.position],
-          eye: [...player.eye],
           yaw: player.yaw,
           pitch: player.pitch,
-          velocity: [...player.velocity],
           flying: player.flying,
-          gliding: player.gliding,
         },
         aim: { found: aim.found, x: aim.x, y: aim.y, z: aim.z, nx: aim.nx, ny: aim.ny, nz: aim.nz },
-        ...view(),
       });
     },
 
@@ -158,24 +144,15 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
     toggle(): string {
       if (this.on) {
         this.on = false;
-        return `Saved ${save('by the key')}`;
+        return `Saved ${save()}`;
       }
-      const { player, day, terrain } = scene;
       path = new Float64Array(ROOM * FIELDS.length);
       frames = 0;
       started = {
-        time: this.now.time,
-        frame: this.now.index,
-        at: new Date().toISOString(),
+        time: this.now,
         state: {
-          hour: day.hour,
-          timeRuns: true,
-          player: { position: [...player.position], yaw: player.yaw, pitch: player.pitch, flying: player.flying, gliding: player.gliding },
-          selected: scene.selected,
-          origin: [terrain.origins[0]!.x, terrain.origins[0]!.y],
           page: { width: page.width(), height: page.height(), devicePixelRatio: window.devicePixelRatio, upscale: page.upscale() },
           query: location.search,
-          url: location.pathname,
         },
       };
       this.on = true;
@@ -184,34 +161,29 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
 
     /** Notes the frame's time, and while recording the eye's place; says why a recording stopped by itself. */
     frame(frame: Frame): string | undefined {
-      this.now = frame;
+      this.now = frame.time;
       if (!this.on) return;
-      const { player, day, terrain } = scene;
+      const { player, day } = scene;
       const base = frames * FIELDS.length;
       const row = path!;
       const { yaw, pitch } = player;
       row[base] = frame.time;
       row[base + 1] = frame.dt;
       row.set(player.eye, base + 2);
-      row[base + 5] = -Math.sin(yaw) * Math.cos(pitch);
-      row[base + 6] = Math.sin(pitch);
-      row[base + 7] = -Math.cos(yaw) * Math.cos(pitch);
-      row.set(player.position, base + 8);
-      row[base + 11] = yaw;
-      row[base + 12] = pitch;
-      row[base + 13] = Number(player.flying);
-      row[base + 14] = terrain.origins[0]!.x;
-      row[base + 15] = terrain.origins[0]!.y;
-      row[base + 16] = day.hour;
+      row.set(player.position, base + 5);
+      row[base + 8] = yaw;
+      row[base + 9] = pitch;
+      row[base + 10] = Number(player.flying);
+      row[base + 11] = day.hour;
       frames++;
       if (frames < ROOM && frame.time - started!.time < LONGEST) return;
       this.on = false;
-      return `Recording stopped at ${LONGEST / 60} minutes: saved ${save(`at ${LONGEST / 60} minutes`)}`;
+      return `Recording stopped at ${LONGEST / 60} minutes: saved ${save()}`;
     },
 
     /** Seconds recorded so far. */
     get seconds() {
-      return started ? this.now.time - started.time : 0;
+      return started ? this.now - started.time : 0;
     },
   };
 }

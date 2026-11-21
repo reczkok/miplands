@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { replay, type Session } from './replay.ts';
+import type { Session } from '../src/session.ts';
+import { replay } from './replay.ts';
 import { savePng, stage } from './shoot.ts';
 
 // Replays a session file on dawn.node: `SESSION=<file>`, with `AT=12,20` seconds into the

@@ -143,9 +143,9 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       held = std.mix(std.mix(litFrom(1 - later, point, land.x), litFrom(later, point, land.x), sun.$.fade), land.x, outside);
     }
     let bodies = d.f32(1);
-    const clip = clipOf(MOVING, point);
-    if (sun.$.bodies !== 0 && holds(clip)) {
-      bodies = std.mix(litIn(MOVING, clip), 1, std.saturate((std.max(std.abs(clip.x), std.abs(clip.y)) - 0.75) * 4));
+    if (sun.$.bodies !== 0) {
+      const clip = clipOf(MOVING, point);
+      if (holds(clip)) bodies = std.mix(litIn(MOVING, clip), 1, std.saturate((std.max(std.abs(clip.x), std.abs(clip.y)) - 0.75) * 4));
     }
     return std.min(std.min(held, land.y), bodies);
   };
@@ -271,7 +271,6 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   return {
     sunlit,
     sunAt,
-    horizon,
 
     /** Adds a drawing to what casts, for `record`'s lists. */
     add: into.add.bind(into) as typeof into.add,
@@ -329,8 +328,9 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
           const layer = REDRAWN[(redrawn + n) % REDRAWN.length]!;
           const at = placed[layer]!;
           const [age, k] = [frames - at.drawn, layer % CASCADES];
-          if (fitted(layer) ? !(at.outdated && (at.edited || age >= AGED[k]!)) : age < FOLLOW[k]!) continue;
-          if (fitted(layer)) at.stale = true;
+          const inPlace = fitted(layer);
+          if (inPlace ? !(at.outdated && (at.edited || age >= AGED[k]!)) : age < FOLLOW[k]!) continue;
+          if (inPlace) at.stale = true;
           else place(layer, aims[Math.floor(layer / CASCADES)]!, wanted[layer]!.x, wanted[layer]!.y, wanted[layer]!.z, wanted[layer]!.half);
           redrawn = (redrawn + n) % REDRAWN.length;
           break;
@@ -376,5 +376,3 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     },
   };
 }
-
-export type Shadow = ReturnType<typeof create>;
