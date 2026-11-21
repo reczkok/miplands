@@ -1,8 +1,9 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { savePng, stage } from './shoot.ts';
-import { GOLDEN, VIEWS, type View } from '../src/views.ts';
-import { place } from './shoot.ts';
+import { QUALITY } from '../src/scene.ts';
+import { GOLDEN } from '../src/views.ts';
+import { DEFAULT_GALLERY, GALLERY_VIEWS, type GalleryView } from './fixtures/gallery.ts';
+import { outputPath, place, savePng, stage } from './shoot.ts';
 
 const WIDTH = Number(process.env.WIDTH ?? 2560);
 const HEIGHT = (WIDTH * 9) / 16;
@@ -67,39 +68,60 @@ function shrink(pixels: Uint8Array) {
   return out;
 }
 
-/**
- * The look checkpoint: a still of every view under `shots/`, beside each a 1:1 crop of its busiest
- * region, and a contact sheet of them all. `ONLY=vista,pit` takes some, `WIDTH=1280` smaller ones,
- * and `SPOTS='x,z,yaw,pitch,lift,hour;…'` other places; those write their sheet and notes as `-some`.
- */
-it('takes the stills', async () => {
-  const only = process.env.ONLY?.split(',');
-  const spots = (process.env.SPOTS?.split(';') ?? []).map((spot): View => {
-    const [x, z, yaw, pitch, lift, hour] = spot.split(',').map(Number);
+function selectedViews() {
+  const spots = process.env.SPOTS;
+  if (spots) return spots.split(';').map((spot): GalleryView => {
+    const values = spot.split(',').map(Number);
+    if (values.length < 2 || values.length > 6 || !values.every(Number.isFinite)) {
+      throw new Error(`Expected x,z[,yaw,pitch,lift,hour] in SPOTS, got "${spot}"`);
+    }
+    const [x, z, yaw, pitch, lift, hour] = values;
     return { name: `spot-${x}-${z}`, hour: hour ?? GOLDEN, at: [x!, z!], yaw, pitch, lift };
   });
-  const views = spots.length ? spots : VIEWS.filter((view) => !only || only.includes(view.name));
+  const only = process.env.ONLY;
+  if (!only) return DEFAULT_GALLERY;
+  return only.split(',').map((name) => {
+    const view = GALLERY_VIEWS.find((view) => view.name === name);
+    if (!view) throw new Error(`Unknown gallery view "${name}"`);
+    return view;
+  });
+}
+
+it('captures the gallery', async () => {
+  if (!(Number.isInteger(WIDTH) && Number.isInteger(HEIGHT) && HEIGHT > 0)) {
+    throw new Error('WIDTH must give positive integer dimensions at 16:9');
+  }
+  const quality = QUALITY[process.env.QUALITY as keyof typeof QUALITY];
   const frames: Uint8Array[] = [];
   const notes: string[] = [];
-
-  for (const view of views) {
-    const shot = await stage(WIDTH, HEIGHT);
-    const { loam } = shot;
-    await place(shot, view);
-    const pixels = await shot.pixels();
-    savePng(view.name, WIDTH, HEIGHT, pixels);
-    notes.push(`${view.name}: ${JSON.stringify(loam.stats())} at ${loam.player.position.map(Math.round).join(',')}`);
-    if (WIDTH >= 1600) {
-      const [cx, cy] = view.crop
-        ? [Math.round(view.crop[0] * WIDTH - FRAME[0] / 2), Math.round(view.crop[1] * HEIGHT - FRAME[1] / 2)]
+  for (const view of selectedViews()) {
+    const shot = await stage(WIDTH, HEIGHT, { ...quality, ...view.options, aim: false });
+    const capture = async (name: string, framing?: GalleryView['crop']) => {
+      const pixels = await shot.pixels();
+      savePng(`gallery/${name}`, WIDTH, HEIGHT, pixels);
+      notes.push(`${name}: ${JSON.stringify(shot.loam.stats())} at ${shot.loam.player.position.map(Math.round).join(',')}`);
+      frames.push(shrink(pixels));
+      if (WIDTH < 1600) return;
+      const [cx, cy] = framing
+        ? [
+            Math.max(0, Math.min(WIDTH - FRAME[0], Math.round(framing[0] * WIDTH - FRAME[0] / 2))),
+            Math.max(0, Math.min(HEIGHT - FRAME[1], Math.round(framing[1] * HEIGHT - FRAME[1] / 2))),
+          ]
         : busiest(pixels);
       const detail = crop(pixels, cx, cy);
-      savePng(`${view.name}-crop`, FRAME[0], FRAME[1], detail);
-      frames.push(shrink(pixels), detail);
-    } else {
-      frames.push(shrink(pixels));
+      savePng(`gallery/${name}-crop`, FRAME[0], FRAME[1], detail);
+      frames.push(detail);
+    };
+    try {
+      await place(shot, view);
+      await capture(view.name, view.crop);
+      for (const follow of view.followUps ?? []) {
+        await follow.run(shot);
+        await capture(follow.name);
+      }
+    } finally {
+      shot.destroy();
     }
-    shot.destroy();
   }
 
   const columns = Math.min(frames.length, 4);
@@ -112,7 +134,7 @@ it('takes the stills', async () => {
       sheet.set(line, ((top + row) * columns * FRAME[0] + left) * 4);
     }
   });
-  const some = only || spots.length ? '-some' : '';
-  savePng(`sheet${some}`, columns * FRAME[0], rows * FRAME[1], sheet);
-  writeFileSync(`shots/look${some}.txt`, notes.join('\n'));
+  const some = process.env.ONLY || process.env.SPOTS ? '-some' : '';
+  savePng(`gallery/sheet${some}`, columns * FRAME[0], rows * FRAME[1], sheet);
+  writeFileSync(outputPath(`gallery/views${some}.txt`), notes.join('\n'));
 }, 1_800_000);

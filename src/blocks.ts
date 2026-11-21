@@ -93,7 +93,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   /** Whether the next volume from the GPU is taken whole, the bricks laid over all of it, as after bricks were put back. */
   let renew = false;
   /** Each column's top as `ground` found it, or -1 until it is asked for again. */
-  const tops = new Int16Array(VOLUME * VOLUME).fill(-1);
+  let tops = new Int16Array(VOLUME * VOLUME).fill(-1);
+  let spareTops = new Int16Array(tops.length);
 
   const inside = (x: number, z: number) => x >= 0 && z >= 0 && x < VOLUME && z < VOLUME;
   const within = (x: number, y: number, z: number) => inside(x - cornerX, z - cornerZ) && y >= floor && y < floor + STOREYS;
@@ -378,16 +379,32 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       const [dx, dy, dz] = [x - cornerX, y - floor, z - cornerZ];
       const held = !renew && voxels !== undefined && Math.abs(dx) < VOLUME && Math.abs(dy) < STOREYS && Math.abs(dz) < VOLUME;
       // A column's top stays known while the floor does, for the columns both volumes hold
-      const kept = held && dy === 0 ? tops.slice() : undefined;
+      const kept = held && dy === 0 ? tops : undefined;
+      if (kept) {
+        tops = spareTops;
+        spareTops = kept;
+      }
       renew = false;
       tops.fill(-1);
       if (held) {
         const [from, to] = [Math.max(0, dx), Math.min(VOLUME, VOLUME + dx)];
+        const previous = voxels!;
+        // The clipmap moves by whole words. Copy those without making a view for every row
+        const aligned = previous.buffer !== generated.buffer &&
+          (dx | previous.byteOffset | generated.byteOffset | previous.byteLength | generated.byteLength) % 4 === 0;
+        const source = aligned ? new Uint32Array(previous.buffer, previous.byteOffset, previous.byteLength / 4) : undefined;
+        const target = aligned ? new Uint32Array(generated.buffer, generated.byteOffset, generated.byteLength / 4) : undefined;
         for (let row = Math.max(0, dz); row < Math.min(VOLUME, VOLUME + dz); row++) {
           if (kept) for (let column = from; column < to; column++) tops[(row - dz) * VOLUME + column - dx] = kept[row * VOLUME + column]!;
           for (let layer = Math.max(0, dy); layer < Math.min(STOREYS, STOREYS + dy); layer++) {
-            const old = VOLUME * (row + VOLUME * layer);
-            generated.set(voxels!.subarray(old + from, old + to), VOLUME * (row - dz + VOLUME * (layer - dy)) + from - dx);
+            const old = VOLUME * (row + VOLUME * layer) + from;
+            const next = VOLUME * (row - dz + VOLUME * (layer - dy)) + from - dx;
+            if (source && target) {
+              const start = old / 4;
+              const end = start + (to - from) / 4;
+              const offset = (next - old) / 4;
+              for (let word = start; word < end; word++) target[word + offset] = source[word]!;
+            } else generated.set(previous.subarray(old, old + to - from), next);
           }
         }
       }

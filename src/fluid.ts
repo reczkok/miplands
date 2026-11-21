@@ -1936,14 +1936,61 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return Seen({ color: d.vec4f(shading.shade(material, shading.pointAt(flow.world, std.faceForward(normal, std.neg(normal), flow.near))), 1) });
   };
 
-  const eventReader = readback.create(root, events, { bytes: true, hz: 20, decode: (bytes) => new Int32Array(bytes.slice(0)) });
-  const depthReader = readback.create(root, depths, { bytes: true, hz: 10, decode: (bytes) => new Float32Array(bytes.slice(0)) });
-  const probeReader = readback.create(root, probes, { bytes: true, decode: (bytes) => new Float32Array(bytes.slice(0)) });
-  /** The events read so far, the depths last read and the pours running. */
+  /** The events read so far and the last depths and probe the CPU adopted. */
   let seen = 0;
   let read: Float32Array | undefined;
   let near: Float32Array | undefined;
+  const eventCopies = Array.from({ length: 2 }, () => new Int32Array(d.sizeOf(events.dataType) / 4));
+  const depthCopies = Array.from({ length: 3 }, () => new Float32Array(d.sizeOf(depths.dataType) / 4));
+  const probeCopies = Array.from({ length: 3 }, () => new Float32Array(d.sizeOf(probes.dataType) / 4));
+  const eventReader = readback.create(root, events, {
+    bytes: true,
+    hz: 20,
+    decode(bytes): Int32Array {
+      const copy = eventReader.latest === eventCopies[0] ? eventCopies[1]! : eventCopies[0]!;
+      copy.set(new Int32Array(bytes));
+      return copy;
+    },
+  });
+  // Keep the data currently in use and the newest unread result safe from late copies
+  const depthReader = readback.create(root, depths, {
+    bytes: true,
+    hz: 10,
+    decode(bytes): Float32Array {
+      const latest = depthReader.latest;
+      const copy = depthCopies.find((depths) => depths !== read && depths !== latest)!;
+      copy.set(new Float32Array(bytes));
+      return copy;
+    },
+  });
+  const probeReader = readback.create(root, probes, {
+    bytes: true,
+    decode(bytes): Float32Array {
+      const latest = probeReader.latest;
+      const copy = probeCopies.find((probe) => probe !== near && probe !== latest)!;
+      copy.set(new Float32Array(bytes));
+      return copy;
+    },
+  });
   let churned: { x: number; z: number; churn: number }[] = [];
+
+  function probeSlot(cx: number, cz: number) {
+    if (!near) return undefined;
+    const px = cx - near[0]!;
+    const pz = cz - near[1]!;
+    const at = 4 + (pz * PROBED + px) * 4;
+    return px >= 0 && pz >= 0 && px < PROBED && pz < PROBED && near[at]! >= 0 ? at : undefined;
+  }
+
+  function depthSlot(cx: number, cz: number) {
+    if (!read) return undefined;
+    const origin = terrain.origins[0]!;
+    const lx = cx - origin.x - MARGIN;
+    const lz = cz - origin.y - MARGIN;
+    if (lx < 0 || lz < 0 || lx >= VOLUME || lz >= VOLUME) return undefined;
+    const slot = (((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME);
+    return slot * 4;
+  }
 
   /** The columns churned enough to spray in a read of the depths, the hardest first. */
   const churnedIn = (depths: Float32Array) => {
@@ -1961,10 +2008,19 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return found.sort((a, b) => b.churn - a.churn).slice(0, SPRAYING);
   };
   const running: Running[] = [];
+  const pouring: Running[] = [];
+  const pourUpload = { count: 0, items: Array.from({ length: POURS }, () => ({ at: d.vec2i(), reach: 0, water: 0, lava: 0, hot: 0, y: 0 })) };
+  const probePoint = d.vec2i();
 
   /** The window's least tile when it last took its columns. */
   let corner: [number, number] | undefined;
-  const tileSlots = new Uint32Array(2 * TILES * TILES);
+  const windowCorner: [number, number] = [0, 0];
+  const tileBytes = tiled.buffer.arrayBuffer;
+  const tileBefore = new Int32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.before).offset, 2);
+  const tileAfter = new Int32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.after).offset, 2);
+  const tileSlots = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.slots).offset, 2 * TILES * TILES);
+  const tileAwake = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.awake).offset, TILES * TILES);
+  const tileLeaving = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.leaving).offset, TILES * TILES);
   const stats = { claimed: 0, refused: 0, woken: 0, slept: 0, released: 0, awake: 0, stepping: 0 };
   /** The tiles to write into their slots this frame, by key, and the list the GPU takes. */
   const writes = new Set<number>();
@@ -1986,9 +2042,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const generations = new Uint32Array(AWAKE);
   const awakeOf = new Map<number, number>();
   const farTiles = Array.from({ length: AWAKE }, () => ({ tile: d.vec2i(), slot: SHUT, fresh: 0, sides: d.vec4u(ASLEEP), slots: d.vec4u(SHUT), edited: 0 }));
-  const ringCodes = Array.from({ length: AROUND * AROUND }, () => d.vec3u(ASLEEP, SHUT, 0));
-  const tileAwake = new Uint32Array(TILES * TILES).fill(SHUT);
-  const tileLeaving = new Uint32Array(TILES * TILES).fill(SHUT);
+  const farUpload = { tiles: farTiles };
+  const ringUpload = { codes: Array.from({ length: AROUND * AROUND }, () => d.vec3u(ASLEEP, SHUT, 0)), edited: d.vec2u() };
+  const past = { code: ASLEEP, slot: SHUT };
   /** Whether the awake tiles changed since the GPU last took them, the indices it steps and the window's moves. */
   let farChanged = false;
   let high = 0;
@@ -2072,13 +2128,21 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     generations[index]!++;
   };
   /** What lies past a tile's side, as `Awake.sides` gives it, and the slot of its water where it is not awake and has one. */
-  const pastOf = (bx: number, bz: number): [number, number] => {
-    if (inWindow(bx, bz)) return [WINDOW, SHUT];
+  const readPast = (bx: number, bz: number) => {
+    past.slot = SHUT;
+    if (inWindow(bx, bz)) {
+      past.code = WINDOW;
+      return;
+    }
     const index = awakeOf.get(tileKey(bx, bz));
-    if (index !== undefined) return ready[index] ? [index, farTiles[index]!.slot] : [WAITING, SHUT];
+    if (index !== undefined) {
+      past.code = ready[index] ? index : WAITING;
+      if (ready[index]) past.slot = farTiles[index]!.slot;
+      return;
+    }
     const slot = terrain.poolOf(bx, bz);
-    if (slot >= 0) return [ASLEEP, slot];
-    return [terrain.touched(bx, bz) ? ASLEEP : UNTOUCHED, SHUT];
+    past.code = slot >= 0 || terrain.touched(bx, bz) ? ASLEEP : UNTOUCHED;
+    if (slot >= 0) past.slot = slot;
   };
   /** The least and the most tile, by x then z, of the columns a pour reaches. */
   const spanOf = ({ at, reach }: Running) =>
@@ -2367,25 +2431,29 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      */
     churning: () => churned,
 
+    /** Water depth at a column, as last read back, or undefined where unknown. */
+    waterAt(x: number, z: number) {
+      const cx = Math.floor(x);
+      const cz = Math.floor(z);
+      const probe = probeSlot(cx, cz);
+      if (probe !== undefined) return near![probe];
+      const at = depthSlot(cx, cz);
+      return at === undefined ? undefined : read![at];
+    },
+
     /**
      * The water and lava over a world column as last read back, in cells deep, and the lava's
      * heat, or undefined outside the window and before the first read. About the probed column it
      * also gives the ground they lie on, the top of the stretch under them, not a roof over them.
      */
     depthsAt(x: number, z: number) {
-      const origin = terrain.origins[0]!;
-      const [cx, cz] = [Math.floor(x), Math.floor(z)];
-      const [lx, lz] = [cx - origin.x - MARGIN, cz - origin.y - MARGIN];
-      if (near) {
-        const [px, pz] = [cx - near[0]!, cz - near[1]!];
-        const at = 4 + (pz * PROBED + px) * 4;
-        if (px >= 0 && pz >= 0 && px < PROBED && pz < PROBED && near[at]! >= 0) {
-          return { water: near[at]!, lava: near[at + 1]!, melt: near[at + 2]!, ground: near[at + 3] };
-        }
-      }
-      if (!read || lx < 0 || lz < 0 || lx >= VOLUME || lz >= VOLUME) return undefined;
-      const slot = (((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME);
-      return { water: read[slot * 4]!, lava: read[slot * 4 + 1]!, melt: read[slot * 4 + 2]! };
+      const cx = Math.floor(x);
+      const cz = Math.floor(z);
+      const probe = probeSlot(cx, cz);
+      if (probe !== undefined) return { water: near![probe]!, lava: near![probe + 1]!, melt: near![probe + 2]!, ground: near![probe + 3] };
+      const at = depthSlot(cx, cz);
+      if (at === undefined) return undefined;
+      return { water: read![at]!, lava: read![at + 1]!, melt: read![at + 2]! };
     },
 
     /**
@@ -2409,7 +2477,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         churned = churnedIn(taken);
       }
       near = probeReader.take() ?? near;
-      probeAt.write(d.vec2i(Math.floor(x), Math.floor(z)));
+      probePoint.x = Math.floor(x);
+      probePoint.y = Math.floor(z);
+      probeAt.write(probePoint);
 
       const steps = sim.advance(frame.dt);
       // A tile a pour reaches stays awake past the window, which may have left it since it began
@@ -2428,16 +2498,22 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       // and those coming in take theirs, and an awake tile's flows; bed work for a tile the window
       // takes is cancelled with its entry
       const origin = terrain.origins[0]!;
-      const now: [number, number] = [(origin.x + MARGIN) / SIDE, (origin.y + MARGIN) / SIDE];
-      const moved = !corner || corner[0] !== now[0] || corner[1] !== now[1];
+      const nowX = (origin.x + MARGIN) / SIDE;
+      const nowZ = (origin.y + MARGIN) / SIDE;
+      const moved = !corner || corner[0] !== nowX || corner[1] !== nowZ;
       if (moved) {
-        const from = corner ?? now;
-        const was = corner;
-        corner = now;
+        const was = corner !== undefined;
+        const fromX = corner?.[0] ?? nowX;
+        const fromZ = corner?.[1] ?? nowZ;
+        windowCorner[0] = nowX;
+        windowCorner[1] = nowZ;
+        corner = windowCorner;
         for (let n = 0; n < TILES * TILES; n++) {
-          const [tx, tz] = [n % TILES, Math.floor(n / TILES)];
-          const [lx, lz] = [from[0] + tx, from[1] + tz];
-          const leaves = lx < now[0] || lz < now[1] || lx >= now[0] + TILES || lz >= now[1] + TILES;
+          const tx = n % TILES;
+          const tz = Math.floor(n / TILES);
+          const lx = fromX + tx;
+          const lz = fromZ + tz;
+          const leaves = lx < nowX || lz < nowZ || lx >= nowX + TILES || lz >= nowZ + TILES;
           let out = was && leaves ? terrain.claimedOf(lx, lz) : -1;
           // A tile leaving at rest goes back to the generator's water, and nothing wakes
           if (out >= 0 && (calm.get(tileKey(lx, lz)) ?? 0) >= 1 && terrain.release(lx, lz)) {
@@ -2455,21 +2531,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
               tileLeaving[n] = index;
             }
           }
-          const into = terrain.poolOf(now[0] + tx, now[1] + tz);
+          const into = terrain.poolOf(nowX + tx, nowZ + tz);
           tileSlots[TILES * TILES + n] = into >= 0 ? into : SHUT;
-          const woke = awakeOf.get(tileKey(now[0] + tx, now[1] + tz));
+          const woke = awakeOf.get(tileKey(nowX + tx, nowZ + tz));
           tileAwake[n] = woke !== undefined && ready[woke] ? woke : SHUT;
           if (woke !== undefined) sleep(woke);
         }
-        const quads = (words: Uint32Array, count: number) =>
-          Array.from({ length: count / 4 }, (_, n) => d.vec4u(...(words.subarray(n * 4, n * 4 + 4) as unknown as [number, number, number, number])));
-        tiled.write({
-          before: d.vec2i(...from),
-          after: d.vec2i(...now),
-          slots: quads(tileSlots, 2 * TILES * TILES),
-          awake: quads(tileAwake, TILES * TILES),
-          leaving: quads(tileLeaving, TILES * TILES),
-        });
+        tileBefore[0] = fromX;
+        tileBefore[1] = fromZ;
+        tileAfter[0] = nowX;
+        tileAfter[1] = nowZ;
+        tiled.buffer.write(tileBytes);
         moves++;
         seaFrames = SEA_FRAMES;
       }
@@ -2497,69 +2569,83 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       serve();
       if (farChanged || moved) {
         high = 0;
-        farTiles.forEach((tile, index) => {
+        let stepping = 0;
+        for (let index = 0; index < AWAKE; index++) {
+          const tile = farTiles[index]!;
           if (!ready[index]) {
             tile.slot = SHUT;
-            return;
+            continue;
           }
           high = index + 1;
+          stepping++;
           const [bx, bz] = placeOf(awakeKeys[index]!);
-          tile.tile = d.vec2i(bx, bz);
+          tile.tile.x = bx;
+          tile.tile.y = bz;
           tile.slot = terrain.poolOf(bx, bz);
-        });
-        farTiles.forEach((tile, index) => {
-          if (!ready[index]) return;
-          const [bx, bz] = placeOf(awakeKeys[index]!);
-          const sides = SIDE_OFFSETS.map(([dx, dz]) => pastOf(bx + dx, bz + dz));
-          tile.sides = d.vec4u(...(sides.map(([code]) => code) as [number, number, number, number]));
-          tile.slots = d.vec4u(...(sides.map(([, slot]) => slot) as [number, number, number, number]));
-          tile.edited = SIDE_OFFSETS.reduce((bits, [dx, dz], side) => bits | (terrain.touched(bx + dx, bz + dz) ? 1 << side : 0), terrain.touched(bx, bz) ? EDITED : 0);
-        });
-        far.write({ tiles: farTiles });
-        for (let n = 0; n < AROUND * AROUND; n++) {
-          const [bx, bz] = [now[0] + (n % AROUND) - 1, now[1] + Math.floor(n / AROUND) - 1];
-          const [past, slot] = inWindow(bx, bz) ? [ASLEEP, SHUT] : pastOf(bx, bz);
-          ringCodes[n] = d.vec3u(past, slot, terrain.touched(bx, bz) ? 1 : 0);
         }
-        const edited = [0, 0];
-        for (let n = 0; n < TILES * TILES; n++) if (terrain.touched(now[0] + (n % TILES), now[1] + Math.floor(n / TILES))) edited[n >>> 5]! |= 1 << (n & 31);
-        ringed.write({ codes: ringCodes, edited: d.vec2u(edited[0]! >>> 0, edited[1]! >>> 0) });
+        for (let index = 0; index < high; index++) {
+          if (!ready[index]) continue;
+          const tile = farTiles[index]!;
+          const { x: bx, y: bz } = tile.tile;
+          tile.edited = terrain.touched(bx, bz) ? EDITED : 0;
+          for (let side = 0; side < SIDE_OFFSETS.length; side++) {
+            const [dx, dz] = SIDE_OFFSETS[side]!;
+            readPast(bx + dx, bz + dz);
+            tile.sides[side] = past.code;
+            tile.slots[side] = past.slot;
+            if (terrain.touched(bx + dx, bz + dz)) tile.edited |= 1 << side;
+          }
+        }
+        far.write(farUpload);
+        for (let n = 0; n < AROUND * AROUND; n++) {
+          const bx = nowX + (n % AROUND) - 1;
+          const bz = nowZ + Math.floor(n / AROUND) - 1;
+          readPast(bx, bz);
+          const code = ringUpload.codes[n]!;
+          code.x = past.code === WINDOW ? ASLEEP : past.code;
+          code.y = past.slot;
+          code.z = terrain.touched(bx, bz) ? 1 : 0;
+        }
+        const { edited } = ringUpload;
+        edited.x = edited.y = 0;
+        for (let n = 0; n < TILES * TILES; n++) if (terrain.touched(nowX + (n % TILES), nowZ + Math.floor(n / TILES))) edited[n >>> 5] = (edited[n >>> 5]! | (1 << (n & 31))) >>> 0;
+        ringed.write(ringUpload);
         stats.awake = awakeOf.size;
-        stats.stepping = ready.reduce((sum, on) => sum + on, 0);
+        stats.stepping = stepping;
         farChanged = false;
       }
       // A pour runs, and its clock with it, only while every column its water reaches is stepped: a
       // tile past the window waiting for an entry or a slot holds it back, so it owes nothing
       if (steps > 0) {
-        const pouring = running.filter((pour) => {
+        pouring.length = 0;
+        for (const pour of running) {
           let stepped = true;
           sourcedTiles(pour, (bx, bz) => {
             const index = awakeOf.get(tileKey(bx, bz));
             if (!inWindow(bx, bz) && (index === undefined || !ready[index] || farTiles[index]!.slot === SHUT)) stepped = false;
           });
           pour.held = stepped ? 0 : pour.held + steps * STEP;
-          return stepped && (pour.left -= steps * STEP) >= 0;
-        });
+          if (stepped && (pour.left -= steps * STEP) >= 0) pouring.push(pour);
+        }
         for (let n = running.length - 1; n >= 0; n--) {
           const pour = running[n]!;
           if (pour.left >= 0 && pour.held < WAITS) continue;
           running.splice(n, 1);
           if (pour.left >= 0) pour.dropped?.();
         }
-        pours.write({
-          count: pouring.length,
-          items: Array.from({ length: POURS }, (_, n) => {
-            const pour = pouring[n];
-            return {
-              at: d.vec2i(...(pour?.at ?? [0, 0])),
-              reach: pour?.reach ?? 0,
-              water: pour?.water ?? 0,
-              lava: pour?.lava ?? 0,
-              hot: pour?.hot ? 1 : 0,
-              y: pour?.y ?? 0,
-            };
-          }),
-        });
+        pourUpload.count = pouring.length;
+        for (let n = 0; n < POURS; n++) {
+          const pour = pouring[n];
+          const item = pourUpload.items[n]!;
+          item.at.x = pour?.at[0] ?? 0;
+          item.at.y = pour?.at[1] ?? 0;
+          item.reach = pour?.reach ?? 0;
+          item.water = pour?.water ?? 0;
+          item.lava = pour?.lava ?? 0;
+          item.hot = pour?.hot ? 1 : 0;
+          item.y = pour?.y ?? 0;
+        }
+        pours.write(pourUpload);
       }
       // Tiles whose water moved, and those given a slot, write all of it there for the levels to lay
       let writing = 0;
@@ -2567,7 +2653,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const [tx, tz] = placeOf(key);
         const slot = terrain.claimedOf(tx, tz);
         if (slot < 0 || !inWindow(tx, tz)) continue;
-        stored[writing++] = d.vec4i(tx, tz, slot, 0);
+        const tile = stored[writing++]!;
+        tile.x = tx;
+        tile.y = tz;
+        tile.z = slot;
         terrain.watered(tx, tz);
       }
       writes.clear();

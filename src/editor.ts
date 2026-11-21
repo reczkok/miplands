@@ -1161,13 +1161,23 @@ export function create(
 
   /** The store's counters: run lists that found no block, which keep their last state, and blocks given back past what one recycle frees. */
   const heaped = readback.create(root, store.heap, { bytes: true, hz: 2, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
+  type Mirror = { corner: Int32Array; voxels: Uint8Array };
+  // The adopted volume and the newest completed copy may be different. A late copy can replace neither
+  const mirrors: Mirror[] = Array.from({ length: 3 }, () => ({
+    corner: new Int32Array(3),
+    voxels: new Uint8Array(VOLUME * VOLUME * STOREYS),
+  }));
+  let adopted: Mirror | undefined;
   const mirror = readback.create(root, volume, {
     bytes: true,
     staging: 2,
-    decode: (bytes) => ({
-      corner: new Int32Array(bytes, 0, 3).slice(),
-      voxels: new Uint8Array(bytes.slice(16)),
-    }),
+    decode(bytes): Mirror {
+      const latest = mirror.latest;
+      const slot = mirrors.find((copy) => copy !== adopted && copy !== latest)!;
+      slot.corner.set(new Int32Array(bytes, 0, 3));
+      slot.voxels.set(new Uint8Array(bytes, 16));
+      return slot;
+    },
   });
   const editWords = new Uint32Array(EDITS * 3);
   const tableWords = new Uint32Array(ACROSS * ACROSS * UP * 2 + ACROSS * ACROSS);
@@ -1317,14 +1327,19 @@ export function create(
   /** The tiles to derive and places to lay this frame. */
   let pending = { derives: 0, lays: 0, beds: 0 };
 
+  const tileAt: [number, number] = [0, 0];
   /** The tiles kept from `x0, z0` up to `x1, z1` in columns, by key. */
-  function tilesWithin(x0: number, z0: number, x1: number, z1: number, visit: (key: number) => void) {
+  function tilesWithin(x0: number, z0: number, x1: number, z1: number, visit: (key: number, bx: number, bz: number) => void) {
     const reach = CHUNK * SIDE;
     for (let cz = Math.floor(z0 / reach); cz * reach < z1; cz++) {
       for (let cx = Math.floor(x0 / reach); cx * reach < x1; cx++) {
-        for (const key of chunks.get(tileKey(cx, cz)) ?? []) {
-          const [bx, bz] = placeOf(key);
-          if (bx * SIDE < x1 && bz * SIDE < z1 && (bx + 1) * SIDE > x0 && (bz + 1) * SIDE > z0) visit(key);
+        const chunk = chunks.get(tileKey(cx, cz));
+        if (!chunk) continue;
+        for (const key of chunk) {
+          placeOf(key, tileAt);
+          const bx = tileAt[0];
+          const bz = tileAt[1];
+          if (bx * SIDE < x1 && bz * SIDE < z1 && (bx + 1) * SIDE > x0 && (bz + 1) * SIDE > z0) visit(key, bx, bz);
         }
       }
     }
@@ -1362,7 +1377,10 @@ export function create(
       bedded = [];
       edited = [];
       const taken = mirror.take();
-      if (taken) blocks.adopt(taken.voxels, taken.corner[0]!, taken.corner[2]!, taken.corner[1]!);
+      if (taken) {
+        blocks.adopt(taken.voxels, taken.corner[0]!, taken.corner[2]!, taken.corner[1]!);
+        adopted = taken;
+      }
     },
 
     changed: () => blocks.changed() || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0,
@@ -1403,8 +1421,8 @@ export function create(
           redo.x = redo.y = redo.z = redo.w = 0;
           continue;
         }
-        const visit = (key: number) => {
-          add(level, ...placeOf(key));
+        const visit = (_key: number, bx: number, bz: number) => {
+          add(level, bx, bz);
           changes++;
         };
         tilesWithin(origin.x + (redo.x << level), origin.y + (redo.y << level), origin.x + (redo.z << level), origin.y + (redo.w << level), visit);
@@ -1416,7 +1434,7 @@ export function create(
         const [origin, keep] = [origins[level]!, kept[level]!];
         const [x0, z0] = [origin.x, origin.y];
         const [x1, z1] = [x0 + (SPAN << level), z0 + (SPAN << level)];
-        const visit = (key: number) => add(level, ...placeOf(key));
+        const visit = (_key: number, bx: number, bz: number) => add(level, bx, bz);
         if (keep.x >= keep.z) {
           tilesWithin(x0, z0, x1, z1, visit);
           continue;

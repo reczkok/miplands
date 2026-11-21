@@ -332,7 +332,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return d.vec2f(std.max(held.x, surface), std.select(d.f32(0), d.f32(1), surface > held.x));
   };
   const leaves = options.without?.includes('leaves') ? undefined : leavesOf.create(root, view, faces, terrain, time, restAt);
-  const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: (x, z) => fluid.depthsAt(x, z)?.water }, (x, y, z, size) =>
+  const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt }, (x, y, z, size) =>
     bodies.ripple(x, y, z, size),
   );
   const bodies = bodiesOf.create(root, stilts);
@@ -341,7 +341,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     blocks,
     solid,
     kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
-    waterAt: (x, z) => fluid.depthsAt(x, z)?.water,
+    waterAt: fluid.waterAt,
     clear: (x, y, z) => player.overlaps(x, y, z),
     refused,
     changed: putOutTaken,
@@ -510,8 +510,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const frozen = { water: false, hour: false };
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
   let levels = false;
-  /** The frames TAA has blended, as the levels' dither counts them. */
-  let blended = 0;
   let started = false;
   /** Lamps' lights, by their cell. */
   const lit = new Map<string, table.RowId<typeof lighting.PointLight>>();
@@ -527,7 +525,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const calm = [0, 0, 0] as const;
   /** The direction towards the light at an hour, the frame's own from the day's last update. */
   const towardsAt = (hour: number) => (hour === day.hour ? day.towards : skyOf.towards(hour));
-  const showing = { drawn: [0, 0] as [number, number], focal: 1, resolved: 1, depths: [0, 0] as [number, number], twigs: options.without?.includes('twigs') ? 0 : 1 };
+  const showing = {
+    levels: 0,
+    frame: 0,
+    drawn: [0, 0] as [number, number],
+    focal: 1,
+    depths: [0, 0] as [number, number],
+    resolved: 1,
+    twigs: options.without?.includes('twigs') ? 0 : 1,
+  };
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
   let roll = 0;
@@ -759,7 +765,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
       const strength = Math.min(1, churn / SPRAY.full);
       if (Math.random() > dt * SPRAY.rate * strength) continue;
-      const water = fluid.depthsAt(x, z)?.water ?? 0;
+      const water = fluid.waterAt(x, z) ?? 0;
       effects.spray([x, blocks.ground(Math.floor(x), Math.floor(z)) + water, z], strength);
     }
   }
@@ -921,8 +927,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     const dark = day.dark;
     stilts.daylight(dark);
-    stilts.update(frame.dt, player.eye);
-    bodies.update(frame.dt, player.eye);
+    eye[0] = player.position[0];
+    eye[1] = player.position[1] + player.eyeHeight;
+    eye[2] = player.position[2];
+    stilts.update(frame.dt, eye);
+    bodies.update(frame.dt, eye);
     const caught = wisps.update(frame.dt, player.position);
     if (caught) {
       player.boost();
@@ -932,7 +941,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     aimed?.aim(player.aim);
     time.write(frame.time);
     // The levels' shared dither moves on with each frame TAA blends, and holds still without it
-    if (aa.enabled) shown.patch({ frame: (blended = (blended + 1) % 64) });
+    if (aa.enabled) showing.frame = (showing.frame + 1) % 64;
 
     // On open wings the view widens with speed and banks into turns
     const { gliding, velocity } = player;
@@ -972,7 +981,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     showing.resolved = width / resolve.width;
     showing.depths[0] = -near / (FAR - near);
     showing.depths[1] = (-near * FAR) / (FAR - near);
-    shown.patch(showing);
+    shown.write(showing);
 
     for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + SURGE_GUST * player.surge);
     effects.wind(eye, gliding ? gust : calm, skimmed);
@@ -1148,7 +1157,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Shows each level in a colour of its own, or the land again. */
     toggleLevels() {
       levels = !levels;
-      shown.patch({ levels: levels ? 1 : 0 });
+      showing.levels = levels ? 1 : 0;
     },
 
     /** Draws the world at full size or `UPSCALE` times smaller per side, and says how many times smaller. */
@@ -1166,7 +1175,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Lets the finer or the coarser level alone fill each band where two levels trade pixels, or both again. */
     showBands(side?: 'finer' | 'coarser') {
       levels = false;
-      shown.patch({ levels: side === 'finer' ? 2 : side === 'coarser' ? 3 : 0 });
+      showing.levels = side === 'finer' ? 2 : side === 'coarser' ? 3 : 0;
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */

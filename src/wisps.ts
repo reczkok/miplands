@@ -13,7 +13,8 @@ import type { Terrain } from './terrain.ts';
  */
 const SQUARE = 176;
 const AROUND = 5;
-const SHOWN = (AROUND * 2 + 1) ** 2;
+const ACROSS = AROUND * 2 + 1;
+const SHOWN = ACROSS ** 2;
 const TRIES = 12;
 /** How far around a spot the land is read to say whether it stands out or sinks in. */
 const RING = 36;
@@ -25,6 +26,8 @@ const SHARP = 420;
 /** Wisps fade in over this many cells inward of the shown squares' nearest edge. */
 const FADING = 90;
 const LIGHT = d.vec3f(0.75, 0.95, 1);
+const CLIMB = [[4, 0], [-4, 0], [0, 4], [0, -4]] as const;
+const BELOW = [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]] as const;
 
 /** A shape that only glows, as bright as its instance's `glow`. */
 const Wisp = instances.define('Wisp', {
@@ -48,6 +51,12 @@ export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 's
   const shapes = [pool.add(core), pool.add(ring)] as const;
   const set = instances.create(root, pool, { kind: Wisp, capacity: SHOWN * 2 });
   const shown = Array.from({ length: SHOWN }, () => shapes.map((shape) => set.add(shape, { scale: 0 })));
+  const { position, scale, rotation, glow } = set.fields;
+  const coreSpin = quat.create();
+  const ringSpin = quat.create();
+  const keys = new Array<string>(SHOWN);
+  let lastX = NaN;
+  let lastZ = NaN;
   /** The squares whose wisp was caught, and each square's wisp as last read, if any, and how sharply. */
   const caught = new Set<string>();
   const spots = new Map<string, { at?: [number, number, number]; sharp: boolean }>();
@@ -55,6 +64,7 @@ export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 's
   const floating = new Map<string, [number, number, number]>();
   let time = 0;
 
+  const judged = { score: 0, over: 0 };
   /** How a spot serves a glide route, and where over it the wisp floats. */
   function judge(x: number, z: number) {
     const surface = surfaceAt(x, z);
@@ -66,43 +76,65 @@ export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 's
     const landmark = kind === Kind.ash || kind === Kind.clay ? 10 : 0;
     // A crest stands out of the land around it: the wisp skims it, low enough to reach on foot
     const crest = height - ring;
-    if (height > SEA + 20 && crest > 5) return { score: crest + landmark + (height - SEA) * 0.04, over: 3 };
-    // A canyon sinks into high land: the wisp hangs between its walls
     const sunk = ring - height;
-    if (sunk > 16 && height > SEA) return { score: sunk * 0.9 + landmark, over: Math.min(16, sunk * 0.45) };
-    return { score: landmark, over: 8 };
+    if (height > SEA + 20 && crest > 5) {
+      judged.score = crest + landmark + (height - SEA) * 0.04;
+      judged.over = 3;
+    } else if (sunk > 16 && height > SEA) {
+      // A canyon sinks into high land: the wisp hangs between its walls
+      judged.score = sunk * 0.9 + landmark;
+      judged.over = Math.min(16, sunk * 0.45);
+    } else {
+      judged.score = landmark;
+      judged.over = 8;
+    }
+    return judged;
   }
 
   /** The wisp of a square, if it has one: where it floats, or undefined until the land is known. */
-  function wispOf(x: number, z: number, body: readonly number[]) {
-    const key = `${x},${z}`;
+  function wispOf(key: string, x: number, z: number, body: readonly number[]) {
     const known = spots.get(key);
+    if (known?.sharp) return known.at;
     const near = Math.hypot((x + 0.5) * SQUARE - body[0]!, (z + 0.5) * SQUARE - body[2]!) < SHARP;
-    if (known && (known.sharp || !near)) return known.at;
+    if (known && !near) return known.at;
     const roll = rolls(x, z);
-    let best: { score: number; over: number; x: number; z: number } | undefined;
+    let best: number | undefined;
+    let over = 0;
+    let bestX = 0;
+    let bestZ = 0;
     for (let n = 0; n < TRIES; n++) {
-      const at = [x * SQUARE + 20 + roll() * (SQUARE - 40), z * SQUARE + 20 + roll() * (SQUARE - 40)] as const;
-      const spot = judge(at[0], at[1]);
+      const sx = x * SQUARE + 20 + roll() * (SQUARE - 40);
+      const sz = z * SQUARE + 20 + roll() * (SQUARE - 40);
+      const spot = judge(sx, sz);
       if (!spot) return undefined;
-      if (!best || spot.score > best.score) best = { ...spot, x: at[0], z: at[1] };
+      if (best === undefined || spot.score > best) {
+        best = spot.score;
+        over = spot.over;
+        bestX = sx;
+        bestZ = sz;
+      }
     }
     let at: [number, number, number] | undefined;
-    if (best && best.score > 7) {
+    if (best !== undefined && best > 7) {
       // Climb to the top of the crest, then float over the highest ground under the wisp
-      for (let n = 0; n < 4 && best.over === 3; n++) {
-        let top = heightAt(best.x, best.z)!;
-        let step: [number, number] = [0, 0];
-        for (const [dx, dz] of [[4, 0], [-4, 0], [0, 4], [0, -4]] as const) {
-          const there = heightAt(best.x + dx, best.z + dz) ?? 0;
-          if (there > top) [top, step] = [there, [dx, dz]];
+      for (let n = 0; n < 4 && over === 3; n++) {
+        let top = heightAt(bestX, bestZ)!;
+        let stepX = 0;
+        let stepZ = 0;
+        for (const [dx, dz] of CLIMB) {
+          const there = heightAt(bestX + dx, bestZ + dz) ?? 0;
+          if (there > top) {
+            top = there;
+            stepX = dx;
+            stepZ = dz;
+          }
         }
-        best.x += step[0];
-        best.z += step[1];
+        bestX += stepX;
+        bestZ += stepZ;
       }
       let under = 0;
-      for (const [dx, dz] of [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]] as const) under = Math.max(under, heightAt(best.x + dx, best.z + dz) ?? 0);
-      at = [best.x, under + best.over, best.z];
+      for (const [dx, dz] of BELOW) under = Math.max(under, heightAt(bestX + dx, bestZ + dz) ?? 0);
+      at = [bestX, under + over, bestZ];
     } else if (roll() < 0.3) {
       const spot = [x * SQUARE + 40 + roll() * (SQUARE - 80), z * SQUARE + 40 + roll() * (SQUARE - 80)] as const;
       at = [spot[0], (heightAt(spot[0], spot[1]) ?? SEA) + FLOAT[0] + roll() * (FLOAT[1] - FLOAT[0]), spot[1]];
@@ -124,7 +156,8 @@ export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 's
       const found: [number, number, number][] = [];
       for (let z = squareZ - AROUND; z <= squareZ + AROUND; z++) {
         for (let x = squareX - AROUND; x <= squareX + AROUND; x++) {
-          const at = caught.has(`${x},${z}`) ? undefined : wispOf(x, z, body);
+          const key = `${x},${z}`;
+          const at = caught.has(key) ? undefined : wispOf(key, x, z, body);
           if (at) found.push(at);
         }
       }
@@ -137,13 +170,22 @@ export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 's
      */
     update(dt: number, body: readonly number[]) {
       time += dt;
-      const [squareX, squareZ] = [Math.floor(body[0]! / SQUARE), Math.floor(body[2]! / SQUARE)];
+      const squareX = Math.floor(body[0]! / SQUARE);
+      const squareZ = Math.floor(body[2]! / SQUARE);
+      const moved = squareX !== lastX || squareZ !== lastZ;
+      lastX = squareX;
+      lastZ = squareZ;
+      const ease = 1 - Math.exp(-2 * dt);
+      quat.fromEuler(time * 0.7, time, 0, 'xyz', coreSpin);
+      quat.fromEuler(1.1 + Math.sin(time * 0.5) * 0.3, time * 1.6, 0, 'xyz', ringSpin);
       let found: [number, number, number] | undefined;
-      shown.forEach(([coreId, ringId], n) => {
-        const x = squareX + (n % (AROUND * 2 + 1)) - AROUND;
-        const z = squareZ + Math.floor(n / (AROUND * 2 + 1)) - AROUND;
-        const key = `${x},${z}`;
-        const at = caught.has(key) ? undefined : wispOf(x, z, body);
+      for (let n = 0; n < shown.length; n++) {
+        const coreId = shown[n]![0]!;
+        const ringId = shown[n]![1]!;
+        const x = squareX + (n % ACROSS) - AROUND;
+        const z = squareZ + Math.floor(n / ACROSS) - AROUND;
+        const key = moved ? (keys[n] = `${x},${z}`) : keys[n]!;
+        const at = caught.has(key) ? undefined : wispOf(key, x, z, body);
         if (at && Math.hypot(at[0] - body[0]!, at[1] - body[1]! - 0.9, at[2] - body[2]!) < CATCH) {
           caught.add(key);
           found = at;
@@ -152,19 +194,24 @@ export function create(root: TgpuRoot, { surfaceAt, heightAt }: Pick<Terrain, 's
         const shownBy = away === undefined ? 0 : Math.min(1, Math.max(0, (AROUND * SQUARE - away) / FADING));
         if (!at || found === at || shownBy === 0) {
           floating.delete(key);
-          set.write(coreId!, { scale: 0 });
-          set.write(ringId!, { scale: 0 });
-          return;
+          scale.set(coreId, 0, 0, 0);
+          scale.set(ringId, 0, 0, 0);
+          continue;
         }
-        const now = floating.get(key) ?? [...at];
-        for (let i = 0; i < 3; i++) now[i]! += (at[i]! - now[i]!) * (1 - Math.exp(-2 * dt));
-        floating.set(key, now);
+        let now = floating.get(key);
+        if (!now) floating.set(key, (now = [...at]));
+        for (let i = 0; i < 3; i++) now[i]! += (at[i]! - now[i]!) * ease;
         const bob = Math.sin(time * 1.3 + n) * 0.4;
-        const position: [number, number, number] = [now[0], now[1] + bob, now[2]];
         const pulse = (5 + Math.sin(time * 3 + n * 2) * 1.5) * shownBy;
-        set.write(coreId!, { position, scale: shownBy, rotation: quat.fromEuler(time * 0.7, time, 0, 'xyz'), glow: pulse });
-        set.write(ringId!, { position, scale: shownBy, rotation: quat.fromEuler(1.1 + Math.sin(time * 0.5) * 0.3, time * 1.6, 0, 'xyz'), glow: 2.5 * shownBy });
-      });
+        position.set(coreId, now[0], now[1] + bob, now[2]);
+        position.set(ringId, now[0], now[1] + bob, now[2]);
+        scale.set(coreId, shownBy, shownBy, shownBy);
+        scale.set(ringId, shownBy, shownBy, shownBy);
+        rotation.write(coreId, coreSpin);
+        rotation.write(ringId, ringSpin);
+        glow.write(coreId, pulse);
+        glow.write(ringId, 2.5 * shownBy);
+      }
       set.flush();
       return found;
     },

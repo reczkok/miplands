@@ -4,7 +4,7 @@ import { Kind, SEA } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { HOURS } from '../src/sky.ts';
-import { badPixels, marked, pixelsOf, savePng, stage } from './shoot.ts';
+import { badPixels, marked, outputPath, pixelsOf, savePng, stage } from './shoot.ts';
 import { hover } from '../src/views.ts';
 
 /** A fullscreen browser on a 16-inch MacBook Pro at two device pixels to a CSS pixel. */
@@ -89,7 +89,7 @@ it('finds no speckles up close', async () => {
   /** The views that look down far enough that no sky belongs in the picture. */
   const downward = (pitch: number) => pitch < -0.79;
   const notes: string[] = [];
-  for (const view of views.filter(({ name }) => !process.env.ONLY || process.env.ONLY.split(',').includes(name))) {
+  for (const view of views) {
     const shot = await stage(WIDTH, HEIGHT);
     const { loam } = shot;
     const { player, blocks } = loam;
@@ -137,5 +137,5 @@ it('finds no speckles up close', async () => {
     if (process.env.DIFF && worst) savePng(`speckle-${view.name}`, WIDTH, HEIGHT, marked(worst.pixels, worst.marks));
     shot.destroy();
   }
-  writeFileSync('shots/speckle.txt', `${notes.join('\n')}\n`);
+  writeFileSync(outputPath('speckle.txt'), `${notes.join('\n')}\n`);
 });

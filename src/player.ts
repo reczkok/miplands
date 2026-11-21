@@ -25,8 +25,14 @@ export interface Target {
   nz: number;
 }
 
-const firstAxis = (next: readonly number[]) => next.indexOf(Math.min(...next));
-const lastAxis = ([x, y, z]: readonly number[]) => x! < y! ? (x! < z! ? 0 : 2) : y! < z! ? 1 : 2;
+const firstAxis = (next: readonly number[]) => next.indexOf(Math.min(next[0]!, next[1]!, next[2]!));
+const lastAxis = (next: readonly number[]) => {
+  const x = next[0]!;
+  const y = next[1]!;
+  const z = next[2]!;
+  return x < y ? (x < z ? 0 : 2) : y < z ? 1 : 2;
+};
+const rayScratch = () => ({ cell: [0, 0, 0], side: [0, 0, 0], stride: [0, 0, 0], next: [0, 0, 0] });
 
 export function aimAlong(
   from: readonly number[],
@@ -35,17 +41,25 @@ export function aimAlong(
   world: Pick<World, 'solid'>,
   hit: Target & { found: boolean },
   tie: 'first' | 'last' = 'first',
+  { cell, side, stride, next } = rayScratch(),
 ) {
   const axisOf = tie === 'first' ? firstAxis : lastAxis;
-  const cell = from.map(Math.floor);
-  const side = direction.map((along) => (along >= 0 ? 1 : -1));
-  const stride = direction.map((along) => Math.abs(1 / along));
-  const next = from.map((at, axis) => (side[axis]! > 0 ? cell[axis]! + 1 - at : at - cell[axis]!) * stride[axis]!);
+  for (let axis = 0; axis < 3; axis++) {
+    const at = from[axis]!;
+    const along = direction[axis]!;
+    const floor = Math.floor(at);
+    cell[axis] = floor;
+    side[axis] = along >= 0 ? 1 : -1;
+    stride[axis] = Math.abs(1 / along);
+    next[axis] = (side[axis] > 0 ? floor + 1 - at : at - floor) * stride[axis];
+  }
   let entered = -1;
   hit.found = false;
   for (let distance = 0; distance <= reach; ) {
     if (world.solid(cell[0]!, cell[1]!, cell[2]!)) {
-      [hit.x, hit.y, hit.z] = cell as [number, number, number];
+      hit.x = cell[0]!;
+      hit.y = cell[1]!;
+      hit.z = cell[2]!;
       hit.nx = entered === 0 ? -side[0]! : 0;
       hit.ny = entered === 1 ? -side[1]! : 0;
       hit.nz = entered === 2 ? -side[2]! : 0;
@@ -53,6 +67,7 @@ export function aimAlong(
       return;
     }
     entered = axisOf(next);
+    if (entered < 0) return;
     distance = next[entered]!;
     next[entered]! += stride[entered]!;
     cell[entered]! += side[entered]!;
@@ -158,6 +173,8 @@ export function facing(yaw: number, pitch: number, out: [number, number, number]
 export function create(world: World) {
   const position: [number, number, number] = [0, 0, 0];
   const direction: [number, number, number] = [0, 0, 0];
+  const eye: [number, number, number] = [0, 0, 0];
+  const aimRay = rayScratch();
   const keys = new Set<string>();
   /** The filled cell in reach along the view, and the side of it that faces the eye. */
   const aim = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
@@ -173,6 +190,9 @@ export function create(world: World) {
   let swimming = false;
   /** The body's course while it glides or flies, in cells a second. */
   const velocity: [number, number, number] = [0, 0, 0];
+  const move: [number, number, number] = [0, 0, 0];
+  const piece: [number, number, number] = [0, 0, 0];
+  const course: [number, number, number] = [0, 0, 0];
   let spaceWas = false;
   /** How fast the view turns, smoothed, for the camera to bank with, and the turn since the last update. */
   let turning = 0;
@@ -203,15 +223,18 @@ export function create(world: World) {
   let floor = Number.NEGATIVE_INFINITY;
 
   const held = (code: string) => Number(keys.has(code));
+  const pressed = (code: string) => keys.has(code);
   /** What the body cannot pass: fast flight passes through trees. */
   let walls = world.solid;
   /** The speed flight is held to, in cells a second. */
-  const flightSpeed = () => FLY * NOTCH ** notches * (FASTER.some((code) => keys.has(code)) ? FAST : 1);
+  const flightSpeed = () => FLY * NOTCH ** notches * (FASTER.some(pressed) ? FAST : 1);
   /** How fully flight at a speed keeps over the land, from 0 to 1. */
   const skimming = (speed: number) => Math.min(1, Math.max(0, (speed - SKIMS[0]) / (SKIMS[1] - SKIMS[0])));
 
   function blocked(height = tall) {
-    const [px, py, pz] = position;
+    const px = position[0];
+    const py = position[1];
+    const pz = position[2];
     for (let x = Math.floor(px - RADIUS); x <= Math.floor(px + RADIUS); x++) {
       for (let y = Math.floor(py); y <= Math.floor(py + height - 1e-5); y++) {
         for (let z = Math.floor(pz - RADIUS); z <= Math.floor(pz + RADIUS); z++) {
@@ -256,7 +279,7 @@ export function create(world: World) {
       velocity.splice(0, 3, dx * ahead, rising, dz * ahead);
     }
     if (gliding) {
-      tuck += ((TUCKED.some((code) => keys.has(code)) ? 1 : 0) - tuck) * (1 - Math.exp(-dt / TUCKS));
+      tuck += ((TUCKED.some(pressed) ? 1 : 0) - tuck) * (1 - Math.exp(-dt / TUCKS));
       carried = Math.max(tuck, carried * Math.exp(-dt / CARRIES));
       glide(dt);
       if (swimming) gliding = false;
@@ -270,9 +293,11 @@ export function create(world: World) {
     pushX *= Math.exp(-5 * dt);
     pushZ *= Math.exp(-5 * dt);
 
-    const move = [(pushX + alongX * speed) * dt, rising * dt, (pushZ + alongZ * speed) * dt];
+    move[0] = (pushX + alongX * speed) * dt;
+    move[1] = rising * dt;
+    move[2] = (pushZ + alongZ * speed) * dt;
     const stopped = travel(move);
-    if (stopped[1]) {
+    if (stopped & 0b010) {
       grounded = rising < 0;
       rising = 0;
     }
@@ -290,31 +315,37 @@ export function create(world: World) {
     walls = fast ? (world.firm ?? world.solid) : world.solid;
     const vertical = held('Space') - Math.max(held('ShiftLeft'), held('ShiftRight'));
     climbing = vertical === 0 ? 0 : Math.min(1, climbing + dt / RAMP);
-    const [was0, was1, was2] = wanted;
+    const was0 = wanted[0];
+    const was1 = wanted[1];
+    const was2 = wanted[2];
     wanted[0] = alongX * speed;
     wanted[1] = vertical * speed * (1 + (CLIMB - 1) * climbing);
     wanted[2] = alongZ * speed;
     if (Math.hypot(wanted[0] - was0, wanted[1] - was1, wanted[2] - was2) > 1e-6 * speed) {
-      pace = Math.max(Math.hypot(...wanted), Math.hypot(...velocity)) / EASE;
+      pace = Math.max(Math.hypot(wanted[0], wanted[1], wanted[2]), Math.hypot(velocity[0], velocity[1], velocity[2])) / EASE;
     }
-    const off = [wanted[0] - velocity[0], wanted[1] - velocity[1], wanted[2] - velocity[2]];
-    const reach = Math.min(1, (pace * dt) / Math.max(Math.hypot(...off), 1e-9));
-    for (let axis = 0; axis < 3; axis++) velocity[axis]! += off[axis]! * reach;
+    const dx = wanted[0] - velocity[0];
+    const dy = wanted[1] - velocity[1];
+    const dz = wanted[2] - velocity[2];
+    const reach = Math.min(1, (pace * dt) / Math.max(Math.hypot(dx, dy, dz), 1e-9));
+    velocity[0] += dx * reach;
+    velocity[1] += dy * reach;
+    velocity[2] += dz * reach;
 
-    const move = [velocity[0] * dt, velocity[1] * dt, velocity[2] * dt];
+    move[0] = velocity[0] * dt;
+    move[1] = velocity[1] * dt;
+    move[2] = velocity[2] * dt;
     const lift = Math.min(floor - position[1], speed * dt);
-    if (lift > move[1]! && !roofed(floor)) move[1] = lift;
+    if (lift > move[1] && !roofed(floor)) move[1] = lift;
     if (fast) for (let up = 0; up < OUT && blocked(); up++) position[1] = Math.floor(position[1]) + 1 + 1e-3;
     if (blocked()) for (let axis = 0; axis < 3; axis++) position[axis]! += move[axis]!;
     else {
       const hop = fast ? HOP : 0;
-      const pieces = Math.ceil(Math.max(Math.abs(move[0]!), Math.abs(move[1]!), Math.abs(move[2]!)));
-      const piece = move.map((along) => along / Math.max(1, pieces));
+      const pieces = Math.ceil(Math.max(Math.abs(move[0]), Math.abs(move[1]), Math.abs(move[2])));
+      for (let axis = 0; axis < 3; axis++) piece[axis] = move[axis]! / Math.max(1, pieces);
       for (let n = 0; n < pieces; n++) {
         const stopped = travel(piece, hop);
-        stopped.forEach((met, axis) => {
-          if (met) velocity[axis] = piece[axis] = 0;
-        });
+        for (let axis = 0; axis < 3; axis++) if (stopped & (1 << axis)) velocity[axis] = piece[axis] = 0;
       }
     }
     position[1] = Math.min(position[1], CEILING);
@@ -323,7 +354,9 @@ export function create(world: World) {
 
   /** Whether a filled cell lies over the body, under `height`: under a roof flight keeps no height over the land. */
   function roofed(height: number) {
-    const [x, y, z] = position.map(Math.floor) as [number, number, number];
+    const x = Math.floor(position[0]);
+    const y = Math.floor(position[1]);
+    const z = Math.floor(position[2]);
     for (let over = y + 1; over < Math.min(height, y + 64); over++) if (walls(x, over, z)) return true;
     return false;
   }
@@ -411,12 +444,12 @@ export function create(world: World) {
 
   /**
    * Moves the body by `move`, axis by axis, up to what it meets, or across it up to `hop` cells
-   * higher. Returns the axes it met on.
+   * higher. Returns one bit for each axis it met on.
    */
   function travel(move: number[], hop = 0) {
-    const stopped = [false, false, false];
-    for (const axis of [0, 1, 2] as const) {
-      const from = position[axis];
+    let stopped = 0;
+    for (let axis = 0; axis < 3; axis++) {
+      const from = position[axis]!;
       position[axis] = from + move[axis]!;
       if (axis === 1) grounded = false;
       if (!blocked()) continue;
@@ -431,7 +464,7 @@ export function create(world: World) {
         else clear = share;
       }
       position[axis] = from + move[axis]! * clear;
-      stopped[axis] = true;
+      stopped |= 1 << axis;
     }
     return stopped;
   }
@@ -455,9 +488,9 @@ export function create(world: World) {
     velocity[1] -= GRAVITY * dt;
     const want = facing(yaw, pitch, direction);
     for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * PUSH * surge * dt;
-    const speed = Math.hypot(...velocity);
+    const speed = Math.hypot(velocity[0], velocity[1], velocity[2]);
     if (speed > 1e-4) {
-      const course = velocity.map((v) => v / speed);
+      for (let axis = 0; axis < 3; axis++) course[axis] = velocity[axis]! / speed;
       const cos = Math.max(-1, Math.min(1, course[0]! * want[0] + course[1]! * want[1] + course[2]! * want[2]));
       const apart = Math.acos(cos);
       // Below stall speed the wings bite less, and the body drops
@@ -478,11 +511,12 @@ export function create(world: World) {
     }
     // The wings fly through the air, and rising air carries them up with it, as far as the ceiling
     const lift = position[1] < CEILING ? (world.updraft?.(position[0], position[1], position[2]) ?? 0) : 0;
-    const stopped = travel([velocity[0] * dt, (velocity[1] + lift) * dt, velocity[2] * dt]);
-    stopped.forEach((met, axis) => {
-      if (met) velocity[axis] = 0;
-    });
-    if (stopped[1] && velocity[1] + lift <= 0) {
+    move[0] = velocity[0] * dt;
+    move[1] = (velocity[1] + lift) * dt;
+    move[2] = velocity[2] * dt;
+    const stopped = travel(move);
+    for (let axis = 0; axis < 3; axis++) if (stopped & (1 << axis)) velocity[axis] = 0;
+    if ((stopped & 0b010) !== 0 && velocity[1] + lift <= 0) {
       gliding = false;
       grounded = true;
       rising = 0;
@@ -493,8 +527,10 @@ export function create(world: World) {
   }
 
   function look() {
-    const eye = [position[0], position[1] + eyeHeight(), position[2]];
-    aimAlong(eye, facing(yaw, pitch, direction), REACH, world, aim);
+    eye[0] = position[0];
+    eye[1] = position[1] + eyeHeight();
+    eye[2] = position[2];
+    aimAlong(eye, facing(yaw, pitch, direction), REACH, world, aim, 'first', aimRay);
   }
 
   return {

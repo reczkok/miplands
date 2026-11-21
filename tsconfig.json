@@ -4,7 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "types": ["@webgpu/types", "vite/client"],
-    "lib": ["ES2024", "DOM", "DOM.Iterable", "ESNext.Disposable"],
+    "lib": ["ES2024", "DOM"],
     "strict": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,

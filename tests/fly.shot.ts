@@ -1,9 +1,8 @@
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { PNG } from 'pngjs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { mat4 } from 'wgpu-matrix';
 import { SPAWN } from '../src/scene.ts';
-import { depthsOf, stage } from './shoot.ts';
+import { outputPath, depthsOf, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [960, 540];
 /**
@@ -22,7 +21,7 @@ const ROUTES = [
 ] as const;
 const HOURS = (process.env.HOURS ?? '17.3').split(',').map(Number);
 const ONLY = process.env.ROUTES?.split(',');
-const OUT = process.env.OUT ?? 'shots/fly';
+const OUT = process.env.OUT ?? 'fly';
 const TAG = process.env.TAG ?? '';
 /** How far a point may stand from the surface the other frame shows there and still be it: a share of its distance, and cells. */
 const SAME = [0.005, 0.3] as const;
@@ -33,14 +32,9 @@ const HEADING = Number(process.env.HEADING ?? SPAWN.yaw + 0.5);
 /** With `STILLTIME=1` the route's frames pass no time, so only the eye moves: what still pops comes from the view. */
 const STEP = process.env.STILLTIME ? 0 : 1 / 60;
 
-function save(name: string, pixels: Uint8Array) {
-  const png = new PNG({ width: WIDTH, height: HEIGHT });
-  png.data.set(pixels);
-  writeFileSync(`${OUT}/${name}.png`, PNG.sync.write(png));
-}
-
 it('measures pop along a flight', async () => {
-  mkdirSync(OUT, { recursive: true });
+  const ringsFile = outputPath(`${OUT}/rings${TAG}.txt`);
+  const framesFile = outputPath(`${OUT}/frames${TAG}.txt`);
   const shot = await stage(WIDTH, HEIGHT, { smooth: Boolean(process.env.SMOOTH) });
   const { loam } = shot;
   const { player, view } = loam;
@@ -113,7 +107,7 @@ it('measures pop along a flight', async () => {
           const score = counts.vanished + counts.appeared + counts.shade;
           perFrame.push(`${n}:${counts.vanished}/${counts.appeared}/${counts.shade}@${now.eye[1].toFixed(2)}`);
           const rings = [...counts.square.entries()].filter(([, c]) => c > 200).sort((a, b) => a[0] - b[0]).map(([k, c]) => `${k}:${c}`).join(' ');
-          if (rings) appendFileSync(`${OUT}/rings${TAG}.txt`, `${route.name} ${n} ${rings}\n`);
+          if (rings) appendFileSync(ringsFile, `${route.name} ${n} ${rings}\n`);
           if (n > 12 || kept.includes(n)) worst.push({ n, score: kept.includes(n) ? Infinity : score, marks, pixels: now.pixels, before: last.pixels });
           worst.sort((a, b) => b.score - a.score);
           worst.length = Math.min(worst.length, keep);
@@ -122,9 +116,9 @@ it('measures pop along a flight', async () => {
       }
       const tag = `${route.name}-${hour}${TAG}`;
       for (const { n, marks, pixels, before } of worst) {
-        save(`${tag}-${n}`, overlay(pixels, marks));
-        save(`${tag}-${n}-before`, before);
-        save(`${tag}-${n}-after`, pixels);
+        savePng(`${OUT}/${tag}-${n}`, WIDTH, HEIGHT, overlay(pixels, marks));
+        savePng(`${OUT}/${tag}-${n}-before`, WIDTH, HEIGHT, before);
+        savePng(`${OUT}/${tag}-${n}-after`, WIDTH, HEIGHT, pixels);
       }
       const per = (count: number) => (count / frames).toFixed(0);
       const bands = [...byDistance.entries()]
@@ -136,11 +130,11 @@ it('measures pop along a flight', async () => {
         `${tag}: per frame vanished ${per(totals.vanished)}, appeared ${per(totals.appeared)}, shade ${per(totals.shade)}; worst ${worst.map((w) => `${w.n}:${w.score}`).join(' ')}`,
         `  by distance (cells, from 2^k): ${bands}`,
       );
-      appendFileSync(`${OUT}/frames${TAG}.txt`, `${tag} ${perFrame.join(' ')}\n`);
+      appendFileSync(framesFile, `${tag} ${perFrame.join(' ')}\n`);
     }
   }
   shot.destroy();
-  writeFileSync(`${OUT}/fly${TAG}.txt`, `${lines.join('\n')}\n`);
+  writeFileSync(outputPath(`${OUT}/fly${TAG}.txt`), `${lines.join('\n')}\n`);
 });
 
 interface Frame {

@@ -13,8 +13,8 @@ const lake: stiltsOf.Shore = {
 const seeded = (seed = 7) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const depth = (x: number, z: number) => LEVEL - lake.landAt(x, z)!;
 
-function populated(eye: readonly number[]) {
-  const stilts = stiltsOf.create(lake, undefined, seeded());
+function populated(eye: readonly number[], shore = lake) {
+  const stilts = stiltsOf.create(shore, undefined, seeded());
   for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye);
   return stilts;
 }
@@ -48,5 +48,44 @@ describe('the stilts', () => {
     // It keeps away until it stands out of their reach
     expect(Math.hypot(stilt.x - eye[0]!, stilt.z - eye[2]!)).toBeGreaterThan(15);
     expect(depth(stilt.to[0]!, stilt.to[1]!)).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it('wades back to the shallows when its bed rises out of the water', () => {
+    const eye = [0, SEA + 2, 0];
+    let raised: { x: number; z: number } | undefined;
+    const shore: stiltsOf.Shore = {
+      ...lake,
+      landAt: (x, z) => raised && Math.hypot(x - raised.x, z - raised.z) <= 3 ? SEA + 1 : lake.landAt(x, z),
+    };
+    const { Wader, update, runner, shown, stilts } = populated(eye, shore);
+    const i = stilts.findIndex((_, n) => shown(n));
+    const stilt = stilts[i]!;
+    raised = { x: stilt.x, z: stilt.z };
+    expect(runner.state(i)).toBe(Wader.stand);
+    update(1 / 60, eye);
+    expect(runner.state(i)).toBe(Wader.wade);
+    expect(depth(stilt.to[0]!, stilt.to[1]!)).toBeGreaterThanOrEqual(0.5);
+    for (let n = 0; n < 20 * 60 && Math.hypot(stilt.x - raised.x, stilt.z - raised.z) <= 3; n++) update(1 / 60, eye);
+    expect(shown(i)).toBe(true);
+    expect(Math.hypot(stilt.x - raised.x, stilt.z - raised.z)).toBeGreaterThan(3);
+    expect(LEVEL - shore.landAt(stilt.x, stilt.z)!).toBeGreaterThan(0);
+  });
+
+  it('folds at night and stands again after daylight returns', () => {
+    const eye = [0, SEA + 2, 0];
+    const { Wader, update, daylight, runner, shown, stilts } = populated(eye);
+    const i = stilts.findIndex((_, n) => shown(n));
+    const stilt = stilts[i]!;
+    daylight(true);
+    for (let n = 0; n < 240; n++) update(1 / 60, eye);
+    expect(runner.state(i)).toBe(Wader.fold);
+    expect(stilt.fold).toBeGreaterThan(0.99);
+
+    daylight(false);
+    update(1 / 60, eye);
+    expect(runner.state(i)).toBe(Wader.rise);
+    for (let n = 0; n < 180; n++) update(1 / 60, eye);
+    expect(runner.state(i)).toBe(Wader.stand);
+    expect(stilt.fold).toBeLessThan(0.01);
   });
 });

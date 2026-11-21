@@ -8,7 +8,8 @@
     "build": "vite build",
     "typecheck": "tsc",
     "test": "vitest run --project unit --project gpu",
-    "shots": "vitest run --project shots"
+    "shots": "vitest run --project shots tests/gallery.shot.ts",
+    "test:visual": "vitest run --project visual"
   },
   "dependencies": {
     "@typegpu/kit": "^0.0.8",

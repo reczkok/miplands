@@ -82,6 +82,7 @@ export interface Stilt {
 
 const wrap = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
 const ease = (t: number) => t * t * (3 - 2 * t);
+const rate = (dt: number, per: number) => 1 - Math.exp(-per * dt);
 
 /**
  * Creates the stilts: tall, slow waders on four long legs, a few to a group, each group at home in
@@ -114,7 +115,19 @@ export function create(
     waited: 0,
   }));
   /** The squares read so far by their key, each with its home in the shallows or none, and the stilts there. */
-  const homes = new Map<string, Home | null>();
+  const homes = new Map<string, { key: string; x: number; z: number; home: Home | null }>();
+  const squares: { dx: number; dz: number; x: number; z: number; key: string; known: boolean }[] = [];
+  for (let ring = 0; ring <= AROUND; ring++) {
+    for (let dz = -ring; dz <= ring; dz++) {
+      for (let dx = -ring; dx <= ring; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) === ring) squares.push({ dx, dz, x: 0, z: 0, key: '', known: false });
+      }
+    }
+  }
+  let lastX = NaN;
+  let lastZ = NaN;
+  const samples = SQUARE / SAMPLE;
+  const wet = new Uint8Array(samples * samples);
   const eye = [0, 0, 0];
   let night = false;
 
@@ -154,32 +167,38 @@ export function create(
    * many stilts as there is water for. Undefined while some of the land is not known yet.
    */
   function read(sx: number, sz: number) {
-    const side = SQUARE / SAMPLE;
-    const wet = new Uint8Array(side * side);
+    wet.fill(0);
     let count = 0;
-    for (let j = 0; j < side; j++) {
-      for (let k = 0; k < side; k++) {
-        const [x, z] = [sx * SQUARE + (k + 0.5) * SAMPLE, sz * SQUARE + (j + 0.5) * SAMPLE];
+    for (let j = 0; j < samples; j++) {
+      const z = sz * SQUARE + (j + 0.5) * SAMPLE;
+      for (let k = 0; k < samples; k++) {
+        const x = sx * SQUARE + (k + 0.5) * SAMPLE;
         const depth = depthAt(x, z);
         if (depth === undefined) return undefined;
         if (depth >= SHALLOW[0] && depth <= SHALLOW[1]) {
-          wet[j * side + k] = 1;
+          wet[j * samples + k] = 1;
           count++;
         }
       }
     }
     if (count < 3) return null;
-    let best = [-1, 0, 0];
-    for (let j = 0; j < side; j++) {
-      for (let k = 0; k < side; k++) {
-        if (!wet[j * side + k]) continue;
+    let best = -1;
+    let bestX = 0;
+    let bestZ = 0;
+    for (let j = 0; j < samples; j++) {
+      for (let k = 0; k < samples; k++) {
+        if (!wet[j * samples + k]) continue;
         let about = 0;
-        for (let dj = -2; dj <= 2; dj++) for (let dk = -2; dk <= 2; dk++) if (k + dk >= 0 && k + dk < side) about += wet[(j + dj) * side + k + dk] ?? 0;
-        if (about > best[0]!) best = [about, k, j];
+        for (let dj = -2; dj <= 2; dj++) for (let dk = -2; dk <= 2; dk++) if (k + dk >= 0 && k + dk < samples) about += wet[(j + dj) * samples + k + dk] ?? 0;
+        if (about > best) {
+          best = about;
+          bestX = k;
+          bestZ = j;
+        }
       }
     }
     const size = 2 + Number(count > 14) + Number(count > 40);
-    return { x: sx * SQUARE + (best[1]! + 0.5) * SAMPLE, z: sz * SQUARE + (best[2]! + 0.5) * SAMPLE, size };
+    return { x: sx * SQUARE + (bestX + 0.5) * SAMPLE, z: sz * SQUARE + (bestZ + 0.5) * SAMPLE, size };
   }
 
   /** Stands a free stilt in the shallows by a home, its feet planted. */
@@ -193,55 +212,66 @@ export function create(
 
   /** Puts every foot down at its rest under the body. */
   function plant(stilt: Stilt) {
-    const [c, s] = [Math.cos(stilt.heading), Math.sin(stilt.heading)];
-    FEET.forEach(([fx, fz], n) => {
+    const c = Math.cos(stilt.heading);
+    const s = Math.sin(stilt.heading);
+    for (let n = 0; n < FEET.length; n++) {
+      const [fx, fz] = FEET[n]!;
       const foot = stilt.feet[n]!;
-      const [x, z] = [stilt.x + fx * c - fz * s, stilt.z + fx * s + fz * c];
-      Object.assign(foot, { x, y: bedAt(x, z), z, t: 1 });
-    });
+      foot.x = stilt.x + fx * c - fz * s;
+      foot.z = stilt.z + fx * s + fz * c;
+      foot.y = bedAt(foot.x, foot.z);
+      foot.t = 1;
+    }
     surface(stilt);
   }
 
   function surface(stilt: Stilt) {
-    stilt.bed = stilt.feet.reduce((sum, foot) => sum + foot.y, 0) / stilt.feet.length;
+    let height = 0;
+    for (let n = 0; n < stilt.feet.length; n++) height += stilt.feet[n]!.y;
+    stilt.bed = height / stilt.feet.length;
     stilt.water = stilt.bed + Math.max(0, depthAt(stilt.x, stilt.z) ?? 0);
   }
 
   /** Keeps a group in each square about the eye that has shallows, and lets go of those past it. */
   function populate() {
-    const [cx, cz] = [Math.floor(eye[0]! / SQUARE), Math.floor(eye[2]! / SQUARE)];
-    for (const [key, home] of homes) {
-      const [sx, sz] = key.split(',').map(Number) as [number, number];
-      if (Math.max(Math.abs(sx - cx), Math.abs(sz - cz)) <= AROUND + 1) continue;
-      for (const i of home?.members ?? []) {
-        stilts[i]!.home = undefined;
-        runner.start(i, Wader.gone);
+    const cx = Math.floor(eye[0]! / SQUARE);
+    const cz = Math.floor(eye[2]! / SQUARE);
+    if (cx !== lastX || cz !== lastZ) {
+      lastX = cx;
+      lastZ = cz;
+      for (const { key, x, z, home } of homes.values()) {
+        if (Math.max(Math.abs(x - cx), Math.abs(z - cz)) <= AROUND + 1) continue;
+        if (home) for (const i of home.members) {
+          stilts[i]!.home = undefined;
+          runner.start(i, Wader.gone);
+        }
+        homes.delete(key);
       }
-      homes.delete(key);
+      for (const square of squares) {
+        square.x = cx + square.dx;
+        square.z = cz + square.dz;
+        square.key = `${square.x},${square.z}`;
+        square.known = homes.has(square.key);
+      }
     }
     // A few squares a frame, the nearest first
     let read_ = 0;
-    for (let ring = 0; ring <= AROUND && read_ < 4; ring++) {
-      for (let sz = cz - ring; sz <= cz + ring && read_ < 4; sz++) {
-        for (let sx = cx - ring; sx <= cx + ring && read_ < 4; sx++) {
-          if (Math.max(Math.abs(sx - cx), Math.abs(sz - cz)) !== ring || homes.has(`${sx},${sz}`)) continue;
-          read_++;
-          const found = read(sx, sz);
-          if (found === undefined) continue;
-          if (found === null) {
-            homes.set(`${sx},${sz}`, null);
-            continue;
-          }
-          const home: Home = { x: found.x, z: found.z, members: [] };
-          homes.set(`${sx},${sz}`, home);
-          for (let n = 0; n < found.size; n++) {
-            const i = stilts.findIndex((stilt) => stilt.home === undefined);
-            const at = n === 0 ? [found.x, found.z] : spot(found.x, found.z, 2, 9);
-            if (i < 0 || !at) break;
-            settle(i, home, at[0]!, at[1]!);
-            home.members.push(i);
-          }
-        }
+    for (const square of squares) {
+      if (square.known) continue;
+      if (read_++ === 4) break;
+      const { x, z, key } = square;
+      const found = read(x, z);
+      if (found === undefined) continue;
+      const home: Home | null = found && { x: found.x, z: found.z, members: [] };
+      homes.set(key, { key, x, z, home });
+      square.known = true;
+      if (!home || !found) continue;
+      for (let n = 0; n < found.size; n++) {
+        const i = stilts.findIndex((stilt) => stilt.home === undefined);
+        const at = n === 0 ? [found.x, found.z] : spot(found.x, found.z, 2, 9);
+        if (i < 0 || !at) break;
+        settle(i, home, at[0]!, at[1]!);
+        home.members.push(i);
       }
     }
   }
@@ -301,7 +331,8 @@ export function create(
   /** Moves a stilt's body towards where it heads, turning first, and steps its feet after it. */
   function walk(i: number, dt: number, near: boolean) {
     const stilt = stilts[i]!;
-    const [dx, dz] = [stilt.to[0]! - stilt.x, stilt.to[1]! - stilt.z];
+    const dx = stilt.to[0]! - stilt.x;
+    const dz = stilt.to[1]! - stilt.z;
     const left = Math.hypot(dx, dz);
     let moved = 0;
     const gait = GAIT[stilt.pace];
@@ -318,7 +349,8 @@ export function create(
       plant(stilt);
       return;
     }
-    const [c, s] = [Math.cos(stilt.heading), Math.sin(stilt.heading)];
+    const c = Math.cos(stilt.heading);
+    const s = Math.sin(stilt.heading);
     let lifted = 0;
     // The foot furthest behind its rest steps next, one at a time wading, two fleeing
     let worst = -1;
@@ -330,20 +362,30 @@ export function create(
         continue;
       }
       const [fx, fz] = FEET[n]!;
-      const [rx, rz] = [stilt.x + fx * c - fz * s, stilt.z + fx * s + fz * c];
+      const rx = stilt.x + fx * c - fz * s;
+      const rz = stilt.z + fx * s + fz * c;
       const off = Math.hypot(rx - foot.x, rz - foot.z);
-      if (off > far) [worst, far] = [n, off];
+      if (off > far) {
+        worst = n;
+        far = off;
+      }
     }
     if (worst >= 0 && lifted < gait.feet) {
       const foot = stilt.feet[worst]!;
       const [fx, fz] = FEET[worst]!;
       const lead = moved > 0 ? STRIDE * 0.45 : 0;
-      const [x, z] = [stilt.x + (fx + lead) * c - fz * s, stilt.z + (fx + lead) * s + fz * c];
-      foot.from = [foot.x, foot.y, foot.z];
-      foot.to = [x, bedAt(x, z), z];
+      const x = stilt.x + (fx + lead) * c - fz * s;
+      const z = stilt.z + (fx + lead) * s + fz * c;
+      foot.from[0] = foot.x;
+      foot.from[1] = foot.y;
+      foot.from[2] = foot.z;
+      foot.to[0] = x;
+      foot.to[1] = bedAt(x, z);
+      foot.to[2] = z;
       foot.t = 0;
     }
-    for (const foot of stilt.feet) {
+    for (let n = 0; n < stilt.feet.length; n++) {
+      const foot = stilt.feet[n]!;
       // A planted foot stays on the bed, raised or dug under it
       if (foot.t >= 1) {
         foot.y = bedAt(foot.x, foot.z);
@@ -366,7 +408,6 @@ export function create(
     const stilt = stilts[i]!;
     const state = runner.state(i);
     const since = runner.since(i);
-    const rate = (per: number) => 1 - Math.exp(-per * dt);
     let dip = 0;
     let alarm = 0;
     let look = 0;
@@ -387,11 +428,11 @@ export function create(
       if (random() < dt * 0.3) stilt.gaze = (random() - 0.5) * 2;
       look = stilt.gaze;
     }
-    stilt.dip += (dip - stilt.dip) * rate(state === Wader.dip ? 30 : 4);
-    stilt.alarm += (alarm - stilt.alarm) * rate(alarm > stilt.alarm ? 10 : 2);
-    stilt.look += (Math.max(-1.3, Math.min(1.3, look)) - stilt.look) * rate(state === Wader.alert ? 8 : 1.5);
+    stilt.dip += (dip - stilt.dip) * rate(dt, state === Wader.dip ? 30 : 4);
+    stilt.alarm += (alarm - stilt.alarm) * rate(dt, alarm > stilt.alarm ? 10 : 2);
+    stilt.look += (Math.max(-1.3, Math.min(1.3, look)) - stilt.look) * rate(dt, state === Wader.alert ? 8 : 1.5);
     const folded = state === Wader.fold ? ease(Math.min(1, since / 3)) : state === Wader.rise ? 1 - ease(Math.min(1, since / 2.5)) : 0;
-    stilt.fold += (folded - stilt.fold) * rate(6);
+    stilt.fold += (folded - stilt.fold) * rate(dt, 6);
   }
 
   const shown = (i: number) => stilts[i]!.home !== undefined;
@@ -411,7 +452,9 @@ export function create(
 
     /** Steps the stilts, the player's eye at `at`. */
     update(dt: number, at: readonly number[]) {
-      eye.splice(0, 3, at[0]!, at[1]!, at[2]!);
+      eye[0] = at[0]!;
+      eye[1] = at[1]!;
+      eye[2] = at[2]!;
       populate();
       runner.step(dt);
       for (let i = 0; i < MOST; i++) {
@@ -430,7 +473,7 @@ export function create(
     },
 
     /** The homes kept now, with how many stilts each holds: for checks. */
-    homes: () => [...homes.values()].flatMap((home) => (home ? [{ x: home.x, z: home.z, size: home.members.length }] : [])),
+    homes: () => [...homes.values()].flatMap(({ home }) => (home ? [{ x: home.x, z: home.z, size: home.members.length }] : [])),
   };
 }
 

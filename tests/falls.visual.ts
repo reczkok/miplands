@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import * as falls from '../src/falls.ts';
 import { fallsBench } from './bench.ts';
 import { SPAWN } from '../src/scene.ts';
@@ -12,7 +12,7 @@ const VIEWS = [
 ];
 
 async function benched() {
-  const shot = await stage(1280, 720, { upscale: 1, smooth: false });
+  const shot = await stage(1280, 720, { upscale: 1, smooth: false, seeded: true });
   const { loam } = shot;
   const { player, blocks } = loam;
   loam.day.hour = 12;
@@ -46,16 +46,7 @@ async function capture(save: boolean) {
   }
 }
 
-const random = Math.random;
-const now = performance.now;
-afterEach(() => {
-  Math.random = random;
-  performance.now = now;
-  vi.unstubAllEnvs();
-});
-
 it('draws waterfall depth and color in all four bench views', async () => {
-  vi.stubEnv('SEEDED', '1');
   const create = falls.create;
   const listed = vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({
     ...create(...args),

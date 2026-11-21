@@ -1,7 +1,3 @@
 node_modules/
 dist/
-shots/*.png
-shots/*.list.txt
-shots/*.f32
-__*.txt
-shots/look-some.txt
+/shots/generated/

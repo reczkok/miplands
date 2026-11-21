@@ -6,9 +6,9 @@ import { APART, FADE, FADING, QUARTERED } from '../src/faces.ts';
 import { facing } from '../src/player.ts';
 import { FAR, FOV, nearFor, SPAWN } from '../src/scene.ts';
 import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';
-import { depthsOf, savePng, stage } from './shoot.ts';
+import { outputPath, depthsOf, savePng, stage } from './shoot.ts';
 
-const NOTES = 'shots/awake.txt';
+const NOTES = outputPath('awake.txt');
 const note = (line: string) => appendFileSync(NOTES, `${line}\n`);
 const [WIDTH, HEIGHT] = [1280, 720];
 /** Cells past the window's edge that a pixel's world point must lie, against the error of rebuilding it from depth. */
@@ -199,7 +199,7 @@ async function watch(name: string, distance: number, circling: boolean) {
   for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
   const counts: string[] = [];
   let [holes, wide, worst] = [0, 0, 0];
-  for (let second = 0.5; second <= Number(process.env.SECONDS ?? 60); second += 0.5) {
+  for (let second = 0.5; second <= 60; second += 0.5) {
     place(circling ? (second / 60) * Math.PI * 2 : 0);
     loam.day.hour = 12;
     await shot.run(28);
@@ -235,14 +235,15 @@ async function watch(name: string, distance: number, circling: boolean) {
 
 it('shows no hole in a lake watched from afar as a charge on its shore drains it into the crater', async () => {
   writeFileSync(NOTES, '');
-  const views = (process.env.VIEWS ?? '150,300,circling').split(',');
-  // Circling, a few pixels of the crater's flowing water show its bed in a few frames, on block
-  // sides under cells whose surfaces still differ; relisting each frame and deeper sides leave
-  // them, and their cause is open
-  const bounds = { '150': 0, '300': 0, circling: CIRCLING };
-  const found = [];
-  if (views.includes('150')) found.push({ bound: bounds['150'], ...(await watch('150', 150, false)) });
-  if (views.includes('300')) found.push({ bound: bounds['300'], ...(await watch('300', 300, false)) });
-  if (views.includes('circling')) found.push({ bound: bounds.circling, ...(await watch('circling', 200, true)) });
-  expect(found.every(({ bound, holes, wide, lost }) => holes <= bound && wide === 0 && lost === 0)).toBe(true);
+  // A few pixels of the flowing crater show its bed as the camera circles
+  for (const [name, distance, circling, bound] of [
+    ['150', 150, false, 0],
+    ['300', 300, false, 0],
+    ['circling', 200, true, CIRCLING],
+  ] as const) {
+    const { holes, wide, lost } = await watch(name, distance, circling);
+    expect(holes, `${name}: holes`).toBeLessThanOrEqual(bound);
+    expect(wide, `${name}: wide coarsened shores`).toBe(0);
+    expect(lost, `${name}: runs lost`).toBe(0);
+  }
 }, 1_800_000);

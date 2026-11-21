@@ -170,7 +170,11 @@ const REACH = 1 << 16;
 /** A tile's key from its place in bricks along x and z. */
 export const tileKey = (bx: number, bz: number) => (bx + REACH) * 2 * REACH + bz + REACH;
 /** A tile's place in bricks along x and z from its key. */
-export const placeOf = (key: number) => [Math.floor(key / (2 * REACH)) - REACH, (key % (2 * REACH)) - REACH] as const;
+export function placeOf(key: number, into: [number, number] = [0, 0]): readonly [number, number] {
+  into[0] = Math.floor(key / (2 * REACH)) - REACH;
+  into[1] = (key % (2 * REACH)) - REACH;
+  return into;
+}
 
 /**
  * Creates the store of the land's edits: bricks of 16 cells a side at fixed places, whose cells

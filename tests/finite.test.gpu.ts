@@ -1,8 +1,7 @@
 import { expect, it } from 'vitest';
 import { facing } from '../src/player.ts';
-import { badPixels, halvesOf, stage } from './shoot.ts';
+import { badPixels, halvesOf, place, stage } from './shoot.ts';
 import { VIEWS } from '../src/views.ts';
-import { place } from './shoot.ts';
 
 /** The pitches of the sweep through the horizon, a hundredth of a radian apart, and the yaws it is taken at. */
 const PITCHES = Array.from({ length: 61 }, (_, n) => (n - 30) / 100);
@@ -28,11 +27,30 @@ it('keeps every target finite through the views, the horizon and a roll', async 
   const { player } = loam;
   const [hdr, lit] = [loam.screen.textures.hdr, loam.screen.textures.lit].map((texture) => root.unwrap(texture));
   const broken: string[] = [];
-  const check = async (where: string) => {
+  const check = async (where: string, composite = true) => {
     const found = (await badPixels(root, hdr!, Number.POSITIVE_INFINITY)).broken;
-    const black = await blackPixels(root, lit!);
+    const black = composite ? await blackPixels(root, lit!) : 0;
     if (found || black) broken.push(`${where}: ${found} not finite, ${black} black`);
   };
+
+  player.toggleFlying();
+  for (const hour of [22, 19]) {
+    loam.day.hour = hour;
+    player.position.splice(0, 3, 4672.5, 70, -2895.5);
+    for (let n = 0; n < 30 && !loam.blocks.ready; n++) await shot.run(1);
+    for (let turn = 0; turn < 24; turn++) {
+      player.face(turn * 0.27, -0.6 + (turn % 5) * 0.3);
+      await shot.run(1);
+      await check(`water and grass at ${hour}: turn ${turn}`, false);
+    }
+    for (let n = 0; n < 8; n++) {
+      player.position[0] += 37;
+      player.position[1] = 40 + n * 6;
+      player.face(1.2, -0.3);
+      await shot.run(1);
+      await check(`water and grass at ${hour}: scroll ${n}`, false);
+    }
+  }
 
   // `place` takes off from the ground
   const go = async (view: (typeof VIEWS)[number]) => {

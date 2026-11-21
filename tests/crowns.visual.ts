@@ -1,4 +1,3 @@
-import { mkdirSync } from 'node:fs';
 import { type TgpuBuffer } from 'typegpu';
 import { expect, it } from 'vitest';
 import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
@@ -36,7 +35,6 @@ const DIM = 48;
 
 it("shows through a lone crown's holes, never past a thick crown, and lights it round without a step", async () => {
   const shot = await stage(W, H);
-  if (process.env.OUT) mkdirSync(`shots/${process.env.OUT}`, { recursive: true });
   const { root, loam } = shot;
   const { player, blocks, terrain } = loam;
   player.toggleFlying();

@@ -126,7 +126,7 @@ function roofOverLake(loam: Loam) {
   return { x, z, around, under, floors };
 }
 
-it('keeps the lake under a roof on posts on its floor and level with the water past it, near, far and awake', async () => {
+it('keeps water and swimming beneath a roof over a lake, with the same bed near, far and awake', async () => {
   const shot = await landed();
   const { loam } = shot;
   const { x, z, around, under, floors } = roofOverLake(loam);
@@ -139,8 +139,24 @@ it('keeps the lake under a roof on posts on its floor and level with the water p
   const surfaces = around.map(([cx, cz]) => groundOf(cx, cz) + (loam.fluid.depthsAt(cx, cz)?.water ?? 0));
   expect(Math.max(...surfaces) - Math.min(...surfaces), 'one surface under the roof and past its edges, so no fall crosses them').toBeLessThan(0.05);
 
+  const { player } = loam;
+  const landedAt = [...player.position];
+  const floor = floors[under.findIndex(([cx, cz]) => cx === x && cz === z)]!;
+  const surface = floor + (loam.fluid.depthsAt(x, z)?.water ?? 0);
+  expect(surface - floor, 'water under the roof').toBeGreaterThan(3);
+
+  player.position.splice(0, 3, x + 0.5, SEA + 4, z + 0.5);
+  await shot.run(30);
+  expect(player.swimming, 'dry on the roof').toBe(false);
+  expect(player.position[1], 'standing on the roof').toBeCloseTo(SEA + 4, 3);
+
+  player.position.splice(0, 3, x + 0.5, surface - 1, z + 0.5);
+  await shot.run(30);
+  expect(player.swimming, 'swimming in the water under the roof').toBe(true);
+  player.position.splice(0, 3, ...landedAt);
+
   // Past the window, in level 0's map: its water lies on the floor too, not on the roof
-  loam.player.position[0] = x - 96;
+  player.position[0] = x - 96;
   await shot.run(60);
   const { root } = shot;
   const far = loam.terrain.origins[0]!;
@@ -159,7 +175,7 @@ it('keeps the lake under a roof on posts on its floor and level with the water p
 
   // Far enough that the window lets the roof's tile go, then woken: its awake bed is the floor too
   const [bx, bz] = [x >> 4, z >> 4];
-  loam.player.position[0] = x - 300;
+  player.position[0] = x - 300;
   await shot.run(60);
   const index = loam.fluid.wake(bx, bz);
   expect(index).toBeGreaterThanOrEqual(0);
@@ -168,27 +184,6 @@ it('keeps the lake under a roof on posts on its floor and level with the water p
   const tiled = under.flatMap(([cx, cz], k) => (cx >> 4 === bx && cz >> 4 === bz ? [[beds[index * 256 + (cz & 15) * 16 + (cx & 15)], floors[k]]] : []));
   expect(tiled.length).toBeGreaterThan(9);
   expect(tiled.map(([bed]) => bed), 'the awake bed under the roof is the lake floor').toEqual(tiled.map(([, floor]) => floor));
-  shot.destroy();
-}, 300_000);
-
-it('keeps the player dry standing on a roof over a lake and swimming in the water under it', async () => {
-  const shot = await landed();
-  const { loam } = shot;
-  const { player } = loam;
-  const { x, z, under, floors } = roofOverLake(loam);
-  await shot.run(120);
-  const floor = floors[under.findIndex(([cx, cz]) => cx === x && cz === z)]!;
-  const surface = floor + (loam.fluid.depthsAt(x, z)?.water ?? 0);
-  expect(surface - floor, 'water under the roof').toBeGreaterThan(3);
-
-  player.position.splice(0, 3, x + 0.5, SEA + 4, z + 0.5);
-  await shot.run(30);
-  expect(player.swimming, 'dry on the roof').toBe(false);
-  expect(player.position[1], 'standing on the roof').toBeCloseTo(SEA + 4, 3);
-
-  player.position.splice(0, 3, x + 0.5, surface - 1, z + 0.5);
-  await shot.run(30);
-  expect(player.swimming, 'swimming in the water under the roof').toBe(true);
   shot.destroy();
 }, 300_000);
 

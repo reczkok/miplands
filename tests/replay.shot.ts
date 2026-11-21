@@ -5,7 +5,7 @@ import { replay } from './replay.ts';
 import { savePng, stage } from './shoot.ts';
 
 // Replays a session file on dawn.node: `SESSION=<file>`, with `AT=12,20` seconds into the
-// recording to save frames at as shots/<TAG>-<seconds>s.png. `SCALE` shrinks the page's size.
+// recording to save frames as shots/generated/<TAG>-<seconds>s.png. `SCALE` shrinks the page's size.
 
 it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
   const session = JSON.parse(readFileSync(process.env.SESSION!, 'utf8')) as Session;

@@ -56,6 +56,10 @@ export const HANDLES = WETS + LEVELS * SPAN * SPAN;
 export const MARGIN = (SPAN - VOLUME) / 2;
 /** A level follows the eye in steps of this many of its cells, so every border stays on a grove. */
 export const STEP = 16;
+/** Columns along a fill or shape workgroup, and workgroups along a map. */
+const MAP_TILE = 8;
+const MAP_TILES = SPAN / MAP_TILE;
+const TILED_REFILL = tgpu.slot(false);
 /** The CPU keeps each level's highest column over tiles of this many of its cells a side. */
 const TILE = 16;
 const TILES = SPAN / TILE;
@@ -504,6 +508,20 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const between = root.unwrap(scratch);
   const filling = scratch.as('mutable');
   const unshaped = scratch.as('readonly');
+  const tileWords = new Uint32Array(LEVELS * MAP_TILES * MAP_TILES);
+  const tiles = root.createBuffer(d.arrayOf(d.vec4u, tileWords.length / 4)).$usage('uniform');
+  const tileBuffer = root.unwrap(tiles);
+  const tileList = tiles.as('uniform');
+  /** The sparse dispatch packs its workgroups along X. Each entry names a tile in the maps. */
+  const refillAt = (thread: d.v3u) => {
+    'use gpu';
+    if (!TILED_REFILL.$) return d.vec3u(thread);
+    const group = std.intdiv(thread.x, MAP_TILE);
+    const tile = tileList.$[std.intdiv(group, 4)][group % 4];
+    const x = (tile % MAP_TILES) * MAP_TILE + thread.x % MAP_TILE;
+    const z = (std.intdiv(tile, MAP_TILES) % MAP_TILES) * MAP_TILE + thread.y;
+    return d.vec3u(x, z, std.intdiv(tile, MAP_TILES * MAP_TILES));
+  };
 
   /** Whether a level's column fills this frame: its level moved and the column is not kept, or the edits over it changed. */
   const fills = (level: number, column: d.v2u) => {
@@ -523,12 +541,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     return std.clamp(d.vec2i(column) + side, d.vec2i(), d.vec2i(SPAN - 1));
   };
 
-  const fillMaps = root.createComputePipeline({
+  const fillMap = {
     compute: tgpu.computeFn({
-      workgroupSize: [8, 8],
-      in: { id: d.builtin.globalInvocationId },
-    })(({ id }) => {
+      workgroupSize: [MAP_TILE, MAP_TILE],
+      in: { thread: d.builtin.globalInvocationId },
+    })(({ thread }) => {
       'use gpu';
+      const id = refillAt(thread);
       if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
       // A kept column beside one that fills lies in the scratch too, as generated, so shaping
       // reads every neighbour without the edits, as a whole fill does
@@ -562,19 +581,22 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       map.$[WATERS + (id.z * SPAN + id.y) * SPAN + id.x] = stillWord(filled.still);
       if (id.z === 0) still.$[id.y * SPAN + id.x] = filled.still;
     }),
-  });
+  };
+  const fillMaps = root.createComputePipeline(fillMap);
+  const fillTiles = root.with(TILED_REFILL, true).createComputePipeline(fillMap);
 
   /**
    * Lays snow over the heights and bares grass and snow to rock on a column that drops steeply to
    * a neighbour, so cliffs show stone, and high slopes lie in scree; then finishes each cell's look
    * from its neighbours.
    */
-  const shape = root.createComputePipeline({
+  const shapeMap = {
     compute: tgpu.computeFn({
-      workgroupSize: [8, 8],
-      in: { id: d.builtin.globalInvocationId },
-    })(({ id }) => {
+      workgroupSize: [MAP_TILE, MAP_TILE],
+      in: { thread: d.builtin.globalInvocationId },
+    })(({ thread }) => {
       'use gpu';
+      const id = refillAt(thread);
       if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
       if (!fills(id.z, id.xy)) return;
       const at = (id.z * SPAN + id.y) * SPAN + id.x;
@@ -605,7 +627,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       look.$[at] = packLook(lookOf(first, kind, top, around, d.f32(spacing)));
       if (id.z === 0) base.$[at] = shaped;
     }),
-  });
+  };
+  const shape = root.createComputePipeline(shapeMap);
+  const shapeTiles = root.with(TILED_REFILL, true).createComputePipeline(shapeMap);
 
   /** For each level, how far its cells move along x and y as it scrolls, and whether it does. */
   const leaving = root.createUniform(d.arrayOf(d.vec4i, LEVELS));
@@ -889,14 +913,21 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0 };
 
   // Every level's columns, for the CPU to know the lay of the land out to the farthest
+  const columnCopies = Array.from({ length: 3 }, () => new Uint32Array(WATERS));
+  let farColumns: Uint32Array | undefined;
   const far = readback.create(root, maps, {
     bytes: true,
     size: WATERS * 4,
-    decode: (bytes) => new Uint32Array(bytes.slice(0)),
+    decode(bytes): Uint32Array {
+      const latest = far.latest;
+      const copy = columnCopies.find((columns) => columns !== farColumns && columns !== latest)!;
+      copy.set(new Uint32Array(bytes));
+      return copy;
+    },
   });
-  let farColumns: Uint32Array | undefined;
   /** Each level's highest column in each tile of `TILE` of its cells a side, worked out as asked. */
-  const tileTops = new Uint16Array(LEVELS * TILES * TILES);
+  const tileTops = Array.from({ length: LEVELS }, () => new Uint16Array(TILES * TILES));
+  const oldTops = new Uint16Array(TILES * TILES);
   /** The levels whose tile tops wait for the columns read last, a bit each. */
   let untiled = 0;
   /** Each level's corner when its tile tops were worked out. */
@@ -931,17 +962,22 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     const columns = farColumns!;
     // A level that moved keeps the tops of its tiles inside its old border, as a fill writes only
     // the columns that came in; one that stayed keeps them all
-    const [dx, dz] = [(left - tiledAt[level]![0]!) / tile, (back - tiledAt[level]![1]!) / tile];
+    const origin = tiledAt[level]!;
+    const dx = (left - origin[0]!) / tile;
+    const dz = (back - origin[1]!) / tile;
     const kept = Math.abs(dx) < TILES && Math.abs(dz) < TILES && ((refilled >> level) & 1) === 0;
     refilled &= ~(1 << level);
     if (kept && dx === 0 && dz === 0) return;
-    const old = kept ? tileTops.slice(level * TILES * TILES, (level + 1) * TILES * TILES) : undefined;
-    tiledAt[level]!.splice(0, 2, left, back);
+    const tops = tileTops[level]!;
+    if (kept) oldTops.set(tops);
+    origin[0] = left;
+    origin[1] = back;
     for (let tz = 0; tz < TILES; tz++) {
       for (let tx = 0; tx < TILES; tx++) {
-        const [ox, oz] = [tx + dx, tz + dz];
-        if (old && ox > 0 && oz > 0 && ox < TILES - 1 && oz < TILES - 1) {
-          tileTops[(level * TILES + tz) * TILES + tx] = old[oz * TILES + ox]!;
+        const ox = tx + dx;
+        const oz = tz + dz;
+        if (kept && ox > 0 && oz > 0 && ox < TILES - 1 && oz < TILES - 1) {
+          tops[tz * TILES + tx] = oldTops[oz * TILES + ox]!;
           continue;
         }
         let top = 0;
@@ -952,7 +988,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
             if (height > top) top = height;
           }
         }
-        tileTops[(level * TILES + tz) * TILES + tx] = top;
+        tops[tz * TILES + tx] = top;
       }
     }
   }
@@ -1050,6 +1086,33 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   ] as const;
   const SCROLLED_0 = [...SCROLLED, [bases, 4, 0, 0], [stills, 4, 0, 0]] as const;
 
+  /** Lists tiles outside the kept rectangle after reserving a column for shaping along its edges. */
+  function uploadTiles(moved: number) {
+    let count = 0;
+    for (let level = 0; level < LEVELS; level++) {
+      const redo = redone[level]!;
+      if (redo.x < redo.z && redo.y < redo.w) return 0;
+      if (((moved >> level) & 1) === 0) continue;
+      const keep = kept[level]!;
+      if (keep.x === keep.z || keep.y === keep.w) return 0;
+      // Neighbour reads clamp against the map's edge.
+      const left = keep.x === 0 ? 0 : Math.ceil((keep.x + 1) / MAP_TILE);
+      const top = keep.y === 0 ? 0 : Math.ceil((keep.y + 1) / MAP_TILE);
+      const right = keep.z === SPAN ? MAP_TILES : Math.floor((keep.z - 1) / MAP_TILE);
+      const bottom = keep.w === SPAN ? MAP_TILES : Math.floor((keep.w - 1) / MAP_TILE);
+      for (let z = 0; z < MAP_TILES; z++) {
+        const at = (level * MAP_TILES + z) * MAP_TILES;
+        const skips = z >= top && z < bottom && left < right;
+        const first = skips ? left : MAP_TILES;
+        const second = skips ? right : MAP_TILES;
+        for (let x = 0; x < first; x++) tileWords[count++] = at + x;
+        for (let x = second; x < MAP_TILES; x++) tileWords[count++] = at + x;
+      }
+    }
+    if (count) root.device.queue.writeBuffer(tileBuffer, 0, tileWords, 0, count);
+    return count;
+  }
+
   /** Moves the levels whose centre the eye has left, and returns a bit for each that moved. */
   function follow(x: number, z: number) {
     let moved = 0;
@@ -1125,7 +1188,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const columns = far.take();
       if (columns) {
         farColumns = columns;
-        farAsked.forEach((corner, level) => farCorners[level]!.splice(0, 2, ...corner));
+        for (let level = 0; level < LEVELS; level++) {
+          farCorners[level]![0] = farAsked[level]![0]!;
+          farCorners[level]![1] = farAsked[level]![1]!;
+        }
         untiled = (1 << LEVELS) - 1;
         refilled |= refilledAsked;
         refilledAsked = 0;
@@ -1148,8 +1214,14 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
 
       let pass = frame.encoder.beginComputePass();
       if (moved || counts.patches) {
-        fillMaps.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
-        shape.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
+        const count = whole || counts.patches || counts.edits || counts.landed ? 0 : uploadTiles(moved);
+        if (count) {
+          fillTiles.with(pass).dispatchWorkgroups(count);
+          shapeTiles.with(pass).dispatchWorkgroups(count);
+        } else {
+          fillMaps.with(pass).dispatchWorkgroups(MAP_TILES, MAP_TILES, LEVELS);
+          shape.with(pass).dispatchWorkgroups(MAP_TILES, MAP_TILES, LEVELS);
+        }
       }
       if (shifted || counts.refill) {
         // A move that keeps the floor and the land as generated slides the cells it keeps
@@ -1176,7 +1248,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       editor?.capture(frame);
       // The CPU's copy follows the maps as they move and as edits are laid over them
       if (moved || counts.patches) {
-        origins.forEach((origin, level) => farAsked[level]!.splice(0, 2, origin.x, origin.y));
+        for (let level = 0; level < LEVELS; level++) {
+          farAsked[level]![0] = origins[level]!.x;
+          farAsked[level]![1] = origins[level]!.y;
+        }
         refilledAsked |= whole | (counts.patches ? (1 << LEVELS) - 1 : 0);
         far.request();
       }
@@ -1209,7 +1284,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         retile(level, left!, back!, tile);
       }
       let top = 0;
-      for (let tz = z0; tz <= z1; tz++) for (let tx = x0; tx <= x1; tx++) top = Math.max(top, tileTops[(level * TILES + tz) * TILES + tx]!);
+      const tops = tileTops[level]!;
+      for (let tz = z0; tz <= z1; tz++) for (let tx = x0; tx <= x1; tx++) top = Math.max(top, tops[tz * TILES + tx]!);
       return Math.max(top + Math.max(TREETOP, recipes.tallest + REACH_SLOPE), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
     },
 
@@ -1301,10 +1377,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     },
 
     initAsync: () =>
-      Promise.all([...[fillMaps, shape, release, fillVolume, scrollVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
+      Promise.all([...[fillMaps, fillTiles, shape, shapeTiles, release, fillVolume, scrollVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
 
     destroy() {
-      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, volume, generated, roofs, grounds, shelters, far]) made.destroy();
+      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, tiles, volume, generated, roofs, grounds, shelters, far]) made.destroy();
       editor?.destroy();
     },
   };

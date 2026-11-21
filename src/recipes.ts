@@ -1141,18 +1141,24 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
   const read = held.as('readonly');
   const fellings = root.createBuffer(Felled).$usage('storage');
   const felled = fellings.as('readonly');
+  const felledBytes = fellings.arrayBuffer;
+  const felledOrigin = new Int32Array(felledBytes, d.memoryLayoutOf(Felled, (state) => state.centre).offset, 2);
+  const felledBits = new Uint32Array(felledBytes, d.memoryLayoutOf(Felled, (state) => state.bits).offset, (FELLED_SQUARES * FELLED_SQUARES) / 32);
   /** Every square felled this session, by key, which the bits hold round their centre. */
   const fellAt = new Map<string, [number, number]>();
-  let felledCentre: [number, number] | undefined;
+  let centred = false;
+  let felledX = 0;
+  let felledZ = 0;
   const writeFelled = () => {
-    const [cx, cz] = felledCentre ?? [0, 0];
-    const bits = new Uint32Array((FELLED_SQUARES * FELLED_SQUARES) / 32);
+    felledOrigin[0] = felledX;
+    felledOrigin[1] = felledZ;
+    felledBits.fill(0);
     for (const [sx, sz] of fellAt.values()) {
-      if (Math.abs(sx - cx) >= FELLED_HALF || Math.abs(sz - cz) >= FELLED_HALF) continue;
+      if (Math.abs(sx - felledX) >= FELLED_HALF || Math.abs(sz - felledZ) >= FELLED_HALF) continue;
       const bit = ((sz & (FELLED_SQUARES - 1)) << 8) | (sx & (FELLED_SQUARES - 1));
-      bits[bit >>> 5]! |= 1 << (bit & 31);
+      felledBits[bit >>> 5]! |= 1 << (bit & 31);
     }
-    fellings.write({ centre: d.vec2i(cx, cz), bits: Array.from(bits) });
+    fellings.write(felledBytes);
   };
   /** Whether the world tree with its trunk at `trunk` was felled. */
   const felledAt = (trunk: d.v2i) => {
@@ -1446,9 +1452,12 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
     },
     /** Centres the felled squares' bits on the column `x, z`, the centre of the farthest level that fills the volume's trees. */
     centre(x: number, z: number) {
-      const square: [number, number] = [Math.floor(x / GROVE), Math.floor(z / GROVE)];
-      if (felledCentre && felledCentre[0] === square[0] && felledCentre[1] === square[1]) return;
-      felledCentre = square;
+      const sx = Math.floor(x / GROVE);
+      const sz = Math.floor(z / GROVE);
+      if (centred && felledX === sx && felledZ === sz) return;
+      centred = true;
+      felledX = sx;
+      felledZ = sz;
       writeFelled();
     },
     destroy() {

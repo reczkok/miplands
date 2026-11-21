@@ -333,15 +333,6 @@ const regionOf = (shade: number) => {
   'use gpu';
   return (shade >>> REGION_AT) & 0xf;
 };
-/** The region whose part of the list holds slot `index`. */
-const regionAt = (index: number) => {
-  'use gpu';
-  let region = d.u32(0);
-  for (let next = d.u32(1); next < REGIONS; next++) {
-    if (index >= STARTS_AT.$[next]) region = next;
-  }
-  return region;
-};
 /** A place on a face's pattern turned and stretched for its second reading, which never lines up with the cells. */
 const rotated = (uv: d.v2f) => {
   'use gpu';
@@ -452,7 +443,11 @@ const Corner = d.struct({
   shape: d.u32,
   /** The face's shade, then its region. */
   shade: d.u32,
-  /** A leaf face's trunk: the nearest to the middle of its cell, which is the crown's it belongs to. */
+  /**
+   * A leaf face's trunk: the nearest to the middle of its cell, which is the crown's it belongs to.
+   * Thin wood's: where its middle lies across its pattern, and 1 or 2 as its length runs down or
+   * along the pattern; nothing on other faces.
+   */
   trunk: d.vec2f,
 });
 const Seen = d.struct({ color: d.vec4f });
@@ -1576,12 +1571,8 @@ export function create(
    * stands alone, or wholly out of view, as far as its land may turn towards smoother and coarser
    * land, is not.
    */
-  const listedInView = (i: number) => {
+  const listedInView = (index: number, region: number) => {
     'use gpu';
-    const index = STARTS[1]! + i;
-    const region = regionAt(index);
-    if (((drawn.$ >>> region) & 1) === 0) return false;
-    if ((index - STARTS_AT.$[region]) * 6 >= std.atomicLoad(counts.$[region].vertexCount)) return false;
     const box = boxOf(index);
     const reach = reachesOf(box);
     if (region < REGIONS - 1 && reach.x >= (FADE + FADING) * box.cell) return false;
@@ -1592,9 +1583,8 @@ export function create(
    * Whether any of a ring's face lies where its level fades: out towards the coarser level, or in
    * from the finer one or the volume. Those faces dither; the rest keep early depth tests.
    */
-  const fadingOf = (i: number) => {
+  const fadingOf = (index: number) => {
     'use gpu';
-    const index = STARTS[1]! + i;
     const face = listed.$[index];
     const region = regionOf(face.shade);
     const box = boxOf(index);
@@ -1619,10 +1609,47 @@ export function create(
    */
   const inView = liveLists.create(root, {
     capacity: LISTED - STARTS[1]!,
-    alive: tgpu.fn([d.u32], d.bool)(listedInView).pipe(eye.inject()),
-    group: tgpu.fn([d.u32], d.u32)(fadingOf).pipe(eye.inject()),
     draws: [{ vertexCount: 4 }, { vertexCount: 4 }, { vertexCount: 4 }, { vertexCount: 4 }],
     label: 'rings in view',
+  });
+  const lanes = inView.workgroupSize;
+  const groups = inView.groups;
+  // Each ring ends at a workgroup boundary, so the dispatch can skip empty and hidden rings.
+  const viewSpans = root.createBuffer(d.arrayOf(d.vec2u, REGIONS)).$usage('storage');
+  const viewDispatch = root.createBuffer(d.vec3u).$usage('storage', 'indirect');
+  const spans = viewSpans.as('mutable');
+  const spanRead = viewSpans.as('readonly');
+  const dispatch = viewDispatch.as('mutable');
+  const planInView = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      let end = d.u32(0);
+      spans.$[0] = d.vec2u();
+      for (let region = d.u32(1); region < REGIONS; region++) {
+        let count = d.u32(0);
+        if (((drawn.$ >>> region) & 1) !== 0) {
+          count = std.min(std.intdiv(std.atomicLoad(counts.$[region].vertexCount), 6), CAPACITIES_AT.$[region]);
+        }
+        end += std.intdiv(count + lanes - 1, lanes);
+        spans.$[region] = d.vec2u(end, count);
+      }
+      dispatch.$ = d.vec3u(end, 1, 1);
+    }),
+  });
+  const listInView = root.pipe(eye.inject()).createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [lanes],
+      in: { workgroup: d.builtin.workgroupId, lane: d.builtin.localInvocationIndex },
+    })(({ workgroup, lane }) => {
+      'use gpu';
+      let region = d.u32(1);
+      while (workgroup.x >= spanRead.$[region].x) region++;
+      const row = (workgroup.x - spanRead.$[region - 1].x) * lanes + lane;
+      const index = STARTS_AT.$[region] + row;
+      let group = d.u32(groups);
+      if (row < spanRead.$[region].y && listedInView(index, region)) group = fadingOf(index);
+      inView.list(group, index - STARTS[1]!);
+    }),
   });
   /** The corners of a ring's face in view, one face to an instance, as a strip of two triangles. */
   const stripOf = (vertexIndex: number) => {
@@ -1879,7 +1906,9 @@ export function create(
 
     // The pattern of a block's face, a cell of it to a world cell; a grass cell's sides and a
     // trunk's ends have patterns of their own
-    const uv = planeOf(at, axis);
+    let uv = planeOf(at, axis);
+    // Thin wood's pattern runs along it, centred across it, as its corners say
+    if (!leafy(kind) && corner.trunk.y > 0.5) uv = std.select(d.vec2f(uv.x - corner.trunk.x + 0.5, uv.y), d.vec2f(uv.y - corner.trunk.x + 0.5, uv.x), corner.trunk.y > 1.5);
     let layer = d.i32(kind);
     if (kind === Kind.ash || kind === Kind.glass || kind === Kind.basalt) layer = Kind.stone;
     if (kind === Kind.clay) layer = Kind.sand;
@@ -2257,6 +2286,11 @@ export function create(
     if (thin && low.y < -1 && groundHeld(world.xz) && groundHeld(foot.xz + 0.5)) world = world + d.vec3f(0, std.min(groundUnder(world.xz) - groundUnder(foot.xz + 0.5), 0), 0);
     let position = cameras.current.$.viewProjection * d.vec4f(world, 1);
     if (!thin) position = d.vec4f(2, 2, 2, 1);
+    // Thin wood lays its bark centred across it, and along it where it runs twice as long one way
+    // on the face, so the pattern's edges, a cell's sides, never cross its face
+    const middle = planeOf(foot + (low + high) * 0.5, axisOf(direction));
+    const extent = std.abs(planeOf(size, axisOf(direction)));
+    const grain = std.select(d.vec2f(middle.x, 1), d.vec2f(middle.y, 2), extent.x > extent.y * 2);
     return Corner({
       position,
       world,
@@ -2265,7 +2299,7 @@ export function create(
       below: 0,
       shape: direction << DIRECTION_SHIFT,
       shade: OPEN | (kind << KIND_AT) | (d.u32(std.max(world.y, 0)) << HEIGHT_AT),
-      trunk: d.vec2f(),
+      trunk: std.select(d.vec2f(), grain, !leafy(kind)),
     });
   };
   const twigAt = (vertexIndex: number, instanceIndex: number) => {
@@ -2389,6 +2423,18 @@ export function create(
   });
   const primitive = { cullMode: 'back' } as const;
   const strip = { topology: 'triangle-strip', cullMode: 'back' } as const;
+  /** Whether a face is a tree's: its wood or its leaves. */
+  const treeFace = (shade: number) => {
+    'use gpu';
+    const kind = (shade >>> KIND_AT) & 0x1f;
+    return leafy(kind) || woody(kind);
+  };
+  /** The coverage test's mark for a fragment of `region`: 1 in the channel of its place among each four. */
+  const markOf = (region: number) => {
+    'use gpu';
+    const place = region % 4;
+    return d.vec4f(std.select(d.f32(0), d.f32(1), place === 0), std.select(d.f32(0), d.f32(1), place === 1), std.select(d.f32(0), d.f32(1), place === 2), std.select(d.f32(0), d.f32(1), place === 3));
+  };
   const volumeGeometry = { Vertex: Corner, primitive, draw: drawRegions(0, 1) };
   const handoverGeometry = { ...volumeGeometry, at: volumeAt(true), invariant: true, inject: plainly };
   const fadingGeometry = { Vertex: Corner, at: fadingAt, invariant: true, primitive: strip };
@@ -2537,8 +2583,9 @@ export function create(
     /**
      * For the coverage test, drawn after the scene over its depth. `nearest` keeps, as the largest
      * `1 / distance`, the fading land at or behind each pixel's depth in red and the part of it a
-     * level keeps in green; `counted` adds 1 for each fading fragment that passes `equal` there,
-     * as the colour passes draw them.
+     * level keeps in green, and of that, the trees' faces in blue and alpha; `counted` marks, in the channel of its region's place among each four,
+     * each region whose fading fragment passes `equal` there, as the colour passes draw them, so a
+     * pixel two regions shade has two channels marked and one region's faces meeting have one.
      */
     coverage: {
       nearest: [
@@ -2549,7 +2596,9 @@ export function create(
             pixelOf: (corner: d.Infer<typeof Corner>) => {
               'use gpu';
               const near = std.select(d.f32(0), 1 / std.length(corner.near), fadingIn(ringFade(corner)));
-              return Seen({ color: d.vec4f(near, std.select(d.f32(0), near, !ringDropped(corner)), 0, 0) });
+              const kept = std.select(d.f32(0), near, !ringDropped(corner));
+              const tree = treeFace(corner.shade);
+              return Seen({ color: d.vec4f(near, kept, std.select(d.f32(0), near, tree), std.select(d.f32(0), kept, tree)) });
             },
             color: passes.shaded,
             blend: { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } },
@@ -2563,7 +2612,9 @@ export function create(
           pixelOf: (corner: d.Infer<typeof Corner>) => {
             'use gpu';
             const near = std.select(d.f32(0), 1 / std.length(corner.near), fadingIn(volumeFade(corner)));
-            return Seen({ color: d.vec4f(near, std.select(d.f32(0), near, !volumeDropped(corner)), 0, 0) });
+            const kept = std.select(d.f32(0), near, !volumeDropped(corner));
+            const tree = treeFace(corner.shade);
+            return Seen({ color: d.vec4f(near, kept, std.select(d.f32(0), near, tree), std.select(d.f32(0), kept, tree)) });
           },
           color: passes.shaded,
           blend: { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } },
@@ -2575,12 +2626,12 @@ export function create(
           {
             label: 'coverage, fading rings drawn',
             ...fadingGeometry,
-            pixelOf: () => {
+            pixelOf: (corner: d.Infer<typeof Corner>) => {
               'use gpu';
-              return Seen({ color: d.vec4f(1, 0, 0, 0) });
+              return Seen({ color: markOf(regionOf(corner.shade)) });
             },
             color: passes.shaded,
-            blend: { color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' } },
+            blend: { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } },
             depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
           },
           FADES,
@@ -2591,10 +2642,10 @@ export function create(
           cutout: volumeDropped,
           pixelOf: () => {
             'use gpu';
-            return Seen({ color: d.vec4f(1, 0, 0, 0) });
+            return Seen({ color: markOf(0) });
           },
           color: passes.shaded,
-          blend: { color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' } },
+          blend: { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } },
           depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
         }),
       ] as const,
@@ -2656,17 +2707,19 @@ export function create(
         markTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
         spreadTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
       }
-      inView.compact(pass);
+      planInView.with(pass).dispatchWorkgroups(1);
+      listInView.with(pass).dispatchWorkgroupsIndirect(viewDispatch);
+      inView.finish(pass);
       pass.end();
       if (regions === 0) return;
       counted.request();
       counted.capture(frame);
     },
 
-    initAsync: () => Promise.all([listVolume.initAsync(), listLand.initAsync(), listTrees.initAsync(), markTiles.initAsync(), spreadTiles.initAsync(), inView.initAsync(), listWoods.initAsync()]),
+    initAsync: () => Promise.all([listVolume.initAsync(), listLand.initAsync(), listTrees.initAsync(), markTiles.initAsync(), spreadTiles.initAsync(), planInView.initAsync(), listInView.initAsync(), inView.initAsync(), listWoods.initAsync()]),
 
     destroy() {
-      for (const made of [list, draws, marks, spread, counted, texture, inView, woods, twigDraws]) made.destroy();
+      for (const made of [list, draws, marks, spread, counted, texture, inView, viewSpans, viewDispatch, woods, twigDraws]) made.destroy();
     },
   };
 }

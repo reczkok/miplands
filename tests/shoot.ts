@@ -2,18 +2,28 @@ import { frames } from '@typegpu/kit';
 import { offscreenSurface } from '@typegpu/kit/testing';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
+import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
 import { PATTERNS } from '../src/faces.ts';
 import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
 import { hover, type View } from '../src/views.ts';
 
-/** Writes RGBA bytes as a PNG under `shots/`. */
+const OUTPUT = fileURLToPath(new URL('../shots/generated/', import.meta.url));
+
+export function outputPath(name: string) {
+  const path = resolve(OUTPUT, name);
+  if (!path.startsWith(OUTPUT)) throw new Error(`Capture path must stay in shots/generated: ${name}`);
+  mkdirSync(dirname(path), { recursive: true });
+  return path;
+}
+
 export function savePng(name: string, width: number, height: number, pixels: Uint8Array) {
   const png = new PNG({ width, height });
   png.data.set(pixels);
-  mkdirSync('shots', { recursive: true });
-  writeFileSync(`shots/${name}.png`, PNG.sync.write(png));
+  writeFileSync(outputPath(`${name}.png`), PNG.sync.write(png));
 }
 
 /**
@@ -150,8 +160,8 @@ export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000,
 }
 
 /** The blocks' patterns, cut from the strip in `public/`. */
-function blocks() {
-  const strip = PNG.sync.read(readFileSync('public/blocks.png'));
+function readPatterns() {
+  const strip = PNG.sync.read(readFileSync(new URL('../public/blocks.png', import.meta.url)));
   const side = strip.width;
   return Array.from({ length: PATTERNS }, (_, layer) => ({
     width: side,
@@ -160,17 +170,23 @@ function blocks() {
   }));
 }
 
+let patterns: ReturnType<typeof readPatterns> | undefined;
+
 export function withoutOf(value: string | undefined): Options['without'] {
   return value?.split(',').filter((part) => part === 'twigs' || part === 'leaves');
 }
 
-/**
- * With `SEEDED=1`, fixes what a run takes from outside the frames: `Math.random` restarts from one
- * seed and `performance.now` advances 0.05 ms a call, so time-budgeted work does as much each frame.
- * Two runs of one build then draw alike, for proofs that a change leaves the picture as it was.
- */
-function seeded() {
-  if (process.env.SEEDED !== '1') return;
+const wallClock = performance.now.bind(performance);
+
+/** Restart the random sequence and give each read of the budget clock the same increment. */
+function seedStage() {
+  const random = Math.random;
+  const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
+  onTestFinished(() => {
+    Math.random = random;
+    if (originalNow) Object.defineProperty(performance, 'now', originalNow);
+    else Reflect.deleteProperty(performance, 'now');
+  });
   let seed = 1;
   Math.random = () => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -182,11 +198,15 @@ function seeded() {
   performance.now = () => (now += 0.05);
 }
 
-export async function stage(width: number, height: number, options?: Options) {
-  seeded();
+export async function stage(width: number, height: number, options?: Options & {
+  seeded?: boolean;
+  frameTiming?(began: number, recorded: number, completed: number): void;
+}) {
+  const { seeded = process.env.SEEDED === '1', frameTiming, ...sceneOptions } = options ?? {};
+  if (seeded) seedStage();
   const root = await gpuRoot();
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });
-  const loam: Loam = await createScene(root, surface, { blocks: blocks(), ...options });
+  const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions });
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let seconds = 0;
 
@@ -197,19 +217,24 @@ export async function stage(width: number, height: number, options?: Options) {
     /** Runs frames `dt` seconds apart, letting the GPU finish each. */
     async run(count: number, dt = 1 / 60) {
       for (let n = 0; n < count; n++) {
+        const began = frameTiming ? wallClock() : 0;
         loop.run(seconds);
         seconds += dt;
+        const recorded = frameTiming ? wallClock() : 0;
         await root.device.queue.onSubmittedWorkDone();
+        frameTiming?.(began, recorded, wallClock());
       }
     },
-    /** Runs one frame and returns how long, in milliseconds, its recording took and then the GPU's finishing it. */
+    /** Runs one frame and returns the recording and queue-completion wall times in milliseconds. */
     async timed() {
-      const began = performance.now();
+      const began = wallClock();
       loop.run(seconds);
       seconds += 1 / 60;
-      const recorded = performance.now();
+      const recorded = wallClock();
       await root.device.queue.onSubmittedWorkDone();
-      return [recorded - began, performance.now() - recorded] as const;
+      const completed = wallClock();
+      frameTiming?.(began, recorded, completed);
+      return [recorded - began, completed - recorded] as const;
     },
     pixels: () => pixelsOf(root, surface.texture),
     async shoot(name: string) {

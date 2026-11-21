@@ -1,12 +1,11 @@
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { PNG } from 'pngjs';
+import { appendFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { SPAWN, UPSCALE } from '../src/scene.ts';
 import { facing } from '../src/player.ts';
 import { SEA } from '../src/cells.ts';
 import { towards } from '../src/sky.ts';
 import type { View } from '../src/views.ts';
-import { place, stage } from './shoot.ts';
+import { outputPath, place, savePng, stage } from './shoot.ts';
 
 /**
  * The water's grain as the game shows it, TAA on and the world drawn `UPSCALE` smaller: per view,
@@ -18,7 +17,7 @@ import { place, stage } from './shoot.ts';
 const [WIDTH, HEIGHT] = [1280, 720];
 const CROP = 192;
 const FRAMES = 60;
-const OUT = process.env.OUT ?? 'shots/grain';
+const OUT = process.env.OUT ?? 'grain';
 const LABEL = process.env.LABEL ?? 'base';
 const ONLY = process.env.VIEWS?.split(',');
 const LAKE = [3900, -3300] as const;
@@ -76,7 +75,6 @@ function shimmerOf(a: Uint8Array, b: Uint8Array) {
 }
 
 it('measures the water grain', async () => {
-  mkdirSync(OUT, { recursive: true });
   const shot = await stage(WIDTH, HEIGHT, { smooth: !process.env.NOTAA, upscale: UPSCALE });
   const { loam } = shot;
   const lines: string[] = [];
@@ -105,25 +103,21 @@ it('measures the water grain', async () => {
       last = crop;
     }
     const name = `${spot.name}${process.env.MOVE ? '-moving' : ''}-${LABEL}`;
-    const png = new PNG({ width: CROP, height: CROP });
-    png.data.set(crop);
-    writeFileSync(`${OUT}/${name}.png`, PNG.sync.write(png));
+    savePng(`${OUT}/${name}`, CROP, CROP, crop);
     if (process.env.FULL) {
-      const whole = new PNG({ width: WIDTH, height: HEIGHT });
-      whole.data.set(full);
-      writeFileSync(`${OUT}/${name}-full.png`, PNG.sync.write(whole));
+      savePng(`${OUT}/${name}-full`, WIDTH, HEIGHT, full);
       // How far each pixel moved a frame, eight times over, in red over the picture darkened
-      const map = new PNG({ width: WIDTH, height: HEIGHT });
+      const map = new Uint8Array(full.length);
       for (let at = 0; at < moved.length; at++) {
-        map.data[at * 4] = Math.min(255, (moved[at]! / (FRAMES - 1)) * 32);
-        map.data[at * 4 + 1] = full[at * 4 + 1]! >> 2;
-        map.data[at * 4 + 2] = full[at * 4 + 2]! >> 2;
-        map.data[at * 4 + 3] = 255;
+        map[at * 4] = Math.min(255, (moved[at]! / (FRAMES - 1)) * 32);
+        map[at * 4 + 1] = full[at * 4 + 1]! >> 2;
+        map[at * 4 + 2] = full[at * 4 + 2]! >> 2;
+        map[at * 4 + 3] = 255;
       }
-      writeFileSync(`${OUT}/${name}-shimmer.png`, PNG.sync.write(map));
+      savePng(`${OUT}/${name}-shimmer`, WIDTH, HEIGHT, map);
     }
     lines.push(`${name}: grain ${(grain / FRAMES).toFixed(2)}${process.env.MOVE ? '' : `, shimmer ${(shimmer / (FRAMES - 1)).toFixed(2)}`}`);
   }
   shot.destroy();
-  appendFileSync(`${OUT}/grain.txt`, `${lines.join('\n')}\n`);
+  appendFileSync(outputPath(`${OUT}/grain.txt`), `${lines.join('\n')}\n`);
 });

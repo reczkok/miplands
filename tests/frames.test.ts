@@ -1,13 +1,13 @@
 import { frames } from '@typegpu/kit';
 import { offscreenSurface, recordingRoot } from '@typegpu/kit/testing';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import * as blocksOf from '../src/blocks.ts';
 import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
 import * as editorOf from '../src/editor.ts';
 import { createScene } from '../src/scene.ts';
 import * as terrainOf from '../src/terrain.ts';
 
-it('creates no GPU objects in a steady frame, nor in one that rebuilds the land', async () => {
+async function recordedScene() {
   const { root, log } = recordingRoot();
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
   const loam = await createScene(root, surface);
@@ -19,10 +19,29 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
     for (let n = 0; n < count; n++) loop.run(frame++ / 60);
     return log.events.slice(from).filter((event) => event === 'dispatch').length;
   };
+  onTestFinished(() => {
+    loop.destroy();
+    loam.destroy();
+    surface.destroy();
+    root.destroy();
+  });
+  return { loam, log, run };
+}
 
-  /** Moves far enough that every level follows, and changes a cell there. */
-  const leave = () => {
+// Each readback makes its staging buffers on first use. Three rebuilds warm both rings.
+function warmRings({ loam, run }: Awaited<ReturnType<typeof recordedScene>>, edit?: () => void) {
+  run(4);
+  for (let n = 0; n < 3; n++) {
     loam.player.position[0] += 600;
+    edit?.();
+    run(4);
+  }
+}
+
+it('creates no GPU objects in a steady frame, nor in one that rebuilds the land', async () => {
+  const scene = await recordedScene();
+  const { loam, log, run } = scene;
+  const edit = () => {
     const [x, , z] = loam.player.position.map(Math.floor) as [number, number, number];
     loam.put(x, 60, z, Kind.lamp);
   };
@@ -30,14 +49,8 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   // A mesh pool compiles its own kernel as each shape goes in, while loading: the stilts' box and
   // ring, the wisps' core and ring, and the birds' box; and noise's 2D gradients fill their cache
   expect(log.blocking).toBe(6);
-  run(4);
-  // A readback makes each of its staging buffers at its first copy into it, so three rebuilds
-  // go by before the mirror's and the face counts' rings are whole. The first night makes one
-  // bind group more.
-  for (let n = 0; n < 3; n++) {
-    leave();
-    run(4);
-  }
+  warmRings(scene, edit);
+  // The first night makes one bind group more
   loam.day.hour = 23;
   run(30);
   const before = log.counts();
@@ -46,29 +59,18 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   expect(log.counts()).toEqual(before);
   expect(log.submissions).toBe(submitted + 30);
 
-  leave();
+  loam.player.position[0] += 600;
+  edit();
   loam.day.skip();
   expect(run(30)).toBeGreaterThan(steady);
   expect(log.counts()).toEqual(before);
   expect(log.blocking).toBe(6);
-  loam.destroy();
 });
 
 it('creates nothing and waits on nothing while it flies fast over new land', async () => {
-  const { root, log } = recordingRoot();
-  const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
-  const loam = await createScene(root, surface);
-  const loop = frames.create(root, (frame) => loam.frame(frame));
-  let frame = 0;
-  const run = (count: number) => {
-    for (let n = 0; n < count; n++) loop.run(frame++ / 60);
-  };
-  run(4);
-  // Whole readback rings, as above
-  for (let n = 0; n < 3; n++) {
-    loam.player.position[0] += 600;
-    run(4);
-  }
+  const scene = await recordedScene();
+  const { loam, log, run } = scene;
+  warmRings(scene);
   // The recording root reads nothing back: an empty volume lets the frame run its updates, and
   // the eye is placed over the land by hand
   const [x, , z] = loam.player.position.map(Math.floor) as [number, number, number];
@@ -91,7 +93,6 @@ it('creates nothing and waits on nothing while it flies fast over new land', asy
   expect(Math.hypot(player.position[0] - fromX, player.position[2] - fromZ)).toBeGreaterThan(400);
   expect(log.counts()).toEqual(counts);
   expect([log.pipelines, log.blocking]).toEqual([pipelines, blocking]);
-  loam.destroy();
 });
 
 it("relists the rings over the coarser maps when an edit patches level 0's", () => {

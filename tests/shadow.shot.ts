@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { changeOf, flickerShare, marked, savePng, stage } from './shoot.ts';
+import { outputPath, changeOf, flickerShare, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 /** Frames each measure steps through. */
@@ -88,7 +88,7 @@ it('measures shadow pop and shimmer', async () => {
   });
   loam.day.hour = 17.3;
   await shot.run(4, 0);
-  // Each level steps past its threshold and back under the eye, as `pop.shot.ts` moves them
+  // Each level steps past its threshold and back under the eye
   for (let level = 0; level < 6; level++) {
     const step = 16 * 2 ** level;
     const still = Math.round(x / step) * step + 0.45 * step;
@@ -105,5 +105,5 @@ it('measures shadow pop and shimmer', async () => {
     if (process.env.DIFF) savePng(`shadow-level${level}`, WIDTH, HEIGHT, marked(after, changes));
   }
   shot.destroy();
-  writeFileSync('shots/shadow.txt', `${notes.join('\n')}\n`);
+  writeFileSync(outputPath('shadow.txt'), `${notes.join('\n')}\n`);
 });
