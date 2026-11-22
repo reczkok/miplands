@@ -14,8 +14,14 @@ const SUN = 6;
 /** The colour of the dust a big charge's shock front raises. */
 const DUSTED = d.vec3f(0.62, 0.55, 0.45);
 const MOON = 0.08;
+/**
+ * The moonlit sky's fill at full night, deep blue, on every surface by how much sky it sees, most on
+ * what faces up: enough that the edges of roofs and paths can just be made out, so the town is a
+ * place at night.
+ */
+const NIGHT_FILL = d.vec3f(0.01, 0.021, 0.06);
 /** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
-const MOON_DISC = 6;
+const MOON_DISC = 2.5;
 /** Hours between the sunlight's colours found exactly, and the sine of the sun's height under which each frame finds its own. */
 const TINT = 1 / 60;
 const SHARP = 0.02;
@@ -326,7 +332,8 @@ export function create(
     // band of dust off the land as it runs out, lit by the sun and the sky
     const burst = blastLight(held.$.blast, point.position, point.normal);
     const dust = DUSTED * (frontAt(held.$.front, point.position) * (std.max(shading.towardsSun().y, 0) * air.sunIntensity * 0.6 + 0.1));
-    return environment.ambient(material, point) + material.color * (bounce + warmth + burst) + dust;
+    const moonlit = NIGHT_FILL * (held.$.night * material.occlusion * (0.35 + 0.65 * std.max(point.normal.y, 0)));
+    return environment.ambient(material, point) + material.color * (bounce + warmth + burst + moonlit) + dust;
   };
 
   const light = lighting.create(root, {

@@ -49,6 +49,8 @@ export interface Options {
   toSun: readonly number[];
   /** The eye's height over its stand. */
   height?: number;
+  /** The eye's height in the world, held in the open there rather than over a stand, for a subject seen from its own middle height. */
+  level?: number;
   /** Where else the frame should take in, pulling the aim towards it by `pull`. */
   toward?: V3;
   pull?: number;
@@ -58,6 +60,8 @@ export interface Eye {
   eye: V3;
   target: V3;
   score: number;
+  /** How far ahead of the eye the subject's nearest outline point lies, along the view. */
+  near: number;
   why: Record<string, number>;
 }
 
@@ -133,23 +137,26 @@ function standingIn(world: World, eye: V3, camera: Camera, foot: number) {
   return { near: near.size, clutter: cluttered / rays };
 }
 
+/** The best of `candidates` for a shot of `subject`, as `rankEyes` ranks them. */
+export const findEye = (world: World, subject: Subject, candidates: readonly (readonly [number, number])[], options: Options): Eye | undefined => rankEyes(world, subject, candidates, options)[0];
+
 /**
- * The best of `candidates` (ground points, x and z) for a shot of `subject`: the hard rules first,
- * then the score. Without a candidate that keeps every hard rule, the one breaking the fewest.
+ * `candidates` (ground points, x and z) for a shot of `subject`, best first: those breaking the
+ * fewest hard rules first, then by score.
  */
-export function findEye(world: World, subject: Subject, candidates: readonly (readonly [number, number])[], options: Options): Eye | undefined {
+export function rankEyes(world: World, subject: Subject, candidates: readonly (readonly [number, number])[], options: Options): Eye[] {
   const height = options.height ?? 1.7;
   const fill = options.fill ?? 0.7;
   const sun = normal([options.toSun[0]!, 0, options.toSun[2]!]);
-  let best: Eye | undefined;
+  const ranked: Eye[] = [];
   for (const [cx, cz] of candidates) {
     const [x, z] = [Math.floor(cx), Math.floor(cz)];
-    const stand = world.standOn(x, z, subject.floor);
-    // On walkable ground near the subject's level, with headroom
-    if (stand - subject.floor > 3 || subject.floor - stand > 4) continue;
     const filled = (y: number) => world.solid(x, y, z) || world.things?.(x, y, z) === true;
-    if (!world.solid(x, stand - 1, z) || filled(stand) || filled(stand + 1) || filled(stand + 2)) continue;
-    const eye: V3 = [x + 0.5, stand + height, z + 0.5];
+    // On walkable ground near the subject's level, with headroom; an eye at a set height, in the open
+    const stand = options.level === undefined ? world.standOn(x, z, subject.floor) : Math.floor(options.level - height);
+    if (options.level === undefined && (stand - subject.floor > 3 || subject.floor - stand > 4 || !world.solid(x, stand - 1, z))) continue;
+    if (filled(stand) || filled(stand + 1) || filled(stand + 2)) continue;
+    const eye: V3 = [x + 0.5, options.level ?? stand + height, z + 0.5];
     // Aimed at the subject's middle, pulled towards what else the frame takes in, else centred on its outline
     let aim: V3 = subject.middle;
     if (options.toward) {
@@ -194,11 +201,11 @@ export function findEye(world: World, subject: Subject, candidates: readonly (re
     if (facing > 0.5) broken++;
     const size = Math.max((extent.x1 - extent.x0) / 2, (extent.y1 - extent.y0) / 2);
     const score = quarter - Math.max(0, facing - 0.2) * 6 - Math.abs(size - fill) * 4 - outside * 10 - clutter * 10 - crowd * 0.4 + (world.bonus?.(x, stand, z) ?? 0);
-    if (best && (broken > best.why.broken! || (broken === best.why.broken && score <= best.score))) continue;
     const target: V3 = [eye[0] + camera.f[0] * 20, eye[1] + camera.f[1] * 20, eye[2] + camera.f[2] * 20];
-    best = { eye, target, score, why: { broken, outside, standing, clutter, people, crowd, off, facing, fill: size } };
+    const near = Math.min(...subject.outline.map((p) => dot([p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]], camera.f)));
+    ranked.push({ eye, target, score, near, why: { broken, outside, standing, clutter, people, crowd, off, facing, fill: size } });
   }
-  return best;
+  return ranked.sort((a, b) => a.why.broken! - b.why.broken! || b.score - a.score);
 }
 
 /** The share of the frame `points` take from `eye` looking at `target`, or undefined if one leaves the frame. */

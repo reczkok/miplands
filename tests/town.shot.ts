@@ -565,6 +565,71 @@ it.runIf(VIEWS.includes('glow'))('shoots the lit town at dusk from the hill and 
   }
 }, 3_600_000);
 
+it.runIf(VIEWS.includes('night'))('shoots the grown town at dusk, late night and deep night, and the valley with a star\'s trail', async () => {
+  const s = await townStage('night');
+  const { loam, town, hearth, monument } = s;
+  const [hx, hy, hz] = hearth;
+  const light = loam.light!;
+  const hours = [['dusk', hourAt(-0.035)], ['late', 23], ['deep', 2]] as const;
+  try {
+    await step('night build', async () => {
+      town.build(12);
+      await s.until(() => !loam.blocks.working, 1800);
+      await s.frames(60);
+    });
+    loam.freezeHour();
+    const bearing = Math.atan2(hz - monument.z, hx - monument.x) + 0.6;
+    const out = (reach: number) => [hx + Math.cos(bearing) * reach, hz + Math.sin(bearing) * reach] as const;
+    const way = town.laid!.shoreWay;
+    const [ex, ez] = way.reduce((best, point) => (Math.abs(Math.hypot(point[0] - hx, point[1] - hz) - 20) < Math.abs(Math.hypot(best[0] - hx, best[1] - hz) - 20) ? point : best), way[0] ?? [hx + 20, hz]);
+    const [fx, fz] = out(200);
+    const [ax, az] = out(100);
+    const views: [string, () => V3, V3][] = [
+      ['hill', () => [fx, Math.max(hy + 60, s.groundAt(fx, fz) + 6), fz], [hx, hy + 3, hz]],
+      ['air', () => [ax, hy + 140, az], [hx, hy, hz]],
+      ['street', () => [ex, town.standOn(Math.floor(ex), Math.floor(ez), hy) + 1.6, ez], [hx, hy + 2, hz]],
+    ];
+    for (const [view, eye, target] of views) {
+      await step(`night ${view} place`, async () => {
+        await s.hoverAt(eye());
+        await s.frames(60);
+      });
+      for (const [label, hour] of hours) {
+        loam.day.hour = hour;
+        await s.capture(`night-${view}-${label}-${ROUND}`, target);
+      }
+    }
+    // A star called from the monument, its trail lit out across the valley, seen from behind the town at late night
+    await step('night star', async () => {
+      await s.hoverAt([monument.x + 0.5, monument.top + 1.6, monument.z + 0.5]);
+      loam.day.hour = 20.2;
+      await s.frames(10);
+      light.star();
+      loam.day.hour = 23.4;
+      await s.until(() => light.debug().falling?.landed === true, 3000);
+      await s.until(() => (light.debug().stars.at(-1)?.trail.length ?? 0) > 0, 600);
+      await s.frames(300);
+    });
+    const star = light.debug().stars.at(-1)!;
+    const trail = star.trail as unknown as V3[];
+    const path = star.path;
+    const nearestTo = (along: number) => trail[path.reduce((best, one, n) => (Math.abs(one.along - along) < Math.abs(path[best]!.along - along) ? n : best), 0)]!;
+    const ahead = nearestTo(1200);
+    const back = [hx - ahead[0], hz - ahead[2]].map((v, _, all) => v / Math.hypot(all[0]!, all[1]!));
+    const [vx, vz] = [hx + back[0]! * 260, hz + back[1]! * 260];
+    loam.day.hour = 23;
+    await step('night valley place', async () => {
+      await s.hoverAt([vx, Math.max(hy + 140, s.groundAt(vx, vz) + 40), vz]);
+      await s.frames(60);
+    });
+    await s.capture(`night-valley-late-${ROUND}`, [ahead[0], ahead[1] - 80, ahead[2]]);
+    s.notes.star = { at: star.at, wisps: trail.length };
+  } finally {
+    s.save();
+    s.shot.destroy();
+  }
+}, 3_600_000);
+
 it.runIf(VIEWS.includes('cost'))('times the frame with the town and without it, at its street and from 300 up', async () => {
   const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
   const results: Record<string, unknown> = {};
@@ -594,7 +659,8 @@ it.runIf(VIEWS.includes('cost'))('times the frame with the town and without it, 
   const [hx, hy, hz] = hearth;
   town.build(12);
   await s.until(() => !loam.blocks.working, 1800);
-  loam.day.hour = 10.5;
+  // COST_HOUR times another hour, such as 23 for the night's light; COST_BARE=0 skips the world without the town
+  loam.day.hour = Number(process.env.COST_HOUR ?? 10.5);
   loam.freezeHour();
   const way = town.laid!.shoreWay;
   const [ex, ez] = way.reduce((best, point) => (Math.abs(Math.hypot(point[0] - hx, point[1] - hz) - 20) < Math.abs(Math.hypot(best[0] - hx, best[1] - hz) - 20) ? point : best), way[0] ?? [hx + 20, hz]);
@@ -609,6 +675,10 @@ it.runIf(VIEWS.includes('cost'))('times the frame with the town and without it, 
     results.eyes = eyes;
   } finally {
     s.shot.destroy();
+  }
+  if (process.env.COST_BARE === '0') {
+    writeFileSync(outputPath(`town/notes-${ROUND}-cost.json`), JSON.stringify(results, null, 1));
+    return;
   }
   // Without it, the same world and eyes
   const bare = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, light: true, aim: false, seeded: true });

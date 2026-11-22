@@ -26,6 +26,7 @@ import * as brushesOf from './brushes.ts';
 import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
+import * as fireOf from './fire.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
@@ -179,16 +180,34 @@ const glowing = (color: d.v3f) => {
  * usual brightness.
  */
 const CANOPY = { reach: 6, step: 3, height: 32, every: 6, key: 0.4 } as const;
+/**
+ * The night's exposure, fixed rather than adapted, so the lit panes never set it and the moonlit
+ * town keeps one brightness; between day and night the adapted range closes in on it. From dusk,
+ * as the windows light, bloom's threshold rises to `threshold`, so the lamps' cores spill, warm,
+ * and the walls they light do not.
+ */
+const NIGHT = { exposure: 3, threshold: 0.5 } as const;
+/** The adapted exposure's range by day. */
+const DAY_EXPOSURE = { lowest: 0.05, highest: 24 } as const;
 
 /** The hue of open shade, moss under a pale sky, and of the lights, the sun's warmth, at a luminance of 1. */
 const MOSS = d.vec3f(0.82, 1.08, 1.02);
 const WARM = d.vec3f(1.08, 1, 0.86);
 /**
+ * Moonlight's hue at a luminance of 1, a deep blue: by night the darkest of the picture loses its
+ * colour towards it, as eyes do in the dark, `MOONLIT_LOSS` of the way under a luminance of
+ * `MOONLIT_DIM[0]` and none over `MOONLIT_DIM[1]`. What a warm light reaches keeps its warmth,
+ * and the sky, bluer already, its own blue.
+ */
+const MOONLIT = d.vec3f(0.55, 0.92, 2.2);
+const MOONLIT_DIM = [0.008, 0.05] as const;
+const MOONLIT_LOSS = 0.5;
+/**
  * After the tone curve: a gentle S-curve for contrast, the shade towards
  * moss and the lights warmer, and warm lights, copper and lava, kept rich where the curve paled
  * them.
  */
-const grade = (color: d.v3f, _uv: d.v2f) => {
+const grade = (color: d.v3f, _uv: d.v2f, night: number) => {
   'use gpu';
   const encoded = std.sqrt(std.saturate(color));
   const curved = std.mix(encoded, encoded * encoded * (3 - 2 * encoded), 0.22);
@@ -198,7 +217,11 @@ const grade = (color: d.v3f, _uv: d.v2f) => {
   const warm = std.saturate((graded.x - graded.z) * 3);
   graded = std.max(std.mix(d.vec3f(grey), graded, 0.97 + 0.35 * light * warm), d.vec3f());
   const shade = 1 - std.smoothstep(0.02, 0.3, grey);
-  return graded * std.mix(d.vec3f(1), MOSS, shade * 0.35) * std.mix(d.vec3f(1), WARM, light * 0.6);
+  const lamplit = std.saturate(((graded.x - graded.z) / std.max(std.max(graded.x, graded.z), 1e-4) + 0.3) * 3);
+  const bluer = std.saturate((graded.z / std.max(graded.y, 1e-4) - 1.5) * 2);
+  const moonlit = night * MOONLIT_LOSS * (1 - std.smoothstep(MOONLIT_DIM[0], MOONLIT_DIM[1], grey));
+  graded = std.mix(graded, MOONLIT * grey, moonlit * (1 - std.max(lamplit, bluer)));
+  return graded * std.mix(d.vec3f(1), MOSS, shade * 0.35 * (1 - night)) * std.mix(d.vec3f(1), WARM, light * 0.6);
 };
 
 export interface Options {
@@ -238,6 +261,8 @@ export interface Options {
   readonly looks?: readonly string[];
   /** Where a shot founds the town and what it builds, rather than by the first monument with the land's houses. */
   readonly hamlet?: Pick<townOf.Needs, 'at'> & Pick<townOf.Options, 'uses'>;
+  /** Lets a star that lands in woods set them burning, with the light toy, as `?light&fire` asks. Default off. */
+  readonly fire?: boolean;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -293,8 +318,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
-  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : []);
-  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
+  // The fire's grid is made before the land and its trees, which read where it burnt
+  const fireGrid = options.fire && options.light ? fireOf.grid(root) : undefined;
+  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : [], fireGrid?.scorched);
+  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes, fireGrid?.scorched);
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
@@ -411,6 +438,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         pour: (at) => fluid.depthsAt(at[0]!, at[2]!) !== undefined && fluid.pour(at[0]!, at[2]!, { reach: 8, lava: 3, seconds: 14 }),
         tell: (words) => options.tell?.(words),
         spawn: SPAWN.position,
+        struck: (at) => fire?.ignite(at),
+      })
+    : undefined;
+  const fire = fireGrid
+    ? fireOf.create(root, fireGrid, {
+        view,
+        wetAt: fluid.wetAt,
+        scorch: (x0, z0, x1, z1) => terrain.scorch(x0, z0, x1, z1),
+        stamp: (shapes) => blocks.stamp(shapes, putOutTaken),
+        groundAt: (x, z) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : terrain.landAt(x, z)),
+        tell: (words) => options.tell?.(words),
       })
     : undefined;
   const dressing = toy && options.town && options.characters ? dressingOf.create(root, blocks, lamps) : undefined;
@@ -552,7 +590,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...(fire ? fire.drawings.map((drawing) => aloft.add(drawing)) : []), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -570,9 +608,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     get height() { return aa.region.height; },
   } : undefined;
   const glow = bloom.create(root, { source: aa, region: postRegion, bright: glowing });
-  const adapted = exposure.create(root, { source: aa, region: postRegion, settings: { lowest: 0.05, highest: 24 } });
-  /** The night the exposure was last set for: a dark scene keeps a low key and a capped exposure. */
+  const adapted = exposure.create(root, { source: aa, region: postRegion, settings: DAY_EXPOSURE });
+  /** The adapted exposure's range at a share of the night: the day's, closing to the night's fixed exposure. */
+  const exposureRange = (night: number) => ({
+    lowest: DAY_EXPOSURE.lowest + (NIGHT.exposure - DAY_EXPOSURE.lowest) * night,
+    highest: DAY_EXPOSURE.highest + (NIGHT.exposure - DAY_EXPOSURE.highest) * night,
+  });
+  /** The night the exposure was last set for: a dark scene keeps a low key and a fixed exposure. */
   let keyed = -1;
+  /** Whether a matched shot holds the exposure at a value. */
+  let exposureHeld = false;
+  /** How far into dusk bloom's threshold was last set for. */
+  let thresholdFor = -1;
   /** How much of the sky over the eye the canopy hides, as last looked, and as the exposure was last set for. */
   let shaded = 0;
   let keyedShade = 0;
@@ -599,6 +646,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   /** How white a big charge's burst turns the picture, from 0 to 1. */
   const whiteout = root.createUniform(d.f32);
+  /** The night the grade was last given, as the exposure was set for it. */
+  const nightGrade = root.createUniform(d.f32);
   let whitened = 0;
   const final = finish.create(root, {
     format: surface.format,
@@ -608,13 +657,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     exposure: adapted,
     grade: (color: d.v3f, uv: d.v2f) => {
       'use gpu';
-      return std.mix(grade(color, uv), d.vec3f(1, 0.98, 0.94), whiteout.$);
+      return std.mix(grade(color, uv, nightGrade.$), d.vec3f(1, 0.98, 0.94), whiteout.$);
     },
     settings: { vignette: 0.22, glowIntensity: 0.1 },
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, ...(fire ? [fire] : []), ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = options.stats ? performance.now() - compiling : 0;
 
   const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
@@ -694,6 +743,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (kind !== Kind.air) kinds.add(kind);
     }
     blocks.stamp(blastsOf.crater(at, radius, ++blasted), putOutTaken);
+    fire?.clear(at, radius);
     effects.blast(at, radius, [...kinds]);
     // Hot rock bleeds lava into the hole
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
@@ -744,6 +794,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (burns.length > terrainOf.BLASTS) burns.shift();
       terrain.burn(burns);
     }
+    fire?.clear(centre, BIG.radius);
     const away = Math.hypot(eye[0] - centre[0]!, eye[1] - centre[1]!, eye[2] - centre[2]!);
     const white = Math.max(faint, Math.min(1, 1 - (away - BIG.near) / (BIG.near * 5)));
     bursts.push({ at: centre, age: 0, reached: false, white, flash: look.flash });
@@ -839,7 +890,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   function fall(at: readonly number[]) {
     const charge: blastsOf.Charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
     shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
-    return () => burstBig(charge, STAR_WHITE, { plume: false, burns: true, flash: STAR_FLASH });
+    // Under a fire the woods burn as the fire spreads, not in the strike's wide scorch
+    return () => burstBig(charge, STAR_WHITE, { plume: false, burns: !fire, flash: STAR_FLASH });
   }
 
   /** Shapes the craters of big charges still falling, for as long as `budget` milliseconds. */
@@ -1127,7 +1179,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         const shapes = terraceOf(laid.hearth as [number, number, number], ground, laid.houses, toward);
         if (shapes.length) blocks.stamp(shapes);
       }
-      dressing?.update(laid, windowsLit, eye);
+      dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt);
       if (laid && laid.houses !== dwelt.houses) {
         dwelt.houses = laid.houses;
         dwelt.count = -1;
@@ -1138,6 +1190,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         shown.patch({ dwellings: dwellingsOf(laid.houses) });
       }
     }
+    fire?.update(frame.dt);
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
@@ -1152,6 +1205,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects.trail(eye, gliding ? velocity : calm, player.surge);
     birds.update(frame.dt, eye[0], eye[2]);
     effects.record(frame, player.position, dark);
+    fire?.record(frame);
     leaves?.record(frame);
     day.update(frozen.hour ? paused(frame) : frame);
     if (--canopyIn <= 0) {
@@ -1159,13 +1213,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       shaded = canopyOver(eye);
     }
     const night = day.night;
+    const dusk = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
+    if (Math.abs(dusk - thresholdFor) > 0.01) {
+      thresholdFor = dusk;
+      glow.settings.patch({ threshold: 1 + (NIGHT.threshold - 1) * dusk });
+    }
     if (Math.abs(night - keyed) > 0.01 || shaded !== keyedShade) {
       keyed = night;
       keyedShade = shaded;
       // Under a canopy by day the eye keeps a lower key, so a wood stays darker than the open
       const under = 1 - (1 - CANOPY.key) * shaded * (1 - keyed);
-      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, highest: 24 - 21 * keyed });
-      glow.settings.patch({ threshold: 1 - 0.75 * keyed });
+      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, ...(exposureHeld ? {} : exposureRange(keyed)) });
+      nightGrade.write(keyed);
     }
     if ((poolsIn -= frame.dt) <= 0) {
       poolsIn = POOL_LIGHT.every;
@@ -1236,6 +1295,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     town,
     /** The town's finer work and yards, with `?light&town`. */
     dressing,
+    /** The fire, with `?light&fire`. */
+    fire,
     put,
     /** Brush mode's tools, which index.ts drives. */
     brushes,
@@ -1379,7 +1440,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
     /** Holds the exposure at a value, as matched shots do; `undefined` lets it adapt again. */
     expose(value: number | undefined) {
-      adapted.settings.patch(value === undefined ? { lowest: 0.05, highest: 24 - 21 * keyed } : { lowest: value, highest: value });
+      exposureHeld = value !== undefined;
+      adapted.settings.patch(value === undefined ? exposureRange(keyed) : { lowest: value, highest: value });
     },
 
     /** Takes the picture as it is at once, after a jump of place or hour. */
@@ -1397,7 +1459,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [fire, dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

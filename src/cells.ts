@@ -73,6 +73,8 @@ export const Kind = {
   adobe: 29,
   /** A roof of split wooden shingles, in the woods and on high ground. */
   shingle: 30,
+  /** A wildfire's burnt tree: charcoal, near black, its top faces edged a faint warm brown. */
+  char: 31,
 } as const;
 
 /** Whether a kind is a town's building material, which the land never grows. */

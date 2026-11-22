@@ -1,6 +1,8 @@
 import { gltf } from '@typegpu/kit';
+import * as fireOf from './fire.ts';
 import * as web from '@typegpu/kit/web';
 import { Kind } from './cells.ts';
+import { facing } from './player.ts';
 import { PATTERNS } from './faces.ts';
 import { PARTS } from './people.ts';
 import { createScene, QUALITY, UPSCALE } from './scene.ts';
@@ -85,7 +87,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, fire: query.has('fire'), looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -105,6 +107,18 @@ web.host(
       const locked = () => document.pointerLockElement === canvas;
 
       const { brushes } = scene;
+      /** The land the view meets within 800 cells, as a star would strike it. */
+      const landAhead = () => {
+        const { player, terrain } = scene;
+        const way = facing(player.yaw, player.pitch);
+        const eye = player.eye;
+        for (let out = 4; out < 800; out += 2) {
+          const [x, y, z] = [eye[0] + way[0] * out, eye[1] + way[1] * out, eye[2] + way[2] * out];
+          const ground = terrain.heightAt(x, z);
+          if (ground !== undefined && y <= ground) return [Math.floor(x) + 0.5, ground, Math.floor(z) + 0.5];
+        }
+        return undefined;
+      };
       const lift = () => {
         if (!brushes.stroking) return;
         recorder.act('lift');
@@ -195,6 +209,17 @@ web.host(
               light.dawn();
               return scene.settle();
             }
+            // The fire's keys: K a star onto the land the view meets, I the fire ten times faster
+            const { fire } = scene;
+            if (fire && event.code === 'KeyK') {
+              const at = landAhead();
+              if (!at || !light.star(at)) ui.tell('No star can fall now');
+              return scene.settle();
+            }
+            if (fire && event.code === 'KeyI') {
+              fire.fast = !fire.fast;
+              return ui.tell(fire.fast ? 'Fire ×10' : 'Fire at its own pace');
+            }
           }
           const command = actions[event.code];
           if (command) {
@@ -282,6 +307,8 @@ web.host(
         for (const tick of brushes.ticks(frame.dt, scene.selected)) {
           session!.act('brush', undefined, tick);
           brushes.apply(tick);
+          // A lane cut or laid in stone breaks the fire's way
+          if (scene.fire && tick.brush !== 'smooth' && (tick.inverse || !fireOf.burns(tick.kind))) scene.fire.clear([tick.target.x, tick.target.y, tick.target.z], tick.radius);
         }
       }
       if (session!.on) {

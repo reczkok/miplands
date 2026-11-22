@@ -1,7 +1,7 @@
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { barky, Kind, SEA } from './cells.ts';
-import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, treeOf } from './land.ts';
+import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, kindOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, treeOf } from './land.ts';
 
 /**
  * Trees built from a recipe: wood as axis-aligned runs with a radius in sixteenths of a cell, and
@@ -66,6 +66,11 @@ const SQUARE = 1 << SQUARE_SHIFT;
 const MAX_TREES = 32;
 /** A stamp holds a cell in two bits, sixteen to a word: air, wood, leaf, or a leaf the dents may take. */
 const [WOODEN, LEAFY, DENTED] = [1, 2, 3];
+/** A tree word's bit for a tree a wildfire burnt: bare charcoal, keeping only wood `KEPT` sixteenths thick and over. */
+export const CHARRED = 1 << 16;
+export const KEPT = 6;
+/** Where `treeAt` packs a template's top over its foot into a tree word, over `CHARRED`. */
+export const TOP_SHIFT = 17;
 /**
  * The world's oaks: three sizes by `zoned`'s heights, 4 and 5, 6 and 7, and 8 and over, each in
  * `OAK_SEEDS` templates. A grove's square picks its seed so that no two neighbours share one.
@@ -1039,7 +1044,7 @@ export const libraryOf = (planted: readonly Planted[]) => {
  * a template of their own. The world picks its templates from the library by grove square. Their feet settle on the ground on the GPU, from the
  * land itself; everything else is built here, once.
  */
-export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
+export function create(root: TgpuRoot, planted: readonly Planted[] = [], scorched?: (xz: d.v2f) => number) {
   const { templates, OAKS } = libraryOf(planted);
   const GIANTS = OAKS + OAK_SIZES.length * OAK_SEEDS;
   const PALMS = GIANTS + GIANT_SIZES.length * GIANT_SEEDS;
@@ -1155,6 +1160,14 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
     }
     fellings.write(felledBytes);
   };
+  /** How far into a wildfire's burn a column lies, 2 where none came: the scene's fire's, or none. */
+  const scorchedAt =
+    scorched ??
+    // oxlint-disable-next-line no-unused-vars -- the fallback ignores the point
+    ((xz: d.v2f) => {
+      'use gpu';
+      return d.f32(2);
+    });
   /** Whether the world tree with its trunk at `trunk` was felled. */
   const felledAt = (trunk: d.v2i) => {
     'use gpu';
@@ -1270,7 +1283,8 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
     const template = word & 0xff;
     const code = codeAt(template, unturned(cell - foot, (word >>> 8) & 7));
     if (code === 0) return d.u32(0);
-    if (code === WOODEN) return read.$.templates[template].wood;
+    // A tree a wildfire took stands as charcoal
+    if (code === WOODEN) return std.select(read.$.templates[template].wood, d.u32(Kind.char), (word & CHARRED) !== 0);
     if (code === DENTED) {
       randf.seed3(std.floor(d.vec3f(cell) * 0.5) + 0.37);
       if (randf.sample() < 0.22) return d.u32(0);
@@ -1303,7 +1317,10 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
       const grown = tree.tall === GIANT_TALL;
       template = d.u32(GIANTS) + (d.u32(pick * 1.99) + std.select(d.u32(0), d.u32(2), grown)) * GIANT_SEEDS + d.u32((((square.x * 5 + square.y * 3) % GIANT_SEEDS) + GIANT_SEEDS) % GIANT_SEEDS);
     }
-    return template | (turn << 8) | (std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS) << 11);
+    // A tree a wildfire burnt to the ash stands bare, charcoal, its leaves and twigs gone
+    const charred = kindOf(under) === Kind.ash && scorchedAt(d.vec2f(trunk) + 0.5) < 1;
+    const leaves = std.select(std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS), d.u32(0), charred);
+    return template | (turn << 8) | (leaves << 11) | std.select(d.u32(0), d.u32(CHARRED), charred);
   };
   /** Whether a grove's tree, of the packed column `under`, gives way to a world recipe tree. */
   const replaces = (under: number) => {
@@ -1330,14 +1347,14 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
 
   /**
    * The world's recipe tree standing for the grove's tree whose trunk is `trunk` and its packed
-   * column `under`: its foot, and in w its word with its template's top over the foot from bit 16;
+   * column `under`: its foot, and in w its word with its template's top over the foot from `TOP_SHIFT`;
    * a w of 0 where none stands.
    */
   const treeAt = (trunk: d.v2i, under: number) => {
     'use gpu';
     const word = wordOf(trunk, under);
     if (word === 0) return d.vec4i(trunk.x, 0, trunk.y, 0);
-    return d.vec4i(trunk.x, heightOf(under), trunk.y, d.i32(word | (d.u32(read.$.templates[word & 0xff].high.y) << 16)));
+    return d.vec4i(trunk.x, heightOf(under), trunk.y, d.i32(word | (d.u32(read.$.templates[word & 0xff].high.y) << TOP_SHIFT)));
   };
 
   /**
@@ -1353,7 +1370,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
     for (let n = 0; n < 25; n++) {
       const oak = oakNear(square + d.vec2i(n % 5, std.intdiv(n, 5)) - 2);
       const rise = cell.y - oak.y;
-      if (oak.w === 0 || rise < LOWEST || rise >= d.i32(d.u32(oak.w) >>> 16)) continue;
+      if (oak.w === 0 || rise < LOWEST || rise >= d.i32(d.u32(oak.w) >>> TOP_SHIFT)) continue;
       for (let k = 0; k < 4; k++) {
         if (barky(kinds[k])) continue;
         const grown = kindIn(d.u32(oak.w), oak.xyz, cell + d.vec3i(k, 0, 0));

@@ -2353,6 +2353,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       return std.select(d.f32(-1e9), found.x + found.z, found.z > WET && found.y > y);
     },
+    /** The water over a world column's ground in the window, in cells deep, or 0 past it. */
+    wetAt: (column: d.v2i) => {
+      'use gpu';
+      if (!within(column - cornerOf())) return d.f32(0);
+      return held.$.columns[slotOf(column)].water;
+    },
     /** Whether a world column lies in the window, where the columns, not the sea's plane, hold the water. */
     inside: (column: d.v2i) => {
       'use gpu';

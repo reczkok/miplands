@@ -1,6 +1,7 @@
 import { bindings, cameras, environment, materials, passes, shading, type Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { d, std, tgpu, type TgpuBuffer, type TgpuRoot, type TgpuUniform, type UniformFlag } from 'typegpu';
+import type { Weather } from './sheet.ts';
 import { heightOf, seaOf, surfaceOf, wetOf } from './land.ts';
 import { HANDLES, LEVELS, levelReach, MARGIN, octaveOf, SPAN, WATERS, WETS, type Terrain } from './terrain.ts';
 import { topOf } from './runs.ts';
@@ -132,6 +133,8 @@ const AROUND = tgpu.const(d.arrayOf(d.vec4u, 8), [
 const STEPS = 12;
 const FIRST = 1;
 const GROWTH = 1.55;
+/** By night, the share of the sea's roughness and of the moon's light its glint off the sea keeps. */
+const MOON_GLINT = { sharper: 0.45, light: 0.05 } as const;
 /**
  * The mirror traces the land only this near, fading over the span: further off a step of the
  * depth buffer spans cells, so whether a ray finds a shore would change with every small move.
@@ -196,6 +199,8 @@ export function create(
     readonly mirrored: (from: d.v3f, direction: d.v3f) => d.v4f;
     /** The clouds before a pixel's land, by its place and depth, as light and what they let through. */
     readonly over: (uv: d.v2f, depth: number) => d.v4f;
+    /** The weather, for how far the night has come. */
+    readonly weather: TgpuBuffer<typeof Weather> & UniformFlag;
   },
   fluid: Fluid,
   shown: TgpuUniform<typeof Shown>,
@@ -614,6 +619,20 @@ export function create(
       reflection = std.mix(reflection, land.xyz, land.w * near);
     }
     return shading.surrounded(material, point, environment.irradiance(point.normal), reflection);
+  };
+
+  const weather = clouds.weather.as('uniform');
+  /**
+   * The light off the sea from one direction: by night the moon's, at `MOON_GLINT.sharper` of the
+   * sea's roughness and `MOON_GLINT.light` of its light, a narrow dim path rather than a blot;
+   * the lamps' as they fall.
+   */
+  const glint = (material: shading.Material, point: shading.Point, direction: d.v3f, radiance: d.v3f) => {
+    'use gpu';
+    const moon = std.select(d.f32(0), weather.$.night, std.dot(direction, shading.towardsSun()) > 0.99999);
+    const sharpened = shading.Material(material);
+    sharpened.roughness = material.roughness * std.mix(1, MOON_GLINT.sharper, moon);
+    return shading.pbr(sharpened, point, direction, radiance * std.mix(1, MOON_GLINT.light, moon));
   };
 
   /**
@@ -1226,7 +1245,7 @@ export function create(
       label: 'sea',
       pixelOf,
       color: passes.shaded,
-      inject: () => (cfg) => cfg.with(shading.ambient, mirror),
+      inject: () => (cfg) => cfg.with(shading.ambient, mirror).with(shading.reflect, glint),
       draw: (pass) => pass.draw(3),
     }),
   };

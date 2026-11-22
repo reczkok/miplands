@@ -4,9 +4,9 @@ import { boxShape, columnKey, mark, type House } from './houses.ts';
 
 type V3 = [number, number, number];
 
-/** The square's level part, and the band of wall round it. */
-const PLATFORM = 4.3;
-const WALL = 5.8;
+/** The square's level part and the band of wall round it, each a square this many cells out from the hearth. */
+const PLATFORM = 4;
+const WALL = 5;
 /** The least the land round the square must rise or fall before the square is terraced. */
 const RELIEF = 2;
 /** How far the steps run out, at most. */
@@ -62,14 +62,15 @@ export function terraceOf(hearth: V3, groundAt: (x: number, z: number) => number
     }
   }
 
-  for (let dz = -Math.ceil(WALL); dz <= Math.ceil(WALL); dz++) {
-    for (let dx = -Math.ceil(WALL); dx <= Math.ceil(WALL); dx++) {
-      const r = Math.hypot(dx, dz);
+  // Square, so its walls run straight between their corners
+  for (let dz = -WALL; dz <= WALL; dz++) {
+    for (let dx = -WALL; dx <= WALL; dx++) {
+      const r = Math.max(Math.abs(dx), Math.abs(dz));
       const [x, z] = [hx + dx, hz + dz];
       const key = columnKey(x, z);
       if (r > WALL || taken.has(key)) continue;
       const ground = top(x, z);
-      if (r <= PLATFORM + 0.01) {
+      if (r <= PLATFORM) {
         // The level: filled up to it from below, cleared above it, cobbled, but for the hearth's ring and coals
         for (let y = ground + 1; y < level; y++) mark(stone, x, y, z);
         const ring = Math.abs(dx) <= 1 && Math.abs(dz) <= 1;

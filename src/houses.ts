@@ -92,6 +92,8 @@ export interface Plot {
   footing?: number;
   /** A mill's power: sails on a tower on high ground, or a wheel in the water behind it, the mill on stilts. */
   mill?: 'wind' | 'water';
+  /** The height in the world a chapel's tower reaches at least, a few cells past the town's other roofs. */
+  reach?: number;
   /**
    * How far a building being built has gone, in courses up from its lowest; one without it stands
    * finished. `coursesOf` gives the courses in all.
@@ -183,7 +185,7 @@ export function lookOf(plot: Plot, roof: number): Look {
 }
 
 const totals = new Map<string, number>();
-const keyOf = (plot: Plot) => [plot.x, plot.z, plot.width, plot.depth, plot.facing, plot.storeys, plot.walls, plot.use, plot.style, plot.base, plot.under, plot.roof, plot.pitch, plot.across, plot.mill].join();
+const keyOf = (plot: Plot) => [plot.x, plot.z, plot.width, plot.depth, plot.facing, plot.storeys, plot.walls, plot.use, plot.style, plot.base, plot.under, plot.roof, plot.pitch, plot.across, plot.mill, plot.reach].join();
 
 /** The courses a plot's building takes to raise, from its lowest course to its chimney's top. */
 export function coursesOf(plot: Plot) {
@@ -397,6 +399,8 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
       if (v0 < 0) for (let u = 0; u < bw; u++) put(u, y0 - 1, v0, Kind.plank);
     }
     proxied(0, bw - 1, floor, eave - 1, 0, D - 1, wallKind(1, floor + 1, 0, 0, bw - 1, 0, D - 1));
+    // The chimney's place across the back: on the coast up the back gable to its apex, as Maison Cornec's
+    const stack = plot.style === 'coast' && !plot.across ? Math.floor((bw - 1) / 2) : Math.min(plot.chimney, bw - 2);
     // The door with a beam over it and steps up to it; over a bank it opens uphill at the back
     if (base === 'bank') {
       doorway(plot.door, D - 1, floor);
@@ -420,7 +424,7 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
         if (use !== 'workroom') window(bw - 1, sill, v, world(1, 0));
       }
       // An end window in each back bay, either side of the chimney, so the house shows a light from behind too
-      for (const u of bw >= 6 ? [1, bw - 2] : [Math.floor(bw / 2)]) if (Math.abs(u - plot.chimney) >= 1) window(u, sill, D - 1, world(0, 1));
+      for (const u of bw >= 6 ? [1, bw - 2] : [Math.floor(bw / 2)]) if (Math.abs(u - stack) >= 1) window(u, sill, D - 1, world(0, 1));
     }
     if (use === 'longhouse') {
       doorway(0, D - 4, floor);
@@ -446,7 +450,7 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
     if (look.flat && plot.storeys === 1) top = Math.max(top, eave + 2);
     if (!look.flat && !plot.across && bw >= 7 && look.pitch >= 1) window(Math.floor(bw / 2), eave + 1, -jetty, world(0, -1));
     // The chimney up the back wall, two cells over the roof where it passes, clear of a back door
-    let u = Math.min(plot.chimney, bw - 2);
+    let u = stack;
     if (base === 'bank' && u === plot.door) u = u > 1 ? u - 1 : u + 1;
     const through = roofOverAt(u, 0, bw - 1, eave);
     smoke = chimney(u, D - 1, floor, through);
@@ -470,8 +474,9 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
   } else if (use === 'sawpit') {
     // A roof on posts over a lined pit two cells deep, a log laid across it in the dressing
     eave = floor + STOREY;
+    // On dry ground the posts are peeled poles in the dressing, over footings
     for (const [u, v] of [[0, 0], [W - 1, 0], [0, D - 1], [W - 1, D - 1], [0, Math.floor(D / 2)], [W - 1, Math.floor(D / 2)]] as const) {
-      for (let y = Math.min(ground(u, v), floor) - 1; y < eave; y++) put(u, y, v, y < floor ? Kind.cobble : look.flat ? Kind.plank : Kind.wood, y < floor ? -1 : undefined);
+      for (let y = Math.min(ground(u, v), floor) - 1; y < (look.flat ? floor : eave); y++) put(u, y, v, y < floor ? Kind.cobble : Kind.wood, y < floor ? -1 : undefined);
     }
     const pu = Math.floor(W / 2);
     for (let v = 1; v < D - 1; v++) {
@@ -482,8 +487,8 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
       if (v > 1 && v < D - 2) for (let y = floor - 2; y < floor; y++) remove(pu, y, v);
       put(pu, floor - 3, v, Kind.plank, -1);
     }
-    for (let v = 0; v < D; v++) for (const u of [0, W - 1]) put(u, eave, v, Kind.plank);
-    // On dry ground a ramada: the plates carry a shade of thin poles, laid in the dressing
+    if (!look.flat) for (let v = 0; v < D; v++) for (const u of [0, W - 1]) put(u, eave, v, Kind.plank);
+    // On dry ground a ramada: posts, beams and a shade of thin poles, all laid in the dressing
     top = look.flat ? eave + 1 : roofOver(0, W - 1, 0, D - 1, eave + 1, Math.min(look.eave, 1));
     door = [pu, -1];
   } else if (use === 'boatshed') {
@@ -583,8 +588,8 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
     top = roofOver(0, W - 1, 0, D - 1, eave);
   } else if (use === 'chapel') {
     // A tall hall with its gable and a wide door to the street, high windows down its sides, a round
-    // one over the door and a bell under a little roof on the front gable; on dry ground a flat roof
-    // behind a front wall raised to hold the bell
+    // one over the door and a tower over the door, the town's landmark; on dry ground a flat roof
+    // behind a front wall that holds the bell, between two towers
     eave = floor + 5;
     footings(0, W - 1, 0, D - 1, floor, 1);
     walls(0, W - 1, 0, D - 1, floor, eave);
@@ -596,29 +601,52 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
     window(mid, floor + 4, 0, world(0, -1));
     window(mid, floor + 2, D - 1, world(0, 1));
     proxied(0, W - 1, floor, eave - 1, 0, D - 1, wallKind(1, floor + 1, 0, 0, W - 1, 0, D - 1));
+    // The towers rise 2 to 2.6 times a house's height, past the town's other roofs to `reach` where that stays within it
+    const reach = Math.min(floor + 18, plot.reach ?? 0);
     if (look.flat) {
       top = flat(0, W - 1, 0, D - 1, eave);
       for (let y = eave + 1; y < eave + 5; y++) for (let u = 1; u < W - 1; u++) put(u, y, 0, Kind.adobe);
       for (let y = eave + 2; y < eave + 4; y++) remove(mid, y, 0);
-      top = eave + 5;
+      // Two towers three across at the front corners, each with a belfry open to the front and its
+      // outer side and merlons at its corners
+      const belfry = Math.max(floor + 10, Math.min(reach - 4, floor + 13));
+      for (const u0 of [0, W - 3]) {
+        const out = u0 === 0 ? 0 : W - 1;
+        for (let y = eave + 1; y < belfry + 3; y++) {
+          for (let v = 0; v < 3; v++) {
+            for (let u = u0; u < u0 + 3; u++) {
+              const open = y >= belfry && y < belfry + 2 && ((u === u0 + 1 && v !== 2) || (u === out && v === 1));
+              if (open) remove(u, y, v);
+              else put(u, y, v, Kind.adobe);
+            }
+          }
+        }
+        for (const v of [0, 2]) for (const u of [u0, u0 + 2]) put(u, belfry + 3, v, Kind.adobe);
+        proxied(u0, u0 + 2, eave + 1, belfry + 2, 0, 2, Kind.adobe);
+      }
+      top = belfry + 4;
     } else {
       top = pitched(0, W - 1, 0, D - 1, eave, look.eave, gableKind, false);
-      // A square tower over the door, through the roof and past the ridge to an open belfry under a pointed cap
+      // A square stone tower five across over the door, through the roof and past the ridge to a
+      // belfry open between its corner piers, under a pyramid cap that overhangs it
       const apex = eave + Math.floor((mid + look.eave) * look.pitch + 1e-6);
-      const belfry = apex + 2;
-      const tower = wallKind(1, floor + 1, 0, 0, W - 1, 0, D - 1);
-      for (let y = eave; y < belfry + 2; y++) {
-        for (let v = 0; v < 3; v++) {
-          for (let u = mid - 1; u <= mid + 1; u++) {
-            const through = y >= belfry && (u === mid || v === 1);
-            if (through) remove(u, y, v);
-            else put(u, y, v, tower);
+      const belfry = Math.max(apex + 2, floor + 10, reach - 7);
+      const corner = (u: number, v: number) => Math.abs(u - mid) === 2 && (v === 0 || v === 4);
+      const tower = (u: number, v: number) => (stony ? (corner(u, v) ? Kind.stone : Kind.cobble) : wallKind(u - mid + 2, floor + 1, v, 0, 4, 0, 4));
+      for (let y = eave; y < belfry + 3; y++) {
+        for (let v = 0; v < 5; v++) {
+          for (let u = mid - 2; u <= mid + 2; u++) {
+            if (y >= belfry && y < belfry + 2 && !corner(u, v)) remove(u, y, v);
+            else put(u, y, v, tower(u, v));
           }
         }
       }
-      for (let v = 0; v < 3; v++) for (let u = mid - 1; u <= mid + 1; u++) put(u, belfry + 2, v, look.roof);
-      put(mid, belfry + 3, 1, look.roof);
-      top = Math.max(top, belfry + 4);
+      for (let ring = 3; ring >= 0; ring--) {
+        for (let v = 2 - ring; v <= 2 + ring; v++) for (let u = mid - ring; u <= mid + ring; u++) put(u, belfry + 6 - ring, v, look.roof);
+      }
+      proxied(mid - 2, mid + 2, eave, belfry + 2, 0, 4, tower(mid - 1, 0));
+      proxied(mid - 3, mid + 3, belfry + 3, belfry + 4, -1, 5, look.roof);
+      top = Math.max(top, belfry + 7);
     }
     door = [mid, -1];
   } else if (use === 'well') {

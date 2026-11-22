@@ -3,9 +3,10 @@ import { meshes } from '@typegpu/kit/geometry';
 import { type TgpuRoot } from 'typegpu';
 import { mat3, quat } from 'wgpu-matrix';
 import type { Blocks } from './blocks.ts';
+import { WHEEL_OUT } from './buildings.ts';
 import { Kind, SEA } from './cells.ts';
 import { householdOf, NEAR_LEVEL, plotRandom, windowLight } from './households.ts';
-import { cellOf, columnKey, dwelt, middleOf, STOREY, STYLES, type House } from './houses.ts';
+import { cellOf, columnKey, dwelt, middleOf, STOREY, STYLES, type House, type Style } from './houses.ts';
 import { COLORS } from './land.ts';
 import { looks, nightLook } from './look.ts';
 
@@ -59,15 +60,18 @@ const GLOW_FROM = 40;
 /** The most light pools `night-b` adds, beside the hearth's, so the lamps' table keeps room. */
 const POOLS = 6;
 /** A plain window's light at full dusk, which the households' light tints. */
-const LIGHT: V3 = [1.4, 0.66, 0.24];
+const LIGHT: V3 = [0.75, 0.465, 0.25];
 /** A forge's coals, lit by day as by night, and a shrine's candle. */
 const FORGE: V3 = [2.6, 0.75, 0.18];
 const CANDLE: V3 = [2.4, 1.3, 0.5];
 const FORGE_POOL = { color: [1, 0.45, 0.15] as V3, intensity: 3, range: 6 };
 const FISH: V3 = [0.42, 0.42, 0.4];
+/** How fast a water wheel turns, in radians a second. */
+const WHEEL_TURN = 0.6;
 const SAILCLOTH: V3 = [0.62, 0.56, 0.46];
-const WEATHERED: V3 = [0.4, 0.33, 0.24];
 const BRUSH: V3 = [0.3, 0.27, 0.16];
+/** Peeled poles bleached by the sun, as a ramada's are. */
+const PEELED: V3 = [0.72, 0.66, 0.56];
 const BRONZE: V3 = [0.32, 0.2, 0.08];
 const CANOPIES: V3[] = [
   [0.5, 0.12, 0.08],
@@ -83,6 +87,32 @@ const PRODUCE: V3[] = [
 ];
 /** How far from the eye a building's fine work shows; past it the cells and stand-ins carry it. */
 const FADE = 80;
+
+/** The small work a house can show near its door, read at six to ten cells. */
+type Detail = 'frame' | 'plinth' | 'shutters' | 'mullions' | 'herbs' | 'bench' | 'tails' | 'brackets' | 'boxes' | 'logs' | 'ladder' | 'horno' | 'rack';
+/**
+ * Each style's details, after its references: Bayleaf's oak mullions, framed door and herb garden
+ * and Long Wittenham's rubble base on the meadow; Ieud's river-stone base, rafter tails and shutter
+ * pairs in the woods; Maison Cornec's granite door surround and bench on the coast; Taos' ladders,
+ * hornos and pole racks on dry ground; Ballenberg's eaves brackets, window band and log store high
+ * up and in the snow. Every house frames its door and takes two or three of the rest, never the
+ * same set as a house near it.
+ */
+const DETAILS: Record<Style, readonly Detail[]> = {
+  meadow: ['plinth', 'mullions', 'herbs', 'bench'],
+  woods: ['plinth', 'tails', 'shutters', 'logs'],
+  coast: ['plinth', 'shutters', 'bench'],
+  dry: ['ladder', 'horno', 'rack'],
+  high: ['plinth', 'brackets', 'boxes', 'logs', 'shutters'],
+  snow: ['plinth', 'brackets', 'logs', 'shutters'],
+};
+/** How near another house may stand and still not share a house's details. */
+const NEIGHBOURS = 16;
+const CLAY: V3 = [0.4, 0.17, 0.08];
+const GRANITE: V3 = [0.4, 0.39, 0.37];
+const HERBS: V3[] = [[0.2, 0.24, 0.09], [0.3, 0.25, 0.12], [0.16, 0.19, 0.07]];
+const FLOWERS: V3[] = [[0.6, 0.04, 0.03], [0.68, 0.2, 0.3], [0.72, 0.68, 0.62]];
+const CHILE: V3 = [0.48, 0.06, 0.03];
 
 /** The table of point lights the pools go into, as the scene's lamps are. */
 export interface Lamps<Id> {
@@ -106,6 +136,12 @@ function turned(yaw: number, tilt = 0, out: Q = quat.create() as Q): Q {
   return out;
 }
 
+/** Rotates a quaternion about the vertical by `yaw`, then about its own x by `pitch`. */
+function tipped(yaw: number, pitch: number): Q {
+  const out = turned(yaw);
+  return quat.multiply(out, quat.fromAxisAngle([1, 0, 0], pitch), out) as Q;
+}
+
 export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
   const cube = meshes.box();
   const log = meshes.cylinder({ radius: 0.5, height: 1, radialSegments: 8 });
@@ -122,8 +158,32 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
   let forges: V3[] = [];
   /** Each building's rows with their sizes, hidden past `FADE` from the eye, and the group rows go into now. */
   let groups: { at: V3; rows: { id: instances.Id; scale: V3 }[]; hidden: boolean }[] = [];
+  /** The water wheels' rims, spokes and paddles, each with its building's group and its ends as the wheel has turned. */
+  let wheels: { group: (typeof groups)[number]; rows: { id: instances.Id; ends: (turn: number) => [V3, V3] }[] }[] = [];
+  let wheelTurn = 0;
   let group: { id: instances.Id; scale: V3 }[] | undefined;
   let shading = -1;
+  /** The houses dressed so far with their details, so no two neighbours share a set. */
+  let chosen: { at: [number, number]; key: string }[] = [];
+  /** Each house's details past its door's frame, for shots. */
+  const kits = new Map<House, readonly Detail[]>();
+  /** A house's details: its door's frame and two or three of its style's, a set no house near it took. */
+  function detailsOf(house: House, random: () => number) {
+    const options = [...DETAILS[house.plot.style ?? 'meadow']];
+    const [mx, mz] = middleOf(house.plot);
+    const near = new Set(chosen.filter(({ at }) => Math.hypot(at[0] - mx, at[1] - mz) < NEIGHBOURS).map(({ key }) => key));
+    let picked: Detail[] = [];
+    for (let tries = 0; tries < 16 && (tries === 0 || near.has(picked.join())); tries++) {
+      for (let n = options.length - 1; n > 0; n--) {
+        const k = Math.floor(random() * (n + 1));
+        [options[n], options[k]] = [options[k]!, options[n]!];
+      }
+      picked = options.slice(0, options.length > 2 && random() < 0.5 ? 3 : 2).sort();
+    }
+    chosen.push({ at: [mx, mz], key: picked.join() });
+    kits.set(house, picked);
+    return new Set<Detail>(['frame', ...picked]);
+  }
   /** The houses and site last dressed. */
   let built: House[] = [];
   let siteWas: House | undefined;
@@ -166,22 +226,29 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     return id;
   };
 
-  /** A block from `a` to `b`, `w` across and `d` deep about its length, its depth facing `out`. */
   const along = [0, 0, 0] as V3;
   const spin = quat.create() as Q;
-  const beam = (a: V3, b: V3, w: number, d: number, color: V3, mesh = box, roughness = 0.85) => {
-    along[0] = b[0] - a[0];
-    along[1] = b[1] - a[1];
-    along[2] = b[2] - a[2];
+  const middle = [0, 0, 0] as V3;
+  /** A block from `a` to `b`: where it stands and how it turns, into `middle` and `spin`, and its length. */
+  const pose = (a: V3, b: V3) => {
+    for (let i = 0; i < 3; i++) {
+      along[i] = b[i]! - a[i]!;
+      middle[i] = (a[i]! + b[i]!) / 2;
+    }
     const length = Math.hypot(...along);
     quat.rotationTo(UP, [along[0] / length, along[1] / length, along[2] / length], spin);
+    return length;
+  };
+  /** A block from `a` to `b`, `w` across and `d` deep about its length, its depth facing `out`. */
+  const beam = (a: V3, b: V3, w: number, d: number, color: V3, mesh = box, roughness = 0.85) => {
+    const length = pose(a, b);
     for (let k = 0; k <= Math.ceil(length); k++) {
       const f = k / Math.ceil(length);
       const y = a[1] + along[1] * f;
       stand(a[0] + along[0] * f, a[2] + along[2] * f, y - w / 2, y + w / 2);
     }
     stood = true;
-    const id = add(mesh, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2], spin, [w, length, d], color, roughness);
+    const id = add(mesh, [...middle], spin, [w, length, d], color, roughness);
     stood = false;
     return id;
   };
@@ -222,9 +289,18 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         for (let row = 0; row < 3; row++) for (let n = 0; n < 3 - row; n++) along(-1.1 - n * 0.75 - row * 0.37, floor + 0.38 + row * 0.66, 0.8, D - 0.8, 0.36, n % 2 ? BARK : scaled(BARK, 1.25));
         for (let k = 0; k < 7; k++) add(box, at(W + 1.1, floor + 0.08 + k * 0.12, D / 2), turned(yaw, (random() - 0.5) * 0.02), [1.2, 0.1, D - 2], scaled(TIMBER, 1.9 + random() * 0.3), 0.9);
         if (plot.style && STYLES[plot.style].flat) {
-          // A ramada's shade: peeled poles across the plates, close enough to dapple the pit, brush over them
-          for (let t = 0.2; t < D - 0.1; t += 0.32) beam(at(-0.35, house.eave + 1.08, t), at(W + 0.35, house.eave + 1.08, t), 0.13, 0.13, scaled(WEATHERED, 0.85 + random() * 0.3), round, 0.9);
-          for (let k = 0; k < 9; k++) add(box, at(0.6 + random() * (W - 1.2), house.eave + 1.2, 0.5 + random() * (D - 1)), turned(yaw + random() * 3), [1.6, 0.06, 0.5], scaled(BRUSH, 0.8 + random() * 0.4), 0.95);
+          // A ramada as Taos builds them: sun-bleached peeled posts, each a little askew, two beams along
+          // their tops, and thin poles across them far enough apart that the sky shows between, a few
+          // armfuls of brush thrown over
+          const peeled = () => scaled(PEELED, 0.9 + random() * 0.2);
+          const shade = house.eave + 1;
+          for (const [s, t] of [[0.5, 0.5], [W - 0.5, 0.5], [0.5, D - 0.5], [W - 0.5, D - 0.5], [0.5, Math.floor(D / 2) + 0.5], [W - 0.5, Math.floor(D / 2) + 0.5]] as const) {
+            const lean = (random() - 0.5) * 0.12;
+            beam(at(s, floor - 0.3, t), at(s + lean, shade - 0.1, t + lean), 0.24, 0.24, peeled(), round, 0.9);
+          }
+          for (const s of [0.5, W - 0.5]) beam(at(s, shade, -0.4), at(s, shade, D + 0.4), 0.22, 0.22, peeled(), round, 0.9);
+          for (let t = 0.1; t < D; t += 0.8) beam(at(-0.3, shade + 0.18, t + (random() - 0.5) * 0.15), at(W + 0.3, shade + 0.18, t + (random() - 0.5) * 0.15), 0.1, 0.1, peeled(), round, 0.9);
+          for (let k = 0; k < 3; k++) add(box, at(1 + random() * (W - 2), shade + 0.3, 1 + random() * (D - 2)), turned(yaw + random() * 3), [1.2, 0.08, 0.6], scaled(BRUSH, 0.8 + random() * 0.4), 0.95);
         }
         break;
       }
@@ -313,19 +389,34 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
             add(box, tip(3.3, 0.43), turned(yaw, angle), [3.7, 0.8, 0.02], SAILCLOTH, 0.95);
           }
         } else {
-          // A wheel on the right wall at the back, its lower half in the water: an axle into the mill,
-          // two rims with their spokes, paddles between them, and the race over its top
+          // A wheel out behind the mill, its foot a cell deep in the water: its axle on a frame of posts out
+          // of the water, a plank bridge and the shaft back to the mill, two rims with their spokes,
+          // paddles between them, and the race over its top
           const r = 2.3;
-          const y = Math.max(SEA + 1.2, floor - 1.2);
-          const tc = D - 1.4;
-          const on = (a: number, out: number, radius = r) => at(W + out, y + Math.sin(a) * radius, tc + Math.cos(a) * radius);
-          beam(at(W - 0.2, y, tc), at(W + 1.4, y, tc), 0.3, 0.3, BARK, round);
-          const dark = scaled(TIMBER, 0.7);
-          for (const out of [0.35, 1.05]) {
-            for (let k = 0; k < 16; k++) beam(on((k * Math.PI) / 8, out), on(((k + 1) * Math.PI) / 8, out), 0.14, 0.12, dark);
-            for (let k = 0; k < 4; k++) beam(on((k * Math.PI) / 4 + 0.2 + Math.PI, out), on((k * Math.PI) / 4 + 0.2, out), 0.12, 0.1, dark);
+          const y = SEA + 1.35;
+          const tc = D + WHEEL_OUT + 0.4;
+          const s0 = W - 0.5;
+          const on = (a: number, out: number, radius = r) => at(s0 - 0.7 + out, y + Math.sin(a) * radius, tc + Math.cos(a) * radius);
+          beam(at(s0 - 1, y, tc), at(s0 + 1, y, tc), 0.3, 0.3, BARK, round);
+          for (const side of [-0.85, 0.85]) {
+            beam(at(s0 + side, SEA - 1.2, tc), at(s0 + side, y + 0.2, tc), 0.24, 0.24, scaled(TIMBER, 0.7));
+            beam(at(s0 + side, SEA - 1.2, tc - r - 0.4), at(s0 + side, floor - 0.1, tc - r - 0.4), 0.2, 0.2, scaled(TIMBER, 0.7));
           }
-          for (let k = 0; k < 12; k++) beam(on((k * Math.PI) / 6, 0.7, r - 0.55), on((k * Math.PI) / 6, 0.7, r + 0.05), 0.06, 0.82, wood);
+          add(box, at(s0 - 1.2, floor - 0.15, (D + tc - r - 0.2) / 2), turned(yaw), [0.9, 0.12, tc - r - 0.2 - D], wood);
+          beam(at(s0 - 1.2, y, D), at(s0 - 1.2, y, tc), 0.22, 0.22, BARK, round);
+          const dark = scaled(TIMBER, 0.7);
+          const wheel: (typeof wheels)[number] = { group: groups.at(-1)!, rows: [] };
+          wheels.push(wheel);
+          /** A part of the wheel from angle `a0` at `r0` to `a1` at `r1`, `out` from the wall, turning with it. */
+          const part = (a0: number, r0: number, a1: number, r1: number, out: number, w: number, d: number, color: V3) => {
+            const ends = (turn: number): [V3, V3] => [on(a0 - turn, out, r0), on(a1 - turn, out, r1)];
+            wheel.rows.push({ id: beam(...ends(0), w, d, color), ends });
+          };
+          for (const out of [0.35, 1.05]) {
+            for (let k = 0; k < 16; k++) part((k * Math.PI) / 8, r, ((k + 1) * Math.PI) / 8, r, out, 0.14, 0.12, dark);
+            for (let k = 0; k < 4; k++) part((k * Math.PI) / 4 + 0.2 + Math.PI, r, (k * Math.PI) / 4 + 0.2, r, out, 0.12, 0.1, dark);
+          }
+          for (let k = 0; k < 12; k++) part((k * Math.PI) / 6, r - 0.55, (k * Math.PI) / 6, r + 0.05, 0.7, 0.06, 0.82, wood);
           add(box, on(Math.PI / 2, 0.7, r + 0.35), turned(yaw), [0.8, 0.12, 0.9], wood);
           add(box, on(Math.PI / 2, 0.7, r + 0.42), turned(yaw), [0.7, 0.04, 0.7], WATER, 0.1);
         }
@@ -334,7 +425,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       case 'chapel': {
         // The bell, hung from a yoke in its opening high on the front wall, or in the tower's belfry
         const mid = Math.floor(W / 2) + 0.5;
-        const [yoke, t] = plot.style && STYLES[plot.style].flat ? [house.top - 1.2, 0.5] : [house.top - 2.2, 1.5];
+        const [yoke, t] = plot.style && STYLES[plot.style].flat ? [house.eave + 3.8, 0.5] : [house.top - 5.2, 2.5];
         beam(at(mid - 0.5, yoke, t), at(mid + 0.5, yoke, t), 0.12, 0.12, scaled(TIMBER, 0.8));
         add(round, at(mid, yoke - 0.35, t), turned(0), [0.36, 0.32, 0.36], BRONZE, 0.35);
         add(round, at(mid, yoke - 0.7, t), turned(0), [0.56, 0.42, 0.56], BRONZE, 0.35);
@@ -390,6 +481,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     const styleOf = (storey: number) => (plot.walls === 'mixed' ? (storey === 0 ? 'stone' : 'timber') : plot.walls);
     const stoneColor = colorOf(Kind.stone);
     const timber = scaled(TIMBER, 0.9 + random() * 0.25);
+    const kit = dwelt(use) && looks('depth-b') ? detailsOf(house, random) : new Set<Detail>();
 
     if (looks('depth-a') && dwelt(use)) {
       for (let storey = 0; storey < plot.storeys; storey++) {
@@ -453,8 +545,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     }
 
     if (looks('depth-b') && dwelt(use)) {
-      const shutters = random() < 0.6;
-      const shutterColor: V3 = random() < 0.5 ? [0.12, 0.17, 0.12] : [0.2, 0.09, 0.06];
+      const shutterColor: V3 = random() < 0.5 ? [0.07, 0.11, 0.07] : [0.12, 0.055, 0.035];
       for (const window of house.windows) {
         const [u, v] = [window.cell[0], window.cell[2]];
         const [lu, lv] = (() => {
@@ -466,13 +557,31 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         const y = window.cell[1];
         const stone = styleOf(Math.floor((y - floor) / STOREY)) === 'stone' || y >= eave;
         const light = windowLight(house, window, LIGHT, NEAR_LEVEL);
-        // The pane set into the opening, its glazing bars, a sill out front and a lintel over it
+        // The pane set into the opening, its glazing bars or Bayleaf's three oak mullions, a sill out
+        // front and a lintel over it
         onto(wall, a, y + 0.5, -INSET - 0.04, [1, 1, 0.08], GLASS, 0.2, 0, box, light);
-        onto(wall, a, y + 0.5, -INSET + 0.02, [0.07, 0.96, 0.04], timber);
-        onto(wall, a, y + 0.55, -INSET + 0.02, [0.96, 0.07, 0.04], timber);
+        if (kit.has('mullions')) for (const k of [-0.3, 0, 0.3]) onto(wall, a + k, y + 0.5, -INSET + 0.04, [0.11, 0.96, 0.1], scaled(TIMBER, 1.3));
+        else {
+          onto(wall, a, y + 0.5, -INSET + 0.02, [0.07, 0.96, 0.04], timber);
+          onto(wall, a, y + 0.55, -INSET + 0.02, [0.96, 0.07, 0.04], timber);
+        }
         onto(wall, a, y - 0.05, 0.1 - INSET / 2, [1.2, 0.12, INSET + 0.2], stone ? stoneColor : timber, 0.9);
         onto(wall, a, y + 1.08, PROUD / 2, [1.3, 0.16, PROUD], stone ? stoneColor : timber, 0.9);
-        if (shutters && y < eave) for (const side of [-1, 1]) onto(wall, a + side * 0.78, y + 0.5, 0.05, [0.5, 0.95, 0.07], shutterColor);
+        if (kit.has('shutters') && y < eave) {
+          // Boarded leaves with a ledge across each, open flat beside the window or closed over it
+          const shut = random() < 0.35;
+          for (const side of [-1, 1]) {
+            const [k, o] = shut ? [side * 0.25, -0.05] : [side * 0.78, 0.05];
+            onto(wall, a + k, y + 0.5, o, [shut ? 0.48 : 0.5, 0.95, 0.07], shutterColor);
+            for (const lift of [0.2, 0.8]) onto(wall, a + k, y + lift, o + 0.05, [0.44, 0.1, 0.04], scaled(shutterColor, 0.7));
+          }
+        }
+        if (kit.has('boxes') && y < eave && wall.name !== 'back') {
+          // A window box on brackets under the sill, red and pink geraniums in it
+          onto(wall, a, y + 0.06, 0.32, [1.1, 0.26, 0.3], timber);
+          onto(wall, a, y + 0.22, 0.32, [1, 0.1, 0.26], LEAVES, 0.9);
+          for (let n = 0; n < 4; n++) onto(wall, a - 0.36 + n * 0.24, y + 0.3, 0.3 + (n % 2) * 0.05, [0.2, 0.16, 0.2], FLOWERS[(n + Math.floor(random() * 2)) % FLOWERS.length]!, 0.8);
+        }
       }
       // The door's leaf set back in its opening, and its lintel
       const front = walls[0];
@@ -512,6 +621,197 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         }
       }
     }
+
+    /**
+     * A house's details near its door and along its eaves, from its style's `DETAILS`, and for every
+     * house the ridge capped and the chimney's cap and pots, which carry it from further off.
+     */
+    function details() {
+      const pitch = plot.pitch ?? style?.pitch ?? 1;
+      const over = style?.eave ?? 1;
+      const ends = Math.min(over, 1);
+      const across = plot.across === true;
+      const jetty = plot.use === 'hall' && plot.walls === 'timber' && plot.storeys === 2 ? 1 : 0;
+      const eaves = across ? [walls[0], walls[1]] : [walls[2], walls[3]];
+      const gables = across ? [walls[2], walls[3]] : [walls[0], walls[1]];
+      const [bx, bz] = cellOf(plot, plot.door, D);
+      const doorWall = Math.floor(house.door[0]) === bx && Math.floor(house.door[2]) === bz ? walls[1] : walls[0];
+      const groundAt = (p: V3) => {
+        const [x, z] = [Math.floor(p[0]), Math.floor(p[2])];
+        return blocks.holds(x, z) ? blocks.ground(x, z) : house.door[1];
+      };
+      const dark = scaled(TIMBER, 0.85);
+      const pale = scaled(PEELED, 0.85);
+      /** The underside of the roof over the `s`th cell along a gable `L` long. */
+      const underRoof = (s: number, L: number) => {
+        const u = Math.floor(s);
+        const e = Math.min(u + over, L - 1 + over - u);
+        const heightAt = (e: number) => eave + Math.floor(e * pitch + 1e-6);
+        return Math.max(eave, Math.min(heightAt(e - 1) + 1, heightAt(e)));
+      };
+
+      if (kit.has('frame')) {
+        // The door's frame and lintel, granite on stone walls as at Maison Cornec, a peeled pole over a
+        // Taos doorway, and a threshold stone on its step
+        const d0 = plot.door;
+        if (flat) beam(onWall(doorWall, d0 - 0.45, floor + 2.12, 0.08), onWall(doorWall, d0 + 1.45, floor + 2.12, 0.08), 0.24, 0.24, pale, round, 0.9);
+        else {
+          const color = styleOf(0) === 'stone' ? GRANITE : scaled(TIMBER, 0.7);
+          for (const k of [-0.1, 1.1]) onto(doorWall, d0 + k, floor + 1.02, 0.06, [0.2, 2.04, 0.12], color, 0.9);
+          onto(doorWall, d0 + 0.5, floor + 2.14, 0.08, [1.5, 0.26, 0.16], color, 0.9);
+        }
+        const step = Math.min(floor, groundAt(onWall(doorWall, d0 + 0.5, 0, 0.5)));
+        if (step >= floor - 1) onto(doorWall, d0 + 0.5, step + 0.03, 0.36, [1.3, 0.12, 0.7], scaled(stoneColor, 0.85), 0.9);
+      }
+      if (kit.has('plinth')) {
+        // A dark course along the foot of the walls: Long Wittenham's rubble, Ieud's river stones one by one
+        for (const wall of walls) {
+          const L = wall.length;
+          const runs = wall === doorWall ? [[-0.2, plot.door - 0.05], [plot.door + 1.05, L + 0.2]] : [[-0.2, L + 0.2]];
+          for (const [a0, a1] of runs as [number, number][]) {
+            if (plot.style !== 'woods') {
+              if (a1 > a0) onto(wall, (a0 + a1) / 2, floor - 0.2, 0.08, [a1 - a0, 0.84, 0.16], scaled(stoneColor, 0.45), 0.95);
+              continue;
+            }
+            for (const [y, h] of [[floor - 0.6, 0.44], [floor - 0.12, 0.44]] as const) {
+              for (let a = a0 + (y > floor - 0.3 ? 0.2 : 0); a < a1 - 0.25; ) {
+                const w = Math.min(0.5 + random() * 0.45, a1 - a);
+                onto(wall, a + w / 2, y + (random() - 0.5) * 0.06, 0.1, [w - 0.06, h - 0.04 + random() * 0.08, 0.2], scaled(stoneColor, 0.3 + random() * 0.3), 0.95);
+                a += w;
+              }
+            }
+          }
+        }
+      }
+      if (kit.has('bench')) {
+        // A bench beside the door: a granite slab on two blocks on the coast, a plank on legs elsewhere
+        const c = doorWall.length - plot.door - 1 >= 2.4 ? plot.door + 2.3 : plot.door - 1.3;
+        if (c > 0.8 && c < doorWall.length - 0.8) {
+          const g = groundAt(onWall(doorWall, c, 0, 0.4));
+          const stone = plot.style === 'coast';
+          const color = stone ? GRANITE : scaled(TIMBER, 1.5);
+          onto(doorWall, c, g + 0.42, 0.36, [1.6, 0.1, 0.44], color, 0.9);
+          for (const k of [-0.6, 0.6]) onto(doorWall, c + k, g + 0.19, 0.36, [stone ? 0.3 : 0.12, 0.38, 0.36], color, 0.9);
+        }
+      }
+      if (kit.has('herbs')) {
+        // Bunches of herbs from the garden drying on a peg rail beside the door
+        const c = plot.door >= 1 ? plot.door - 0.5 : plot.door + 1.5;
+        onto(doorWall, c, floor + 2.02, 0.1, [0.74, 0.05, 0.05], scaled(TIMBER, 0.8));
+        for (let n = 0; n < 3; n++) onto(doorWall, c - 0.24 + n * 0.24, floor + 1.76, 0.12, [0.15, 0.44, 0.12], HERBS[n]!, 0.95, (random() - 0.5) * 0.2);
+      }
+      if (!flat && over > 0 && (kit.has('tails') || kit.has('brackets'))) {
+        // Rafter tails out under the eaves; on high ground a strut under every other one, and the
+        // purlins' ends out under each verge on struts of their own, as on Ballenberg's farmhouse
+        const struts = kit.has('brackets');
+        for (const wall of eaves) {
+          for (let a = 0.5 - ends; a < wall.length + ends; a += struts ? 2 : 1) {
+            onto(wall, a, eave - 0.12, (over + 0.15) / 2, [0.17, 0.22, over + 0.15], dark);
+            if (struts && a > 0 && a < wall.length) beam(onWall(wall, a, eave - 1.3, 0.05), onWall(wall, a, eave - 0.2, over - 0.3), 0.15, 0.15, dark);
+          }
+        }
+        if (struts) {
+          for (const wall of gables) {
+            const L = wall.length;
+            for (const s of [0.5, L / 2, L - 0.5]) {
+              const y = underRoof(s, L);
+              onto(wall, s, y - 0.16, (ends + 0.3) / 2, [0.22, 0.3, ends + 0.3], dark);
+              beam(onWall(wall, s, y - 1.3, 0.05), onWall(wall, s, y - 0.3, ends), 0.14, 0.14, dark);
+            }
+          }
+        }
+      }
+      if (kit.has('logs')) {
+        // A log store against a wall with no low window, the cut ends stacked out, under a lean-to roof on two posts
+        for (const wall of [...gables, ...eaves]) {
+          if (wall === doorWall) continue;
+          let c = -1;
+          for (let a = 1; a + 3 <= wall.length - 1 && c < 0; a++) {
+            let clear = true;
+            for (let k = a; k < a + 3; k++) for (const y of [floor, floor + 1]) if (open(...cellAlong(wall, k), y)) clear = false;
+            if (clear) c = a + 1.5;
+          }
+          if (c < 0) continue;
+          const g = groundAt(onWall(wall, c, 0, 0.8));
+          const out = tipped(wall.yaw, Math.PI / 2);
+          for (let row = 0; row < 4; row++) {
+            for (let n = 0; n < 7; n++) {
+              const d = 0.28 + random() * 0.06;
+              add(round, onWall(wall, c - 1.04 + n * 0.32 + (row % 2) * 0.16, g + 0.16 + row * 0.29, 0.42), out, [d, 0.72, d], scaled(PEELED, 0.6 + random() * 0.3), 0.9);
+            }
+          }
+          for (const k of [-1.25, 1.25]) onto(wall, c + k, g + 0.9, 0.95, [0.14, 1.8, 0.14], scaled(TIMBER, 1.1));
+          add(box, onWall(wall, c, g + 1.85, 0.55), tipped(wall.yaw, 0.3), [2.8, 0.08, 1.35], scaled(TIMBER, 1.3), 0.9);
+          break;
+        }
+      }
+      if (kit.has('ladder')) {
+        // A Taos ladder up the front to the roof, its poles standing on past the top
+        const a = plot.door < W / 2 ? W - 1.2 : 1.2;
+        const g = house.door[1];
+        const top = (plot.storeys === 2 ? floor + STOREY + 1 : eave + 1) + 1.1;
+        for (const k of [-0.28, 0.28]) beam(onWall(walls[0], a + k, g, 1.1), onWall(walls[0], a + k, top, 0.1), 0.1, 0.1, pale, round, 0.9);
+        for (let y = g + 0.4; y < top - 1.1; y += 0.4) {
+          const o = 1.1 - ((y - g) / (top - g)) * 1;
+          beam(onWall(walls[0], a - 0.3, y, o), onWall(walls[0], a + 0.3, y, o), 0.06, 0.06, pale, round, 0.9);
+        }
+      }
+      const [hornoSide, rackSide] = plot.door < W / 2 ? [walls[3], walls[2]] : [walls[2], walls[3]];
+      if (kit.has('horno')) {
+        // A beehive oven of earth beside the house, its mouth facing away
+        const a = Math.min(2, D - 1.5);
+        const p = onWall(hornoSide, a, 0, 1.6);
+        const g = groundAt(p);
+        const clay = scaled(colorOf(Kind.adobe), 0.92);
+        for (const [r, h, y] of [[1.5, 0.45, 0.22], [1.36, 0.4, 0.62], [1.08, 0.34, 0.97], [0.68, 0.26, 1.25]] as const) add(round, [p[0], g + y, p[2]], turned(0), [r, h, r], clay, 0.95);
+        onto(hornoSide, a, g + 0.55, 2.28, [0.42, 0.42, 0.06], [0.03, 0.025, 0.02], 0.95);
+      }
+      if (kit.has('rack')) {
+        // A rack of peeled poles beside the house, chile and corn hung along its lower rail
+        const c = Math.min(2.5, D - 1.5);
+        const g = groundAt(onWall(rackSide, c, 0, 1.4));
+        for (const k of [-1.2, 1.2]) beam(onWall(rackSide, c + k, g - 0.2, 1.4), onWall(rackSide, c + k, g + 2.3, 1.4), 0.14, 0.14, pale, round, 0.9);
+        for (const y of [1.5, 2.15]) beam(onWall(rackSide, c - 1.5, g + y, 1.4), onWall(rackSide, c + 1.5, g + y, 1.4), 0.09, 0.09, pale, round, 0.9);
+        for (let n = 0; n < 7; n++) onto(rackSide, c - 0.9 + n * 0.3, g + 1.2, 1.4, [0.13, 0.55, 0.13], n % 3 === 2 ? [0.55, 0.42, 0.12] : scaled(CHILE, 0.8 + random() * 0.4), 0.7);
+      }
+
+      if (!flat && !style?.snow) {
+        // The ridge capped along its length: a rolled ridge with crossed spars on thatch, boards meeting
+        // over it with a finial at each end on shingles as at Ieud, a row of ridge tiles on slate and tile
+        const [a0, a1, b0, b1] = across ? [-jetty, D - 1, 0, W - 1] : [0, W - 1, -jetty, D - 1];
+        const top = eave + Math.floor(Math.floor((a1 - a0 + 2 * over) / 2) * pitch + 1e-6) + 1;
+        const mid = (a0 + a1 + 1) / 2;
+        const [l0, l1] = [b0 - ends, b1 + 1 + ends];
+        const length = l1 - l0;
+        const point = (a: number, y: number, b: number) => (across ? at(b, y, a) : at(a, y, b));
+        const lengthwise = across ? yaw - Math.PI / 2 : yaw;
+        const m = (l0 + l1) / 2;
+        if (house.roof === Kind.thatch) {
+          add(box, point(mid, top + 0.12, m), turned(lengthwise), [1.7, 0.34, length + 0.1], scaled(colorOf(Kind.thatch), 0.8), 0.95);
+          for (const side of [-0.62, 0.62]) add(box, point(mid + side, top + 0.3, m), turned(lengthwise), [0.06, 0.06, length], scaled(TIMBER, 1.6), 0.9);
+          for (let b = l0 + 0.3, k = 0; b < l1 - 0.2; b += 0.55, k++) add(box, point(mid, top + 0.3, b), turned(lengthwise + (k % 2 ? 0.4 : -0.4)), [1.3, 0.05, 0.06], scaled(TIMBER, 1.6), 0.9);
+        } else if (house.roof === Kind.shingle) {
+          const slope = Math.atan(pitch);
+          for (const side of [-1, 1]) add(box, point(mid + side * 0.27 * Math.cos(slope), top + 0.22 - 0.27 * Math.sin(slope), m), turned(lengthwise, -side * slope), [0.6, 0.07, length + 0.4], scaled(TIMBER, 1.1), 0.9);
+          for (const b of [l0 - 0.15, l1 + 0.15]) add(round, point(mid, top + 0.6, b), turned(0), [0.13, 1, 0.13], scaled(TIMBER, 1.1), 0.9);
+        } else add(round, point(mid, top + 0.02, m), tipped(lengthwise, Math.PI / 2), [0.62, length + 0.1, 0.62], scaled(colorOf(house.roof), 0.65), 0.6);
+      }
+      if (house.smoke) {
+        // The chimney's head: a capstone and a pot or two, or on dry ground two clay pots stacked
+        const [cx, sy, cz] = house.smoke;
+        const head = sy - 0.2;
+        if (flat) {
+          add(round, [cx, head + 0.16, cz], turned(0), [0.46, 0.32, 0.46], scaled(CLAY, 1.3), 0.85);
+          add(round, [cx, head + 0.44, cz], turned(0), [0.36, 0.26, 0.36], scaled(CLAY, 1.15), 0.85);
+        } else {
+          add(box, [cx, head + 0.07, cz], turned(yaw), [1.22, 0.14, 1.22], scaled(stoneColor, 0.8), 0.9);
+          const [rx, rz] = [cellOf(plot, 1, 0)[0] - cellOf(plot, 0, 0)[0], cellOf(plot, 1, 0)[1] - cellOf(plot, 0, 0)[1]];
+          const pots = random() < 0.5 ? [0] : [-0.24, 0.24];
+          for (const k of pots) add(round, [cx + rx * k, head + 0.42, cz + rz * k], turned(0), [0.3, 0.56, 0.3], CLAY, 0.8);
+        }
+      }
+    }
+    if (kit.size) details();
 
     if (nightLook() && household.lantern && dwelt(use)) {
       // A lantern on a bracket out from the front corner on the door's side, so it shows down the
@@ -728,8 +1028,11 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     lanterns = [];
     forges = [];
     groups = [];
+    wheels = [];
     groupOf.clear();
     placed = [];
+    chosen = [];
+    kits.clear();
     taken.clear();
     standing.clear();
     for (const id of pools) lamps?.remove(id);
@@ -764,6 +1067,8 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     get yards() {
       return placed;
     },
+    /** A house's details past its door's frame, for shots. */
+    kit: (house: House) => kits.get(house),
     /** How many rows it holds, for shots. */
     get rows() {
       return set.count;
@@ -779,7 +1084,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     },
 
     /** Dresses the town again when its houses change, lights the panes and lanterns as `dusk` says, and sizes the lanterns' far glows for the eye. */
-    update(laid: Laid | undefined, dusk: number, eye: readonly number[]) {
+    update(laid: Laid | undefined, dusk: number, eye: readonly number[], dt = 0) {
       if (!laid) return;
       const site = laid.site?.house;
       if (site !== siteWas || laid.houses.length !== built.length || laid.houses.some((house, n) => built[n] !== house)) {
@@ -793,6 +1098,16 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         if (hidden === g.hidden) continue;
         g.hidden = hidden;
         for (const row of g.rows) set.fields.scale.set(row.id, ...(hidden ? ([0, 0, 0] as V3) : row.scale));
+      }
+      // The wheels turn while their mills are near enough to show them
+      wheelTurn = (wheelTurn + dt * WHEEL_TURN) % (Math.PI * 2);
+      for (const wheel of dt > 0 ? wheels : []) {
+        if (wheel.group.hidden) continue;
+        for (const row of wheel.rows) {
+          pose(...row.ends(wheelTurn));
+          set.fields.position.write(row.id, middle);
+          set.fields.rotation.write(row.id, spin);
+        }
       }
       for (const glow of farGlows) {
         const far = Math.hypot(glow.at[0] - eye[0]!, glow.at[1] - eye[1]!, glow.at[2] - eye[2]!);

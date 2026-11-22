@@ -1,5 +1,6 @@
+import { WIND } from './air.ts';
 import { Kind, SEA } from './cells.ts';
-import { cellOf, dwelt, middleOf, STYLES, type Base, type Plot, type Style, type Use, type Walls } from './houses.ts';
+import { cellOf, dwelt, middleOf, STOREY, STYLES, type Base, type Plot, type Style, type Use, type Walls } from './houses.ts';
 import { ALPINE, SNOW } from './land.ts';
 
 /**
@@ -59,6 +60,8 @@ function madeOf(style: Style, have: Materials): { walls: Walls; roof: number } {
   return { walls, roof };
 }
 
+/** How many cells behind a water mill its wheel's foot stands, out where the water is a cell deep off a shelving shore. */
+export const WHEEL_OUT = 3;
 const wet = (land: Land, x: number, z: number) => land.ground(x, z) <= SEA;
 
 /** The share of water in a ring of columns round a point. */
@@ -127,7 +130,8 @@ function sizeOf(use: Use, style: Style, random: () => number): { width: number; 
     case 'longhouse':
       return { width: 5, depth: between(9, 11), storeys: 1 };
     case 'hall':
-      return { width: between(6, 7), depth: between(7, 9), storeys: 2 };
+      // A long roof that reads by its mass beside the houses' shorter ones
+      return { width: between(6, 7), depth: between(12, 14), storeys: 2 };
     case 'workroom':
       return { width: between(7, 8), depth: between(6, 8), storeys: 1 };
     case 'smithy':
@@ -154,18 +158,103 @@ function sizeOf(use: Use, style: Style, random: () => number): { width: number; 
 /** How far a building with no site at a place is moved, past any town's footprint. */
 const UNSITED = 1 << 20;
 
+/** Where a windmill's sails turn over its floor, and how far their tips reach from the hub. */
+const HUB = 2 * STOREY + 2.6;
+const SAILS = 5.2;
+
 /**
- * What would drive a mill at a point: a wheel where a stream, river or lake lies within 8 cells
- * (not the open sea, which makes a town coastal), sails where the ground stands 2 over its ring 20
- * out or the town is on high ground; else nothing.
+ * The knolls round a hearth where sails would turn, best first: a top no ground within 7 cells
+ * stands over, with room for the mill rising no more than `rough` across it and no tree on it, the ground falling 3 or more within 16
+ * cells upwind, and from the hearth the sails' lowest sweep against the sky, over every hill behind
+ * the knoll out to 300 cells. The higher the knoll and the more sky under the sails, the better.
  */
-function millAt(land: Land, x: number, z: number, style: Style): 'wind' | 'water' | undefined {
-  const [cx, cz] = [Math.round(x), Math.round(z)];
-  if (style !== 'coast' && waterNear(land, cx, cz, 8)) return 'water';
-  if (style === 'high' || style === 'snow') return 'wind';
-  let ring = 0;
-  for (let n = 0; n < 16; n++) ring += land.ground(Math.round(cx + Math.cos((n / 16) * Math.PI * 2) * 20), Math.round(cz + Math.sin((n / 16) * Math.PI * 2) * 20)) / 16;
-  return land.ground(cx, cz) >= ring + 2 ? 'wind' : undefined;
+function knollsOf(land: Land, hx: number, hz: number, rough: number) {
+  const eye = land.ground(Math.round(hx), Math.round(hz)) + 1.7;
+  const found: { x: number; z: number; score: number }[] = [];
+  const tally = { tried: 0, wet: 0, uneven: 0, wooded: 0, overlooked: 0, sheltered: 0, hidden: 0, skyless: 0 };
+  for (let dz = -42; dz <= 42; dz += 2) {
+    for (let dx = -42; dx <= 42; dx += 2) {
+      const away = Math.hypot(dx, dz);
+      if (away < 16 || away > 42) continue;
+      const [x, z] = [Math.round(hx + dx), Math.round(hz + dz)];
+      tally.tried++;
+      let [top, low] = [-Infinity, Infinity];
+      for (const oz of [-2, 0, 2]) for (const ox of [-2, 0, 2]) [top, low] = [Math.max(top, land.ground(x + ox, z + oz)), Math.min(low, land.ground(x + ox, z + oz))];
+      if (low <= SEA + 1) {
+        tally.wet++;
+        continue;
+      }
+      if (top - low > rough) {
+        tally.uneven++;
+        continue;
+      }
+      let open = true;
+      for (let oz = -4; oz <= 4 && open; oz++) for (let ox = -4; ox <= 4 && open; ox++) if (land.tree(x + ox, z + oz)) open = false;
+      if (!open) {
+        tally.wooded++;
+        continue;
+      }
+      for (let n = 0; n < 12 && open; n++) if (land.ground(Math.round(x + Math.cos((n / 12) * Math.PI * 2) * 7), Math.round(z + Math.sin((n / 12) * Math.PI * 2) * 7)) > top + 1) open = false;
+      if (!open) {
+        tally.overlooked++;
+        continue;
+      }
+      const upwind = [8, 12, 16].reduce((sum, out) => sum + land.ground(Math.round(x - WIND[0] * out), Math.round(z - WIND[1] * out)), 0) / 3;
+      if (upwind > top - 3) {
+        tally.sheltered++;
+        continue;
+      }
+      // From the hearth: nothing in the way, and the sails' lowest sweep over the skyline behind
+      const tip = Math.atan2(top + HUB - SAILS - eye, away);
+      let skyline = -Infinity;
+      for (let k = 1; k <= 30; k++) {
+        const out = away + k * 10;
+        skyline = Math.max(skyline, Math.atan2(land.ground(Math.round(hx + (dx / away) * out), Math.round(hz + (dz / away) * out)) - eye, out));
+      }
+      let seen = true;
+      for (let k = 1; k < 10 && seen; k++) if (land.ground(Math.round(hx + dx * k * 0.1), Math.round(hz + dz * k * 0.1)) - eye > Math.tan(tip) * away * k * 0.1) seen = false;
+      if (!seen || tip <= skyline + 0.01) {
+        tally[seen ? 'skyless' : 'hidden']++;
+        continue;
+      }
+      found.push({ x, z, score: top + (tip - skyline) * 30 });
+    }
+  }
+  lastTally = tally;
+  return found.sort((a, b) => b.score - a.score);
+}
+let lastTally: Record<string, number> = {};
+/** How the last knoll search went: the points tried and why each one that failed did, for shots. */
+export const knollTally = () => lastTally;
+const knolls = new WeakMap<Land, Map<string, { x: number; z: number }[]>>();
+/** A hearth's knolls, worked out once. */
+function knollsNear(land: Land, hx: number, hz: number, rough: number) {
+  let known = knolls.get(land);
+  if (!known) knolls.set(land, (known = new Map()));
+  const key = `${Math.round(hx)},${Math.round(hz)}`;
+  let found = known.get(key);
+  if (!found) known.set(key, (found = knollsOf(land, hx, hz, rough)));
+  return found;
+}
+
+/**
+ * What would drive a mill near a site: a wheel where a stream, river or lake lies within 8 cells
+ * (not the open sea, which makes a town coastal), and nothing else where one lies within 40 of the
+ * hearth; else sails on the best knoll round the town that no other building takes; else nothing,
+ * and the town builds no mill.
+ */
+function millAt(site: Site, style: Style): { kind: 'water' } | { kind: 'wind'; x: number; z: number } | undefined {
+  const { land } = site;
+  if (style !== 'coast' && waterNear(land, Math.round(site.x), Math.round(site.z), 8)) return { kind: 'water' };
+  // A town with a stream or lake to hand builds its mill on the water
+  if (style !== 'coast' && waterNear(land, Math.round(site.toward[0]), Math.round(site.toward[1]), 40)) return undefined;
+  const clear = (x: number, z: number) =>
+    (site.neighbours ?? []).every((other) => {
+      const [mx, mz] = middleOf(other);
+      return Math.hypot(mx - x, mz - z) > Math.max(other.width, other.depth) / 2 + 6;
+    });
+  const knoll = knollsNear(land, site.toward[0], site.toward[1], style === 'high' || style === 'snow' ? 3 : 2).find(({ x, z }) => clear(x, z));
+  return knoll && { kind: 'wind', ...knoll };
 }
 
 /** The facing whose front looks from a plot's middle towards a point. */
@@ -182,6 +271,14 @@ function centred(plot: Plot, x: number, z: number) {
   plot.x = Math.round(x - mx);
   plot.z = Math.round(z - mz);
   return plot;
+}
+
+/** About how far a building rises over its ground: its storeys and its roof, or a windmill's sails. */
+function heightOf(plot: Plot) {
+  if (plot.mill === 'wind') return 14;
+  if (plot.use === 'chapel') return 18;
+  const run = (plot.across ? plot.depth : plot.width) / 2 + 1;
+  return STOREY * plot.storeys + (plot.style && STYLES[plot.style].flat ? 1 : Math.ceil(run * (plot.pitch ?? 1)) + 1);
 }
 
 /** The lowest and highest ground under a plot, its water columns, and its front row's mean ground. */
@@ -210,9 +307,11 @@ export function plan(use: Use, site: Site, random: () => number): Plot {
   // A pitched house turns its long side to the path now and then, its ridge across the front
   let across = dwelt(use) && use !== 'workroom' && !STYLES[style].flat && random() < 0.4;
   if (across && depth > width) [width, depth] = [depth, width];
-  let facing = facingTo(site.x, site.z, site.toward[0], site.toward[1]);
-  // A mill where its power is: a wheel in a stream, river or lake close by, else sails on ground standing over its round
-  const mill = use === 'mill' ? millAt(land, site.x, site.z, style) : undefined;
+  // A mill where its power is: a wheel in a stream, river or lake close by, else sails on the town's best knoll
+  const power = use === 'mill' ? millAt(site, style) : undefined;
+  const mill = power?.kind;
+  const [sx, sz] = power?.kind === 'wind' ? [power.x, power.z] : [site.x, site.z];
+  let facing = facingTo(sx, sz, site.toward[0], site.toward[1]);
   if (mill === 'water') [width, depth] = [6, 7];
   // A boat shed and a water mill turn their backs to the nearest water
   const water = use === 'boatshed' || mill === 'water' ? waterNear(land, site.x, site.z, use === 'boatshed' ? 24 : 8) : undefined;
@@ -244,12 +343,15 @@ export function plan(use: Use, site: Site, random: () => number): Plot {
     ...(mill ? { mill } : {}),
     ...(mill === 'water' ? { base: 'stilts' as const } : {}),
   };
-  centred(plot, site.x, site.z);
-  // A water mill steps back to the water's edge, so its wheel at the back dips in
+  centred(plot, sx, sz);
+  // A water mill steps back towards the water until its wheel, on a frame out behind it, turns in a cell or more of it
   if (mill === 'water') {
     const [bx, bz] = [cellOf(plot, 0, 1)[0] - cellOf(plot, 0, 0)[0], cellOf(plot, 0, 1)[1] - cellOf(plot, 0, 0)[1]];
-    for (let k = 0; k < 8 && !wet(land, ...cellOf(plot, plot.width, plot.depth - 1)); k++) Object.assign(plot, { x: plot.x + bx, z: plot.z + bz });
+    const deep = () => land.ground(...cellOf(plot, plot.width - 1, plot.depth + WHEEL_OUT)) <= SEA - 1;
+    for (let k = 0; k < 10 && !deep(); k++) Object.assign(plot, { x: plot.x + bx, z: plot.z + bz });
   }
+  // A chapel's tower stands five cells past the highest roof or sails of the town about it
+  if (use === 'chapel') plot.reach = Math.max(0, ...(site.neighbours ?? []).map((other) => groundUnder(other, land).high + heightOf(other))) + 5;
   // A mill with no power where it would stand goes where no town builds, so the town looks on
   if (use === 'mill' && !mill) return Object.assign(plot, { x: plot.x + UNSITED, z: plot.z + UNSITED });
   // Never its nearest neighbour's twin: another pitch, else the ridge turned, else another height
@@ -266,7 +368,7 @@ export function plan(use: Use, site: Site, random: () => number): Plot {
       if (across === plot.depth > plot.width) [plot.width, plot.depth] = [plot.depth, plot.width];
       plot.door = Math.min(plot.door, plot.width - 2);
       plot.chimney = Math.min(plot.chimney, plot.width - 2);
-      centred(plot, site.x, site.z);
+      centred(plot, sx, sz);
     }
     Object.assign(plot, { pitch, across });
   }

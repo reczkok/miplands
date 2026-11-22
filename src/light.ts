@@ -369,13 +369,15 @@ export interface Needs {
   pour: (at: readonly number[]) => boolean;
   tell: (words: string) => void;
   spawn: readonly number[];
+  /** Hears of a star striking the land at a point, as it lands. Default nothing. */
+  struck?: (at: readonly number[]) => void;
 }
 
 /** The world's seed, as a whole number for the stars' falls. */
 const SEEDED = (Math.imul(Math.round(SEED.x), 73856093) ^ Math.imul(Math.round(SEED.y), 19349663)) >>> 0;
 
 /** Creates the toy: its first monument stands once the land round the spawn is known. */
-export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, put, fall, flare, pour, tell, spawn }: Needs) {
+export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, put, fall, flare, pour, tell, spawn, struck }: Needs) {
   const core = meshes.icosphere({ radius: 1, segments: 1 });
   const round = meshes.icosphere({ radius: 1, segments: 3 });
   const pool = meshPool.create(root, meshPool.roomFor([core, round]));
@@ -884,9 +886,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   }
 
   /** Sends a star down: its streak from the sky, its crater shaped from now. */
-  function starfall() {
+  function starfall(chosen?: V3) {
     if (falling) return;
-    const at = landingOf(fell++);
+    const at = chosen ?? landingOf(fell++);
     if (!at) return;
     const next = sequence(SEEDED ^ Math.imul(fell, 0x85ebca6b));
     const lean = next() * Math.PI * 2;
@@ -1064,6 +1066,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     if (!falling.landed) {
       falling.landed = true;
       falling.burst();
+      struck?.(star.at);
       stars.push(star);
       star.trail = trailTo(star.at);
       // The trail lights up once the strike's light has mostly faded
@@ -1406,8 +1409,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       day.hour = FIRST_LIGHT - 0.01;
     },
 
-    /** Sends a star down at once, from the dark: a debug key. Says whether one falls. */
-    star() {
+    /** Sends a star down at once, from the dark, onto the land at `at` or where stars fall: a debug key. Says whether one falls. */
+    star(at?: readonly number[]) {
       if (falling) return false;
       used.star = true;
       // A star called tonight is tonight's star
@@ -1416,7 +1419,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         called = true;
       }
       due = undefined;
-      starfall();
+      starfall(at && [at[0]!, at[1]!, at[2]!]);
       return falling !== undefined;
     },
 

@@ -28,7 +28,8 @@ const MATERIALS = [
   [d.vec3f(0.11, 0.19, 0.035), 0.7],
   [d.vec3f(0.3, 0.095, 0.025), 0.7],
   [d.vec3f(0.52, 0.5, 0.45), 0.7],
-  [d.vec3f(0.06, 0.055, 0.06), 0.65],
+  // Ash and char are matte, so burnt land reads dark under a bright sky
+  [d.vec3f(0.06, 0.055, 0.06), 0.95],
   [d.vec3f(0.34, 0.115, 0.05), 0.7],
   [d.vec3f(0.012, 0.016, 0.02), 0.12],
   [d.vec3f(0.028, 0.024, 0.022), 0.9],
@@ -46,6 +47,7 @@ const MATERIALS = [
   [d.vec3f(0.17, 0.12, 0.075), 0.95],
   [d.vec3f(0.5, 0.33, 0.19), 0.95],
   [d.vec3f(0.16, 0.11, 0.075), 0.85],
+  [d.vec3f(0.014, 0.011, 0.009), 0.95],
 ] as const;
 
 export const COLORS = MATERIALS.map(([color]) => color);
@@ -1201,16 +1203,22 @@ const ASHEN = d.vec3f(0.18, 0.175, 0.165);
 const CHARCOAL = d.vec3f(0.05, 0.046, 0.042);
 const SCORCHED = d.vec3f(0.085, 0.066, 0.05);
 const BROWNED = d.vec3f(0.085, 0.072, 0.056);
+/** A wildfire's spent ground: near-black char, with pale ash lying in sparse drifts over it. */
+const CHAR = d.vec3f(0.012, 0.011, 0.01);
+/** How dark ground a fire's water soaked lies. */
+const SOAKED = d.vec3f(0.45, 0.5, 0.55);
 /**
  * How far into a big blast's footprint a point `height` cells high lies, in its reaches, under 1
  * inside it: from `blast`, the reach at which it lies from the nearest burst, the way from that
  * burst and the blast's seed. Broad lobes, two or three a blast, push its outline out and in; past
  * the bowl streaks running out from the burst break each band's edges by up to a band, and a
  * slope that falls away from the burst, which the heat met edge-on, keeps greener. Filtered to
- * cells `spacing` wide.
+ * cells `spacing` wide. A negative reach is a burn of the scene's own, taken as it is.
  */
 const burntOf = (blast: d.v4f, xz: d.v2f, height: number, spacing: number) => {
   'use gpu';
+  // A burn of the scene's own, such as a wildfire's, comes as it is
+  if (blast.x < 0) return -blast.x;
   const way = blast.yz;
   const lobed = blast.x / (1 + 0.6 * perlin2d.sample(way * 0.7 + blast.w * 7.31));
   if (lobed >= 1.5) return lobed;
@@ -1323,6 +1331,12 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   if (leafy(kind)) color = treeColorOf(kind, d.vec2f(std.bitShiftRight(grove.trunk, d.vec2u(3))));
   if (kind === Kind.grass || kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
   if (burnt < 1.1 && !crowned && ground.pond === 0) color = heatOf(burnt, color);
+  if (blast.x < 0 && burnt >= BURNT.bare && burnt < BURNT.charred && ground.pond === 0) {
+    const drifts = std.smoothstep(0.62, 0.85, perlin2d.sample((centre + SEED) / 6 + 2.7) * 0.5 + 0.5);
+    color = std.mix(CHAR, ASHEN, drifts * 0.7);
+  }
+  // Ground a fire's water soaked, as `burntOf` gives it past any burn, lies dark and wet
+  if (blast.x < 0 && burnt > 2.5 && ground.pond === 0) color = color * SOAKED;
   return Cell({
     column: height | (kind << KIND_SHIFT) | (d.u32(dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
     look: packLookColor(color, canopy),

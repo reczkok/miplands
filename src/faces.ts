@@ -493,12 +493,14 @@ const SPREAD = 2;
  * Layers of patterns: one for each kind up to bark, the grass side in place of air, then the
  * trunk's ends. Ash and clay borrow stone's and sand's.
  */
+/** The warm brown at the edges of charcoal's top faces. */
+const EMBERED = d.vec3f(0.07, 0.032, 0.012);
 const SIDES = Kind.bark + 1;
 /** The town's patterns after the trunk's ends, one for each of its kinds but the window and the path, in their order. */
 const TOWN = SIDES + 1;
 export const PATTERNS = TOWN + Kind.shingle - Kind.plank - 1;
 /** A lit window's light, at full dusk. */
-const WINDOW_LIGHT = d.vec3f(1.4, 0.66, 0.24);
+const WINDOW_LIGHT = d.vec3f(0.75, 0.465, 0.25);
 /** The looks' bits the shader reads, in `look.ts`'s order. */
 const WEAR = 1 << 2;
 const NIGHTS = (1 << 4) | (1 << 5);
@@ -556,6 +558,22 @@ export function create(
     }
     return found;
   };
+  /** Whether a cell is roofing, which keeps its house's tone of age even far off. */
+  const roofing = (kind: number) => {
+    'use gpu';
+    return kind === Kind.thatch || kind === Kind.tile || kind === Kind.slate || kind === Kind.shingle;
+  };
+  /**
+   * A roof's tone by its house's age, in three steps as a village's roofs are of a few ages: new
+   * thatch golden and new shingle or slate bright, the oldest greyed down.
+   */
+  const roofAged = (kind: number, age: number) => {
+    'use gpu';
+    const thatch = kind === Kind.thatch;
+    const young = std.select(d.vec3f(1.05, 1.05, 1.08), d.vec3f(1.16, 1.07, 0.8), thatch);
+    const old = std.select(d.vec3f(0.66, 0.69, 0.68), d.vec3f(0.52, 0.51, 0.47), thatch);
+    return std.mix(young, old, std.floor(std.min(age, 0.999) * 3) / 2);
+  };
   /**
    * A house's cell weathered by its age: rain splash dark along its foot, old timber silvered and
    * old daub yellowed with a patch of fresh plaster, new work clean; an old roof greyed and mossed
@@ -589,12 +607,11 @@ export function create(
       const drip = std.smoothstep(home.place.w - 1.4, home.place.w, at.y) * (0.5 + 0.5 * perlin2d.sample(d.vec2f(uv.x * 2.1, 3.3 + home.seed * 7))) * fine;
       out = out * (1 - drip * 0.4 * age);
     }
-    if (kind === Kind.thatch || kind === Kind.tile || kind === Kind.slate || kind === Kind.shingle) {
+    if (roofing(kind)) {
       const row = std.floor(at.y - home.place.w + 0.001);
       const thatch = kind === Kind.thatch;
-      const young = out * std.select(d.vec3f(1.05, 1.05, 1.08), d.vec3f(1.14, 1.06, 0.82), thatch);
-      const old = out * std.select(d.vec3f(0.72, 0.75, 0.74), d.vec3f(0.55, 0.54, 0.5), thatch);
-      out = std.mix(young, old, age);
+      const young = out * roofAged(kind, d.f32(0));
+      out = out * roofAged(kind, age);
       const low = 1 - std.smoothstep(1, 3, row);
       const moss = std.saturate(perlin2d.sample(d.vec2f(at.x * 0.45 + home.seed * 9, at.z * 0.45)) * 2 + 0.2) * low * age;
       out = std.mix(out, MOSSED * std.select(d.f32(0.9), d.f32(1.2), thatch), moss * 0.85);
@@ -1003,7 +1020,7 @@ export function create(
    * World trees use baked wood and fewer crown boxes at each step. Bench trees use their own
    * wood runs, leaving thin wood to the twig drawing at spacing 1.
    */
-  const grownBoxes = (region: number, template: number, foot: d.v3i, turn: number, leaf: number, spacing: number, top: number, bare: boolean, bench: boolean) => {
+  const grownBoxes = (region: number, template: number, foot: d.v3i, turn: number, leaf: number, spacing: number, top: number, bare: boolean, bench: boolean, charred: boolean) => {
     'use gpu';
     const grown = recipes.table.$.templates[template];
     // A world tree's wood as its template baked it for the ring, but a bare one's, which no
@@ -1019,6 +1036,8 @@ export function create(
       let low = d.vec3f(run.low);
       let high = d.vec3f(run.high);
       const thin = run.radius < recipesOf.FULL;
+      // A charred tree keeps its trunk and thickest limbs
+      if (charred && run.radius < recipesOf.KEPT) continue;
       if (thin) {
         // Thin wood that carries, past the twigs' reach, a cell across where it is thinner than one
         if (bench && spacing === 1) continue;
@@ -1043,7 +1062,7 @@ export function create(
         first = d.vec3i(first.x, top, first.z);
       }
       // Under its crown, darker than a grove's trunk in the open
-      box(region, first, size, 0x3f, run.kind, 0x55);
+      box(region, first, size, 0x3f, std.select(run.kind, d.u32(Kind.char), charred), 0x55);
     }
     if (bare) return;
     const far = !bench && spacing > 2 && grown.far.y > 0;
@@ -1087,7 +1106,7 @@ export function create(
       // Its thin wood that carries a mass, a palm's trunk too, stands a cell across in every ring,
       // as far as its leaves
       listedTrunk.$ = d.vec2i(trunk);
-      grownBoxes(region, word & 0xff, d.vec3i(trunk.x, foot, trunk.y), (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, false);
+      grownBoxes(region, word & 0xff, d.vec3i(trunk.x, foot, trunk.y), (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, false, (word & recipesOf.CHARRED) !== 0);
       listedTrunk.$ = d.vec2i(NO_TRUNK);
     } else if (tree.tall > 0) {
       const offset = std.select(tree.offset, tree.offset * 2 + 1, spacing === GROVE);
@@ -1155,7 +1174,7 @@ export function create(
       if (id < 0) break;
       const foot = recipes.table.$.trees[id].foot;
       if (std.any(std.lt(foot.xz, at)) || std.any(std.ge(foot.xz, at + spacing))) continue;
-      grownBoxes(region, d.u32(id), foot, d.u32(0), d.u32(Kind.leaf), spacing, top, kind === Kind.ash, true);
+      grownBoxes(region, d.u32(id), foot, d.u32(0), d.u32(Kind.leaf), spacing, top, kind === Kind.ash, true, false);
     }
   };
   /**
@@ -2039,6 +2058,7 @@ export function create(
     if (!leafy(kind) && corner.trunk.y > 0.5) uv = std.select(d.vec2f(uv.x - corner.trunk.x + 0.5, uv.y), d.vec2f(uv.y - corner.trunk.x + 0.5, uv.x), corner.trunk.y > 1.5);
     let layer = d.i32(kind);
     if (kind === Kind.ash || kind === Kind.glass || kind === Kind.basalt) layer = Kind.stone;
+    if (kind === Kind.char) layer = Kind.bark;
     if (kind === Kind.clay) layer = Kind.sand;
     if (kind === Kind.grass && axis !== 1) layer = 0;
     if (kind === Kind.wood && axis === 1) layer = SIDES;
@@ -2071,7 +2091,7 @@ export function create(
     // The house a town's cell stands in, for its wear and its household's windows
     const homeCell = std.floor(at - facing * 0.5);
     let home = d.i32(-1);
-    if (built(kind) && region <= 1 && shown.$.dwellings.count > 0 && (shown.$.dwellings.looks & (WEAR | NIGHTS)) !== 0) home = homeAt(homeCell);
+    if (built(kind) && (region <= 1 || (region <= 2 && roofing(kind))) && shown.$.dwellings.count > 0 && (shown.$.dwellings.looks & (WEAR | NIGHTS)) !== 0) home = homeAt(homeCell);
     const dry = d.f32((corner.shade >>> DRY_AT) & DRY_MASK) / DRY_MASK;
     let color = d.vec3f();
     if (nearMaterial) {
@@ -2110,6 +2130,12 @@ export function create(
       }
       if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
       if (kind === Kind.window) color = std.mix(colorOf(Kind.plank), color, pattern.y);
+      if (kind === Kind.char && facing.y > 0.5) {
+        // Charcoal's top faces keep a faint warm-brown edge
+        const f = std.fract(uv);
+        const edge = 1 - 2 * std.min(std.min(f.x, 1 - f.x), std.min(f.y, 1 - f.y));
+        color = std.mix(color, EMBERED, std.smoothstep(0.55, 1, edge) * 0.7);
+      }
       if (kind === Kind.clay || (kind === Kind.stone && axis !== 1)) {
         // Rock lies in bands a few cells thick, each its own shade, red rock's from rust to pale,
         // evening out to their mean before a band is thinner than a few pixels
@@ -2130,7 +2156,9 @@ export function create(
     let farRelief = d.f32(0);
     if (FAR_SHARE > 0) {
       const far = farLandOf(look, kind, dry, at, footprint, climb, away, cell * (1 + parent), canopyChange);
-      color = std.mix(color, far.color, FAR_SHARE);
+      let farColor = d.vec3f(far.color);
+      if (home >= 0 && roofing(kind) && (shown.$.dwellings.looks & WEAR) !== 0) farColor = farColor * roofAged(kind, shown.$.dwellings.homes[home]!.size.z);
+      color = std.mix(color, farColor, FAR_SHARE);
       farRelief = far.relief * FAR_SHARE;
     }
 
@@ -2476,8 +2504,9 @@ export function create(
     const gone = std.mix(TWIGS_FADE[0], TWIGS_FADE[1], randf.sample());
     const eye = cameras.current.$.position;
     const away = d.vec3f(middle.x - eye.x, std.max(eye.y - middle.y, 0), middle.z - eye.z);
-    const shown = ((word >>> 11) & 0x1f) === Kind.frond || index < template.boxed || std.length(away) < gone;
-    return twigCorner(vertexIndex, foot, turned.low, turned.high, run.radius < recipesOf.FULL && shown, run.kind);
+    const charred = (word & recipesOf.CHARRED) !== 0;
+    const shown = (((word >>> 11) & 0x1f) === Kind.frond || index < template.boxed || std.length(away) < gone) && (!charred || run.radius >= recipesOf.KEPT);
+    return twigCorner(vertexIndex, foot, turned.low, turned.high, run.radius < recipesOf.FULL && shown, std.select(run.kind, d.u32(Kind.char), charred));
   };
 
   /**
