@@ -25,6 +25,7 @@ import * as stiltsOf from './stilts.ts';
 import * as brushesOf from './brushes.ts';
 import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
+import * as motesOf from './motes.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fireOf from './fire.ts';
 import * as fluidOf from './fluid.ts';
@@ -36,7 +37,7 @@ import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, Kind, NEAR, woody } from './cells.ts';
+import { barky, Kind, NEAR, SEA, woody } from './cells.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
@@ -417,6 +418,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const grass = grassOf.create(terrain, time, shown);
   const pebbles = pebblesOf.create(terrain);
   const effects = effectsOf.create(root, view);
+  const motes = motesOf.create(root, view);
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
   const restAt = (column: d.v2i) => {
     'use gpu';
@@ -606,7 +608,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...(fire ? fire.drawings.map((drawing) => aloft.add(drawing)) : []), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing)), ...(fire ? fire.drawings.map((drawing) => aloft.add(drawing)) : []), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -679,7 +681,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, ...(fire ? [fire] : []), ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(fire ? [fire] : []), ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = options.stats ? performance.now() - compiling : 0;
 
   const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
@@ -909,8 +911,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   function fall(at: readonly number[]) {
     const charge: blastsOf.Charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
     shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
-    // Under a fire the woods burn as the fire spreads, not in the strike's wide scorch
-    return () => burstBig(charge, STAR_WHITE, { plume: false, burns: !fire, flash: STAR_FLASH });
+    return () => {
+      // Under a fire the woods burn as the fire spreads, not in the strike's wide scorch
+      burstBig(charge, STAR_WHITE, { plume: false, burns: !fire, flash: STAR_FLASH });
+      const [x, y, z] = charge.position as [number, number, number];
+      // The dust is the land's round the crater, not the rock it bared
+      const [fx, fz] = [Math.floor(x + BIG.radius * 1.1), Math.floor(z)];
+      motes.strike([x, y, z], BIG.radius, (fluid.waterAt(x, z) ?? SEA - (terrain.landAt(x, z) ?? SEA)) > 0.5, blocks.holds(fx, fz) ? blocks.get(fx, blocks.ground(fx, fz) - 1, fz) : (terrain.surfaceAt(fx, fz)?.kind ?? Kind.soil));
+    };
   }
 
   /** Shapes the craters of big charges still falling, for as long as `budget` milliseconds. */
@@ -937,6 +945,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return landing < 1 && Math.hypot(charge.velocity[0]!, rise - blastsOf.GRAVITY * landing, charge.velocity[2]!) > blastsOf.IMPACT;
   }
   let cpu = 0;
+  /** The feet's place, how fast they rose and what they stood on, gliding or swam in the last frame. */
+  const feet = { x: 0, y: 0, z: 0, rising: 0, grounded: true, swimming: false, gliding: false };
 
   /** Hangs a warm light over each of the largest pools of lava, as bright as the pool is wide. */
   function glowOverPools() {
@@ -960,14 +970,54 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
   }
 
+  /** The way on the ground away from the rock standing round a cell at a height, such as a fall's cliff; any way if none. */
+  function awayFrom(x: number, y: number, z: number): [number, number] {
+    let [ax, az] = [0, 0];
+    for (let dz = -2; dz <= 2; dz++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        if ((dx || dz) && blocks.solid(x + dx, y, z + dz)) [ax, az] = [ax - dx, az - dz];
+      }
+    }
+    const length = Math.hypot(ax, az);
+    if (length > 0) return [ax / length, az / length];
+    const turn = Math.random() * Math.PI * 2;
+    return [Math.cos(turn), Math.sin(turn)];
+  }
+
   /** Throws up spray where falls land near the eye, more where the water churns harder. */
   function sprayOverFalls(dt: number, eye: readonly number[]) {
     for (const { x, z, churn } of fluid.churning()) {
       if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
       const strength = Math.min(1, churn / SPRAY.full);
-      if (Math.random() > dt * SPRAY.rate * strength) continue;
-      const water = fluid.waterAt(x, z) ?? 0;
-      effects.spray([x, blocks.ground(Math.floor(x), Math.floor(z)) + water, z], strength);
+      const [cx, cz] = [Math.floor(x), Math.floor(z)];
+      const foot = [x, blocks.ground(cx, cz) + (fluid.waterAt(x, z) ?? 0), z];
+      motes.fall(foot, strength, dt, awayFrom(cx, Math.floor(foot[1]!) + 2, cz));
+      if (Math.random() < dt * SPRAY.rate * strength) effects.spray(foot, strength);
+    }
+  }
+
+  /**
+   * The motes the player's feet kick up: dust off the ground they land on or jump from, a slide's
+   * trail, and a splash and a ring where they meet water.
+   */
+  function kickUp(dt: number, was: Readonly<typeof feet>) {
+    const [x, y, z] = player.position as [number, number, number];
+    const [fx, fz] = [Math.floor(x), Math.floor(z)];
+    const ground = blocks.ground(fx, fz);
+    const kind = blocks.get(fx, ground - 1, fz);
+    const down = Math.max(0, -was.rising);
+    const slide = Math.hypot(x - was.x, z - was.z) / Math.max(dt, 1e-4);
+    if (player.swimming && !was.swimming) {
+      // The sea's water lies outside the fluid's: its surface is the sea's
+      const surface = Math.max(ground + (fluid.waterAt(x, z) ?? 0), ground < SEA ? SEA : -Infinity);
+      motes.splash([x, surface, z], down);
+      bodies.ripple(x, surface, z, 1.2 + down * 0.08);
+    } else if (player.grounded && !was.grounded && !player.swimming) {
+      motes.landed([x, y, z], was.gliding ? Math.max(down, slide) : down, kind);
+    } else if (!player.grounded && was.grounded && feet.rising > 0) {
+      motes.tookOff([x, y, z], kind);
+    } else if (player.grounded && slide > 0) {
+      motes.slid([x, y, z], slide, kind, slide * dt);
     }
   }
 
@@ -1100,7 +1150,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         player.position[1] = blocks.ground(x, z);
       }
       started = true;
+      const was = { ...feet };
       player.update(frame.dt);
+      const [, y] = player.position;
+      feet.rising = (y! - feet.y) / Math.max(frame.dt, 1e-4);
+      kickUp(frame.dt, was);
+      [feet.x, feet.y, feet.z] = player.position as [number, number, number];
+      feet.grounded = player.grounded;
+      feet.swimming = player.swimming;
+      feet.gliding = player.gliding;
       blasts.update(frame.dt);
       for (const charge of blasts.burning) {
         if (!charge.big) effects.fizz(charge.position);
@@ -1211,6 +1269,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     }
     fire?.update(frame.dt);
+    // A house the fire burnt through is gone from the town, which lodges its people and rebuilds it
+    if (fire && town?.laid) {
+      for (const told of fire.houses) {
+        if (told.burnt < 1) continue;
+        const house = town.laid.houses.find((h) => burnable(h).min.join() === told.min.join());
+        if (house) town.burn(house);
+      }
+    }
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
@@ -1226,6 +1292,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     birds.update(frame.dt, eye[0], eye[2]);
     effects.record(frame, player.position, dark);
     fire?.record(frame);
+    motes.record(frame);
     leaves?.record(frame);
     day.update(frozen.hour ? paused(frame) : hastened(frame));
     if (--canopyIn <= 0) {
@@ -1486,7 +1553,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [fire, dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [fire, dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

@@ -344,12 +344,21 @@ export function houseOf(plot: Plot, groundAt: (x: number, z: number) => number, 
   };
   const roofOver = (u0: number, u1: number, v0: number, v1: number, eave: number, over?: number) =>
     look.flat ? flat(u0, u1, v0, v1, eave) : pitched(u0, u1, v0, v1, eave, over);
-  /** A step or two up to a doorway where the ground in front lies low. */
+  /**
+   * A step or two up to a doorway where the ground in front lies low; where it falls faster than a
+   * stair within four cells, a stoop of the footing's material: a landing two cells wide level with
+   * the floor, and steps down from it straight out to the ground, up to six.
+   */
   const stepsTo = (u: number, at: number) => {
-    for (let out = 1; out <= 2; out++) {
-      const g = ground(u, -out);
-      for (let y = g - 1; y < at - out; y++) put(u, y, -out, footingKind, -1);
+    const fill = (u: number, v: number, top: number) => {
+      for (let y = ground(u, v) - 1; y < top; y++) put(u, y, v, footingKind, -1);
+    };
+    if (![1, 2, 3, 4].some((out) => ground(u, -out) < at - out)) {
+      for (let out = 1; out <= 2; out++) fill(u, -out, at - out);
+      return;
     }
+    for (const k of [0, 1]) fill(u + k, -1, at);
+    for (let out = 2; out <= 7 && ground(u, -out) < at - out + 1; out++) fill(u, -out, at - out + 1);
   };
   /** A doorway two cells tall, a beam over it, in the wall at local `u, v`. */
   const doorway = (u: number, v: number, at: number, wide = 1) => {

@@ -327,7 +327,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
     const laid = town.laid!;
     const [hx, hy, hz] = laid.hearth;
     notes.knolls = { ...knollTally() };
-    notes.houses = laid.houses.map((house) => ({ use: house.plot.use, style: house.plot.style, walls: house.plot.walls, base: house.plot.base, pitch: house.plot.pitch, across: house.plot.across, storeys: house.plot.storeys, mill: house.plot.mill, at: middleOf(house.plot).map(Math.round), rise: house.top - house.floor, top: house.top }));
+    notes.houses = laid.houses.map((house) => ({ use: house.plot.use, style: house.plot.style, walls: house.plot.walls, base: house.plot.base, pitch: house.plot.pitch, across: house.plot.across, storeys: house.plot.storeys, mill: house.plot.mill, at: middleOf(house.plot).map(Math.round), rise: house.top - house.floor, top: house.top, drop: Math.round((house.floor - house.door[1]) * 10) / 10 }));
     // People stand still from here, so the eyes are picked among them as they stand in the shot
     loam.freezeTown();
     // The woodpile is a prop, not cells: it stands as a block of its own
@@ -436,6 +436,16 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
      * A doorway and its wall from six to eight cells, three-quarter on at eye height, for the
      * dwellings nearest the hearth, the doorway a little off the frame's middle.
      */
+    /** Whether a house's door has a stoop: its landing level with the floor, and lower two cells out. */
+    const stoopOf = (house: House) => {
+      const [bx, bz] = cellOf(house.plot, house.plot.door, house.body.depth);
+      const back = Math.floor(house.door[0]) === bx && Math.floor(house.door[2]) === bz;
+      const [t0, out] = back ? [house.body.depth, 1] : [0, -1];
+      const [x1, , z1] = local(house, house.plot.door + 0.5, 0, t0 + out * 0.5).map(Math.floor);
+      const [x2, , z2] = local(house, house.plot.door + 0.5, 0, t0 + out * 1.5).map(Math.floor);
+      return blocks.holds(x1!, z1!) && blocks.holds(x2!, z2!) && blocks.solid(x1!, house.floor - 1, z1!) && !blocks.solid(x2!, house.floor - 1, z2!);
+    };
+    // A door up a stoop is the one worth showing
     const doorway: Pick = () =>
       dwellings
         .filter((house) => dwelt(house.plot.use ?? 'cottage'))
@@ -466,7 +476,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
               }
               let open = 0;
               for (let dz = -3; dz <= 3; dz++) for (let dx = -3; dx <= 3; dx++) for (const dy of [1, 2]) if (!blocks.solid(cx + dx, stand + dy, cz + dz)) open++;
-              return [{ eye, target, near: far - 1.5, open: open - 10 * (stand - g) - 25 * Math.max(0, g - house.door[1]) }];
+              return [{ eye, target, near: far - 1.5, open: open + (stoopOf(house) ? 30 : 0) - 10 * (stand - g) - 25 * Math.max(0, g - house.door[1]) }];
             }),
           );
         })
@@ -732,6 +742,46 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       });
       return { from: from.eye.map(Math.round), to: to.eye.map(Math.round), pops };
     };
+    /**
+     * The water wheel from 9 cells off its outer face, a little over its hub, at the hour whose sun
+     * falls most on that face while well up, turning for three seconds, filmed at 30 a second.
+     */
+    const wheelClip = async () => {
+      const wheel = loam.dressing?.wheels()[0];
+      if (!wheel) return { missing: true };
+      const { hub, axle } = wheel;
+      const length = Math.hypot(axle[0], axle[2]);
+      const out = [axle[0] / length, axle[2] / length] as const;
+      let [hour, lit] = [12, -Infinity];
+      for (let h = 7; h <= 17; h += 0.25) {
+        const sun = toSun(h);
+        if (sun[1] > 0.25 && sun[0] * out[0] + sun[2] * out[1] > lit) [hour, lit] = [h, sun[0] * out[0] + sun[2] * out[1]];
+      }
+      day.hour = hour;
+      loam.expose(undefined);
+      const eye: V3 = [hub[0] + out[0] * 9, hub[1] + 1.5, hub[2] + out[1] * 9];
+      await hoverAt(eye);
+      player.position.splice(0, 3, eye[0], eye[1] - (player.eye[1] - player.position[1]), eye[2]);
+      lookAt(hub);
+      // The town thawed while filming, so the wheel turns
+      const frozen = loam.frozen.town;
+      if (frozen) loam.freezeTown();
+      loam.settle();
+      await frames(60, 1 / 30);
+      const video = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${WIDTH}x${HEIGHT}`, '-r', '30', '-i', '-', '-vf', 'scale=1280:-2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', OUT ? `${OUT}/mill-water.mp4` : outputPath('places/mill-water.mp4')], { stdio: ['pipe', 'ignore', 'inherit'] });
+      const written: Promise<void>[] = [];
+      for (let n = 0; n < 90; n++) {
+        await frames(1, 1 / 30);
+        const pixels = await pixelsOf(s.shot.root, s.shot.surface.texture);
+        if (n === 0) keep('mill-water-sun', pixels);
+        written.push(new Promise((done) => video.stdin.write(pixels, () => done())));
+      }
+      await Promise.all(written);
+      video.stdin.end();
+      await new Promise((done) => video.on('close', done));
+      if (frozen) loam.freezeTown();
+      return { hour, lit: Math.round(lit * 100) / 100, eye: eye.map(Math.round) };
+    };
     // `scout`: the town from eight bearings at two distances at golden hour, for composing its hero by hand
     if (VIEWS.includes('scout')) {
       const golden = hourAt(0.12);
@@ -781,6 +831,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
         return { hour: golden, eye: eye.map(Math.round), target: target.map(Math.round) };
       });
     }
+    if (VIEWS.includes('wheel')) notes.wheel = await step(`${name}-wheel`, wheelClip, 300_000);
     if (VIEWS.includes('approach')) notes.approach = await step(`${name}-approach`, approach, 600_000);
     // `cost` times the street, the air and the eye 300 up instead of shooting them
     if (VIEWS.includes('cost')) for (const view of ['street', 'air', 'far']) notes[`cost-${view}`] = await step(`${name}-cost-${view}`, () => cost(view), 600_000);
@@ -797,7 +848,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       return kit ? [{ house, kit: kit.join() }] : [];
     });
     const twins = kits.filter((a, n) => kits.some((b, m) => m > n && a.kit === b.kit && Math.hypot(middleOf(a.house.plot)[0] - middleOf(b.house.plot)[0], middleOf(a.house.plot)[1] - middleOf(b.house.plot)[1]) < 16)).length;
-    notes.details = { twins, kits: kits.map(({ house, kit }) => `${house.plot.use}: frame,${kit}`) };
+    notes.details = { twins, kits: kits.map(({ house, kit }) => `${house.plot.use}: frame,${kit}`), stoops: laid.houses.filter(stoopOf).map((house) => house.plot.use) };
     if (KINDS) {
       // Back over the town, so the volume holds the ground round the buildings again
       await hoverAt([hx, hy + 3, hz]);

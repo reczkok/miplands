@@ -165,7 +165,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
    * The water wheels, each with its building's group, how its blocks turn about the axle (its house's
    * yaw, and which way the house's back lies from it) and where each block stands as the wheel has turned.
    */
-  let wheels: { group: (typeof groups)[number]; yaw: number; handed: number; rows: { id: instances.Id; at: (turn: number) => V3 }[] }[] = [];
+  let wheels: { group: (typeof groups)[number]; yaw: number; handed: number; hub: V3; axle: V3; rows: { id: instances.Id; at: (turn: number) => V3 }[] }[] = [];
   let wheelTurn = 0;
   let group: { id: instances.Id; scale: V3 }[] | undefined;
   let shading = -1;
@@ -413,7 +413,8 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
           const dark = scaled(TIMBER, 0.7);
           // Blocks on a grid a fifth of the radius across, turning together as one: two stepped rims with a
           // cross of spokes, and paddles stepping out past them between the rims
-          const wheel: (typeof wheels)[number] = { group: groups.at(-1)!, yaw, handed: Math.sign(Math.sin(yaw) * (at(0, 0, 1)[0] - at(0, 0, 0)[0]) + Math.cos(yaw) * (at(0, 0, 1)[2] - at(0, 0, 0)[2])), rows: [] };
+          const [o0, o1] = [at(0, 0, 0), at(1, 0, 0)];
+          const wheel: (typeof wheels)[number] = { group: groups.at(-1)!, yaw, hub: on(0, 0.7, 0), axle: [o1[0] - o0[0], 0, o1[2] - o0[2]], handed: Math.sign(Math.sin(yaw) * (at(0, 0, 1)[0] - at(0, 0, 0)[0]) + Math.cos(yaw) * (at(0, 0, 1)[2] - at(0, 0, 0)[2])), rows: [] };
           wheels.push(wheel);
           const q = r / 5;
           const block = (i: number, j: number, out: number, deep: number, color: V3) => {
@@ -1086,6 +1087,8 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     },
     /** A house's details past its door's frame, for shots. */
     kit: (house: House) => kits.get(house),
+    /** Each water wheel's hub and the way its axle runs out from the mill's side, for shots. */
+    wheels: () => wheels.map(({ hub, axle }) => ({ hub, axle })),
     /** How many rows it holds, for shots. */
     get rows() {
       return set.count;
