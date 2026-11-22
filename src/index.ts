@@ -7,6 +7,7 @@ import { PATTERNS } from './faces.ts';
 import { PARTS } from './people.ts';
 import { createScene, QUALITY, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
+import * as tarnOf from './tarn.ts';
 import * as uiOf from './ui.ts';
 
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'];
@@ -87,7 +88,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, fire: query.has('fire'), water: town && query.has('water'), looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, fire: query.has('fire'), water: town && query.has('water'), found: town && query.has('found'), looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -202,7 +203,9 @@ web.host(
             // The toy's keys: E relays, held X the sight, N the dawn, C the star's core, Y a star
             if (event.code === 'KeyE') return light.use();
             if (event.code === 'KeyX') return light.sight(true);
-            if (event.code === 'KeyC') return light.haul();
+            if (event.code === 'KeyC') return scene.founding?.haul() || light.haul();
+            // Toy 6's key: 9 has the town offer its gable now, rather than once it has grown to it
+            if (scene.founding && event.code === 'Digit9') return ui.tell(scene.founding.offer() ? 'The town offers a gable' : 'No town to offer yet');
             if (event.code === 'KeyY') {
               if (!light.star()) ui.tell('No star can fall now');
               return scene.settle();
@@ -221,6 +224,13 @@ web.host(
             if (fire && event.code === 'KeyI') {
               fire.fast = !fire.fast;
               return ui.tell(fire.fast ? 'Fire ×10' : 'Fire at its own pace');
+            }
+            // The tarn's key: 0 drops a star into the tarn, to swell it
+            const { tarn } = scene;
+            if (tarn && event.code === 'Digit0') {
+              const { lake, water } = tarnOf.STAGE;
+              if (!tarn.standing || !light.star([lake.x, water, lake.z])) ui.tell('No star can fall now');
+              return scene.settle();
             }
           }
           if (event.code === 'BracketLeft' || event.code === 'BracketRight') {
@@ -298,7 +308,7 @@ web.host(
       if (scene.light && frame.index % 10 === 0) {
         pips.textContent = '•'.repeat(scene.light.wisps);
         noted.textContent = scene.light.note;
-        needed.textContent = scene.light.prompt;
+        needed.textContent = scene.founding?.prompt || scene.light.prompt;
       }
 
       if (load) {

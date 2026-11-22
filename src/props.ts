@@ -111,7 +111,7 @@ const mixOf = (...parts: [V3, number][]): V3 => [0, 1, 2].map((n) => parts.reduc
  * A gable: a box with its top drawn in to a ridge along z, so its sides slope at 45 degrees over a
  * base as wide as it is tall twice, and its ends are triangles.
  */
-const gable = meshes.map(meshes.box(), meshes.Vertex, (corner) => {
+export const gable = meshes.map(meshes.box(), meshes.Vertex, (corner) => {
   'use gpu';
   const top = corner.position.y > 0;
   const sloped = std.normalize(d.vec3f(corner.normal.x, 1, 0));

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
-import { it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import { Mode } from '../src/blocks.ts';
 import { Kind } from '../src/cells.ts';
 import { boxShape, middleOf } from '../src/houses.ts';
@@ -42,8 +42,8 @@ async function characters(): Promise<Characters> {
   };
 }
 
-async function toy(name: string) {
-  const shot = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, light: true, town: true, water: true, characters: await characters(), aim: false, seeded: true });
+async function toy(name: string, extra: { fire?: boolean } = {}) {
+  const shot = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, light: true, town: true, water: true, ...extra, characters: await characters(), aim: false, seeded: true });
   const { loam } = shot;
   const { player, blocks, terrain, day } = loam;
   const town = loam.town!;
@@ -242,8 +242,6 @@ const EYES = {
   basin: { eye: [4262, STAGE.bench + 26, 8048], at: [4256, STAGE.bench, 8004] },
   /** Low beside the ford on its south bank, looking across the shelf. */
   crossing: { eye: [4297, STAGE.water + 8, 7924], at: [4290, STAGE.water - 1, 7909] },
-  /** The pond by the town and the ford from over the slope, to see both from one eye. */
-  sill: { eye: [4290, STAGE.water + 30, 8030], at: [4262, STAGE.bench + 10, 7960] },
 } as const;
 
 if (VIEWS.includes('stage') || VIEWS.includes('looks')) {
@@ -255,7 +253,7 @@ if (VIEWS.includes('stage') || VIEWS.includes('looks')) {
     await t.capture('stage');
     t.notes.stage = { eye: EYES.stage.eye, ...t.tally(), shoreWay: t.town.laid?.shoreWay };
     if (VIEWS.includes('looks')) {
-      for (const name of ['ford', 'surge', 'basin', 'crossing', 'sill'] as const) {
+      for (const name of ['ford', 'surge', 'basin', 'crossing'] as const) {
         t.view(EYES[name].eye, EYES[name].at);
         await t.frames(30);
         await t.capture(`look-${name}`);
@@ -558,44 +556,140 @@ if (VIEWS.includes('stall')) {
   });
 }
 
-if (VIEWS.includes('sill')) {
-  it('cuts one shallow sill: the pond gets water and the ford stays half awash', async () => {
-    const t = await toy('sill');
+if (VIEWS.includes('trade')) {
+  it('trades the pond for the ford, and a star brings the run back', async () => {
+    const t = await toy('trade');
     await t.grow();
-    t.loam.holdAt([4266, STAGE.tier, 7958]);
+    const over = [LOW[0], STAGE.tier, 7984] as const;
+    t.loam.holdAt(over);
     await t.until(() => !t.blocks.working, 600);
     await t.frames(120);
-    t.notes.before = { ...t.tally(), shelf: t.compare(SHELF.x, SHELF.z), stone: t.compare(SHELF.x + 1, SHELF.z) };
-    t.view(EYES.sill.eye, EYES.sill.at);
+    const pond = () => t.tarn.laid.bodies.find((body) => Math.hypot(body.middle[0] - BASIN.x, body.middle[1] - BASIN.z) < 15);
+    const state = () => {
+      const laid = t.town.laid!;
+      const p = pond();
+      return {
+        hour: Number(t.day.hour.toFixed(1)),
+        lake: t.compare(STAGE.lake.x, STAGE.lake.z).rule,
+        pond: p && { level: Number(p.level.toFixed(2)), volume: p.volume, columns: p.columns, fed: p.fed },
+        shore: laid.shore?.away,
+        water: laid.roles.water ?? 0,
+        well: laid.civics.some((c) => c.kind === 'well'),
+        margin: laid.fields.filter((f) => f.margin).map((f) => (f.withered ? 'withered' : f.stage)),
+      };
+    };
+    /** Runs the hours on, `dt` a frame, filming by day only, noting the state each `every` frames. */
+    const days = async (count: number, until: () => boolean, into: unknown[], every = 360) => {
+      if (t.loam.frozen.hour) t.loam.freezeHour();
+      let rolling = true;
+      for (let n = 0; n < count && !until(); n++) {
+        await t.frames(1, 1);
+        if (n % every === 0) into.push(state());
+        const light = t.day.hour > 6.5 && t.day.hour < 19;
+        if (light !== rolling) (light ? t.roll : t.pause)();
+        rolling = light;
+      }
+      t.roll();
+      t.day.hour = 10;
+      t.loam.freezeHour();
+    };
+    t.notes.before = state();
+    t.view(EYES.basin.eye, EYES.basin.at);
     await t.frames(30);
-    t.film('sill', 3);
-    await t.frames(60);
+    // The basin and its cut: the pond fills, its run keeps it, the strips green and the well goes in
+    t.film('trade', 8);
     for (const [dx, dz] of CHARGES) t.blastAt(BASIN.x + dx, BASIN.z + dz);
     await t.until(() => !t.blocks.working, 600);
     t.notch(CUT.x0, CUT.z0, CUT.x1, CUT.z1, STAGE.water);
-    const watch: unknown[] = [];
-    let told = 0;
-    for (let n = 0; n < 6000; n++) {
-      await t.frames(1);
-      if (n % 300 === 0) watch.push({ s: n / 30, shelf: t.compare(SHELF.x, SHELF.z), stone: t.compare(SHELF.x + 1, SHELF.z), basin: t.compare(BASIN.x + 3, BASIN.z + 3) });
-      if (t.town.laid?.shore && t.town.laid.shore.away < 60 && ++told > 600) break;
-    }
-    t.notes.watch = watch;
+    t.keepEvery(3);
+    await t.frames(600);
+    t.keepEvery(8);
+    const fed: unknown[] = [];
+    await days(7200, () => t.town.laid!.civics.some((c) => c.kind === 'well') && t.day.hour > 9, fed);
+    t.notes.fed = fed;
+    t.notes.kept = state();
+    await t.frames(60);
+    await t.capture('trade-fed');
+    // The ford: the player blasts the saddle, off this eye, and the tarn drops below the basin's cut
     t.pause();
-    // The ford close: half its stones at the surface, the rest a cell under, and no barrow crossing
-    t.view(EYES.crossing.eye, EYES.crossing.at);
-    await t.frames(30);
-    t.keepEvery(1);
+    t.loam.holdAt([4288, STAGE.tier, 7962]);
+    await t.until(() => !t.blocks.working, 600);
+    const settled = t.tarn.laid.settles.length;
+    t.blastAt(STAGE.saddle.x, STAGE.saddle.z);
+    await t.frames(45);
+    t.blastAt(STAGE.saddle.x + 4, STAGE.saddle.z + 3);
+    await t.until(() => !t.blocks.working, 600);
+    await t.until(() => t.tarn.laid.settles.length > settled && t.compare(STAGE.lake.x, STAGE.lake.z).rule !== null && t.tarn.laid.bodies.some((body) => body.level < STAGE.water - 0.5 && body.columns > 2000), 600);
+    t.notes.forded = state();
+    t.loam.holdAt(over);
+    await t.until(() => !t.blocks.working, 600);
+    t.view(EYES.basin.eye, EYES.basin.at);
+    await t.frames(15);
     t.roll();
-    const crossing: unknown[] = [];
-    for (let n = 0; n < 240; n++) {
+    // Unfed, the pond soaks away over days: the well dries, the strips wither, the carriers go up again
+    const unfed: unknown[] = [];
+    await days(6 * 720, () => !pond() && (t.town.laid!.roles.water ?? 0) > 1 && t.day.hour > 9, unfed);
+    t.notes.unfed = unfed;
+    t.notes.dry = state();
+    await t.frames(60);
+    await t.capture('trade-dry');
+    // A star in the tarn: while its swelling stands over the cut, the run fills the pond again
+    const { lake } = STAGE;
+    let fell = false;
+    t.notes.star = await t.until(() => (fell ||= t.light.star([lake.x, STAGE.water, lake.z])), 1800);
+    t.roll();
+    t.keepEvery(2);
+    const back: unknown[] = [];
+    // The swelling stands over the cut for about twenty seconds: the run is filmed by day
+    for (let n = 0; n < 900; n++) {
       await t.frames(1);
-      if (n % 60 === 0) crossing.push(t.on(SHELF.x0, SHELF.z0, SHELF.x1, SHELF.z1));
+      if (n === 90) t.day.hour = 10;
+      if (n === 240) await t.capture('trade-back');
+      if (n % 120 === 0) back.push(state());
     }
-    t.notes.crossing = crossing;
+    t.keepEvery(8);
+    await days(720, () => false, back, 180);
+    t.notes.back = back;
     await t.cut();
-    t.notes.after = { ...t.tally(), shelf: t.compare(SHELF.x, SHELF.z), stone: t.compare(SHELF.x + 1, SHELF.z), way: t.town.laid?.haulWay && { length: Math.round(t.town.laid.haulWay.length), taken: t.town.laid.haulWay.taken } };
+    t.notes.after = state();
     await t.finish();
+  });
+}
+
+if (VIEWS.includes('play')) {
+  it('loads for play: the stage stands with the player at the hearth, and a star swells the tarn', async () => {
+    const errors: unknown[] = [];
+    const logged = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+      logged(...args);
+    };
+    onTestFinished(() => {
+      console.error = logged;
+    });
+    const t = await toy('play', { fire: true });
+    const where = () => t.player.position.map((v) => Number(v.toFixed(1)));
+    t.notes.spawn = where();
+    t.notes.standing = await t.until(() => t.tarn.standing, 3600);
+    t.notes.town = await t.until(() => t.town.laid !== undefined, 1800);
+    await t.until(() => !t.blocks.working, 1800);
+    await t.frames(900);
+    t.day.hour = 10;
+    await t.frames(60);
+    const [x, , z] = t.player.position;
+    t.notes.player = { at: where(), ground: t.groundAt(x!, z!), following: t.blocks.holds(4282, 8060) };
+    t.notes.staged = t.tally();
+    await t.capture('play-hearth');
+    const settled = t.tarn.laid.settles.length;
+    const { lake } = STAGE;
+    // A star still falling elsewhere holds the next back, as the key says
+    let fell = false;
+    t.notes.star = await t.until(() => (fell ||= t.light.star([lake.x, STAGE.water, lake.z])), 5400);
+    t.notes.struck = await t.until(() => t.tarn.laid.settles.length > settled, 1800);
+    t.notes.errors = errors;
+    await t.finish();
+    expect(t.notes.standing && t.notes.town && t.notes.star && t.notes.struck).toBe(true);
+    expect(errors).toEqual([]);
   });
 }
 

@@ -6,8 +6,8 @@ import { boxShape, columnKey, mark } from './houses.ts';
 /**
  * What water leaves behind at a town, laid as `buildings.plan` lays a building: the caller gives the
  * water's place and settled level, and gets the cells to stamp and the fine work to dress.
- * - A ford: stepping stones of the land's own stone across a shallow bed, a hollow way cut down
- *   each bank to them, and the stones in the deeper water at its low side dark and wet.
+ * - A ford: stepping stones of the land's own stone, topped pale, across a shallow bed, and a hollow
+ *   way cut down each bank to them.
  * - An outfall: where a cut leaves a tarn, a rough stone lip, a scoured channel below it and the old
  *   shore left as a pale band over the new level. A shallow sill is a wide low weir of coursed stone;
  *   a deep spillway a narrow notch faced in it, scoured deeper and strewn with boulders.
@@ -98,6 +98,8 @@ export function plan(kind: EdgeKind, shore: Shore, random: () => number): Edge {
     marks: {},
     stone: () => courses[Math.floor(random() * courses.length)]!,
     scoured: red ? Kind.clay : Kind.slate,
+    // A ground top of the land's own kinds takes the land's look, so only a town's kind shows pale on red rock
+    paleTop: red ? Kind.adobe : Kind.cobble,
     wetTop: red ? WET_RED : WET,
   };
   if (kind === 'ford') ford(site);
@@ -138,6 +140,8 @@ interface Site {
   scoured: number;
   /** A wet top over the land's stone. */
   wetTop: V3;
+  /** A pale dressed stone for a top that is walked on and read from afar, one the land never moss over. */
+  paleTop: number;
 }
 
 /** The unit step along a direction and the one across it to the left. */
@@ -150,12 +154,12 @@ function axes(dx: number, dz: number) {
 const wet = (rows: Row[], x: number, top: number, z: number, color: V3 = WET) => rows.push({ at: [x + 0.5, top + 0.015, z + 0.5], size: [0.995, 0.03, 0.995], yaw: 0, color, roughness: color === WET ? 0.4 : 0.8 });
 
 /**
- * A crossing from `from` to `to` over a shallow bed: stepping stones of the land's own stone, a cell
- * apart down the middle with others between them to either side, their tops a cell over the water's
- * floor at `level`, water showing between; the low stones dark and wet. Off the bed a hollow way
+ * A crossing from `from` to `to` over a shallow bed: stepping stones of the land's own stone, two
+ * abreast a cell apart down the middle with others between them to either side, their pale tops at
+ * `level`, water showing between, so a pale line crosses the dark water. Off the bed a hollow way
  * rises a cell a cell from the stones, worn to path, till it meets the bank.
  */
-function ford({ shore, ground, lay, rows, random, marks, stone, wetTop }: Site) {
+function ford({ shore, ground, lay, random, marks, stone, paleTop }: Site) {
   const { from, to, level } = shore;
   if (!from || !to) return;
   const bed = new Set(shore.water.map(([x, z]) => columnKey(x, z)));
@@ -174,18 +178,16 @@ function ford({ shore, ground, lay, rows, random, marks, stone, wetTop }: Site) 
   const on = [...line.values()].filter((c) => bed.has(columnKey(c.x, c.z)));
   if (!on.length) return;
   const [s0, s1] = [Math.min(...on.map((c) => c.s)), Math.max(...on.map((c) => c.s))];
-  const low = Math.min(...on.map((c) => ground(c.x, c.z)));
-  const high = Math.max(...on.map((c) => ground(c.x, c.z)));
   marks.crossing = [(from[0] + to[0]) / 2, level, (from[1] + to[1]) / 2];
   for (const c of line.values()) {
     const g = ground(c.x, c.z);
     if (bed.has(columnKey(c.x, c.z))) {
-      // Down the middle every other cell, and between them to one side or the other, now and then both
+      // Two abreast down the middle every other cell, and between them to one side or the other, now and then both
       const k = Math.round(c.s);
-      const set = c.side === 0 ? k % 2 === 0 : k % 2 !== 0 && (random() < 0.55 || (c.side === (Math.floor(k / 2) % 2 === 0 ? 1 : -1) && random() < 0.8));
+      const set = c.side >= 0 && k % 2 === 0 ? true : k % 2 !== 0 && (random() < 0.55 || (c.side === (Math.floor(k / 2) % 2 === 0 ? 1 : -1) && random() < 0.8));
       if (!set) continue;
-      for (let y = Math.min(g, level - 1); y < level; y++) lay(c.x, y, c.z, stone(), Mode.all);
-      if (g <= low && (low < high || random() < 0.5)) wet(rows, c.x, level, c.z, wetTop);
+      for (let y = Math.min(g, level - 1); y < level - 1; y++) lay(c.x, y, c.z, stone(), Mode.all);
+      lay(c.x, level - 1, c.z, paleTop, Mode.all);
       continue;
     }
     // A bank: cut down to a cell over the stones for each cell out from them
@@ -273,7 +275,7 @@ function outfall({ shore, ground, lay, rows, random, marks, stone, scoured, wetT
  * nearest the town and a plank jetty on posts a few cells along it, clumps of reeds in the shallows,
  * and young trees on the margin, one every few days, growing.
  */
-function pond({ shore, ground, lay, rows, random, marks, stone }: Site) {
+function pond({ shore, ground, lay, rows, random, marks, stone, paleTop }: Site) {
   const { level, toward } = shore;
   const water = new Set(shore.water.map(([x, z]) => columnKey(x, z)));
   const isWater = (x: number, z: number) => water.has(columnKey(x, z));
@@ -299,8 +301,9 @@ function pond({ shore, ground, lay, rows, random, marks, stone }: Site) {
   if (step) {
     const [dx, dz] = into(step)!;
     const [x, z] = step;
-    lay(x, ground(x, z) - 1, z, stone(), Mode.coat);
-    for (let y = ground(x + dx, z + dz); y < level; y++) lay(x + dx, y, z + dz, stone(), Mode.all);
+    lay(x, ground(x, z) - 1, z, paleTop, Mode.coat);
+    for (let y = ground(x + dx, z + dz); y < level - 1; y++) lay(x + dx, y, z + dz, stone(), Mode.all);
+    lay(x + dx, level - 1, z + dz, paleTop, Mode.all);
     marks.step = [x + 0.5 + dx * 0.5, level, z + 0.5 + dz * 0.5];
     for (let k = -2; k <= 2; k++) taken.add(columnKey(x + dz * k, z + dx * k)).add(columnKey(x + dx + dz * k, z + dz + dx * k));
   }

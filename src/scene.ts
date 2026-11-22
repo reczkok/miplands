@@ -52,6 +52,7 @@ import { terraceOf } from './terrace.ts';
 import * as tarnOf from './tarn.ts';
 import * as townOf from './town.ts';
 import * as dressingOf from './dressing.ts';
+import * as foundingOf from './founding.ts';
 import { dwellingsOf } from './households.ts';
 import type { House } from './houses.ts';
 import { setLooks } from './look.ts';
@@ -273,6 +274,8 @@ export interface Options {
   readonly fire?: boolean;
   /** Stages the tarn toy, a perched tarn over a dry town, and starts the player there, as `?light&town&water` asks. Default off. */
   readonly water?: boolean;
+  /** Lets the town offer to found another, toy 6, as `?light&town&found` asks. Default off. */
+  readonly found?: boolean;
 }
 
 /** A town's house as the fire burns it: the box round its shapes, from under its floor to its top. */
@@ -514,12 +517,47 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         { characters: options.characters, uses: options.hamlet?.uses, leaveOut: options.hamlet?.leaveOut },
       )
     : undefined;
+  // Toy 6: the town offers to found a second, made now and waiting for the hearth its party stakes
+  const daughterDressing = town && options.found && options.characters ? dressingOf.create(root, blocks, lamps) : undefined;
+  const daughter = daughterDressing && options.characters
+    ? townOf.create(
+        root,
+        {
+          blocks,
+          terrain,
+          effects,
+          monument: () => toy!.monuments[0],
+          put: (x, y, z, kind) => put(x, y, z, kind),
+          fell: (x, y, z) => fell(x, y, z),
+          dusk: () => windowsLit,
+          hour: () => day.hour,
+          keepOut: (x, z) => daughterDressing.blocks(x, z),
+          at: (): { x: number; z: number } | undefined => founding?.site,
+        },
+        { characters: options.characters, seed: 0x5eed2, party: { people: 5, stores: { logs: 24, food: 8, stone: 0 } } },
+      )
+    : undefined;
+  const founding: ReturnType<typeof foundingOf.create> | undefined = town && daughter
+    ? foundingOf.create(root, {
+        player,
+        groundAt: (x, z) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0)),
+        tree: (x, z) => terrain.treeAt(x, z) === true,
+        wet: (x, z) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0)) <= SEA || (fluid.waterAt(x, z) ?? 0) > 0.3,
+        reaches: (x, z) => toy!.nodes.some((node) => (node.monument !== undefined || node.lit < Infinity) && Math.hypot(node.at[0] - x, node.at[2] - z) <= node.range),
+        tell: (words) => options.tell?.(words),
+        mother: town,
+        daughter,
+      })
+    : undefined;
+  /** Each town with its yards, and how many houses stood when its square was last terraced. */
+  const towns = [
+    ...(town ? [{ town, dressing, terraced: -1 }] : []),
+    ...(daughter ? [{ town: daughter, dressing: daughterDressing, terraced: -1 }] : []),
+  ];
   /** How brightly the town's windows are lit, from the sun's height: from just before sunset to well after it. */
   let windowsLit = 0;
-  /** How many houses stood when the square was last terraced. */
-  let terraced = -1;
-  /** The town's houses as the faces last learned them. */
-  const dwelt: { houses?: readonly unknown[]; count: number; site?: unknown } = { count: -1 };
+  /** The towns' houses as the faces last learned them. */
+  const dwelt: { houses: (readonly unknown[] | undefined)[]; count: number; site: unknown[] } = { houses: [], count: -1, site: [] };
   // The fire reads what the player and the town lay on the land: a path, a dug strip, a house
   if (fire) blocks.listen((x0, z0, x1, z1) => fire.edited(x0, z0, x1, z1));
   const brushes = brushesOf.create(root, {
@@ -599,7 +637,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...(town ? [...town.drawings, ...town.unshadowed, ...(dressing ? [dressing.renderer] : [])].map((drawing) => scene.add(drawing)) : [])],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...towns.flatMap((one) => [...one.town.drawings, ...one.town.unshadowed, ...(one.dressing ? [one.dressing.renderer] : [])]).map((drawing) => scene.add(drawing)), ...(founding ? [scene.add(founding.renderer)] : [])],
     },
     // The toy's light is added over the sky, which would cover it where nothing stands behind it
     {
@@ -645,8 +683,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
   // The town's fine work stands still, so it casts with the land, redrawn when the blocks change
-  const still = [...[...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster)), ...(dressing ? [shadow.add(dressing.renderer)] : [])];
-  const moving = [shadow.add(bodies.renderer), ...(town ? town.drawings.map((drawing) => shadow.add(drawing)) : [])];
+  const still = [...[...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster)), ...towns.flatMap((one) => (one.dressing ? [shadow.add(one.dressing.renderer)] : []))];
+  const moving = [shadow.add(bodies.renderer), ...towns.flatMap((one) => one.town.drawings.map((drawing) => shadow.add(drawing))), ...(founding ? [shadow.add(founding.renderer)] : [])];
 
   // Turning off TAA exposes the active world region to post-processing.
   const postRegion = scaledFlight ? {
@@ -718,8 +756,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let selected: number = Kind.soil;
   /** Whether the water and the hour stand still, and a frame with no time passing for what stands still. */
   const frozen = { water: false, hour: false, town: false };
-  /** Where the volume is held instead of round the eye, as a shot from afar asks. */
-  let holding: readonly number[] | undefined;
+  /** Where the volume is held instead of round the eye, as a shot from afar asks or the tarn's stage while it is laid. */
+  let holding: readonly number[] | undefined = tarn && tarnOf.STAGE.hold;
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
   /** How many times faster than their own the hour and the town run. */
   let pace = 1;
@@ -1270,34 +1308,45 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     mat4.lookAt(eye, ahead, up, looking);
     view.write(looking, projection);
     toy?.update(frame.dt, eye);
-    if (town) {
+    if (towns.length) {
       windowsLit = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
       showing.windows = windowsLit;
-      town.update(frozen.town ? 0 : frame.dt * pace, eye);
-      const laid = town.laid;
-      if (laid && laid.houses.length !== terraced) {
-        // On sloping ground the square is levelled, with steps out to each door and the shore
-        terraced = laid.houses.length;
-        const ground = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0));
-        const toward = [...laid.houses.map((house) => [house.door[0], house.door[2]] as const), ...(laid.shore ? [[laid.shore.x, laid.shore.z] as const] : [])];
-        const shapes = terraceOf(laid.hearth as [number, number, number], ground, laid.houses, toward);
-        if (shapes.length) blocks.stamp(shapes);
+      let changed = false;
+      towns.forEach((one, k) => {
+        one.town.update(frozen.town ? 0 : frame.dt * pace, eye);
+        const laid = one.town.laid;
+        if (laid && laid.houses.length !== one.terraced) {
+          // On sloping ground the square is levelled, with steps out to each door and the shore
+          one.terraced = laid.houses.length;
+          const ground = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0));
+          const toward = [...laid.houses.map((house) => [house.door[0], house.door[2]] as const), ...(laid.shore ? [[laid.shore.x, laid.shore.z] as const] : [])];
+          const shapes = terraceOf(laid.hearth as [number, number, number], ground, laid.houses, toward);
+          if (shapes.length) blocks.stamp(shapes);
+        }
+        one.dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt * pace);
+        if (laid && (laid.houses !== dwelt.houses[k] || laid.site?.house !== dwelt.site[k])) {
+          dwelt.houses[k] = laid.houses;
+          dwelt.site[k] = laid.site?.house;
+          changed = true;
+        }
+      });
+      const houses = towns.flatMap((one) => one.town.laid?.houses ?? []);
+      if (changed || houses.length !== dwelt.count) {
+        dwelt.count = houses.length;
+        shown.patch({ dwellings: dwellingsOf(houses) });
+        fire?.homes(houses.map(burnable));
       }
-      dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt * pace);
-      if (laid && laid.houses !== dwelt.houses) {
-        dwelt.houses = laid.houses;
-        dwelt.count = -1;
-      }
-      if (laid && (laid.houses.length !== dwelt.count || laid.site?.house !== dwelt.site)) {
-        dwelt.count = laid.houses.length;
-        dwelt.site = laid.site?.house;
-        shown.patch({ dwellings: dwellingsOf(laid.houses) });
-        fire?.homes(laid.houses.map(burnable));
-      }
+      founding?.update(frame.dt * pace, eye);
     }
     fire?.update(frame.dt);
     if (tarn) {
       tarn.update(frame.dt);
+      if (tarn.standing && holding === tarnOf.STAGE.hold) {
+        // The stage stands: the volume follows the eye again, and the player stands on the land it raised
+        holding = undefined;
+        const [x, , z] = player.position;
+        player.position[1] = Math.max(player.position[1]!, blocks.ground(Math.floor(x!), Math.floor(z!)));
+      }
       if (tarn.changed) town?.watered();
       // The stage's town stands grown, as the toy finds it
       if (town?.laid && !staged) {
@@ -1306,11 +1355,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     }
     // A house the fire burnt through is gone from the town, which lodges its people and rebuilds it
-    if (fire && town?.laid) {
+    if (fire) {
       for (const told of fire.houses) {
         if (told.burnt < 1) continue;
-        const house = town.laid.houses.find((h) => burnable(h).min.join() === told.min.join());
-        if (house) town.burn(house);
+        for (const one of towns) {
+          const house = one.town.laid?.houses.find((h) => burnable(h).min.join() === told.min.join());
+          if (house) one.town.burn(house);
+        }
       }
     }
     const { width, height } = screen.regions.hdr;
@@ -1375,7 +1426,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
     sea.record(frame, wet, moved, eye);
-    const bodiesNear = (town?.near(eye) ?? false) || stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
+    const bodiesNear = towns.some((one) => one.town.near(eye)) || stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
     sheet.record(frame, eye, frame.time);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
@@ -1418,6 +1469,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     town,
     /** The town's finer work and yards, with `?light&town`. */
     dressing,
+    /** The town a party founds, and the offer that founds it, with `?light&town&found`. */
+    daughter,
+    founding,
     /** The fire, with `?light&fire`. */
     fire,
     /** The tarn toy, with `?light&town&water`. */
@@ -1591,7 +1645,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [fire, dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [fire, founding, daughterDressing, daughter, dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

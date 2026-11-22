@@ -247,13 +247,17 @@ export interface Options {
   uses?: (n: number) => Use;
   /** Parts of the town left out, as a timing shot does to cost each. Default none. */
   leaveOut?: readonly Part[];
+  /** The town's own draws, so two towns lay out apart; the world's seed by default. */
+  seed?: number;
+  /** How a party founds the town: its people, what its cart brings, and no houses but those it builds. Default fifteen people, the usual stores and four houses. */
+  party?: { people: number; stores: Partial<Record<Material | 'food', number>> };
 }
 
 /** The parts a timing shot may leave out: the people, the fields' crops, the hedge, the orchard and the second cluster. */
 export type Part = 'people' | 'fields' | 'hedges' | 'orchard' | 'second';
 
 /** What a person is about: abed, up at home before work, at work, at the midday meal or the market, keeping a stall, at the hearth after work, home for the evening, out with a lantern, gone to the shrine, keeping the fire late, or gone from the town, burnt out with no room left for them. */
-type Phase = 'asleep' | 'up' | 'work' | 'meal' | 'market' | 'stall' | 'gather' | 'home' | 'errand' | 'shrine' | 'watch' | 'away';
+type Phase = 'asleep' | 'up' | 'work' | 'meal' | 'market' | 'stall' | 'gather' | 'home' | 'errand' | 'shrine' | 'watch' | 'away' | 'party';
 
 /** A draw spread over a span. */
 const within = ([a, b]: readonly [number, number], t: number) => a + (b - a) * t;
@@ -320,6 +324,9 @@ interface Plantation {
   stage: number;
   since: number;
   baskets: number;
+  /** A strip of a pond's margin, withered to stubble while the pond is beyond the well's reach. */
+  margin?: boolean;
+  withered?: boolean;
 }
 
 /** A bench cut into stone: the cells left to cut, top first, where the mason stands, where stones are left and taken, and the cells their stack stands on beyond. */
@@ -347,7 +354,7 @@ function seeded(seed: number) {
 
 export function create(root: TgpuRoot, needs: Needs, options: Options) {
   const { blocks, terrain, effects } = needs;
-  const random = seeded(Math.imul(Math.round(SEED.x), 0x9e3779b1) ^ Math.round(SEED.y));
+  const random = seeded(options.seed ?? Math.imul(Math.round(SEED.x), 0x9e3779b1) ^ Math.round(SEED.y));
   const pick = <T>(items: readonly T[]) => items[Math.floor(random() * items.length)]!;
   const people = peopleOf.create(root, MOST, options.characters);
   const walkers = walkersOf.create(random);
@@ -467,6 +474,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   /** The hour the last house burnt: the town starts nothing new for `RUIN_LIES` after, so it builds nothing into a fire still burning. */
   let burntAt = -Infinity;
   const away = new Set<number>();
+  /** The people setting out to found a town, each its way and what it carries, and those gone with it for good. */
+  const leaving = new Map<number, { line: walkersOf.Line; carry: walkersOf.Carry }>();
+  const parted = new Set<number>();
   /** How far each house's door stands open. */
   const doors = new Map<House, number>();
 
@@ -626,7 +636,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   function firstHouses() {
     const t = town!;
     const [hx, hz] = [t.hearth[0], t.hearth[2]];
-    for (let tries = 0; tries < 3000 && t.houses.length < STARTING; tries++) {
+    for (let tries = 0; tries < 3000 && t.houses.length < (options.party ? 0 : STARTING); tries++) {
       const angle = random() * Math.PI * 2;
       const out = FIRST[0] + Math.sqrt(random()) * (FIRST[1] - FIRST[0]);
       const placed = plotAt(hx + Math.cos(angle) * out, hz + Math.sin(angle) * out, hx, hz);
@@ -1358,7 +1368,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     if (!s.upgrade && !without.has('people') && dwelt(house.plot.use ?? 'cottage')) {
       // Those who left after a fire come back first, from the land's edge
       for (let n = 0; n < PER_HOUSE; n++) {
-        const back = Math.min(...away);
+        const back = Math.min(...[...away].filter((n) => !parted.has(n)));
         if (Number.isFinite(back)) away.delete(back);
         else if (walkers.figures.length < MOST) arrive(house.door);
       }
@@ -1368,8 +1378,10 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     retask();
   }
 
-  /** How many carry water: a line of them while the water is far and the town has no well, else one. */
-  const thirst = () => (town?.shore && town.shore.away > CARRY.far && !civics.some((planned) => planned.kind === 'well') ? CARRY.hands : 1);
+  /** Whether the town's water is beyond the reach its well needs, as a staged dry town's is: its well, if any, stands dry. */
+  const dry = () => needs.wellReach !== undefined && !(town?.shore && town.shore.away <= needs.wellReach);
+  /** How many carry water: a line of them while the water is far and the town has no well, or only a dry one, else one. */
+  const thirst = () => (town?.shore && town.shore.away > CARRY.far && (dry() || !civics.some((planned) => planned.kind === 'well')) ? CARRY.hands : 1);
 
   /** Has everyone take a task again, a few a frame. */
   const retask = () => walkers.figures.forEach((_, n) => pending.add(n));
@@ -1803,7 +1815,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const stage = shore ? Field.sown : [Field.tilled, Field.leaf, Field.sown, Field.stubble][n % 4]!;
       const crop = without.has('fields') ? undefined : props.crop(cells, w > l);
       crop?.stage(stage);
-      fields.push({ cells, middle, edge, crop, stage, since: hours - (stage === Field.leaf ? GROWS[0] : 0), baskets: 0 });
+      fields.push({ cells, middle, edge, crop, stage, since: hours - (stage === Field.leaf ? GROWS[0] : 0), baskets: 0, margin: shore !== undefined });
       return shapeOver(cells.map(([x, y, z]) => [x, y - 1, z]), Kind.soil, Mode.coat);
     }
     return undefined;
@@ -1874,6 +1886,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   /** Moves the fields on: sown ones leaf and ripen with the hours. */
   function grow() {
     for (const field of fields) {
+      if (field.withered) continue;
       const age = hours - field.since;
       const stage = field.stage === Field.sown && age >= GROWS[0] ? Field.leaf : field.stage === Field.leaf && age >= GROWS[0] + GROWS[1] ? Field.ripe : field.stage;
       if (stage === field.stage) continue;
@@ -1974,6 +1987,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const inner = pointIn(plot, plot.door, 1);
       return { kind: 'stand', line: [...walk(from, doorCell(home)).line, pointIn(plot, plot.door, 0), inner], face: pointIn(plot, plot.door, 2), working: false, carry: 'none', inside: true };
     }
+    if (phase === 'party') {
+      const { line, carry } = leaving.get(n)!;
+      const end = line.at(-1)!;
+      return { kind: 'stand', line: [...walk(from, cellAt(...line[0]!), 1, SCRAMBLE).line, ...line], face: [end[0] + 1, end[1]], working: false, carry };
+    }
+    if (parted.has(n)) return { kind: 'stand', line: [[figure.x, figure.z]], face: [figure.x + 1, figure.z], working: false, carry: 'none', inside: true };
     if (phase === 'away') {
       // Out of the town the way they came, past its land, and gone
       const [ax, az] = [figure.x - hx, figure.z - hz];
@@ -2377,7 +2396,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     if (role === 'reed' && reedAt && roomIn(st.reed)) return shoreTask(reedAt, st.reed, frontOfStore('reed'), 'sickle', 'sheaf', WORK.reed * 2, 2);
     if (role === 'fish' && fishAt && roomIn(st.food)) return shoreTask(fishAt, st.food, frontOfStore('food'), 'rod', 'fish', WORK.fish);
     if (role === 'farm') {
-      const field = fields[roles.slice(0, n).filter((r) => r === 'farm').length];
+      const field = fields.filter((one) => !one.withered)[roles.slice(0, n).filter((r) => r === 'farm').length];
       if (field) {
         const ripe = field.stage === Field.ripe;
         // The harvest goes to the granary once it stands, else to the crates by the square
@@ -2420,7 +2439,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       }
     }
     const well = civics.find((planned) => planned.kind === 'well');
-    if (role === 'water' && well && t.houses.length) {
+    if (role === 'water' && well && !dry() && t.houses.length) {
       // From the well to a door with a full bucket, drawing it first
       const door = t.houses[(n * 3 + days) % t.houses.length]!;
       const at = well.stands[0]!.at;
@@ -2462,6 +2481,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
 
   /** What person `n` is about at an hour, from the day's turns, their draws and their house's bedtime. */
   function phaseOf(n: number, hour: number): Phase {
+    if (leaving.has(n)) return 'party';
     if (away.has(n)) return 'away';
     const [a, b, c, e, f] = turns[n]!;
     const home = homeOf(n);
@@ -2576,11 +2596,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     }
     findShore();
     hands.water = thirst();
+    const brought = options.party?.stores ?? {};
     stores = {
-      logs: store(ROOM.logs, START.logs, props.pile('logs', t.spots.logs.at, t.spots.logs.alongX, ROOM.logs)),
-      stone: store(ROOM.stone, quarry ? START.stone : 0, props.pile('stone', t.spots.stone.at, t.spots.stone.alongX, ROOM.stone)),
-      reed: store(ROOM.reed, t.roof === Kind.thatch ? START.reed : 0, props.pile('reed', t.spots.reed.at, t.spots.reed.alongX, ROOM.reed)),
-      food: store(ROOM.food, START.food, props.pile('food', t.spots.food.at, t.spots.food.alongX, ROOM.food)),
+      logs: store(ROOM.logs, brought.logs ?? START.logs, props.pile('logs', t.spots.logs.at, t.spots.logs.alongX, ROOM.logs)),
+      stone: store(ROOM.stone, brought.stone ?? (quarry ? START.stone : 0), props.pile('stone', t.spots.stone.at, t.spots.stone.alongX, ROOM.stone)),
+      reed: store(ROOM.reed, brought.reed ?? (t.roof === Kind.thatch ? START.reed : 0), props.pile('reed', t.spots.reed.at, t.spots.reed.alongX, ROOM.reed)),
+      food: store(ROOM.food, brought.food ?? START.food, props.pile('food', t.spots.food.at, t.spots.food.alongX, ROOM.food)),
     };
     const roads = t.houses.map((house) => walk(doorCell(house), hearthCell(), SQUARE - 0.5).line);
     // The ways to the work: the quarry's rim, the fields' edges and the reed bed
@@ -2593,8 +2614,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     blocks.stamp([...t.houses.flatMap((house) => house.shapes), ...shoreWorn, ...worn(roads), ...worn(work), ...sown, ...square()], () => needs.put(hx, hy - 1, hz, Kind.lamp));
     props.fire(t.hearth);
     for (const house of t.houses) props.house(house);
-    for (let n = 0; n < PEOPLE; n++) {
-      const angle = (n / PEOPLE) * Math.PI * 2;
+    const arriving = options.party?.people ?? PEOPLE;
+    for (let n = 0; n < arriving; n++) {
+      const angle = (n / arriving) * Math.PI * 2;
       arrive([t.hearth[0] + Math.cos(angle) * 3, t.hearth[1], t.hearth[2] + Math.sin(angle) * 3]);
     }
     stallsAt = placeStalls();
@@ -2864,6 +2886,13 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       t.shoreWay = t.shore ? walk(hearthSide([t.shore.x, t.shore.z]), [t.shore.x, t.shore.z], 1.5).line : [];
       // The reed and the fishing go to the new shore too
       findShore();
+      // The margin's strips wither with the water gone beyond the well's reach, and are sown again when it comes back
+      for (const field of fields) {
+        if (!field.margin || field.withered === dry()) continue;
+        field.withered = dry();
+        [field.stage, field.since, field.baskets] = [field.withered ? Field.stubble : Field.tilled, hours, 0];
+        field.crop?.stage(field.stage);
+      }
       // Water within the well's reach greens its margin with strips
       if (!margin && needs.margin && needs.wellReach !== undefined && t.shore && t.shore.away <= needs.wellReach) {
         const sown: Shape[] = [];
@@ -2878,6 +2907,42 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       retask();
     },
 
+    /** The walk from the hearth to a point, over the land as far as the town's walks search, and whether it gets there. */
+    wayTo(goal: Point) {
+      if (!town) return undefined;
+      const to = cellAt(...goal);
+      return walk(hearthSide(to), to, 2.5, 1);
+    },
+    /**
+     * Sends the last `carries.length` people still in the town off along `line` to found a town,
+     * each with what it carries, walking out from the hearth; they stand at its end. Says who went.
+     */
+    depart(line: walkersOf.Line, carries: readonly walkersOf.Carry[]) {
+      const going: number[] = [];
+      for (let n = walkers.figures.length - 1; n >= CAMP && going.length < carries.length; n--) if (!away.has(n) && !leaving.has(n)) going.push(n);
+      going.forEach((n, k) => {
+        // Each stops a step back from the last, so the party stands together at the end
+        const end = line.at(-1)!;
+        const before = line.at(-2) ?? end;
+        const off = Math.hypot(end[0] - before[0], end[1] - before[1]) || 1;
+        const stop: Point = [end[0] - ((end[0] - before[0]) / off) * k * 1.2 + (k % 2) * 0.8, end[1] - ((end[1] - before[1]) / off) * k * 1.2];
+        leaving.set(n, { line: [...line.slice(0, -1), stop], carry: carries[k]! });
+        pending.add(n);
+      });
+      return going;
+    },
+    /** Whether every one of `party` stands at the end of their way. */
+    arrived: (party: readonly number[]) => party.every((n) => phases[n] === 'party' && walkers.standing(n)),
+    /** Takes `party` out of the town for good, as the town they found takes them in. */
+    part(party: readonly number[]) {
+      for (const n of party) {
+        leaving.delete(n);
+        parted.add(n);
+        away.add(n);
+        pending.add(n);
+      }
+      retask();
+    },
     /** Limits the land the town may build on, as a shot does to stage a stall; `undefined` frees all its footprint. */
     only(where: ((x: number, z: number) => boolean) | undefined) {
       allowed = where;
@@ -2906,7 +2971,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           stores: stores && Object.fromEntries(Object.entries(stores).map(([name, kept]) => [name, kept.count])),
           quarry: quarry && { middle: quarry.middle, stand: quarry.stand, left: quarry.cells.length, rim: quarry.rim.count },
           trees: { left: trees.filter((tree) => tree.standing).length, felled: felled.size, nearest: trees.find((tree) => tree.standing) },
-          fields: fields.map((field) => ({ middle: field.middle, stage: field.stage })),
+          fields: fields.map((field) => ({ middle: field.middle, stage: field.stage, margin: field.margin, withered: field.withered })),
           reed: reedAt,
           fish: fishAt,
           days,

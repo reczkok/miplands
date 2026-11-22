@@ -59,8 +59,10 @@ export const STAGE = {
   monument: [4176, 7928] as const,
   /** Where the quarry is cut: on the tier between the lake and the bay's end, across the water from the town. */
   quarry: { x: 4312, z: 7890 },
-  /** Where the player starts: on the slope under the near rim, facing up at the tarn. */
-  spawn: { position: [4262.5, 262, 7962.5], yaw: 0, pitch: 0.12 },
+  /** Where the player starts: by the hearth, facing over the town up at the tarn. */
+  spawn: { position: [4282.5, 244, 8013.5], yaw: 0, pitch: 0.12 },
+  /** Where the volume is held while the stage is laid: it holds the lake, the bay's end and the spawn at once. */
+  hold: [4272, 269, 7952] as const,
 } as const;
 
 /** The stage as laid: each column's new ground, the water's beds, the rim, and what to stamp. */
