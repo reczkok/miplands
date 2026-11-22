@@ -94,7 +94,8 @@ const vapour = (particle: particles.Particle, local: d.v2f) => {
 /**
  * A puff of chimney smoke: grey, lit by the sky, thinning as it swells. It takes the sun only
  * while the sun is up, as the day keeps its sunlight on until it is well under the horizon, and a
- * lamp's light, such as the hearth's, at a share, so smoke over a town at night stays grey.
+ * lamp's light, such as the hearth's, only in its first two cells of rise, where it leaves a pool
+ * of light, so smoke over a town at night stays grey.
  */
 const smoky = (particle: particles.Particle, local: d.v2f) => {
   'use gpu';
@@ -107,7 +108,8 @@ const smoky = (particle: particles.Particle, local: d.v2f) => {
   const sky = (air.skyTop + air.skyBottom) * (0.5 * air.skyIntensity);
   const lamps = shading.incoming(particle.position) - sun - sky;
   const risen = std.saturate(shading.towardsSun().y * 10);
-  const light = (sky + sun * risen + lamps * 0.4) * 0.3 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.7;
+  const low = 1 - std.smoothstep(1.2, 2.4, particle.age);
+  const light = (sky + sun * risen + lamps * (0.4 * low)) * 0.3 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.7;
   return d.vec4f(disc.xyz * light, disc.w * (1 - 0.75 * age));
 };
 

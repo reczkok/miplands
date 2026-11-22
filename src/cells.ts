@@ -73,7 +73,10 @@ export const Kind = {
   adobe: 29,
   /** A roof of split wooden shingles, in the woods and on high ground. */
   shingle: 30,
-  /** A wildfire's burnt tree: charcoal, near black, its top faces edged a faint warm brown. */
+  /**
+   * A wildfire's burnt tree: charcoal, near black, its top faces edged a faint warm brown. Only a
+   * burnt tree's recipe gives it: 31 is a rule's `LEAVE`, so no shape can lay it.
+   */
   char: 31,
 } as const;
 

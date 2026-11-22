@@ -83,6 +83,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   const jobs: Generator<void, void>[] = [];
   /** Whether a shape went in since the GPU last laid the bricks. */
   let landed = false;
+  /** Who hears where the cells changed, as a box of columns from x0, z0 up to x1, z1, once they are in. */
+  const hearers = new Set<(x0: number, z0: number, x1: number, z1: number) => void>();
   /** A brick's cells a shape marks, by their place in it. */
   const marked = new Uint16Array(CELLS);
   let voxels: Uint8Array | undefined;
@@ -303,6 +305,13 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       forget(x, z, x + 1, z + 1);
       if (kind !== Kind.air) raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, y + 1));
       stale = true;
+      for (const hear of hearers) hear(x, z, x + 1, z + 1);
+    },
+
+    /** Calls `hear` with each box of columns the cells changed in, once they are in; returns a call that stops it. */
+    listen(hear: (x0: number, z0: number, x1: number, z1: number) => void) {
+      hearers.add(hear);
+      return () => hearers.delete(hear);
     },
 
     /** The top of the highest cell set or shaped from `x0, z0` up to `x1, z1`, or 0. */
@@ -335,6 +344,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
           stale = true;
           landed = true;
           then?.(shapes);
+          for (const hear of hearers) for (const { min, size } of shapes) hear(min[0], min[2], min[0] + size[0], min[2] + size[2]);
         })(),
       );
     },

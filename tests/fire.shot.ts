@@ -196,6 +196,21 @@ it("lights the woods and watches the front", async () => {
   }
 }, 1_200_000);
 
+it("paces the two fires", async () => {
+  const toy = await play();
+  const { fire, log, until } = toy;
+  try {
+    await strike(toy);
+    fire.fast = true;
+    for (const mark of [30, 60, 120, 240, 360, 480, 600]) {
+      await until(() => fire.debug().seconds >= mark, 4000);
+      log(`${mark}s: lit ${fire.debug().lit} out ${fire.debug().out} ${JSON.stringify(await fire.shape())}`);
+    }
+  } finally {
+    await toy.finish();
+  }
+}, 1_200_000);
+
 it("raises the head's plume over the valley", async () => {
   const toy = await play();
   const { fire, log, capture, hoverAt, lookAt, groundAt, settle, until } = toy;

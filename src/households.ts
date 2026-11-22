@@ -101,7 +101,7 @@ export function windowLight(house: House, window: { cell: V3 }, full: V3, level 
  * the town reads from the hill as warm points.
  */
 export const NEAR_LEVEL = 1.5;
-export let NIGHT_LEVEL = 2.5;
+export let NIGHT_LEVEL = 1.5;
 /**
  * A far pane's level at a distance: the cells' near level where the stand-ins take over, rising to
  * the far level by the hill's distance, so nothing brightens at the hand-over; with the night looks

@@ -12,6 +12,7 @@ import { SEED } from './land.ts';
 import * as peopleOf from './people.ts';
 import * as propsOf from './props.ts';
 import type { Crop, Pile } from './props.ts';
+import { terraceOf } from './terrace.ts';
 import type { Terrain } from './terrain.ts';
 import * as walkersOf from './walkers.ts';
 import { wayBetween, type Point } from './ways.ts';
@@ -22,7 +23,7 @@ import { wayBetween, type Point } from './ways.ts';
  * from the grammar in `houses.ts`, and grows: while there is a free plot on its land a walk from
  * the hearth, its builders raise a house there course by course through the day, and each new
  * house brings more people; when its land is full, houses take an upper floor. Where the only free
- * plot lies up a cliff, the builders wait at its foot until the player cuts a way up.
+ * plot lies up a cliff, the builders first cut a flight of steps up to it from the nearest way.
  *
  * The town takes what it builds with from its own land, a unit carried at a time: woodcutters fell
  * the trees round it, leaving stumps, and carry the logs to the woodpile; a mason cuts a bench
@@ -52,13 +53,15 @@ const PATHS_OFF = 2;
 const SQUARE = 4;
 const SHORE = [24, 80] as const;
 /** People at the start, those each new house brings, and the most there are rows for. */
-const PEOPLE = 10;
-const PER_HOUSE = 2;
-const MOST = 32;
+const PEOPLE = 15;
+const PER_HOUSE = 3;
+const MOST = 48;
 /** A course's work in builder-seconds, and the hours builders work. */
 const COURSE = 32;
 /** The units a carrier takes to a site, or a hauler from the quarry, a trip. */
 const CARRIED = 3;
+/** The stones a barrow brings in from the quarry's rim. */
+const BARROW = 6;
 const WORKDAY = [7, 18.5] as const;
 /** How often the town looks for its next plot or a way up to it, and how many people it sets walking a frame. */
 const THINK = 1;
@@ -69,22 +72,36 @@ const PRODUCERS = { logs: 'wood', reed: 'reed', stone: 'mason' } as const;
 const IDLE_RECHECK = 15;
 /** How far from the hearth the town fells trees and cuts stone, and the logs a felled tree gives. */
 const TREES_WITHIN = 112;
+/** Once those are gone, how far out the woodcutters go to a stand of their own, and the trips home it takes to wear a track to it. */
+const FAR_WITHIN = 170;
+const TRACK_AFTER = 3;
 const STONE_WITHIN = 110;
 const LOGS_A_TREE = 10;
 /** Split logs a woodcutter carries home a trip. */
 const LOGS_A_TRIP = 2;
-/** How far round a plot, a common building and a lane the trees are cleared, in cells. */
-const CLEAR = { plot: 5, civic: 3, lane: 2 } as const;
+/** How far round a plot, a common building and a lane the trees are cleared, in cells: round a plot past where any crown would overhang its roof. */
+const CLEAR = { plot: 8, civic: 4, lane: 2 } as const;
 /** How high over the land a clearing's hanging leaves are looked for, the most cells a loose cluster has, and the seconds after a sweep they are. */
 const CANOPY = 24;
 const CLUSTER = 600;
 const PRUNE_AFTER = 3;
+/** How far a town with no stand within `FAR_WITHIN`, above the tree line, sends for the timber it cannot do without, and the logs that is a house: its lintels and door. */
+const REMOTE = 260;
+const LINTELS = 2;
+/** The most cells a woodcutter climbs in a step on the way to a far stand. */
+const SCRAMBLE = 2;
+/** The cells a second someone walks out of the town's sight, for a fetch from beyond its ways. */
+const WALK_PACE = 1.2;
+/** The most seconds a fetch from beyond the town's ways keeps someone out of sight, so it ends within a working day. */
+const FETCH_MOST = 90;
 /** How far from the hearth a walk may go: across the town, and out to the work beyond it. */
 const ACROSS = FOOTPRINT + 24;
-const OUT = 118;
+const OUT = REMOTE + 8;
 /** Game hours a store stays empty before another hand takes up an axe, sickle or pick, the most hands a store calls, and the stock that counts as empty and as filled again. */
 const EMPTY_FOR = 12;
 const HANDS = 3;
+/** The most hands a hard-pressed trade takes: woodcutters ranging out to the woodlot, masons cutting for a town of stone. */
+const PRESSED = 5;
 const EMPTY = [2, 6] as const;
 /** Seconds of work: to fell a tree, to cut a log from it, to cut a stone, a sheaf, a catch, to work a field and to cut a basket. */
 const WORK = { fell: 24, log: 3, stone: 5, reed: 5, fish: 22, field: 12, harvest: 6 } as const;
@@ -96,18 +113,35 @@ const SOIL = 4;
 /** How often a town without stone looks for some laid bare, in seconds. */
 const SEEK_STONE = 20;
 /** Each store's room, and what the town starts with. */
-const ROOM = { logs: 24, stone: 18, reed: 16, food: 16, rim: 8 } as const;
+const ROOM = { logs: 24, stone: 18, reed: 16, food: 16, rim: 12 } as const;
+/** The stones a cell of rock dresses into. */
+const STONES_A_CELL = 2;
 const START = { logs: 16, stone: 8, reed: 8, food: 8 } as const;
-/** The fields: how many, their size, and how far out they lie. */
-const FIELDS = 2;
-const FIELD = [4, 6] as const;
-const FIELDS_OUT = [26, 44] as const;
+/** The fields: how many strips side by side in one block, each strip's size, and how far out the block lies. */
+const FIELDS = 4;
+const FIELD = [9, 28] as const;
+/** The orchard at the fields' end: its side, and its trees' spacing. */
+const ORCHARD = 16;
+const ORCHARD_STEP = 5;
+const FIELDS_OUT = [30, 46] as const;
+/** The houses lived in when the town starts a second cluster at a destination out past its footprint, how many go there, and how far round its middle. */
+const SECOND_AT = 12;
+const SECOND_HOUSES = 5;
+const SECOND_REACH = 14;
 /**
  * A day's turns, in game hours, each spread over its span by a person's draw, and bed by their
  * house's: waking, out to work, the midday meal for a third of the workers, home from work, the
  * end of the gathering at the hearth, and bed.
  */
-const TURNS = { wake: [5.3, 6.2], out: [6.5, 7.6], meal: [11.4, 13.2], back: [18.3, 19.4], gathered: [19.8, 21.6], bed: [21.2, 23.9] } as const;
+const TURNS = { wake: [5.3, 6.2], out: [6.5, 7.6], meal: [11.4, 13.2], back: [18.3, 19.4], gathered: [19.8, 21.6] } as const;
+/** When the households go to bed, by their place in the order, hours past midnight over 24: most by 23:00, a few up past it, the last one or two past 02:00. */
+const BEDTIMES = [
+  [0, 21.2],
+  [0.72, 23],
+  [0.9, 25.7],
+  [0.91, 26.2],
+  [1, 27.2],
+] as const;
 /** How long a midday meal takes, and the share of people who stay at the hearth after work. */
 const MEAL = 0.7;
 const GATHER = 0.7;
@@ -130,18 +164,27 @@ const CIVIC_AT: [civicOf.Civic | 'workshop', number][] = [
   ['workshop', 12],
   ['granary', 16],
 ];
+/** Builder-seconds a cell of rise or fall takes on a flight of steps cut up to a plot. */
+const CUT = 3;
 /** Builder-seconds a common building's layer takes. */
 const LAYER = 26;
 /** How far above or below the hearth a common building's ground may lie. */
 const CIVIC_LEVEL = 6;
 /** How near a store's spot or a stall a common building may come. */
 const STORE_CLEAR = 5.5;
+const WELL_CLEAR = 3;
 /** Game hours the builders wait for a common building's stock before building a house meanwhile. */
-const WAIT_FOR_WORKS = 8;
+const WAIT_FOR_WORKS = 24;
 /** The stone a town keeps in store to spare before it rebuilds a timber house in stone, the houses it has first, and game hours between rebuilds. */
 const SPARE_STONE = 12;
 const REBUILD_AT = 9;
+/** The houses lived in when the town raises a mill where water or wind drives one, and a chapel once it has its shrine. */
+const MILL_AT = 10;
+const CHAPEL_AT = 14;
 const REBUILD_EVERY = 30;
+/** Hours a burnt house's footings lie before the town builds on them again, and the lodgers a house takes in past its own. */
+const RUIN_LIES = 24;
+const LODGERS = 1;
 /** How near a doorway someone opens its door, in cells, and how fast it swings, in radians a second. */
 const DOOR_NEAR = 1.5;
 const DOOR_SWING = 3.2;
@@ -177,10 +220,15 @@ export interface Options {
   characters: peopleOf.Characters;
   /** The use of the town's `n`th building, as a shot sets a hamlet's; dwellings of the land's kinds by default. */
   uses?: (n: number) => Use;
+  /** Parts of the town left out, as a timing shot does to cost each. Default none. */
+  leaveOut?: readonly Part[];
 }
 
-/** What a person is about: abed, up at home before work, at work, at the midday meal or the market, keeping a stall, at the hearth after work, home for the evening, out with a lantern, or gone to the shrine. */
-type Phase = 'asleep' | 'up' | 'work' | 'meal' | 'market' | 'stall' | 'gather' | 'home' | 'errand' | 'shrine';
+/** The parts a timing shot may leave out: the people, the fields' crops, the hedge, the orchard and the second cluster. */
+export type Part = 'people' | 'fields' | 'hedges' | 'orchard' | 'second';
+
+/** What a person is about: abed, up at home before work, at work, at the midday meal or the market, keeping a stall, at the hearth after work, home for the evening, out with a lantern, gone to the shrine, keeping the fire late, or gone from the town, burnt out with no room left for them. */
+type Phase = 'asleep' | 'up' | 'work' | 'meal' | 'market' | 'stall' | 'gather' | 'home' | 'errand' | 'shrine' | 'watch' | 'away';
 
 /** A draw spread over a span. */
 const within = ([a, b]: readonly [number, number], t: number) => a + (b - a) * t;
@@ -192,8 +240,10 @@ interface Site {
   upgrade: boolean;
   /** For a house rebuilt in stone, the windows its old walls keep until the new courses reach them, shuttered. */
   shuttered?: House['windows'];
-  /** Where its builders wait while no walk reaches it. */
+  /** Where its builders start while no walk reaches it, cutting their way up. */
   foot?: Point;
+  /** The flight they cut first: each column on the way, its ground and the ground it is cut or built to, and the builder-seconds done on the next. */
+  flight?: { cells: { x: number; z: number; from: number; to: number }[]; done: number };
   /** Its courses, in quarters, as last laid into the blocks. */
   laid: number;
   /** What it takes, what has reached it and what is on the way, and the piles by it that show what waits there. */
@@ -221,6 +271,18 @@ interface Works {
   planned: civicOf.Planned;
   laid: number;
   done: number;
+  /** On a slope, the pad its builders cut level first: its cuts and fills, how many cells they move, and the builder-seconds done. */
+  pad?: Pad & { done: number };
+}
+
+/** A level pad cut into a slope for a common building, as the square is terraced: its middle, how far its level runs, the level stood on, its cuts and fills, and how many cells they move. */
+interface Pad {
+  x: number;
+  z: number;
+  platform: number;
+  stand: number;
+  shapes: Shape[];
+  cells: number;
 }
 
 /** A field at the town's edge: its cells, its crop, where it is in its round and since when. */
@@ -229,7 +291,7 @@ interface Plantation {
   middle: Point;
   /** Where its farmer stands, on its edge towards the hearth. */
   edge: Point;
-  crop: Crop;
+  crop?: Crop;
   stage: number;
   since: number;
   baskets: number;
@@ -265,6 +327,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   const people = peopleOf.create(root, MOST, options.characters);
   const walkers = walkersOf.create(random);
   const props = propsOf.create(root);
+  const without = new Set(options.leaveOut);
   /** The ground the volume last showed at each column, which walks keep to when the eye is far off. */
   const seen = new Map<number, number>();
   /** The ground at a column: the volume's where it holds it, else as it last held it, else the finest map's. */
@@ -302,6 +365,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   const puffs = new Map<House, number>();
   let thinkIn = 0;
   let seekIn = SEEK_STONE;
+  let seekWoodIn = SEEK_STONE;
+  /** The stones cut and hauled in, and the logs brought in, so far. */
+  const flow = { cut: 0, hauled: 0, logs: 0 };
   /** Whether the site's builders wait for what the next course takes. */
   let stalled = false;
   let puffIn = 0;
@@ -321,6 +387,16 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   let stores: Record<Material | 'food', Store> | undefined;
   /** The trees round the town it may fell, nearest the woodpile first, and those felled where the volume did not yet hold them. */
   let trees: Tree[] = [];
+  /** The far stand the woodcutters work once the near trees are gone, the trips home from it, and the track worn to it. */
+  /** The far stand the woodcutters range to; `beyond` when no walk reaches it, so they go as far as the way goes and come back laden after a while. */
+  let woodlot: { x: number; z: number; trips: number; track?: Point[]; beyond?: boolean } | undefined;
+  /** The second cluster's middle, the destination it grew by, and the lane worn from it to the hearth. */
+  let second: { x: number; z: number; by: Point; lane?: Point[] } | undefined;
+  /** The orchard's trees by the fields, and the columns its trees and the hedge stand in, which no one walks through. */
+  let orchard: [number, number][] = [];
+  const enclosed = new Set<number>();
+  /** The fields' block: its first strip's corner and size, and the strips laid beside it, from `lo` to `hi`. */
+  let block: { cx: number; cz: number; w: number; l: number; lo: number; hi: number } | undefined;
   const unfelled: Tree[] = [];
   /** The fields at its edge, its quarry, and where reed is cut and fish caught on its shore. */
   const fields: Plantation[] = [];
@@ -341,6 +417,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   const roofOf = (plot: Plot) => plot.roof ?? town!.roof;
   let rebuiltAt = -Infinity;
   const rebuilt: Plot[] = [];
+  /** Burnt houses' plots, their footings left, and the hour each burnt; and the people who left the town for want of room, the last to have come. */
+  const ruins: { plot: Plot; at: number }[] = [];
+  const away = new Set<number>();
   /** How far each house's door stands open. */
   const doors = new Map<House, number>();
 
@@ -404,7 +483,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     const n = (town?.houses.length ?? 0) + (site && !site.upgrade ? 1 : 0);
     const use = options.uses?.(n) ?? pick<Use>(['cottage', 'cottage', 'cottage', 'hall', 'longhouse', 'workroom']);
     // Without stone in reach the town builds of wood alone
-    return buildings.plan(use, { x: cx, z: cz, toward: [hx, hz], land, materials: { stone: quarry !== undefined }, neighbours: town?.houses.map((house) => house.plot) }, random);
+    return buildings.plan(use, { x: cx, z: cz, toward: [hx, hz], land, materials: { stone: quarry !== undefined, logs: !woodless }, neighbours: town?.houses.map((house) => house.plot) }, random);
   }
   /** The land as plans read it. */
   const land: buildings.Land = { ground: (x, z) => groundAt(x, z), surface: (x, z) => terrain.surfaceAt(x, z)?.kind, tree: (x, z) => terrain.treeAt(x, z) === true };
@@ -434,17 +513,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     turned.chimney = Math.min(turned.chimney, turned.width - 2);
     return turned;
   }
-  /** Whether a plot stands on the town's dry land, gentle enough to step, clear of trees, the hearth and other plots. */
-  function fits(plot: Plot, taken: Set<number>, hx: number, hz: number) {
+  /**
+   * Whether a plot stands on the town's dry land, gentle enough to step, clear of the hearth and
+   * other plots, within `reach` of its cluster's middle; trees on it are cleared when it is begun.
+   */
+  function fits(plot: Plot, taken: Set<number>, hx: number, hz: number, cx = hx, cz = hz, reach = FOOTPRINT) {
     let [low, high] = [Infinity, -Infinity];
-    for (let v = -TREES_OFF; v < plot.depth + TREES_OFF; v++) {
-      for (let u = -TREES_OFF; u < plot.width + TREES_OFF; u++) {
+    for (let v = -GAP; v < plot.depth + GAP; v++) {
+      for (let u = -GAP; u < plot.width + GAP; u++) {
         const [x, z] = cellOf(plot, u, v);
-        if (terrain.treeAt(x, z)) return false;
-        const near = u >= -GAP && v >= -GAP && u < plot.width + GAP && v < plot.depth + GAP;
-        if (!near) continue;
         if (taken.has(columnKey(x, z))) return false;
-        if (Math.hypot(x + 0.5 - hx, z + 0.5 - hz) < SQUARE + 3 || Math.hypot(x + 0.5 - hx, z + 0.5 - hz) > FOOTPRINT) return false;
+        if (Math.hypot(x + 0.5 - hx, z + 0.5 - hz) < SQUARE + 3 || Math.hypot(x + 0.5 - cx, z + 0.5 - cz) > reach) return false;
         const inside = u >= 0 && v >= 0 && u < plot.width && v < plot.depth;
         if (u >= -PATHS_OFF && v >= -PATHS_OFF && u < plot.width + PATHS_OFF && v < plot.depth + PATHS_OFF && trodden.has(columnKey(x, z))) return false;
         const h = groundAt(x, z);
@@ -531,6 +610,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     }
     for (const [x, z] of [hearthCell(), ...Object.values(t.spots).map(({ at }) => [at[0], at[2]])]) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) fence.add(columnKey(x! + dx, z! + dz));
     for (const field of fields) for (const [x, , z] of field.cells) fence.add(columnKey(x, z));
+    for (const key of enclosed) fence.add(key);
     for (const planned of [...civics, ...(works ? [works.planned] : [])]) for (const key of planned.columns) fence.add(key);
     for (const { at, face } of stallsAt) {
       const [ux, uz] = [Math.sign(at[0] - face[0]) * Math.min(1, Math.abs(at[0] - face[0])), Math.sign(at[2] - face[1]) * Math.min(1, Math.abs(at[2] - face[1]))];
@@ -541,18 +621,57 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       for (const cell of quarry.heap) fence.add(columnKey(...cell));
     }
   }
-  const blocked = (x: number, z: number) => fence.has(columnKey(x, z)) || wet(x, z) || terrain.treeAt(x, z) === true || needs.keepOut?.(x, z) === true;
-  /** The walk from a cell to another, or towards it as far as one goes. */
-  function walk(from: Point, to: Point, near = 0) {
+  const blocked = (x: number, z: number) => fence.has(columnKey(x, z)) || wet(x, z) || (terrain.treeAt(x, z) === true && !felled.has(columnKey(x, z))) || needs.keepOut?.(x, z) === true;
+  /** The walk from a cell to another, or towards it as far as one goes; `climb` cells up a step at most, as a woodcutter scrambles up to a far stand. */
+  function walk(from: Point, to: Point, near = 0, climb = 1) {
     const t = town!;
     const arrived = (x: number, z: number) => Math.hypot(x - to[0], z - to[1]) <= near;
     const [hx, hz] = [Math.floor(t.hearth[0]), Math.floor(t.hearth[2])];
     // Walks within the town search its land alone; those out to the work search the wider land
     const across = Math.max(Math.abs(from[0] - hx), Math.abs(from[1] - hz), Math.abs(to[0] - hx), Math.abs(to[1] - hz)) < ACROSS - 2;
-    return wayBetween(from, arrived, to, [hx, hz], across ? ACROSS : OUT, heightAt, blocked);
+    return wayBetween(from, arrived, to, [hx, hz], across ? ACROSS : OUT, climb === 1 ? heightAt : (x, z) => heightAt(x, z) / climb, blocked);
   }
   const cellAt = (x: number, z: number): Point => [Math.floor(x), Math.floor(z)];
   const hearthCell = () => cellAt(town!.hearth[0], town!.hearth[2]);
+
+  /**
+   * A flight of steps up or down to a cell no walk reaches: the walk there as if no slope were too
+   * steep, its ground then cut back or built up so no step climbs more than a cell, from both ends.
+   */
+  function flightTo(from: Point, to: Point): Site['flight'] {
+    const [hx, hz] = hearthCell();
+    const way = wayBetween(from, (x, z) => Math.hypot(x - to[0], z - to[1]) <= 0.5, to, [hx, hz], ACROSS, (x, z) => heightAt(x, z) / 64, blocked);
+    if (!way.reached) return undefined;
+    const cells: Point[] = [];
+    const seenAt = new Set<number>();
+    for (let n = 1; n < way.line.length; n++) {
+      const [a, b] = [way.line[n - 1]!, way.line[n]!];
+      const steps = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * 2);
+      for (let k = 0; k <= steps; k++) {
+        const cell = cellAt(a[0] + ((b[0] - a[0]) * k) / steps, a[1] + ((b[1] - a[1]) * k) / steps);
+        const key = columnKey(...cell);
+        if (seenAt.has(key)) continue;
+        cells.push(cell);
+        seenAt.add(key);
+      }
+    }
+    const ground = cells.map(([x, z]) => groundAt(x, z));
+    const graded = [...ground];
+    for (let n = 1; n < graded.length; n++) graded[n] = Math.min(Math.max(graded[n]!, graded[n - 1]! - 1), graded[n - 1]! + 1);
+    for (let n = graded.length - 2; n >= 0; n--) graded[n] = Math.min(Math.max(graded[n]!, graded[n + 1]! - 1), graded[n + 1]! + 1);
+    return { cells: cells.map(([x, z], n) => ({ x, z, from: ground[n]!, to: graded[n]! })).filter((cell) => cell.from !== cell.to), done: 0 };
+  }
+
+  /** Cuts or builds a flight's next column: the bank above its tread to air, or stone under it, the tread cobbled. */
+  function stepOf(cell: NonNullable<Site['flight']>['cells'][number]) {
+    const { x, z, from, to } = cell;
+    const air: V3[] = [];
+    const fill: V3[] = [];
+    for (let y = to; y < from; y++) air.push([x, y, z]);
+    for (let y = from - 1; y < to - 1; y++) fill.push([x, y, z]);
+    const shapes = [shapeOver(air, Kind.air, Mode.all), shapeOver(fill, Kind.stone, Mode.all), shapeOver([[x, to - 1, z]], Kind.cobble, Mode.all)];
+    blocks.stamp(shapes.filter((shape) => shape !== undefined));
+  }
   /** The cell on the hearth's square, past the fire, on the side towards a cell; where walks from the hearth start. */
   const hearthSide = (toward: Point): Point => {
     const [hx, hz] = hearthCell();
@@ -564,7 +683,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   const frontOf = (house: House) => cellOf(house.plot, Math.floor(house.plot.width / 2), -3);
 
   /** The paths worn into the turf along walks, wider near the hearth. */
-  function worn(lines: readonly (readonly Point[])[]): Shape[] {
+  function worn(lines: readonly (readonly Point[])[], wide = false): Shape[] {
     const t = town!;
     const cells = new Map<number, V3>();
     const wear = (x: number, z: number) => {
@@ -581,8 +700,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
         for (let k = 0; k <= steps; k++) {
           const [x, z] = [a[0] + ((b[0] - a[0]) * k) / steps, a[1] + ((b[1] - a[1]) * k) / steps];
           const near = Math.hypot(x - t.hearth[0], z - t.hearth[2]);
-          const half = near < 14 ? 1 : random() < 0.35 ? 0.9 : 0.5;
-          for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) if (Math.hypot(dx, dz) <= half) wear(Math.floor(x) + dx, Math.floor(z) + dz);
+          // An approach lane three cells wide all the way; other paths wide by the hearth, one or two cells out
+          const half = wide ? 1.5 : near < 14 ? 1 : random() < 0.35 ? 0.9 : 0.5;
+          for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) if (Math.hypot(dx, dz) <= half) wear(Math.floor(x) + dx, Math.floor(z) + dz);
         }
       }
     }
@@ -641,41 +761,87 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     return civicOf.plotOf(kind, { x: Math.round(at[0] - mx), z: Math.round(at[1] - mz), facing, groundAt });
   }
 
-  /** Whether a common building fits a plot: dry, gentle ground clear of trees, plots, the stores and stalls, its front a walk from the hearth. */
-  function civicFits(plot: Plot, rise: number, paths: boolean) {
+  /** Whether a common building fits a plot: dry, gentle ground clear of plots, the stores and stalls, its front a walk from the hearth. Trees on it are felled. */
+  function civicFits(plot: Plot, rise: number, paths: boolean, clear = STORE_CLEAR, graded = false) {
     const t = town!;
+    const no = (why: string) => {
+      rejected[why] = (rejected[why] ?? 0) + 1;
+      return false;
+    };
     let [low, high] = [Infinity, -Infinity];
     for (let v = -2; v <= plot.depth; v++) {
       for (let u = -1; u <= plot.width; u++) {
         const [x, z] = cellOf(plot, u, v);
         const key = columnKey(x, z);
-        if (t.taken.has(key) || terrain.treeAt(x, z)) return false;
+        if (t.taken.has(key)) return no('taken');
         if (u < 0 || v < 0 || u >= plot.width || v >= plot.depth) continue;
-        if (fence.has(key) || (!paths && trodden.has(key)) || (allowed && !allowed(x, z))) return false;
+        if (fence.has(key)) return no('fence');
+        if (!paths && trodden.has(key)) return no('path');
+        if (allowed && !allowed(x, z)) return no('outside');
         // Clear of the stores' piles, which run along from their spots, and of the stalls
-        if ([...Object.values(t.spots), ...stallsAt].some(({ at }) => Math.hypot(at[0] - x, at[2] - z) < STORE_CLEAR)) return false;
+        if ([...Object.values(t.spots), ...stallsAt].some(({ at }) => Math.hypot(at[0] - x, at[2] - z) < clear)) return no('stores');
         const h = groundAt(x, z);
-        if (h <= SEA + 1) return false;
+        if (h <= SEA + 1) return no('wet');
         [low, high] = [Math.min(low, h), Math.max(high, h)];
       }
     }
-    if (high - low > rise || Math.abs(low - t.hearth[1]) > CIVIC_LEVEL) return false;
+    if (graded) return true;
+    if (high - low > rise) return no('steep');
+    if (Math.abs(low - t.hearth[1]) > CIVIC_LEVEL) return no('level');
     const front = cellOf(plot, Math.floor(plot.width / 2), -2);
-    return walk(hearthSide(front), front, 0.5).reached;
+    return walk(hearthSide(front), front, 0.5).reached || no('unwalked');
   }
 
   /** The first plot that fits among points round a middle at some distances, tried nearest the bearing `prefer` first. */
-  function civicNear(kind: civicOf.Civic, middle: Point, radii: readonly number[], toward: (at: Point) => Point, prefer: number, rise = 1, paths = false) {
+  function civicNear(kind: civicOf.Civic, middle: Point, radii: readonly number[], toward: (at: Point) => Point, prefer: number, rise = 1, paths = false, clear = STORE_CLEAR) {
     const bearings = Array.from({ length: 32 }, (_, k) => prefer + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * ((Math.PI * 2) / 32));
     for (const radius of radii) {
       for (const bearing of bearings) {
         const at: Point = [middle[0] + Math.cos(bearing) * radius, middle[1] + Math.sin(bearing) * radius];
         const plot = civicAt(kind, at, toward(at));
-        if (civicFits(plot, rise, paths)) return plot;
+        if (civicFits(plot, rise, paths, clear)) return plot;
       }
     }
     return undefined;
   }
+
+  /** The pad the common building last placed stands on, if its builders must cut one. */
+  let padded: Pad | undefined;
+
+  /**
+   * Where no plot round a middle is level enough, the one least cut to level, nearer ones first:
+   * a pad its builders cut before they lay a stone, the square's terrace at a building's size, its
+   * level the plot's middling ground within the town's reach of the hearth's, steps down or up to
+   * the hearth.
+   */
+  function padNear(kind: civicOf.Civic, middle: Point, radii: readonly number[], toward: (at: Point) => Point, prefer: number, clear = STORE_CLEAR) {
+    const t = town!;
+    const bearings = Array.from({ length: 32 }, (_, k) => prefer + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * ((Math.PI * 2) / 32));
+    let best: { plot: Plot; pad: Omit<Pad, 'shapes'>; cost: number } | undefined;
+    for (const radius of radii) {
+      for (const bearing of bearings) {
+        const plot = civicAt(kind, [middle[0] + Math.cos(bearing) * radius, middle[1] + Math.sin(bearing) * radius], toward([middle[0] + Math.cos(bearing) * radius, middle[1] + Math.sin(bearing) * radius]));
+        if (!civicFits(plot, Infinity, true, clear, true)) continue;
+        const [mx, mz] = middleOf(plot);
+        const [x, z] = [Math.floor(mx), Math.floor(mz)];
+        const platform = Math.ceil(Math.max(plot.width, plot.depth) / 2) + 2;
+        const heights: number[] = [];
+        for (let dz = -platform; dz <= platform; dz++) for (let dx = -platform; dx <= platform; dx++) heights.push(groundAt(x + dx, z + dz));
+        heights.sort((a, b) => a - b);
+        const stand = Math.max(t.hearth[1] - CIVIC_LEVEL, Math.min(t.hearth[1] + CIVIC_LEVEL, heights[heights.length >> 1]!));
+        const cells = heights.reduce((sum, h) => sum + Math.abs(h - stand), 0);
+        const cost = cells + radius * 2;
+        if (!best || cost < best.cost) best = { plot, pad: { x, z, platform, stand, cells }, cost };
+      }
+    }
+    if (!best) return undefined;
+    const { pad } = best;
+    padded = { ...pad, shapes: terraceOf([pad.x + 0.5, pad.stand, pad.z + 0.5], groundAt, t.houses, [[t.hearth[0], t.hearth[2]]], { platform: pad.platform, hearth: false }) };
+    return best.plot;
+  }
+
+  /** The ground at a column, as it will stand once the pad being cut is level. */
+  const gradedAt = (x: number, z: number) => (padded && Math.max(Math.abs(x - padded.x), Math.abs(z - padded.z)) <= padded.platform ? padded.stand : groundAt(x, z));
 
   /**
    * Lays out the common building a town of its size has next, if it fits anywhere: a well at the
@@ -688,16 +854,27 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     const hearth: Point = [hx, hz];
     const toHearth = () => hearth;
     const bearing = (to: Point) => Math.atan2(to[1] - hz, to[0] - hx);
-    const site = (kind: civicOf.Civic, plot: Plot | undefined) => plot && civicOf.plan(kind, { ...plot, groundAt }, roofOf(plot), random);
+    padded = undefined;
+    const site = (kind: civicOf.Civic, plot: Plot | undefined) => plot && civicOf.plan(kind, { ...plot, groundAt: gradedAt }, roofOf(plot), random);
     if (what === 'well') {
       const away = t.shore ? bearing([t.shore.x, t.shore.z]) + Math.PI : 0;
-      return site('well', civicNear('well', hearth, [SQUARE + 2.5, SQUARE + 3.5, SQUARE + 4.5], toHearth, away + 0.6, 1, true));
+      // At the square's edge, between the store piles, or a little out past them
+      // On steep ground, on a cell's rise
+      const radii = [SQUARE + 2.5, SQUARE + 3.5, SQUARE + 4.5, SQUARE + 6, SQUARE + 7.5];
+      // Else on a pad its builders cut level
+      const wider = [...radii, 14, 18, 22];
+      return site('well', civicNear('well', hearth, radii, toHearth, away + 0.6, 1, true, WELL_CLEAR) ?? civicNear('well', hearth, wider, toHearth, away + 0.6, 2, true, WELL_CLEAR) ?? padNear('well', hearth, wider, toHearth, away + 0.6, WELL_CLEAR));
     }
     if (what === 'shrine') {
       const monument = needs.monument();
-      if (!monument) return undefined;
+      const at: Point | undefined = monument && [monument.x + 0.5, monument.z + 0.5];
+      if (!at || Math.hypot(at[0] - hx, at[1] - hz) > ACROSS) {
+        // No monument in sight: on the rise at the town's edge, its front to the hearth
+        const rise = Array.from({ length: 16 }, (_, k) => (k / 16) * Math.PI * 2).reduce((best, b) => (groundAt(Math.floor(hx + Math.cos(b) * 18), Math.floor(hz + Math.sin(b) * 18)) > groundAt(Math.floor(hx + Math.cos(best) * 18), Math.floor(hz + Math.sin(best) * 18)) ? b : best), 0);
+        const radii = [12, 15, 18, 21, 24, 28, 32];
+        return site('shrine', civicNear('shrine', hearth, radii, toHearth, rise, 1, true) ?? civicNear('shrine', hearth, radii, toHearth, rise, 2, true) ?? padNear('shrine', hearth, radii, toHearth, rise));
+      }
       // At the monument's foot if the town can walk there, else at the town's edge on the way to it, facing it
-      const at: Point = [monument.x + 0.5, monument.z + 0.5];
       const there = civicNear('shrine', at, [5, 7, 9, 12], toHearth, Math.atan2(hz - at[1], hx - at[0]), 1, true);
       if (there) return site('shrine', there);
       const way = bearing(at);
@@ -721,38 +898,56 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const plot = civicNear('sawpit', pile, [9, 13, 17, 21], toHearth, Math.atan2(wood.z - pile[1], wood.x - pile[0]));
       if (plot) return site('sawpit', plot);
     }
-    return site('smithy', civicNear('smithy', hearth, [13, 17, 21, 25], toHearth, random() * Math.PI * 2));
+    return site('smithy', civicNear('smithy', hearth, [13, 17, 21, 25, 29, 33], toHearth, random() * Math.PI * 2, 1, true));
   }
 
   /** The common building the town takes up next, its stock taken from the stores; or none due, or none yet in stock. */
   const unplaced = new Set<string>();
+  /** Whether no stand grows within `FAR_WITHIN`, so the town builds in stone and sends far for its little timber. */
+  let woodless = false;
+  /** Plots no flight of steps could reach, by their corner's column. */
+  const refused = new Set<number>();
+  /** Why each common building due is not up yet: where its plots failed, or the stock it waits on. */
+  const why: Record<string, string> = {};
+  let rejected: Record<string, number> = {};
   let shortSince: number | undefined;
+  /** The stock a common building waits on, which calls hands as a site's lack does. */
+  let due: Record<Material, number> | undefined;
   function nextWorks(): Works | 'short' | undefined {
     const t = town!;
     const st = stores!;
     for (const [what, at] of CIVIC_AT) {
       const kinds = what === 'workshop' ? ['boatshed', 'sawpit', 'smithy'] : [what];
-      if (t.houses.filter((house) => house !== site?.house).length < at || unplaced.has(what) || civics.some((planned) => kinds.includes(planned.kind))) continue;
+      if (lived() < at || unplaced.has(what) || civics.some((planned) => kinds.includes(planned.kind))) continue;
+      rejected = {};
       const planned = placeCivic(what);
       if (!planned) {
         unplaced.add(what);
+        why[what] = `unplaced: ${Object.entries(rejected).sort((a, b) => b[1] - a[1]).map(([no, count]) => `${no} ${count}`).join(', ')}`;
         continue;
       }
       const bill = { ...civicOf.BILLS[planned.kind] };
+      if (woodless) bill.logs = Math.min(bill.logs, LINTELS);
       if (t.roof !== Kind.thatch) [bill.stone, bill.reed] = [bill.stone + bill.reed, 0];
       if (!quarry) bill.stone = 0;
       if (MATERIALS.some((m) => st[m].count < bill[m])) {
         // Short of its stock: the builders wait for it a while, then build a house meanwhile, and wait again after
+        due = bill;
+        why[what] = `short at ${lived()} lived: ${MATERIALS.filter((m) => st[m].count < bill[m]).map((m) => `${m} ${st[m].count}/${bill[m]}`).join(', ')}`;
         shortSince ??= hours;
         if (hours - shortSince < WAIT_FOR_WORKS) return 'short';
         shortSince = undefined;
         return undefined;
       }
-      shortSince = undefined;
+      [shortSince, due] = [undefined, undefined];
+      why[what] = `begun on day ${days} at ${lived()} lived`;
       for (const m of MATERIALS) for (let k = 0; k < bill[m]; k++) take(st[m]);
       for (let v = -1; v <= planned.plot.depth; v++) for (let u = -1; u <= planned.plot.width; u++) t.taken.add(columnKey(...cellOf(planned.plot, u, v)));
       clearRound(middleOf(planned.plot), Math.hypot(planned.plot.width, planned.plot.depth) / 2, CLEAR.civic);
-      return { planned, laid: 0, done: 0 };
+      const pad = padded?.shapes.length ? { ...padded, done: 0 } : undefined;
+      if (pad) for (let dz = -pad.platform - 1; dz <= pad.platform + 1; dz++) for (let dx = -pad.platform - 1; dx <= pad.platform + 1; dx++) t.taken.add(columnKey(pad.x + dx, pad.z + dz));
+      if (pad) why[what] += `, on a pad of ${pad.cells} cells cut`;
+      return { planned, laid: 0, done: 0, pad };
     }
     return undefined;
   }
@@ -783,9 +978,107 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   }
 
   /** The next house: the best free plot a walk from the hearth; else the best up where no walk goes; else an upper floor. */
+  /** The houses lived in, past the one being built. */
+  const lived = () => town!.houses.filter((house) => house !== site?.house && dwelt(house.plot.use ?? 'cottage')).length;
+
+  /**
+   * A site for a building the town shares that `buildings.plan` lays: of plots round the town that
+   * fit and a walk reaches, the one `score` likes best; `score` undefined rules a plot out.
+   */
+  function raised(use: Use, score: (plot: Plot) => number | undefined): Site | undefined {
+    const t = town!;
+    const [hx, hz] = [t.hearth[0], t.hearth[2]];
+    const found: { plot: Plot; score: number }[] = [];
+    for (let tries = 0; tries < 160; tries++) {
+      const angle = random() * Math.PI * 2;
+      const out = SQUARE + 8 + Math.sqrt(random()) * (FOOTPRINT - SQUARE - 12);
+      const plot = buildings.plan(use, { x: hx + Math.cos(angle) * out, z: hz + Math.sin(angle) * out, toward: [hx, hz], land, materials: { stone: quarry !== undefined, logs: !woodless }, neighbours: t.houses.map((house) => house.plot) }, random);
+      const rank = score(plot);
+      if (rank === undefined || !fits(plot, t.taken, hx, hz)) continue;
+      found.push({ plot, score: rank });
+    }
+    found.sort((a, b) => b.score - a.score);
+    for (const { plot } of found.slice(0, 4)) {
+      const front = cellOf(plot, plot.door, -2);
+      if (walk(hearthSide(front), front, 0.5).reached) return siteOf(houseOf({ ...plot, courses: 0 }, groundAt, t.roof), false);
+    }
+    return undefined;
+  }
+
+  /** The trees standing on and round a plot, which its clearing would fell. */
+  function wooded(plot: Plot) {
+    let count = 0;
+    for (let v = -TREES_OFF; v < plot.depth + TREES_OFF; v++) for (let u = -TREES_OFF; u < plot.width + TREES_OFF; u++) if (terrain.treeAt(...cellOf(plot, u, v)) && !felled.has(columnKey(...cellOf(plot, u, v)))) count++;
+    return count;
+  }
+
+  /**
+   * Where a second cluster grows: towards the woodlot, else the shore or the quarry, whichever lies
+   * out past the footprint, short of it so its houses stand at its edge.
+   */
+  function secondPlace() {
+    const t = town!;
+    const [hx, hz] = [t.hearth[0], t.hearth[2]];
+    const stand = woodlot ?? farStand()?.ranked[0];
+    const quarried = quarry && { x: quarry.middle[0], z: quarry.middle[1] };
+    for (const by of [stand, t.shore, quarried]) {
+      if (!by) continue;
+      const away = Math.hypot(by.x - hx, by.z - hz);
+      if (away < FOOTPRINT + 10) continue;
+      // At the town's near edge on the way there, so the carriers' walk out stays short
+      const out = Math.min(Math.max(FOOTPRINT + 16, away - 24), FOOTPRINT + 24);
+      const [ux, uz] = [(by.x - hx) / away, (by.z - hz) / away];
+      return { x: Math.round(hx + ux * out), z: Math.round(hz + uz * out), by: [by.x, by.z] as Point };
+    }
+    return undefined;
+  }
+  const clustered = (c: { x: number; z: number }) => town!.houses.filter((house) => Math.hypot(middleOf(house.plot)[0] - c.x, middleOf(house.plot)[1] - c.z) < SECOND_REACH + 6).length;
+
+  /** A site in the second cluster, its door towards the cluster's middle, a walk from the hearth. */
+  function outlying(c: { x: number; z: number }): Site | undefined {
+    const t = town!;
+    const [hx, hz] = [t.hearth[0], t.hearth[2]];
+    const found: { plot: Plot; score: number }[] = [];
+    for (let tries = 0; tries < 300; tries++) {
+      const angle = random() * Math.PI * 2;
+      const out = 4 + Math.sqrt(random()) * (SECOND_REACH - 4);
+      const plot = plotAt(c.x + Math.cos(angle) * out, c.z + Math.sin(angle) * out, c.x, c.z);
+      if (!fits(plot, t.taken, hx, hz, c.x, c.z, SECOND_REACH + 6)) continue;
+      const [mx, mz] = middleOf(plot);
+      found.push({ plot, score: -Math.hypot(mx - c.x, mz - c.z) * 0.1 - wooded(plot) * 0.05 });
+    }
+    found.sort((a, b) => b.score - a.score);
+    for (const { plot } of found.slice(0, 4)) {
+      const front = cellOf(plot, plot.door, -2);
+      if (walk(hearthSide(front), front, 0.5).reached) return siteOf(houseOf({ ...plot, courses: 0 }, groundAt, t.roof), false);
+    }
+    return undefined;
+  }
+
   function nextSite(): Site | undefined {
     const t = town!;
     const [hx, hz] = [t.hearth[0], t.hearth[2]];
+    // A mill where water or wind drives one, and a chapel on the rise once the shrine stands
+    const built = (use: Use) => t.houses.some((house) => house.plot.use === use) || unplaced.has(use);
+    if (lived() >= MILL_AT && !built('mill')) {
+      const mill = raised('mill', (plot) => (plot.mill ? 0 : undefined));
+      if (mill) return mill;
+      unplaced.add('mill');
+    }
+    if (lived() >= CHAPEL_AT && civics.some((planned) => planned.kind === 'shrine') && !built('chapel')) {
+      const chapel = raised('chapel', (plot) => {
+        const [mx, mz] = middleOf(plot);
+        return groundAt(Math.floor(mx), Math.floor(mz)) - t.hearth[1];
+      });
+      if (chapel) return chapel;
+      unplaced.add('chapel');
+    }
+    // Past a dozen houses, the next few go to a second cluster by a destination out past the footprint
+    if (!second && !without.has('second') && t.houses.filter((house) => dwelt(house.plot.use ?? 'cottage')).length >= SECOND_AT) second = secondPlace();
+    if (second && clustered(second) < SECOND_HOUSES) {
+      const out = outlying(second);
+      if (out) return out;
+    }
     const found: { plot: Plot; score: number }[] = [];
     for (let tries = 0; tries < 600; tries++) {
       const angle = random() * Math.PI * 2;
@@ -794,11 +1087,11 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       if (!fits(plot, t.taken, hx, hz)) continue;
       const [mx, mz] = middleOf(plot);
       const water = shoreFrom(mx, mz, 4)?.away ?? SHORE[1];
-      found.push({ plot, score: -Math.hypot(mx - hx, mz - hz) * 0.1 - water * 0.04 });
+      found.push({ plot, score: -Math.hypot(mx - hx, mz - hz) * 0.1 - water * 0.04 - wooded(plot) * 0.15 });
     }
     found.sort((a, b) => b.score - a.score);
     let stalled: { plot: Plot; foot: Point } | undefined;
-    for (const { plot: placed } of found.slice(0, 6)) {
+    for (const { plot: placed } of found.filter(({ plot }) => !refused.has(columnKey(plot.x, plot.z))).slice(0, 6)) {
       const plot = toRoute(placed);
       if (plot !== placed && !fits(plot, t.taken, hx, hz)) continue;
       const front = cellOf(plot, plot.door, -2);
@@ -806,7 +1099,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       if (way.reached) return siteOf(houseOf({ ...plot, courses: 0 }, groundAt, t.roof), false);
       stalled ??= { plot, foot: cellAt(...way.line.at(-1)!) };
     }
-    if (stalled) return siteOf(houseOf({ ...stalled.plot, courses: 0 }, groundAt, t.roof), false, stalled.foot);
+    if (stalled) {
+      const front = cellOf(stalled.plot, stalled.plot.door, -2);
+      const flight = flightTo(hearthSide(front), front);
+      if (!flight) {
+        refused.add(columnKey(stalled.plot.x, stalled.plot.z));
+        return undefined;
+      }
+      const s = siteOf(houseOf({ ...stalled.plot, courses: 0 }, groundAt, t.roof), false, stalled.foot);
+      s.flight = flight;
+      return s;
+    }
     if (allowed) return undefined;
     // The land is full: the nearest house of one storey takes another
     const fromHearth = (house: House) => Math.hypot(middleOf(house.plot)[0] - hx, middleOf(house.plot)[1] - hz);
@@ -824,10 +1127,60 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
    * A timber house rebuilt in stone and tile once the town has stone to spare: its walls replaced
    * course by course round its door, its old windows shuttered until the stone reaches them.
    */
+  /**
+   * Takes a house that burnt out of the town: its household and its lights go, its cells above the
+   * footing with whatever stood on them, leaving charred stumps of its corner and door posts; its
+   * people lodge with the houses left, one to a house, and the rest leave the town until a house is
+   * built for them. The town builds on the footing again once it has lain `RUIN_LIES` hours.
+   */
+  function burn(house: House) {
+    const t = town!;
+    const at = t.houses.indexOf(house);
+    if (at < 0) return false;
+    if (site?.house === house) {
+      props.unscaffold();
+      for (const pile of Object.values(site.piles)) pile.remove();
+      site = undefined;
+    }
+    props.drop(house);
+    doors.delete(house);
+    t.houses.splice(at, 1);
+    const { plot, floor } = house;
+    const [min, max] = house.shapes.reduce(([lo, hi], shape) => [lo.map((v, k) => Math.min(v, shape.min[k]!)), hi.map((v, k) => Math.max(v, shape.min[k]! + shape.size[k]!))], [[Infinity, Infinity, Infinity], [-Infinity, -Infinity, -Infinity]]);
+    const gone = boxShape([min[0]!, floor, min[2]!], [max[0]! - min[0]!, house.top - floor + 1, max[2]! - min[2]!], Kind.air);
+    for (let y = floor; y <= house.top; y++) for (let z = min[2]!; z < max[2]!; z++) for (let x = min[0]!; x < max[0]!; x++) mark(gone, x, y, z);
+    const stumps = boxShape([min[0]!, floor, min[2]!], [max[0]! - min[0]!, 3, max[2]! - min[2]!], Kind.ash);
+    const [W, D] = [plot.width, plot.depth];
+    for (const [u, v] of [[0, 0], [W - 1, 0], [0, D - 1], [W - 1, D - 1], [plot.door - 1, 0], [plot.door + 1, 0], [Math.floor(W / 2), D - 1]] as const) {
+      const [x, z] = cellOf(plot, u, v);
+      for (let y = floor; y < floor + 1 + (((x * 7 + z * 3) >>> 0) % 2); y++) mark(stumps, x, y, z);
+    }
+    blocks.stamp([gone, stumps]);
+    groundOf(plot);
+    ruins.push({ plot, at: hours });
+    // Lodgers where there is room, one to a house; the last to have come leave
+    const room = t.houses.filter((other) => other !== site?.house && dwelt(other.plot.use ?? 'cottage')).length * (PER_HOUSE + LODGERS);
+    for (let n = walkers.figures.length - 1; n >= 0 && walkers.figures.length - away.size > room; n--) away.add(n);
+    refence();
+    retask();
+    return true;
+  }
+
+  /** A burnt house built again on its footing once it has lain long enough, as a new house of the same plan. */
+  function ruinSite(): Site | undefined {
+    const ruin = ruins.find((r) => hours - r.at >= RUIN_LIES);
+    if (!ruin) return undefined;
+    ruins.splice(ruins.indexOf(ruin), 1);
+    const plot: Plot = { ...ruin.plot, courses: 0, kept: 0 };
+    grounds.set(plot, grounds.get(ruin.plot)!);
+    return siteOf(houseOf(plot, groundOf(plot), roofOf(plot)), false);
+  }
+
   function rebuildSite(): Site | undefined {
     const t = town!;
-    if (!quarry || stores!.stone.count < SPARE_STONE || t.houses.length < REBUILD_AT || hours - rebuiltAt < REBUILD_EVERY) return undefined;
-    const old = t.houses.find((house) => house.plot.walls === 'timber') ?? t.houses.find((house) => house.plot.walls === 'cabin');
+    if (!quarry || stores!.stone.count < SPARE_STONE || lived() < REBUILD_AT || hours - rebuiltAt < REBUILD_EVERY) return undefined;
+    const homes = t.houses.filter((house) => dwelt(house.plot.use ?? 'cottage'));
+    const old = homes.find((house) => house.plot.walls === 'timber') ?? homes.find((house) => house.plot.walls === 'cabin');
     if (!old) return undefined;
     rebuiltAt = hours;
     const roof = roofOf(old.plot) === Kind.thatch || roofOf(old.plot) === Kind.shingle ? Kind.tile : roofOf(old.plot);
@@ -852,6 +1205,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       bill.logs = Math.ceil(whole.logs * 0.7);
       bill.stone = Math.max(4, Math.ceil(whole.stone * 0.5));
     }
+    // Above the tree line, drystone and slabs: wood for the lintels and door alone
+    if (woodless) bill.logs = Math.min(bill.logs, LINTELS);
     return { house, upgrade, foot, laid: -1, bill, delivered: { logs: 0, stone: 0, reed: 0 }, coming: { logs: 0, stone: 0, reed: 0 }, piles: {} };
   }
 
@@ -924,8 +1279,22 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     props.drop(s.house);
     for (const pile of Object.values(s.piles)) pile.remove();
     props.house(house);
-    blocks.stamp(worn([walk(doorCell(house), hearthCell(), SQUARE - 0.5).line]));
-    if (!s.upgrade) for (let n = 0; n < PER_HOUSE && walkers.figures.length < MOST; n++) arrive(house.door);
+    // A house of the second cluster wears its path to the cluster's middle, the first of them the lane from there to the hearth
+    const [mx, mz] = middleOf(house.plot);
+    const out = second && Math.hypot(mx - second.x, mz - second.z) < SECOND_REACH + 6 ? second : undefined;
+    if (out && !out.lane) {
+      out.lane = walk(cellAt(out.x, out.z), hearthSide(cellAt(out.x, out.z)), 1.5).line;
+      blocks.stamp(worn([out.lane], true));
+    }
+    blocks.stamp(worn([walk(doorCell(house), out ? cellAt(out.x, out.z) : hearthCell(), out ? 2 : SQUARE - 0.5).line]));
+    if (!s.upgrade && !without.has('people') && dwelt(house.plot.use ?? 'cottage')) {
+      // Those who left after a fire come back first, from the land's edge
+      for (let n = 0; n < PER_HOUSE; n++) {
+        const back = Math.min(...away);
+        if (Number.isFinite(back)) away.delete(back);
+        else if (walkers.figures.length < MOST) arrive(house.door);
+      }
+    }
     site = undefined;
     refence();
     retask();
@@ -944,16 +1313,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   /** The kinds of rock a mason cuts. */
   const stony = (kind: number | undefined) => kind === Kind.stone || kind === Kind.basalt || kind === Kind.clay || kind === Kind.ash;
 
-  /** The trees round the town clear of its plots, one to each trunk, nearest the woodpile first. */
+  /** The trees round the town clear of its plots, between `beyond` and `reach` of the hearth, one to each trunk, nearest the woodpile first. */
   const felled = new Set<number>();
-  function findTrees() {
+  function findTrees(reach = TREES_WITHIN, beyond = 0) {
     const t = town!;
     const [hx, hz] = hearthCell();
     const found: Tree[] = [];
-    for (let dz = -TREES_WITHIN; dz <= TREES_WITHIN; dz++) {
-      for (let dx = -TREES_WITHIN; dx <= TREES_WITHIN; dx++) {
+    for (let dz = -reach; dz <= reach; dz++) {
+      for (let dx = -reach; dx <= reach; dx++) {
         const [x, z] = [hx + dx, hz + dz];
-        if (dx * dx + dz * dz > TREES_WITHIN * TREES_WITHIN || !terrain.treeAt(x, z) || t.taken.has(columnKey(x, z)) || felled.has(columnKey(x, z))) continue;
+        const away = dx * dx + dz * dz;
+        if (away > reach * reach || away <= beyond * beyond || !terrain.treeAt(x, z) || t.taken.has(columnKey(x, z)) || felled.has(columnKey(x, z))) continue;
         found.push({ x, z, standing: true, left: LOGS_A_TREE });
       }
     }
@@ -1068,7 +1438,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
               if (seen.has(id) || !blocks.holds(nx, nz)) continue;
               const kind = blocks.get(nx, ny, nz);
               if (barky(kind) || kind === Kind.wood) held = true;
-              else if (leafy(kind)) {
+              // A hedge or orchard on the town's land is kept
+              else if (leafy(kind) && !t.taken.has(columnKey(nx, nz))) {
                 seen.add(id);
                 cluster.push([nx, ny, nz]);
               }
@@ -1114,15 +1485,63 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     }
   }
 
+  /**
+   * The woodlot the woodcutters open once the trees near the town are gone: the far tree with
+   * the most others round it, its trees nearest it first, so the crew works one stand.
+   */
+  function openWoodlot() {
+    let stand = farStand();
+    if (!stand) {
+      stand = farStand(REMOTE);
+      woodless = true;
+    }
+    if (!stand) return;
+    const { far } = stand;
+    // The most crowded stand a woodcutter can get to
+    const middle = stand.ranked.find((tree) => walk(frontOfStore('logs'), [tree.x, tree.z], 1.6, SCRAMBLE).reached);
+    if (!middle) {
+      // Over the passes: no way there the town knows yet
+      woodlot = { x: stand.ranked[0]!.x, z: stand.ranked[0]!.z, trips: 0, beyond: true };
+      retask();
+      return;
+    }
+    far.sort((a, b) => Math.hypot(a.x - middle.x, a.z - middle.z) - Math.hypot(b.x - middle.x, b.z - middle.z));
+    woodlot = { x: middle.x, z: middle.z, trips: 0 };
+    trees.push(...far);
+    retask();
+  }
+  /** The trees out past the near ones, and the one with the most others round it. */
+  function farStand(reach = FAR_WITHIN) {
+    const far = findTrees(reach, reach === FAR_WITHIN ? TREES_WITHIN : FAR_WITHIN);
+    if (!far.length) return undefined;
+    const crowds = new Map(far.map((tree) => [tree, far.filter((other) => Math.hypot(other.x - tree.x, other.z - tree.z) < 20).length]));
+    const ranked = [...far].sort((a, b) => crowds.get(b)! - crowds.get(a)!);
+    // A few stands apart, crowded first
+    const apart = ranked.filter((tree, k) => ranked.slice(0, k).every((other) => Math.hypot(other.x - tree.x, other.z - tree.z) >= 20)).slice(0, 6);
+    return { far, ranked: apart };
+  }
+
+  /** Why the woodcutters work as they do: the hands the woodpile called, the trees left near and those with no way to them, and the woodlot or why there is none. */
+  function woodWhy() {
+    const near = trees.filter((tree) => tree.standing).length;
+    const logs = trees.filter((tree) => !tree.standing && tree.left > 0).length;
+    const lot = woodlot ? `woodlot open, ${woodlot.trips} trips` : near + logs > 0 ? 'no woodlot: near trees left' : 'no woodlot: no stand within reach';
+    return `hands ${hands.wood}, empty ${Math.round(emptyFor.logs)} h, ${near} standing near, ${logs} felled with logs, ${unreached} out of reach; ${lot}`;
+  }
+  let unreached = 0;
+
   /** The next tree a woodcutter may work, its way to the woodpile, and who works it; or none. */
   function treeFor(n: number) {
+    if (!woodlot && !trees.some((tree) => tree.standing || tree.left > 0)) openWoodlot();
     for (const tree of trees) {
       if ((!tree.standing && tree.left <= 0) || (tree.by !== undefined && tree.by !== n)) continue;
-      const way = walk(frontOfStore('logs'), [tree.x, tree.z], 1.6);
+      const out = Math.hypot(tree.x - town!.hearth[0], tree.z - town!.hearth[2]) > TREES_WITHIN;
+      const way = walk(frontOfStore('logs'), [tree.x, tree.z], 1.6, out ? SCRAMBLE : 1);
       if (!way.reached) {
         // No way to it: leave it be
         tree.standing = false;
         tree.left = 0;
+        unreached++;
         continue;
       }
       for (const other of trees) if (other.by === n) other.by = undefined;
@@ -1237,45 +1656,131 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   };
 
   /** Lays out a field at the town's edge on flat, dry, open ground, if one fits, its earth turned. */
-  function sowField() {
+  /**
+   * Sows the `n`th strip of the fields' block: the first where a strip fits out past the houses,
+   * each next one beside the last along its long side, so the strips read as one block with a
+   * shared edge; each a stage on from the last, so the block shows tilled earth, crop and stubble.
+   */
+  function sowField(n: number) {
     const t = town!;
     const [hx, hz] = hearthCell();
-    for (let tries = 0; tries < 400; tries++) {
-      const angle = random() * Math.PI * 2;
-      const out = FIELDS_OUT[0] + random() * (FIELDS_OUT[1] - FIELDS_OUT[0]);
-      const [cx, cz] = [Math.round(hx + Math.cos(angle) * out), Math.round(hz + Math.sin(angle) * out)];
-      const [w, l] = random() < 0.5 ? [FIELD[0], FIELD[1]] : [FIELD[1], FIELD[0]];
+    /** A strip's cells with its corner at a column, if it lies on gentle dry ground clear of the town. */
+    const stripAt = (cx: number, cz: number, w: number, l: number) => {
       const cells: V3[] = [];
       let [low, high] = [Infinity, -Infinity];
-      let ok = true;
       // Clear of houses and the quarry by GAP, as plots keep off fields; of paths and trees by one
-      for (let dz = -GAP; dz < l + GAP && ok; dz++) {
-        for (let dx = -GAP; dx < w + GAP && ok; dx++) {
+      for (let dz = -GAP; dz < l + GAP; dz++) {
+        for (let dx = -GAP; dx < w + GAP; dx++) {
           const [x, z] = [cx + dx, cz + dz];
           const key = columnKey(x, z);
-          if (t.taken.has(key)) ok = false;
+          const inside = dx >= 0 && dz >= 0 && dx < w && dz < l;
+          // Only another strip of the block may stand in its margin
+          if (t.taken.has(key) && (inside || !fields.some((field) => field.cells.some(([fx, , fz]) => fx === x && fz === z)))) return undefined;
           if (dx < -1 || dz < -1 || dx > w || dz > l) continue;
-          if (trodden.has(key) || fence.has(key) || terrain.treeAt(x, z) || Math.hypot(x - hx, z - hz) > FOOTPRINT + 4) ok = false;
+          if (trodden.has(key) || (fence.has(key) && !t.taken.has(key)) || terrain.treeAt(x, z) || Math.hypot(x - hx, z - hz) > FOOTPRINT + 30) return undefined;
           if (dx < 0 || dz < 0 || dx >= w || dz >= l) continue;
           const h = groundAt(x, z);
-          if (h <= SEA + 1) ok = false;
+          if (h <= SEA + 1) return undefined;
           [low, high] = [Math.min(low, h), Math.max(high, h)];
           cells.push([x, h, z]);
         }
       }
-      if (!ok || high - low > 1) continue;
+      return high - low > 2 ? undefined : cells;
+    };
+    const tries: [number, number, number, number, number][] = [];
+    if (block) {
+      const { cx, cz, w, l } = block;
+      // Beside the strips laid, on either side of the block
+      for (const side of [block.hi + 1, block.lo - 1]) tries.push(w < l ? [cx + side * w, cz, w, l, side] : [cx, cz + side * l, w, l, side]);
+    } else {
+      for (let k = 0; k < 400; k++) {
+        const angle = random() * Math.PI * 2;
+        const out = FIELDS_OUT[0] + random() * (FIELDS_OUT[1] - FIELDS_OUT[0]);
+        const [w, l] = random() < 0.5 ? [FIELD[0], FIELD[1]] : [FIELD[1], FIELD[0]];
+        tries.push([Math.round(hx + Math.cos(angle) * out - w / 2), Math.round(hz + Math.sin(angle) * out - l / 2), w, l, 0]);
+      }
+    }
+    for (const [cx, cz, w, l, side] of tries) {
+      const cells = stripAt(cx, cz, w, l);
+      if (!cells) continue;
       const middle: Point = [cx + w / 2, cz + l / 2];
       // Its farmer works from the edge facing the hearth
       const toward = Math.abs(hx - middle[0]) > Math.abs(hz - middle[1]) ? [Math.sign(hx - middle[0]), 0] : [0, Math.sign(hz - middle[1])];
       const edge: Point = [Math.floor(middle[0] + toward[0]! * (w / 2 + 0.6)), Math.floor(middle[1] + toward[1]! * (l / 2 + 0.6))];
       if (!walk(hearthSide(edge), edge, 0.5).reached) continue;
+      if (!block) block = { cx, cz, w, l, lo: 0, hi: 0 };
+      [block.lo, block.hi] = [Math.min(block.lo, side), Math.max(block.hi, side)];
       for (const [x, , z] of cells) t.taken.add(columnKey(x, z));
-      const crop = props.crop(cells, w > l);
-      crop.stage(Field.tilled);
-      fields.push({ cells, middle, edge, crop, stage: Field.tilled, since: hours, baskets: 0 });
+      // Each strip a stage on from the last: tilled, in leaf, sown, stubble
+      const stage = [Field.tilled, Field.leaf, Field.sown, Field.stubble][n % 4]!;
+      const crop = without.has('fields') ? undefined : props.crop(cells, w > l);
+      crop?.stage(stage);
+      fields.push({ cells, middle, edge, crop, stage, since: hours - (stage === Field.leaf ? GROWS[0] : 0), baskets: 0 });
       return shapeOver(cells.map(([x, y, z]) => [x, y - 1, z]), Kind.soil, Mode.coat);
     }
     return undefined;
+  }
+
+  /**
+   * Encloses the fields' block: a low hedge two cells wide round its sides away from the hearth,
+   * a cell off the strips, and an orchard at its end, trees in rows five apart, where the land lets.
+   */
+  function enclose(): Shape[] {
+    if (!block) return [];
+    const t = town!;
+    const { cx, cz, w, l, lo, hi } = block;
+    const [x0, z0, x1, z1] = w < l ? [cx + lo * w, cz, cx + (hi + 1) * w, cz + l] : [cx, cz + lo * l, cx + w, cz + (hi + 1) * l];
+    const [hx, hz] = hearthCell();
+    const free = (x: number, z: number) => {
+      const key = columnKey(x, z);
+      return !t.taken.has(key) && !trodden.has(key) && !fence.has(key) && !terrain.treeAt(x, z) && groundAt(x, z) > SEA + 1;
+    };
+    // The orchard beyond whichever end lies away from the hearth
+    const ends = w < l ? [[x1 + 3, z0], [x0 - 3 - ORCHARD, z0]] : [[x0, z1 + 3], [x0, z0 - 3 - ORCHARD]];
+    ends.sort((a, b) => Math.hypot(b[0]! + ORCHARD / 2 - hx, b[1]! + ORCHARD / 2 - hz) - Math.hypot(a[0]! + ORCHARD / 2 - hx, a[1]! + ORCHARD / 2 - hz));
+    const trunks: V3[] = [];
+    const crowns: V3[] = [];
+    for (const [ox, oz] of ends) {
+      const spots: [number, number][] = [];
+      for (let dz = 2; dz < ORCHARD; dz += ORCHARD_STEP) for (let dx = 2; dx < ORCHARD; dx += ORCHARD_STEP) spots.push([ox! + dx + ((dz / ORCHARD_STEP) % 2) * 2, oz! + dz]);
+      const fit = spots.filter(([x, z]) => [-1, 0, 1].every((dx) => [-1, 0, 1].every((dz) => free(x + dx, z + dz))));
+      if (fit.length < spots.length * 0.75 || without.has('orchard')) continue;
+      for (const [x, z] of fit) {
+        const g = groundAt(x, z);
+        trunks.push([x, g, z], [x, g + 1, z]);
+        for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) crowns.push([x + dx, g + 2, z + dz]);
+        crowns.push([x, g + 3, z]);
+        for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) t.taken.add(columnKey(x + dx, z + dz));
+        enclosed.add(columnKey(x, z));
+      }
+      orchard = fit;
+      break;
+    }
+    // The hedge: two cells wide, a cell off the strips, on each side but the one towards the hearth
+    const across = (z: number) => Array.from({ length: x1 - x0 + 6 }, (_, n): [number, number] => [x0 - 3 + n, z]);
+    const down = (x: number) => Array.from({ length: z1 - z0 + 6 }, (_, n): [number, number] => [x, z0 - 3 + n]);
+    const sides = [
+      { mid: [x0 - 2.5, (z0 + z1) / 2], run: [...down(x0 - 2), ...down(x0 - 3)] },
+      { mid: [x1 + 1.5, (z0 + z1) / 2], run: [...down(x1 + 1), ...down(x1 + 2)] },
+      { mid: [(x0 + x1) / 2, z0 - 2.5], run: [...across(z0 - 2), ...across(z0 - 3)] },
+      { mid: [(x0 + x1) / 2, z1 + 1.5], run: [...across(z1 + 1), ...across(z1 + 2)] },
+    ];
+    const toHearth = (side: (typeof sides)[number]) => Math.hypot(side.mid[0]! - hx, side.mid[1]! - hz);
+    const nearest = sides.reduce((best, side) => (toHearth(side) < toHearth(best) ? side : best));
+    const hedge: V3[] = [];
+    for (const side of sides) {
+      if (side === nearest || without.has('hedges')) continue;
+      for (const [x, z] of side.run) {
+        if (!free(x, z)) continue;
+        const g = groundAt(x, z);
+        hedge.push([x, g, z]);
+        // Here and there a bush stands a cell taller
+        if ((((x * 7 + z * 13) % 5) + 5) % 5 === 0) hedge.push([x, g + 1, z]);
+        t.taken.add(columnKey(x, z));
+        enclosed.add(columnKey(x, z));
+      }
+    }
+    return [shapeOver(hedge, Kind.leaf, Mode.all), shapeOver(trunks, Kind.wood, Mode.all), shapeOver(crowns, Kind.leaf, Mode.all)].filter((shape): shape is Shape => shape !== undefined);
   }
 
   /** Moves the fields on: sown ones leaf and ripen with the hours. */
@@ -1285,7 +1790,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const stage = field.stage === Field.sown && age >= GROWS[0] ? Field.leaf : field.stage === Field.leaf && age >= GROWS[0] + GROWS[1] ? Field.ripe : field.stage;
       if (stage === field.stage) continue;
       field.stage = stage;
-      field.crop.stage(stage);
+      field.crop?.stage(stage);
       if (stage === Field.ripe) {
         field.baskets = HARVEST;
         // Its farmer takes up the sickle
@@ -1302,11 +1807,11 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
 
   /** The roles of everyone by day, in order: builders and carriers while a house goes up, then the trades the land allows. */
   function roster(): Role[] {
-    const count = walkers.figures.length;
+    const count = walkers.figures.length - away.size;
     const roles: Role[] = [];
     if (site || works) {
       const builders = crew();
-      const carriers = site ? Math.min(6, Math.max(2, Math.floor(count / 3))) : 0;
+      const carriers = site ? Math.min(3, Math.max(2, Math.floor(count / 5))) : 0;
       for (let n = 0; n < builders; n++) roles.push('build');
       for (let n = 0; n < carriers; n++) roles.push('carry');
     }
@@ -1314,7 +1819,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     const open: Record<Role, boolean> = {
       build: false,
       carry: false,
-      wood: trees.some((tree) => tree.standing || tree.left > 0),
+      wood: trees.some((tree) => tree.standing || tree.left > 0) || woodlot?.beyond === true,
       mason: quarry !== undefined,
       haul: quarry !== undefined,
       reed: reedAt !== undefined && town!.roof === Kind.thatch,
@@ -1325,9 +1830,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       errand: true,
       hearth: true,
     };
-    const trades: Role[] = ['wood', 'wood', 'reed', 'reed', 'farm', 'mason', 'haul', 'craft', 'fish', 'water', 'craft', 'farm', 'mason', 'hearth', 'mason', 'farm', 'errand', 'fish', 'hearth', 'errand', 'errand'];
-    // A farmer to each field, as many woodcutters, reed cutters and masons as their stores call for, and as many at the workshop as it has places
-    const most: Partial<Record<Role, number>> = { farm: fields.length, wood: hands.wood, reed: hands.reed, mason: hands.mason, craft: shop?.stands.length ?? 0 };
+    // The trades the building calls for first, each up to as many hands as its store calls for: a farmer to each field, a hauler for each mason so the stone cut reaches the town, as many at the workshop as it has places
+    const trades: Role[] = ['wood', 'mason', 'haul', 'farm', 'reed', 'wood', 'mason', 'haul', 'farm', 'craft', 'fish', 'water', 'reed', 'wood', 'mason', 'haul', 'farm', 'craft', 'hearth', 'errand', 'fish', 'wood', 'mason', 'haul', 'farm', 'reed', 'wood', 'mason', 'haul', 'hearth', 'errand', 'errand'];
+    const most: Partial<Record<Role, number>> = { farm: fields.length, wood: hands.wood, reed: hands.reed, mason: hands.mason, haul: hands.mason, craft: shop?.stands.length ?? 0 };
     const taken: Partial<Record<Role, number>> = {};
     for (let k = 0; roles.length < count && k < trades.length * 4; k++) {
       const role = trades[k % trades.length]!;
@@ -1381,6 +1886,13 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const inner = pointIn(plot, plot.door, 1);
       return { kind: 'stand', line: [...walk(from, doorCell(home)).line, pointIn(plot, plot.door, 0), inner], face: pointIn(plot, plot.door, 2), working: false, carry: 'none', inside: true };
     }
+    if (phase === 'away') {
+      // Out of the town the way they came, past its land, and gone
+      const [ax, az] = [figure.x - hx, figure.z - hz];
+      const off = Math.hypot(ax, az) || 1;
+      const gone: Point = [hx + (ax / off) * (FOOTPRINT + 12), hz + (az / off) * (FOOTPRINT + 12)];
+      return { kind: 'stand', line: [...walk(from, cellAt(...gone), 1, SCRAMBLE).line, gone], face: gone, working: false, carry: 'none', inside: true };
+    }
     if (phase === 'shrine') {
       const shrine = civics.find((planned) => planned.kind === 'shrine')!;
       const stand = shrine.stands[n % shrine.stands.length]!;
@@ -1397,6 +1909,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const other = angle + (k % 2 ? -1 : 1) * step;
       const face: Point = talking ? [hx + Math.cos(other) * radius, hz + Math.sin(other) * radius] : [hx, hz];
       return { kind: 'stand', line: [...walk(from, cellAt(...spot), 0.5).line, spot], face, working: talking || k % 3 === 0, carry: 'none' };
+    }
+    if (phase === 'watch') {
+      // Tending the fire late, upwind of its smoke, a lantern by them
+      const angle = Math.atan2(-DRIFT[1], -DRIFT[0]) + 0.4;
+      const spot: Point = [hx + Math.cos(angle) * 1.9, hz + Math.sin(angle) * 1.9];
+      return { kind: 'stand', line: [...walk(from, cellAt(...spot), 0.5).line, spot], face: [hx, hz], working: true, carry: 'none' };
     }
     if (phase === 'meal') return { ...(ring(n, count, 3.6) as walkersOf.Stand), working: false, carry: 'basket' };
     if (phase === 'errand') {
@@ -1438,6 +1956,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     if (role === 'build' && s) {
       const k = roles.indexOf('build');
       const builder = n - k;
+      const step = s.flight?.cells[0];
+      if (step) {
+        // Cutting the way up: round the next step, picks swinging
+        const spot: Point = [step.x + 0.5 + ((builder % 2) - 0.5) * 1.6, step.z + 0.5 + (builder > 1 ? 1.2 : -1.2)];
+        return { kind: 'stand', line: [...walk(from, cellAt(...spot), 1.5).line, spot], face: [step.x + 0.5, step.z + 0.5], working: true, carry: 'pick' };
+      }
       if (s.foot) {
         // Waiting at the foot of the way up, spread along it, facing the plot
         const [mx, mz] = middleOf(s.house.plot);
@@ -1519,7 +2043,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
               return false;
             }
             load = 0;
-            while (load < Math.min(CARRIED, wanted) && take(rim.rim)) load++;
+            while (load < Math.min(BARROW, wanted) && take(rim.rim)) load++;
             s.coming.stone += load;
             return load > 0;
           },
@@ -1592,6 +2116,40 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
         };
       }
     }
+    const lot = woodlot;
+    if (role === 'wood' && roomIn(st.logs) && lot?.beyond && !trees.some((tree) => tree.standing || tree.left > 0)) {
+      // As far towards the far stand as the way goes, then on out of the town's sight, back after the rest of the walk there and home
+      const way = walk(frontOfStore('logs'), [lot.x, lot.z], 1.6, SCRAMBLE);
+      const end = way.line.at(-1)!;
+      const rest = Math.hypot(lot.x - end[0], lot.z - end[1]);
+      let load = 0;
+      return {
+        kind: 'shuttle',
+        line: [...way.line].reverse(),
+        lead: lead([...way.line].reverse()),
+        out: 'log',
+        home: 'axe',
+        tool: 'axe',
+        face: [lot.x + 0.5, lot.z + 0.5],
+        work: WORK.fell + Math.min((rest * 2) / WALK_PACE, FETCH_MOST),
+        pick: () => {
+          if (!roomIn(st.logs) || woodlot !== lot) {
+            pending.add(n);
+            return false;
+          }
+          load = LOGS_A_TRIP;
+          return true;
+        },
+        drop: () => {
+          for (let k = 0; k < load; k++) give(st.logs);
+          flow.logs += load;
+          if (++lot.trips === TRACK_AFTER) {
+            lot.track = way.line;
+            blocks.stamp(worn([lot.track], true));
+          }
+        },
+      };
+    }
     if (role === 'wood' && roomIn(st.logs)) {
       const found = treeFor(n);
       if (found) {
@@ -1625,6 +2183,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           },
           drop: () => {
             for (let k = 0; k < load; k++) give(st.logs);
+            flow.logs += load;
+            // Trips home from the woodlot wear a track to it
+            if (woodlot && Math.hypot(tree.x - t.hearth[0], tree.z - t.hearth[2]) > TREES_WITHIN && ++woodlot.trips === TRACK_AFTER) {
+              woodlot.track = walk(frontOfStore('logs'), [woodlot.x, woodlot.z], 1.6, SCRAMBLE).line;
+              blocks.stamp(worn([woodlot.track], true));
+            }
           },
           lost: () => tree.logs?.show((tree.left += load)),
         };
@@ -1654,6 +2218,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           for (let cell = q.cells.shift(); cell; cell = q.cells.shift()) {
             if (blocks.holds(cell[0], cell[2]) && blocks.get(...cell) === Kind.air) continue;
             needs.put(...cell, Kind.air);
+            flow.cut++;
             return true;
           }
           // Cut out: the next outcrop
@@ -1662,7 +2227,10 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           pending.add(n);
           return false;
         },
-        drop: () => give(q.rim),
+        // A cell of rock dresses into two stones
+        drop: () => {
+          for (let k = 0; k < STONES_A_CELL; k++) give(q.rim);
+        },
       };
     }
     if (role === 'haul' && quarry && roomIn(st.stone)) {
@@ -1681,11 +2249,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
             return false;
           }
           load = 0;
-          while (load < CARRIED && take(q.rim)) load++;
+          while (load < BARROW && take(q.rim)) load++;
           return load > 0;
         },
         drop: () => {
           for (let k = 0; k < load; k++) give(st.stone);
+          flow.hauled += load;
         },
         lost: () => {
           for (let k = 0; k < load; k++) give(q.rim);
@@ -1739,7 +2308,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
               field.baskets--;
               if (field.baskets === 0) {
                 field.stage = Field.stubble;
-                field.crop.stage(Field.stubble);
+                field.crop?.stage(Field.stubble);
                 pending.add(n);
               }
               return true;
@@ -1751,7 +2320,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
             // Tilling the stubble in, then sowing; tending what grows
             if (field.stage === Field.stubble) field.stage = Field.tilled;
             else if (field.stage === Field.tilled) [field.stage, field.since] = [Field.sown, hours];
-            field.crop.stage(field.stage);
+            field.crop?.stage(field.stage);
             return 'again';
           },
           drop: () => give(kept),
@@ -1785,11 +2354,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     for (const [x, z] of [...q.cells.map(([x, , z]) => [x, z] as Point), q.stand, q.rimAt, ...q.heap]) for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) town!.taken.add(columnKey(x + dx, z + dz));
   }
 
-  /** A person's house: two to a house in the order they came; while theirs is built on, the next one lived in. */
+  /** A person's house: three to a house in the order they came, the rest a lodger to each in turn; while theirs is built on, the next one lived in. */
   function homeOf(n: number) {
-    const all = town!.houses;
+    const all = town!.houses.filter((house) => dwelt(house.plot.use ?? 'cottage'));
+    const own = Math.floor(n / PER_HOUSE) < all.length ? Math.floor(n / PER_HOUSE) : n - PER_HOUSE * all.length;
     for (let k = 0; k < all.length; k++) {
-      const house = all[(Math.floor(n / PER_HOUSE) + k) % all.length]!;
+      const house = all[(own + k) % all.length]!;
       if (house !== site?.house) return house;
     }
     return undefined;
@@ -1800,10 +2370,13 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
 
   /** What person `n` is about at an hour, from the day's turns, their draws and their house's bedtime. */
   function phaseOf(n: number, hour: number): Phase {
+    if (away.has(n)) return 'away';
     const [a, b, c, e, f] = turns[n]!;
     const home = homeOf(n);
-    const bed = within(TURNS.bed, home ? bedtimeOf(home) : 0.5);
+    const bed = home ? bedtimeOf(home) : 22.5;
     if (marketDay && stallOf(n) >= 0 && hour >= MARKET[0] - 0.6 && hour < MARKET[1] + 0.2 * stallOf(n)) return 'stall';
+    // Up past midnight, the last household's first keeping the fire
+    if (bed > 24 && hour < bed - 24) return n === watcher ? 'watch' : 'home';
     if (hour < within(TURNS.wake, a!) || hour >= bed) return 'asleep';
     if (hour < within(TURNS.out, b!)) return 'up';
     if (hour < within(TURNS.back, c!)) {
@@ -1815,15 +2388,26 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       if (n % 3 === 1 && hour >= meal && hour < meal + MEAL) return 'meal';
       return 'work';
     }
+    if (n === watcher && hour >= TURNS.gathered[1]) return 'watch';
     if (n % 8 === 5 && hour >= 20 && hour < 22.5) return 'errand';
     if (f! < GATHER && hour < within(TURNS.gathered, f! / GATHER)) return 'gather';
     return 'home';
   }
 
-  /** When a house goes to bed, through the span: the houses in the order of their draws, spread evenly. */
+  /** When a house goes to bed, as `BEDTIMES` has it: the houses in the order of their draws, spread evenly. */
   function bedtimeOf(house: House) {
     const lived = town!.houses.filter((other) => other !== site?.house).sort((a, b) => drawOf(a) - drawOf(b));
-    return lived.length > 1 ? lived.indexOf(house) / (lived.length - 1) : 0.5;
+    const place = lived.length > 1 ? lived.indexOf(house) / (lived.length - 1) : 0.5;
+    const k = BEDTIMES.findIndex(([at]) => at >= place);
+    if (k <= 0) return BEDTIMES[0][1];
+    const [[a, from], [b, to]] = [BEDTIMES[k - 1]!, BEDTIMES[k]!];
+    return from + ((to - from) * (place - a)) / (b - a);
+  }
+  /** Who keeps the fire late: the first person of the house that goes to bed last; or none. */
+  let watcher = -1;
+  function watcherOf() {
+    const last = town!.houses.filter((house) => house !== site?.house).reduce<House | undefined>((best, house) => (!best || bedtimeOf(house) > bedtimeOf(best) ? house : best), undefined);
+    return last ? walkers.figures.findIndex((_, n) => homeOf(n) === last) : -1;
   }
 
   /** Whether anyone is home and awake in a house: its windows lit after dark, its chimney smoking. */
@@ -1870,25 +2454,34 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     town = plan(where.x, where.z);
     const t = town;
     trees = findTrees();
+    woodless = !trees.length && !farStand();
     // The square cleared of trees first, then the way to water, so the first houses keep off it as later ones keep off every path
     clearRound([t.hearth[0], t.hearth[2]], SQUARE + 3, CLEAR.plot);
     refence();
     if (t.shore) t.shoreWay = walk(hearthSide([t.shore.x, t.shore.z]), [t.shore.x, t.shore.z], 1.5).line;
-    const shoreWorn = worn([t.shoreWay]);
+    const shoreWorn = worn([t.shoreWay], true);
     // The quarry before the houses, which keep off it and build of wood without it
     quarry = findQuarry();
     if (quarry) claim(quarry);
     firstHouses();
+    // A town of stone sets more hands to its quarry from the first
+    if (quarry && t.houses.some((house) => house.plot.walls === 'stone' || house.plot.walls === 'mixed')) hands.mason = HANDS;
     for (const house of t.houses) clearRound(middleOf(house.plot), Math.hypot(house.plot.width, house.plot.depth) / 2, CLEAR.plot);
     refence();
     const sown: Shape[] = [];
     for (let n = 0; n < FIELDS; n++) {
-      const field = sowField();
+      const field = sowField(n);
       if (field) sown.push(field);
       refence();
     }
+    sown.push(...enclose());
+    refence();
     // The trees left standing round the town, the cleared ones' stacks first
     trees = [...trees.filter((tree) => !tree.standing), ...findTrees()];
+    if (woodless) {
+      openWoodlot();
+      hands.wood = HANDS;
+    }
     findShore();
     stores = {
       logs: store(ROOM.logs, START.logs, props.pile('logs', t.spots.logs.at, t.spots.logs.alongX, ROOM.logs)),
@@ -1920,8 +2513,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   return {
     /** The people, and what the town holds finer or farther than a cell. */
     drawings: [people.renderer, props.renderer],
-    /** What it draws in colour only, casting no shadow: the houses' stand-ins and window panes. */
-    unshadowed: [props.outer],
+    /** What it draws in colour only, casting no shadow: the houses' stand-ins and window panes, and the fields' crops. */
+    unshadowed: [props.outer, props.crops],
     /** The people as they stand now, for shots. */
     figures: walkers.figures,
     /** Whether people stand near enough to the eye to cast shadows. */
@@ -1943,11 +2536,15 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       }
       hourWas = hour;
       const dark = hour < WORKDAY[0] || hour >= WORKDAY[1];
-      // A woodpile, reed rack or stone pile that stays empty half a day calls another hand to it, until it fills
+      // A woodpile, reed rack or stone pile the building waits on that stays empty half a day calls another hand to it, until it fills
+      const wanted = (m: Material) => (site !== undefined && site.bill[m] > site.delivered[m]) || (works !== undefined && civicOf.BILLS[works.planned.kind][m] > 0);
       for (const [stock, role] of [['logs', 'wood'], ['reed', 'reed'], ['stone', 'mason']] as const) {
         const count = stores![stock].count;
-        emptyFor[stock] = count <= EMPTY[0] ? emptyFor[stock] + (passed < 1 ? passed : 0) : count >= EMPTY[1] ? 0 : emptyFor[stock];
-        if (hands[role] < HANDS && emptyFor[stock] >= EMPTY_FOR) {
+        // Empty while the building wants it, a site held up for it, or a common building waiting on it
+        const held = site !== undefined && !site.foot && lacking(site) === stock;
+        const waited = (count <= EMPTY[0] && wanted(stock)) || held || (due !== undefined && count < due[stock]);
+        emptyFor[stock] = waited ? emptyFor[stock] + (passed < 1 ? passed : 0) : count >= EMPTY[1] ? 0 : emptyFor[stock];
+        if (hands[role] < ((role === 'wood' && woodlot) || role === 'mason' ? PRESSED : HANDS) && emptyFor[stock] >= EMPTY_FOR) {
           hands[role]++;
           emptyFor[stock] = 0;
           retask();
@@ -1960,6 +2557,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       if (dark && night === false) for (let n = 0; n < Math.ceil(walkers.figures.length / 6); n++) if (!take(stores!.food) && granary) take(granary);
       night = dark;
       // Each person to what the hour has them about, as their turn comes
+      if (dark) watcher = watcherOf();
       walkers.figures.forEach((_, n) => {
         const phase = phaseOf(n, hour);
         if (phase === phases[n]) return;
@@ -1974,6 +2572,11 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       if ((thinkIn -= dt) <= 0) {
         thinkIn = THINK;
         grow();
+        // Above the tree line, the town keeps looking for a stand as the land round it comes in
+        if (woodless && !woodlot && (seekWoodIn -= THINK) <= 0) {
+          seekWoodIn = SEEK_STONE;
+          openWoodlot();
+        }
         if (!quarry && (seekIn -= THINK) <= 0) {
           seekIn = SEEK_STONE;
           quarry = findQuarry();
@@ -2008,32 +2611,63 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           const next = nextWorks();
           if (next && next !== 'short') {
             works = next;
-            layWorks(works);
+            if (!works.pad) layWorks(works);
             refence();
             retask();
           } else if (next !== 'short') {
-            site = rebuildSite() ?? nextSite();
+            site = ruinSite() ?? rebuildSite() ?? nextSite();
             if (site && !site.foot) begin(site);
             if (site) retask();
           }
-        } else if (site?.foot) {
-          // Waiting at the foot: does a walk reach the plot yet?
+        } else if (site?.foot && !site.flight && !blocks.working) {
+          // The flight cut: does a walk reach the plot now? If not, steps on to what still stands in the way, or another plot
           const { plot } = site.house;
           const front = cellOf(plot, plot.door, -2);
           if (walk(hearthSide(front), front, 0.5).reached) {
             begin(site);
             retask();
+          } else {
+            site.flight = flightTo(hearthSide(front), front);
+            if (!site.flight?.cells.length) {
+              refused.add(columnKey(plot.x, plot.z));
+              site = undefined;
+              retask();
+            }
           }
+        }
+      }
+      if (site?.flight && !dark) {
+        // The builders cut their way up first, a column at a time
+        const { flight } = site;
+        let working = 0;
+        for (let n = 0; n < crew(); n++) if (walkers.standing(n)) working++;
+        flight.done += dt * working;
+        const next = flight.cells[0];
+        if (next && flight.done >= CUT * Math.abs(next.to - next.from)) {
+          flight.done = 0;
+          stepOf(flight.cells.shift()!);
+          if (!flight.cells.length) site.flight = undefined;
+          retask();
         }
       }
       if (works && !dark) {
         const builders = crew();
         let working = 0;
         for (let n = 0; n < builders; n++) if (walkers.standing(n)) working++;
-        works.done += (dt * working) / LAYER;
-        if (works.done >= 1) {
-          works.done -= 1;
-          layWorks(works);
+        if (works.pad) {
+          // On a slope its pad first, cut and built up level as the steps are
+          works.pad.done += dt * working;
+          if (works.pad.done >= CUT * works.pad.cells) {
+            blocks.stamp(works.pad.shapes);
+            works.pad = undefined;
+            layWorks(works);
+          }
+        } else {
+          works.done += (dt * working) / LAYER;
+          if (works.done >= 1) {
+            works.done -= 1;
+            layWorks(works);
+          }
         }
       }
       if (site && !site.foot && !dark) {
@@ -2119,6 +2753,13 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       }
     },
 
+    /**
+     * Takes a house that burnt down out of the town, as a fire that burns it through tells: its
+     * household and lights go, charred stumps stand on its footing, its people lodge with the houses
+     * left or leave, and the town builds on the footing again later. Says whether it was the town's.
+     */
+    burn: (house: House) => (town ? burn(house) : false),
+
     /** Limits the land the town may build on, as a shot does to stage a stall; `undefined` frees all its footprint. */
     only(where: ((x: number, z: number) => boolean) | undefined) {
       allowed = where;
@@ -2159,8 +2800,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           civics: civics.map((planned) => ({ kind: planned.kind, middle: middleOf(planned.plot), front: pointIn(planned.plot, planned.plot.width / 2 - 0.5, -6), floor: planned.floor, size: Math.max(planned.plot.width, planned.plot.depth), lamp: planned.lamp })),
           works: works && { kind: works.planned.kind, middle: middleOf(works.planned.plot), laid: works.laid, of: works.planned.layers.length },
           granary: granary?.count,
+          unplaced: [...unplaced],
+          ruins: ruins.map((ruin) => ({ middle: middleOf(ruin.plot), hours: Math.round(hours - ruin.at) })),
+          away: away.size,
+          flow: { ...flow },
+          why: { ...why, wood: woodWhy() },
+          roles: roster().reduce<Record<string, number>>((counts, role) => ((counts[role] = (counts[role] ?? 0) + 1), counts), {}),
           opened: [...doors].filter(([house, angle]) => angle > 1 && town!.houses.includes(house)).map(([house]) => ({ door: house.door, middle: middleOf(house.plot), floor: house.floor })),
           cleared: { ...cleared },
+          woodlot: woodlot && { at: [woodlot.x, woodlot.z], trips: woodlot.trips, track: woodlot.track },
+          orchard: orchard.length,
+          second: second && { at: [second.x, second.z], by: second.by, lane: second.lane, houses: clustered(second) },
           rebuilt: rebuilt.map((plot) => ({ middle: middleOf(plot), front: pointIn(plot, plot.door, -7), floor: town!.houses.find((house) => house.plot === plot)?.floor ?? 0 })),
           site: site && { house: site.house, foot: site.foot, upgrade: site.upgrade, rebuild: site.shuttered !== undefined, courses: site.house.plot.courses ?? 0, of: coursesOf(site.house.plot), bill: site.bill, delivered: site.delivered, lacking: lacking(site) },
         }

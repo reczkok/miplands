@@ -124,6 +124,8 @@ web.host(
         recorder.act('lift');
         brushes.lift();
       };
+      // ?speed=N runs the hour and the town N times faster from the start; [ and ] halve and double it
+      scene.pace = Number(query.get('speed') ?? 1) || 1;
       const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
         KeyF: ['toggleFlying', () => scene.player.toggleFlying()],
         KeyT: ['skip', () => scene.day.skip()],
@@ -220,6 +222,10 @@ web.host(
               fire.fast = !fire.fast;
               return ui.tell(fire.fast ? 'Fire ×10' : 'Fire at its own pace');
             }
+          }
+          if (event.code === 'BracketLeft' || event.code === 'BracketRight') {
+            scene.pace = Math.min(64, scene.pace * (event.code === 'BracketRight' ? 2 : 0.5));
+            return ui.tell(scene.pace === 1 ? 'Time at its own pace' : `Time ×${scene.pace}`);
           }
           const command = actions[event.code];
           if (command) {

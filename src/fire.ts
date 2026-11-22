@@ -4,6 +4,7 @@ import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { WIND } from './air.ts';
 import { Mode, stampIndex, type Shape } from './blocks.ts';
 import { HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, woody } from './cells.ts';
+import * as billowsOf from './billows.ts';
 import { columnAt } from './land.ts';
 
 /**
@@ -19,31 +20,45 @@ const WIDE = GRID * CELL;
 const STEP = 0.25;
 const FAST = 10;
 /**
- * The spread, as a heat each unburnt cell gathers from its hottest burning neighbour: `rate`
- * columns a second on flat ground in still air, times the wind's term for the way, times
- * `1 + grade` times the rise over the run, the grade held within `grades`. The wind's term is an
- * ellipse's reach from its rear focus, `flank` times as fast as still air across the wind: a burn
- * grows `long` times as long as it is broad, its head running downwind several times faster than
- * its flanks and its back creeping upwind slower still. Grass catches
- * `grass` times as fast, crowns `crown` and a roof `roof`. A cell lights when its heat passes a
- * gate of its own within `gate`. Heat comes from up to `REACH` cells off, which warms a cell
- * before the front is next to it: the front runs at `rate` times 1 + 1/2 + 1/3, so `rate` is the
- * one-cell rule's over that.
+ * The spread, as a heat each unburnt cell gathers from its hottest burning neighbour, at the
+ * burning cell's own `rate` a second on flat ground in still air, times the wind's term for the way,
+ * times `1 + grade` times the rise over the run uphill and `falls` of that downhill, held within
+ * `grades`. A smouldering cell passes on `smoulders` of its heat to the cells beside it, so a front
+ * a calm lays down flares again with the next gust. The wind's term is
+ * an ellipse's reach from its rear focus, `flank` times as fast as still air across the wind: a
+ * burn grows `long` times as long as it is broad, its head running downwind several times faster
+ * than its flanks and its back creeping upwind slower still. A roof catches `roof` times as fast.
+ * A cell lights when its heat passes a gate of its own within `gate`, and loses `cools` of it a
+ * second, so heat that comes slower than that never lights it: a weak flank, a calm or a damp
+ * night lets the fire lie down.
  */
-const SPREAD = { rate: 0.045, flank: 1.4, long: 5, grade: 2.5, grades: [0.45, 2.5], grass: 1.25, crown: 1, roof: 0.8, gate: [0.7, 1.3] } as const;
+const SPREAD = { flank: 1.4, long: 3, grade: 2.5, falls: 0.2, grades: [0.7, 2.5], smoulders: 0.25, roof: 0.8, gate: [0.7, 1.3], cools: 0.015 } as const;
+/**
+ * Two fires. A grass fire is low and slow: it heats only the eight cells round it, at `GRASS.rate`,
+ * and turns a corner only past a cell that burns, so a path, a bare strip or a stream stops it. A
+ * crown fire, in cells whose canopy passes `CROWN.canopy` and in houses, runs at `CROWN.rate` and
+ * throws embers `CROWN.spots` cells off over whatever lies between, so a clearing wider than that
+ * stops it; it drops to a grass fire where the trees end.
+ */
+const GRASS = { rate: 0.04 } as const;
+const CROWN = { rate: 0.09, canopy: 0.3, spots: 2 } as const;
+/**
+ * The wind's strength over the fire's seconds, from `least` to `most` of its own: two slow swells
+ * of `swells` seconds that sometimes meet in a calm and sometimes in a gust. The night's damp
+ * takes up to `damp` of the spread.
+ */
+const GUSTS = { mean: 0.85, swells: [90, 27], sizes: [0.45, 0.25], least: 0.2, most: 1.5, damp: 0.6 } as const;
 /** Patches `PATCHES` columns across where the woods catch slower or faster, by up to `patchy` of the gate, so the edge runs ragged. */
 /** The spread's ellipse's eccentricity, from how long it grows. */
 const ECCENTRIC = Math.sqrt(1 - 1 / SPREAD.long ** 2);
 /** The ellipse's reach straight across the wind from its focus, which sets its flanks' pace to `flank`. */
 const LATUS = SPREAD.flank * Math.sqrt(1 - ECCENTRIC ** 2);
 const PATCHES = 40;
-const PATCHY = 0.6;
-/** How many cells out a cell takes heat from, within a circle, so the front runs round rather than square. */
-const REACH = 3;
+const PATCHY = 0.35;
 /** A cell's fuel byte: grass alone, and the most a wood's canopy adds. */
 const FUEL = { grass: 50, canopy: 330 } as const;
 /** Seconds a cell burns hot, passing heat on: grass, a full crown, a house; then it smoulders, passing none. */
-const BURN = { grass: 12, crown: 20, house: 45, smoulders: 20 } as const;
+const BURN = { grass: 30, crown: 30, house: 45, smoulders: 15 } as const;
 /** A cell's heat sits above its flags, `HEAT` to one. */
 const HEAT_SHIFT = 20;
 const HEAT = 3000;
@@ -67,7 +82,10 @@ const TILES = GRID / TILED;
 const REFILLS = [2, 0.75] as const;
 /** The most clearings and houses the fire is told of at once. */
 const CLEARINGS = 16;
-const HOUSES = 4;
+const HOUSES = 32;
+
+/** The side of a chunk of the record of columns laid bare. */
+const BARE = 64;
 
 /** The fire's flags over its fuel and its burning time in a cell's word. */
 const BURNT = 1 << 16;
@@ -77,9 +95,10 @@ const HOUSE = 1 << 19;
 
 /**
  * What a burning cell gives off, each a second of real time: blocky tongues of flame over its
- * crowns, embers carried up and downwind, and smoke that rises in a column leaning downwind.
+ * crowns, `FLAMES.grass` of their height in grass, embers carried up and downwind, and smoke that
+ * rises in a column leaning downwind.
  */
-const FLAMES = { rate: 3, life: [0.5, 1.1], size: [2, 3.8], rise: 5, color: [2.6, 0.95, 0.22] } as const;
+const FLAMES = { rate: 3, life: [0.5, 1.1], size: [2, 3.8], rise: 5, grass: 0.45, color: [2.6, 0.95, 0.22] } as const;
 const EMBERS = { rate: 0.08, life: [2.5, 5], size: 0.28, rise: 11, drift: 6, color: [2.4, 0.8, 0.18] } as const;
 /**
  * Smoke rises from each tile that burns, from where it burns most, `rate` puffs a second for each
@@ -91,14 +110,16 @@ const SMOKE = { rate: 0.05, most: 2, life: [10, 16], size: [5, 10], rise: 8, dri
  * cells, `rate` a second once `full` cells burn hot, larger and longer lived, so it stands over the
  * land as a landmark.
  */
-const HEAD = { rate: 3, full: 600, ahead: 64, base: 60, life: [60, 75], size: [80, 120], rise: 17, drift: 7, swells: 4.5 } as const;
+const HEAD = { rate: 5, full: 600, ahead: 64, base: 60, life: [60, 75], size: [80, 120], rise: 17, drift: 7, swells: 2.6 } as const;
 /**
  * How a puff lives out its life: its rise cools by `cools` a second, and from `tops` of its life on
- * by `caps` more, as it joins the wind aloft at `aloft` by `joins` a second; there it spreads
- * `widens` and flattens `flattens`, sheared into the cap. It goes from `low`, dark and brown with
- * soot, to `high`, pale grey where the sun lights it, over `pales` of its life.
+ * by `caps` more, as it joins the wind aloft at `aloft` by `joins` a second; there the head's puffs
+ * roll out from the column at up to `heaps` a second, each its own way, and heap into a cauliflower
+ * cap, its puffs `fine` times as lumpy as a blast's. It goes from `low`, dark and brown with soot, to `high`, pale grey where the sun lights it,
+ * over `pales` of its life. Each puff is a ball of lumps lit by the sun, wrapping `wraps` past its
+ * edge, and by the sky, `hollows` less in the hollows between its billows.
  */
-const PLUME = { cools: 0.004, caps: 0.12, tops: [0.25, 0.5], aloft: 22, joins: 0.08, widens: 0.6, flattens: 0.6, low: [0.085, 0.07, 0.058], high: [0.5, 0.49, 0.47], pales: [0.15, 0.7] } as const;
+const PLUME = { cools: 0.004, caps: 0.12, tops: [0.25, 0.5], aloft: 22, joins: 0.08, heaps: 6, fine: 1, low: [0.11, 0.095, 0.08], high: [0.5, 0.49, 0.47], pales: [0.15, 0.7], wraps: 0.3, hollows: 0.35 } as const;
 /**
  * Coals in the scar: a burnt cell cools a count every `every` steps, and gives off glowing coals
  * at `rate` a second while fresh, fewer as it cools, until `last` counts.
@@ -116,11 +137,14 @@ const Fire = d.struct({
   real: d.f32,
   frame: d.f32,
   wind: d.vec2f,
+  /** The wind's strength and how much the spread keeps through the night's damp, each a share. */
+  gust: d.f32,
+  damp: d.f32,
   /** Where it starts, while it lights: the strike's column. */
   strike: d.vec2f,
   clearings: d.u32,
   houses: d.u32,
-  /** Columns to clear of fuel: x, z, radius and none, at the next step. */
+  /** Columns to clear of fuel: x, z, the radius cleared and the radius snuffed round it, at the next step. */
   cleared: d.arrayOf(d.vec4f, CLEARINGS),
   /** Houses: their least and greatest columns, x then z, which burn as one wood. */
   homes: d.arrayOf(d.vec4f, HOUSES),
@@ -138,6 +162,11 @@ const canopyOf = (word: number) => {
   'use gpu';
   return std.saturate((d.f32(word & 0xff) - FUEL.grass) / 150);
 };
+/** Whether a cell burns as a crown fire: a wood's canopy, or a house. */
+const crownOf = (word: number) => {
+  'use gpu';
+  return (word & HOUSE) !== 0 || canopyOf(word) > CROWN.canopy;
+};
 /** The steps a cell burns hot, and the steps until it is out. */
 const hotStepsOf = (word: number) => {
   'use gpu';
@@ -154,7 +183,7 @@ export const burns = (kind: number) => kind === Kind.grass || woody(kind);
 
 /** The grid every scene with a fire keeps, which the land reads before the fire is made. */
 export function grid(root: TgpuRoot) {
-  const uniform = root.createUniform(Fire, { origin: d.vec2f(), burns: 0, dt: STEP, real: 0, frame: 0, wind: d.vec2f(WIND[0], WIND[1]), strike: d.vec2f(), clearings: 0, houses: 0, cleared: none(CLEARINGS), homes: none(HOUSES), roofs: none(HOUSES) });
+  const uniform = root.createUniform(Fire, { origin: d.vec2f(), burns: 0, dt: STEP, real: 0, frame: 0, wind: d.vec2f(WIND[0], WIND[1]), gust: 1, damp: 1, strike: d.vec2f(), clearings: 0, houses: 0, cleared: none(CLEARINGS), homes: none(HOUSES), roofs: none(HOUSES) });
   const cells = root.createBuffer(d.arrayOf(d.u32, GRID * GRID)).$usage('storage');
   const shown = cells.as('readonly');
   /** How far into a burn the fire leaves the land at a column, as `land.burntOf` gives it: 2 where it never came. */
@@ -186,6 +215,10 @@ export interface Needs {
   readonly stamp: (shapes: readonly Shape[]) => void;
   /** The ground's top at a column, or undefined before it is known. */
   readonly groundAt: (x: number, z: number) => number | undefined;
+  /** The kind on top of a column as the player and the town left it, or undefined where it is not known. */
+  readonly topAt?: (x: number, z: number) => number | undefined;
+  /** How far the night has come, from 0 by day to 1, whose damp slows the fire. */
+  readonly night?: () => number;
   readonly tell?: (words: string) => void;
 }
 
@@ -206,8 +239,11 @@ const HOME = { along: 7, across: 6, walls: 4, roof: 3, apart: 11 } as const;
 const HOUSE_BURNS = 45;
 
 /** Creates the fire over the scene's grid. Nothing burns until `ignite`. */
-export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, scorch, stamp, groundAt, tell }: Needs) {
+export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, scorch, stamp, groundAt, topAt, night, tell }: Needs) {
   const sites = root.createBuffer(d.arrayOf(Site, GRID * GRID)).$usage('storage');
+  /** A bit for each cell whose land was laid bare since the land was made: a path, a dug strip, a crater. */
+  const bareBits = root.createBuffer(d.arrayOf(d.u32, (GRID * GRID) / 32)).$usage('storage');
+  const bare = bareBits.as('readonly');
   const next = root.createBuffer(d.arrayOf(d.u32, GRID * GRID)).$usage('storage');
   const counts = root.createBuffer(d.arrayOf(d.atomic(d.u32), COUNTED)).$usage('storage');
   /** Each tile's burning this frame: its weight, and its cells' x, z and top so weighted, which smoke rises from. */
@@ -269,6 +305,7 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
     },
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
+  const billows = billowsOf.create(root);
   const smoke = particles.create(root, view, {
     label: 'fire smoke',
     capacity: 8192,
@@ -281,7 +318,11 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       const spent = std.smoothstep(PLUME.tops[0], PLUME.tops[1], particle.age / particle.life);
       const rise = particle.velocity.y * std.exp(-dt * (PLUME.cools + PLUME.caps * spent));
       const drift = std.mix(particle.velocity.xz, d.vec2f(WIND[0], WIND[1]) * PLUME.aloft, std.saturate(dt * PLUME.joins * std.mix(0.3, 1, spent)));
+      // The head's spent puffs roll out over the column's top, each its own way
+      const way = particle.seed * 6.2832;
+      const heaped = d.vec2f(std.cos(way), std.sin(way)) * (PLUME.heaps * spent * std.select(d.f32(0), 1, particle.color.w > 0.5));
       moved.velocity = d.vec3f(drift.x, rise, drift.y);
+      moved.position = particle.position + d.vec3f(heaped.x, 0, heaped.y) * dt;
       return moved;
     },
     place: (particle, corner) => {
@@ -290,31 +331,37 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       const t = particle.age / particle.life;
       const grown = particles.Particle(particle);
       grown.size = particle.size * (1 + (std.select(d.f32(SMOKE.swells), HEAD.swells, head) - 1) * std.sqrt(t));
-      // Sheared flat into the cap once its rise is spent
-      const capped = std.smoothstep(PLUME.tops[0], PLUME.tops[1] + 0.1, t) * std.select(d.f32(0), 1, head);
-      const offset = particles.facing(grown, corner) - particle.position;
-      const spread = 1 + PLUME.widens * capped;
-      return particle.position + d.vec3f(offset.x * spread, offset.y * (1 - PLUME.flattens * capped), offset.z * spread);
+      return particles.facing(grown, corner);
     },
     shade: (particle, local) => {
       'use gpu';
       const t = particle.age / particle.life;
-      // A lumpy outline, so the heaped puffs read as billows rather than discs
-      const lumps = std.sin((local.x + particle.seed) * 7) * std.sin((local.y - particle.seed) * 6);
-      const edge = std.saturate(1 - std.length(local) * (1 + 0.14 * lumps));
+      const head = particle.color.w > 0.5;
       const thins = std.smoothstep(0, 3, particle.age) * (1 - std.smoothstep(0.75, 1, t));
+      // A ball of lumps: its billows round its edge, and fray it into holes as it thins
+      const lumps = billows.lumps(local, particle.seed * 7.3, 0.6 * (1 - thins), std.select(d.f32(1.3), PLUME.fine, head));
+      if (lumps.density <= 0.002) {
+        std.discard();
+      }
       const near = std.smoothstep(0.6, 1.5, std.distance(particle.position, cameras.current.$.position) / std.max(particle.size, 1e-3));
-      const alpha = particle.color.w * edge * edge * 0.85 * thins * near * (0.7 + 0.3 * particle.seed);
+      const alpha = particle.color.w * lumps.density * 0.9 * thins * near * (0.75 + 0.25 * particle.seed);
       // Sooty and dark low down, pale where it climbs into the sun
-      const pale = std.smoothstep(PLUME.pales[0], PLUME.pales[1], t) * std.select(d.f32(0.55), 1, particle.color.w > 0.5);
+      const pale = std.smoothstep(PLUME.pales[0], PLUME.pales[1], t) * std.select(d.f32(0.55), 1, head);
       const albedo = std.mix(d.vec3f(PLUME.low[0], PLUME.low[1], PLUME.low[2]), d.vec3f(PLUME.high[0], PLUME.high[1], PLUME.high[2]), pale);
-      // Each puff lit on its upper side and in its own shade below, so the column reads as heaped puffs
-      const heaped = std.mix(0.65, 1.15, std.saturate(local.y * 0.5 + 0.5)) * (0.85 + 0.3 * particle.seed);
+      // Round towards the eye, bumped by its billows, and in the cap turned up and out
+      const camera = cameras.current.$;
+      const toEye = std.cross(camera.right, camera.up);
+      const across = std.min(std.length(local), 1);
+      const ball = camera.right * local.x + camera.up * local.y + toEye * std.sqrt(1 - across * across);
+      const capped = std.smoothstep(PLUME.tops[0], PLUME.tops[1], t) * std.select(d.f32(0), 1, head);
+      const normal = std.normalize(ball + d.vec3f(0, 0.6 * capped, 0) - camera.right * lumps.slope.x - camera.up * lumps.slope.y);
       // The sun unshadowed, and the sky: a shadowed sun costs too much over this many layers
       const air = shading.settings();
-      const light = (air.sunColor * (air.sunIntensity * std.mix(0.3, 0.45, pale)) + environment.irradiance(d.vec3f(0, 1, 0)) * 0.5) * heaped;
+      const sunward = std.saturate((std.dot(normal, shading.towardsSun()) + PLUME.wraps) / (1 + PLUME.wraps));
+      const hollow = 1 - PLUME.hollows * std.saturate(0.5 - lumps.billow);
+      const light = air.sunColor * (air.sunIntensity * std.mix(0.3, 0.5, pale) * sunward) + environment.irradiance(normal) * (0.6 * hollow);
       // Lit from under by the fire while it is low
-      const under = d.vec3f(1.6, 0.55, 0.12) * (1 - std.smoothstep(0, 6, particle.age)) * 0.6;
+      const under = d.vec3f(1.6, 0.55, 0.12) * (1 - std.smoothstep(0, 6, particle.age)) * 0.6 * std.saturate(0.5 - normal.y);
       return d.vec4f(albedo * (light + under) * alpha, alpha);
     },
     settings: { gravity: [0, 0, 0], drag: 0 },
@@ -380,10 +427,40 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       const xz = columnOf(id.xy);
       for (let n = d.u32(0); n < uniform.$.clearings; n++) {
         const clearing = uniform.$.cleared[n];
-        if (std.distance(xz, clearing.xy) < clearing.z) cell.$[index(id.xy)] = CLEARED;
+        const away = std.distance(xz, clearing.xy);
+        const word = cell.$[index(id.xy)];
+        if (away < clearing.z) cell.$[index(id.xy)] = CLEARED;
+        // The blast round a crater snuffs what burns there
+        else if (away < clearing.w && ((word >>> 8) & 0xff) > 0 && (word & (BURNT | WET | CLEARED)) === 0) cell.$[index(id.xy)] = (word & d.u32(0xff | HOUSE)) | BURNT;
       }
     }),
   }).$name('fire clear');
+
+  /** Clears the cells whose land was laid bare, putting out what burns there; houses burn as houses. */
+  const strip = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= GRID || id.y >= GRID) return;
+      const i = index(id.xy);
+      if ((bare.$[i >>> 5] & (d.u32(1) << (i & 31))) === 0) return;
+      const word = cell.$[i];
+      if ((word & (HOUSE | BURNT | CLEARED)) === 0) cell.$[i] = CLEARED;
+    }),
+  }).$name('fire strip');
+
+  /** Makes the cells under each house a house's, its roof the top its flames rise from, unless it burnt. */
+  const home = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= GRID || id.y >= GRID) return;
+      const i = index(id.xy);
+      const found = houseOf(columnOf(id.xy));
+      const word = cell.$[i];
+      if (found >= HOUSES || (word & (HOUSE | BURNT)) !== 0) return;
+      cell.$[i] = 255 | HOUSE | (word & d.u32(0xff00));
+      site.$[i] = d.vec2f(site.$[i].x, uniform.$.roofs[found].x);
+    }),
+  }).$name('fire home');
 
   /** Whether fire may pass through a cell: it has fuel, and is not burnt out, wet or cleared. */
   const openOf = (word: number) => {
@@ -435,40 +512,42 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
         }
         return;
       }
-      // The hottest way in: from a neighbour burning hot, by the wind along the way and the rise up to here
+      // The hottest way in: from a neighbour burning hot, by its fire's rate, the wind along the way and the rise up to here
       const here = site.$[i].x;
       const wind = std.normalize(uniform.$.wind);
+      const gust = uniform.$.gust;
       let heat = d.f32(0);
-      for (let dz = -REACH; dz <= REACH; dz++) {
-        for (let dx = -REACH; dx <= REACH; dx++) {
-          if ((dx === 0 && dz === 0) || dx * dx + dz * dz > REACH * REACH) continue;
+      for (let dz = -CROWN.spots; dz <= CROWN.spots; dz++) {
+        for (let dx = -CROWN.spots; dx <= CROWN.spots; dx++) {
+          const far2 = dx * dx + dz * dz;
+          if (far2 === 0 || far2 > CROWN.spots * CROWN.spots) continue;
           const there = d.vec2i(at) + d.vec2i(dx, dz);
           if (there.x < 0 || there.y < 0 || there.x >= GRID || there.y >= GRID) continue;
           const j = index(d.vec2u(there));
           const neighbour = cell.$[j];
           const lit = (neighbour >>> 8) & 0xff;
-          if (lit === 0 || !openOf(neighbour) || lit > hotStepsOf(neighbour)) continue;
-          // Fire passes only through open cells between, so a lane holds, at its corners too
-          const toward = d.vec2i(dx, dz);
-          const sign = std.sign(toward);
-          const far = std.abs(toward);
-          const first = d.vec2i(at) + sign * d.vec2i(far.x - std.intdiv(far.x, 2), std.intdiv(far.y, 2));
-          const second = d.vec2i(at) + sign * d.vec2i(std.intdiv(far.x, 2), far.y - std.intdiv(far.y, 2));
-          if (far.x + far.y > 1 && (!openOf(cell.$[index(d.vec2u(first))]) || !openOf(cell.$[index(d.vec2u(second))]))) continue;
+          const smouldering = lit > hotStepsOf(neighbour);
+          if (lit === 0 || !openOf(neighbour) || (smouldering && far2 > 1)) continue;
+          // A grass fire heats only the cells beside it; a crown fire's embers fly over what lies between
+          const crowned = crownOf(neighbour);
+          if (!crowned && (far2 > 2 || (far2 === 2 && !openOf(cell.$[index(d.vec2u(d.vec2i(at) + d.vec2i(dx, 0)))]) && !openOf(cell.$[index(d.vec2u(d.vec2i(at) + d.vec2i(0, dz)))])))) continue;
           const way = d.vec2f(d.f32(-dx), d.f32(-dz));
           const run = std.length(way) * CELL;
           const along = LATUS / (1 - ECCENTRIC * std.dot(std.normalize(way), wind));
-          const grade = std.clamp(1 + (SPREAD.grade * (here - site.$[j].x)) / run, SPREAD.grades[0], SPREAD.grades[1]);
-          heat = std.max(heat, (along * grade) / run);
+          const blown = std.mix(1, along, std.min(gust, 1)) * std.max(gust, 1);
+          const rise = (here - site.$[j].x) / run;
+          const grade = std.clamp(1 + SPREAD.grade * rise * std.select(d.f32(SPREAD.falls), 1, rise > 0), SPREAD.grades[0], SPREAD.grades[1]);
+          const strength = std.select(d.f32(1), SPREAD.smoulders, smouldering);
+          heat = std.max(heat, (std.select(d.f32(GRASS.rate), CROWN.rate, crowned) * blown * grade * strength) / run);
         }
       }
+      const held = d.f32(word >>> HEAT_SHIFT) / HEAT;
       if (heat === 0) {
         after.$[i] = word & d.u32((1 << HEAT_SHIFT) - 1);
         return;
       }
-      let fuel = std.mix(SPREAD.grass, SPREAD.crown, canopyOf(word));
-      if ((word & HOUSE) !== 0) fuel = SPREAD.roof;
-      const gathered = d.f32(word >>> HEAT_SHIFT) / HEAT + uniform.$.dt * SPREAD.rate * fuel * heat;
+      const fuel = std.select(d.f32(1), SPREAD.roof, (word & HOUSE) !== 0);
+      const gathered = std.max(held - uniform.$.dt * SPREAD.cools, 0) + uniform.$.dt * uniform.$.damp * fuel * heat;
       randf.seed2(std.floor(xz) * 0.0137);
       const patch = perlin2d.sample(xz / PATCHES + 3.1) * 0.7 + perlin2d.sample(xz / (PATCHES * 0.35) + 8.4) * 0.3;
       const gate = std.mix(SPREAD.gate[0], SPREAD.gate[1], randf.sample()) * (1 + PATCHY * patch);
@@ -519,16 +598,18 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       seeded(id.xy, 0.37);
       const top = burning.xyz;
       const wind = d.vec3f(uniform.$.wind.x, 0, uniform.$.wind.y);
+      // A grass fire's flames are low and short
+      const tall = std.select(FLAMES.grass, 1, crownOf(shownCells.$[index(id.xy)]));
       if (strength > 0.2 && randf.sample() < FLAMES.rate * uniform.$.real * strength) {
         const off = d.vec3f(randf.sample() - 0.5, randf.sample() * 0.6 - 0.4, randf.sample() - 0.5) * CELL;
         flames.emit(
           particles.Particle({
             position: top + off,
             age: 0,
-            velocity: d.vec3f(0, FLAMES.rise * (0.6 + 0.8 * randf.sample()), 0) + wind * 0.8,
-            life: std.mix(FLAMES.life[0], FLAMES.life[1], randf.sample()),
+            velocity: d.vec3f(0, FLAMES.rise * tall * (0.6 + 0.8 * randf.sample()), 0) + wind * 0.8,
+            life: std.mix(FLAMES.life[0], FLAMES.life[1], randf.sample()) * std.sqrt(tall),
             color: d.vec4f(d.vec3f(FLAMES.color[0], FLAMES.color[1], FLAMES.color[2]) * (0.6 + 0.6 * randf.sample()), 1),
-            size: std.mix(FLAMES.size[0], FLAMES.size[1], randf.sample()) * (0.6 + 0.4 * strength),
+            size: std.mix(FLAMES.size[0], FLAMES.size[1], randf.sample()) * (0.6 + 0.4 * strength) * tall,
             seed: randf.sample(),
           }),
         );
@@ -669,7 +750,7 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
   let fireTime = 0;
   let speed = 1;
   let laying = false;
-  const pendingClear: [number, number, number][] = [];
+  const pendingClear: [number, number, number, number][] = [];
   let smoky = true;
   let unsmoked = false;
   /** The land cleared since the last frame, which shows bare once the fire has cleared it. */
@@ -686,6 +767,18 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
   let houses: House[] = [];
   let lit = 0;
   let out = 0;
+  /** Whether the houses changed since their cells were laid. */
+  let homed = false;
+  /**
+   * The columns the player and the town laid bare or covered, by chunk of `BARE` a side, kept from
+   * before any fire so a fire finds the paths and breaks already there: 1 bare, 2 fuel again.
+   */
+  const laidBare = new Map<number, Uint8Array>();
+  /** The land changed since the last frame, waiting to be read: x0, z0, x1, z1. */
+  let changed: [number, number, number, number][] = [];
+  /** The grid's bits of bare cells, and whether they changed since the GPU last took them. */
+  const bareWords = new Uint32Array((GRID * GRID) / 32);
+  let bared = false;
 
   const write = () =>
     uniform.patch({
@@ -699,6 +792,53 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       }),
       roofs: none(HOUSES).map((zero, n) => (houses[n] ? d.vec4f(houses[n]!.min[1] + houses[n]!.size[1], 0, 0, 0) : zero)),
     });
+
+  const bareKey = (cx: number, cz: number) => (cx + 4096) * 8192 + (cz + 4096);
+  /** Marks a world column bare, or fuel again, in the record and, inside the grid, its cell's bit. */
+  function markBare(x: number, z: number, kind: number) {
+    const [cx, cz] = [Math.floor(x / BARE), Math.floor(z / BARE)];
+    let chunk = laidBare.get(bareKey(cx, cz));
+    if (!chunk) laidBare.set(bareKey(cx, cz), (chunk = new Uint8Array(BARE * BARE)));
+    const isBare = !burns(kind);
+    chunk[(x - cx * BARE) + BARE * (z - cz * BARE)] = isBare ? 1 : 2;
+    if (burning && isBare) bareCell(x, z);
+  }
+  function bareCell(x: number, z: number) {
+    const [gx, gz] = [Math.floor((x - origin[0]) / CELL), Math.floor((z - origin[1]) / CELL)];
+    if (gx < 0 || gz < 0 || gx >= GRID || gz >= GRID) return;
+    const i = gz * GRID + gx;
+    bareWords[i >> 5]! |= 1 << (i & 31);
+    bared = true;
+  }
+  /** Reads the columns the land changed in since the last frame. */
+  function readChanged() {
+    if (!topAt) return;
+    for (const [x0, z0, x1, z1] of changed) {
+      for (let z = Math.floor(z0); z < Math.ceil(z1); z++) {
+        for (let x = Math.floor(x0); x < Math.ceil(x1); x++) {
+          const kind = topAt(x, z);
+          if (kind !== undefined) markBare(x, z, kind);
+        }
+      }
+    }
+    changed = [];
+  }
+  /** Lays the record's bare columns into a new fire's grid. */
+  function bareGrid() {
+    bareWords.fill(0);
+    const [x1, z1] = [origin[0] + WIDE, origin[1] + WIDE];
+    for (const [key, chunk] of laidBare) {
+      const [cx, cz] = [Math.floor(key / 8192) - 4096, (key % 8192) - 4096];
+      if ((cx + 1) * BARE <= origin[0] || (cz + 1) * BARE <= origin[1] || cx * BARE >= x1 || cz * BARE >= z1) continue;
+      chunk.forEach((state, n) => {
+        if (state === 1) bareCell(cx * BARE + (n % BARE), cz * BARE + Math.floor(n / BARE));
+      });
+    }
+    bared = true;
+  }
+  /** The wind's strength at a second of the fire's own. */
+  const gustAt = (t: number) =>
+    Math.min(GUSTS.most, Math.max(GUSTS.least, GUSTS.mean + GUSTS.sizes[0] * Math.sin((t * 2 * Math.PI) / GUSTS.swells[0]) + GUSTS.sizes[1] * Math.sin((t * 2 * Math.PI) / GUSTS.swells[1] + 1.3)));
 
   /** Burns down the houses that caught, roof first, a few cells at a time. */
   function burnHouses() {
@@ -751,14 +891,17 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       struck = [at[0]!, at[2]!];
       uniform.patch({ strike: d.vec2f(at[0]!, at[2]!) });
       write();
+      readChanged();
+      bareGrid();
+      homed = true;
       tell?.('The woods are burning');
       return true;
     },
 
-    /** Clears the fuel within `radius` of a column, as a crater or a lane does. */
-    clear(at: readonly number[], radius: number) {
+    /** Clears the fuel within `radius` of a column, as a crater or a lane does, and puts out what burns within `snuff`. */
+    clear(at: readonly number[], radius: number, snuff = radius) {
       if (!burning) return;
-      pendingClear.push([at[0]!, at[2]!, radius]);
+      pendingClear.push([at[0]!, at[2]!, radius, snuff]);
       clearedLand.push([at[0]! - radius, at[2]! - radius, at[0]! + radius, at[2]! + radius]);
     },
 
@@ -823,8 +966,31 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       return houses.map((house) => ({ min: house.min, size: house.size, caught: house.caught < Infinity, burnt: house.gone / house.burns.length }));
     },
 
+    /**
+     * Tells the fire of the houses standing, each its box, which burn as one wood from roof to
+     * footing once they catch. Houses it knew keep how far they burnt; past `HOUSES` the rest stand.
+     */
+    homes(boxes: readonly { readonly min: readonly [number, number, number]; readonly size: readonly [number, number, number] }[]) {
+      const known = new Map(houses.map((house) => [house.min.join(), house]));
+      houses = boxes.slice(0, HOUSES).map(({ min, size }) => {
+        const was = known.get(min.join());
+        if (was && was.size.join() === size.join()) return was;
+        const burns: number[] = [];
+        for (let y = size[1] - 1; y >= 1; y--) for (let z = 0; z < size[2]; z++) for (let x = 0; x < size[0]; x++) burns.push(stampIndex(x, y, z, size[0], size[2]));
+        return { min, size, burns, gone: 0, caught: Infinity };
+      });
+      write();
+      homed = true;
+    },
+
+    /** Tells the fire the land changed from `x0, z0` up to `x1, z1`: it reads what lies on top there, bare or fuel. */
+    edited(x0: number, z0: number, x1: number, z1: number) {
+      changed.push([x0, z0, x1, z1]);
+    },
+
     /** Advances the fire's clock and reads what the GPU last told of it: houses catching, the land to fill again. */
     update(dt: number) {
+      readChanged();
       if (!burning) return;
       for (const box of clearedShown) scorch(...box);
       clearedShown = [];
@@ -864,15 +1030,25 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       if (unsmoked) smoke.clear(frame);
       unsmoked = false;
       const pass = frame.encoder.beginComputePass();
+      if (smoky) billows.bake(pass);
       if (burning) {
         const groups = GRID / 8;
         if (laying) {
           lay.with(pass).dispatchWorkgroups(groups, groups);
           laying = false;
         }
+        if (homed) {
+          home.with(pass).dispatchWorkgroups(groups, groups);
+          homed = false;
+        }
+        if (bared) {
+          bareBits.write(bareWords);
+          strip.with(pass).dispatchWorkgroups(groups, groups);
+          bared = false;
+        }
         if (pendingClear.length) {
           const batch = pendingClear.splice(0, CLEARINGS);
-          uniform.patch({ clearings: batch.length, cleared: none(CLEARINGS).map((zero, n) => (batch[n] ? d.vec4f(batch[n]![0], batch[n]![1], batch[n]![2], 0) : zero)) });
+          uniform.patch({ clearings: batch.length, cleared: none(CLEARINGS).map((zero, n) => (batch[n] ? d.vec4f(batch[n]![0], batch[n]![1], batch[n]![2], batch[n]![3]) : zero)) });
           clear.with(pass).dispatchWorkgroups(groups, groups);
           clearedShown.push(...clearedLand);
           clearedLand = [];
@@ -885,7 +1061,7 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
           commit.with(pass).dispatchWorkgroups(groups, groups);
         }
         owed = Math.min(owed, STEP * 4);
-        uniform.patch({ real: frame.dt, frame: ++framed % 4096 });
+        uniform.patch({ real: frame.dt, frame: ++framed % 4096, gust: gustAt(fireTime), damp: 1 - GUSTS.damp * (night?.() ?? 0) });
         flare.with(pass).dispatchWorkgroups(groups, groups);
         fume.with(pass).dispatchWorkgroups(groups, groups);
         if (smoky) plume.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8);
@@ -904,19 +1080,24 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
 
     /**
      * Reads the whole grid back, for a test: how far the burn reaches from the strike down the
-     * wind, up it and to either side, in columns, how many cells it took and how many its water wet.
+     * wind, up it and to either side, in columns, how many cells it took and how many its water wet;
+     * given points, how near the cells burning now come to any of them.
      */
-    async shape() {
+    async shape(to: readonly (readonly [number, number])[] = []) {
       const words = await cells.read();
       const [sx, sz] = struck;
       const wind = Math.hypot(WIND[0], WIND[1]);
       const [wx, wz] = [WIND[0] / wind, WIND[1] / wind];
-      const reach = { ahead: 0, behind: 0, left: 0, right: 0, cells: 0, wet: 0 };
+      const reach = { ahead: 0, behind: 0, left: 0, right: 0, cells: 0, wet: 0, burning: 0, closest: Infinity };
       words.forEach((word, i) => {
         if ((word & WET) !== 0) reach.wet++;
         if ((word & BURNT) === 0 && ((word >>> 8) & 0xff) === 0) return;
         if ((word & (WET | CLEARED)) !== 0) return;
         const [x, z] = [origin[0] + ((i % GRID) + 0.5) * CELL - sx, origin[1] + (Math.floor(i / GRID) + 0.5) * CELL - sz];
+        if (((word >>> 8) & 0xff) !== 0 && (word & BURNT) === 0) {
+          reach.burning++;
+          for (const [px, pz] of to) reach.closest = Math.min(reach.closest, Math.hypot(x + sx - px, z + sz - pz));
+        }
         const along = x * wx + z * wz;
         const across = -x * wz + z * wx;
         reach.ahead = Math.max(reach.ahead, along);
@@ -928,12 +1109,14 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       return reach;
     },
 
-    initAsync: () => Promise.all([lay.initAsync(), clear.initAsync(), spread.initAsync(), commit.initAsync(), flare.initAsync(), fume.initAsync(), plume.initAsync(), ...systems.map((system) => system.initAsync())]),
+    initAsync: () => Promise.all([billows.initAsync(), lay.initAsync(), clear.initAsync(), strip.initAsync(), home.initAsync(), spread.initAsync(), commit.initAsync(), flare.initAsync(), fume.initAsync(), plume.initAsync(), ...systems.map((system) => system.initAsync())]),
 
     destroy() {
       for (const system of systems) system.destroy();
+      billows.destroy();
       probe.destroy();
       sites.destroy();
+      bareBits.destroy();
       next.destroy();
       counts.destroy();
       plumes.destroy();

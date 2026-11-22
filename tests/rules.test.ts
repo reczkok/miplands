@@ -273,10 +273,12 @@ describe('a rule', () => {
 
   it('laid over a rule does what the two shapes do one after the other', () => {
     const kinds = Object.values(Kind);
+    // Char is 31, a rule's LEAVE, so no shape lays it: only a burnt tree's recipe gives it
+    const laid = kinds.filter((kind) => kind !== Kind.char);
     const modes = [Mode.all, Mode.coat, Mode.fill];
     let wrong = 0;
-    for (const first of kinds) {
-      for (const then of kinds) {
+    for (const first of laid) {
+      for (const then of laid) {
         for (const a of modes) {
           for (const b of modes) {
             const rule = compose(ruleOf(first, a), ruleOf(then, b));

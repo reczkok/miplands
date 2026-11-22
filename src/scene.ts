@@ -51,6 +51,7 @@ import { terraceOf } from './terrace.ts';
 import * as townOf from './town.ts';
 import * as dressingOf from './dressing.ts';
 import { dwellingsOf } from './households.ts';
+import type { House } from './houses.ts';
 import { setLooks } from './look.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
@@ -90,6 +91,8 @@ const FLASH = { intensity: 600, fades: 0.5, most: 2 };
  * far off it whitens it whole and at least; how far out it burns the land; how hard its front
  * shoves a player within two radii; and the milliseconds a frame its crater takes to shape and carve.
  */
+/** How far past a crater's own radius its blast puts out a fire burning round it. */
+const SNUFFS = 1.5;
 const BIG = {
   radius: 48,
   scale: 230,
@@ -260,9 +263,17 @@ export interface Options {
   /** The town's look variants on, as `look.ts` names them. Default none. */
   readonly looks?: readonly string[];
   /** Where a shot founds the town and what it builds, rather than by the first monument with the land's houses. */
-  readonly hamlet?: Pick<townOf.Needs, 'at'> & Pick<townOf.Options, 'uses'>;
+  readonly hamlet?: Pick<townOf.Needs, 'at'> & Pick<townOf.Options, 'uses' | 'leaveOut'> & { lamps?: boolean };
   /** Lets a star that lands in woods set them burning, with the light toy, as `?light&fire` asks. Default off. */
   readonly fire?: boolean;
+}
+
+/** A town's house as the fire burns it: the box round its shapes, from under its floor to its top. */
+function burnable(house: House) {
+  let [x0, z0, x1, z1] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const { min, size } of house.shapes) [x0, z0, x1, z1] = [Math.min(x0, min[0]), Math.min(z0, min[2]), Math.max(x1, min[0] + size[0]), Math.max(z1, min[2] + size[2])];
+  const y0 = house.floor - 1;
+  return { min: [x0, y0, z0] as const, size: [x1 - x0, house.top - y0, z1 - z0] as const };
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -431,6 +442,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         effects,
         day,
         terrain,
+        tallest: recipes.tallest,
         put: (x, y, z, kind) => put(x, y, z, kind),
         fall: (at) => fall(at),
         flare: (towards, light) => day.flare(towards, light),
@@ -448,10 +460,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         scorch: (x0, z0, x1, z1) => terrain.scorch(x0, z0, x1, z1),
         stamp: (shapes) => blocks.stamp(shapes, putOutTaken),
         groundAt: (x, z) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : terrain.landAt(x, z)),
+        topAt: (x, z) => (blocks.holds(x, z) ? blocks.get(x, blocks.ground(x, z) - 1, z) : undefined),
+        night: () => day.night,
         tell: (words) => options.tell?.(words),
       })
     : undefined;
-  const dressing = toy && options.town && options.characters ? dressingOf.create(root, blocks, lamps) : undefined;
+  const dressing = toy && options.town && options.characters ? dressingOf.create(root, blocks, options.hamlet?.lamps === false ? undefined : lamps) : undefined;
   const town = toy && options.town && options.characters
     ? townOf.create(
         root,
@@ -467,7 +481,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           keepOut: (x, z) => dressing?.blocks(x, z) ?? false,
           at: options.hamlet?.at,
         },
-        { characters: options.characters, uses: options.hamlet?.uses },
+        { characters: options.characters, uses: options.hamlet?.uses, leaveOut: options.hamlet?.leaveOut },
       )
     : undefined;
   /** How brightly the town's windows are lit, from the sun's height: from just before sunset to well after it. */
@@ -476,6 +490,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let terraced = -1;
   /** The town's houses as the faces last learned them. */
   const dwelt: { houses?: readonly unknown[]; count: number; site?: unknown } = { count: -1 };
+  // The fire reads what the player and the town lay on the land: a path, a dug strip, a house
+  if (fire) blocks.listen((x0, z0, x1, z1) => fire.edited(x0, z0, x1, z1));
   const brushes = brushesOf.create(root, {
     blocks,
     solid,
@@ -675,6 +691,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** Where the volume is held instead of round the eye, as a shot from afar asks. */
   let holding: readonly number[] | undefined;
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
+  /** How many times faster than their own the hour and the town run. */
+  let pace = 1;
+  const hastened = (frame: Frame): Frame => (pace === 1 ? frame : Object.create(frame, { dt: { value: frame.dt * pace } }));
   let levels = false;
   let started = false;
   /** Lamps' lights, by their cell. */
@@ -743,7 +762,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (kind !== Kind.air) kinds.add(kind);
     }
     blocks.stamp(blastsOf.crater(at, radius, ++blasted), putOutTaken);
-    fire?.clear(at, radius);
+    fire?.clear(at, radius, radius * SNUFFS);
     effects.blast(at, radius, [...kinds]);
     // Hot rock bleeds lava into the hole
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
@@ -794,7 +813,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (burns.length > terrainOf.BLASTS) burns.shift();
       terrain.burn(burns);
     }
-    fire?.clear(centre, BIG.radius);
+    fire?.clear(centre, BIG.radius, BIG.radius * SNUFFS);
     const away = Math.hypot(eye[0] - centre[0]!, eye[1] - centre[1]!, eye[2] - centre[2]!);
     const white = Math.max(faint, Math.min(1, 1 - (away - BIG.near) / (BIG.near * 5)));
     bursts.push({ at: centre, age: 0, reached: false, white, flash: look.flash });
@@ -1169,7 +1188,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (town) {
       windowsLit = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
       showing.windows = windowsLit;
-      town.update(frozen.town ? 0 : frame.dt, eye);
+      town.update(frozen.town ? 0 : frame.dt * pace, eye);
       const laid = town.laid;
       if (laid && laid.houses.length !== terraced) {
         // On sloping ground the square is levelled, with steps out to each door and the shore
@@ -1179,7 +1198,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         const shapes = terraceOf(laid.hearth as [number, number, number], ground, laid.houses, toward);
         if (shapes.length) blocks.stamp(shapes);
       }
-      dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt);
+      dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt * pace);
       if (laid && laid.houses !== dwelt.houses) {
         dwelt.houses = laid.houses;
         dwelt.count = -1;
@@ -1188,6 +1207,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         dwelt.count = laid.houses.length;
         dwelt.site = laid.site?.house;
         shown.patch({ dwellings: dwellingsOf(laid.houses) });
+        fire?.homes(laid.houses.map(burnable));
       }
     }
     fire?.update(frame.dt);
@@ -1207,7 +1227,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects.record(frame, player.position, dark);
     fire?.record(frame);
     leaves?.record(frame);
-    day.update(frozen.hour ? paused(frame) : frame);
+    day.update(frozen.hour ? paused(frame) : hastened(frame));
     if (--canopyIn <= 0) {
       canopyIn = CANOPY.every;
       shaded = canopyOver(eye);
@@ -1317,6 +1337,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Stops the town's people where they stand, or lets them go on; says whether they stand still. */
     freezeTown() {
       return (frozen.town = !frozen.town);
+    },
+    /** How many times faster than their own the hour and the town run, from 1. */
+    get pace() {
+      return pace;
+    },
+    set pace(value: number) {
+      pace = Math.max(1, value);
     },
     /** Blasts a crater at a point at once, as a charge bursting there does. */
     blast: explode,

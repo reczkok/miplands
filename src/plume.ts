@@ -1,7 +1,8 @@
 import { cameras, environment, passes, pipelines, shading, sorter, type Frame } from '@typegpu/kit';
-import { perlin2d, randf } from '@typegpu/noise';
+import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { WIND } from './air.ts';
+import * as billowsOf from './billows.ts';
 
 /**
  * The mushroom a big charge raises, in units of its blast's `scale`, and the ring of dust its
@@ -69,15 +70,6 @@ const COVERS = { alpha: 0.97, core: 0.55 };
 const FARTHEST = 16000;
 const SMOKE = d.vec3f(0.42, 0.38, 0.34);
 const DUSTY = d.vec3f(0.4, 0.35, 0.29);
-/** How strongly the billows bend a puff's surface. */
-const BUMPY = 0.22;
-/**
- * The billows' noise and its gradient, baked once into a tile `BILLOWS` texels a side that holds
- * `TILE` of the noise's cells and repeats without a seam, so a puff's pixel samples it instead of
- * working the noise out.
- */
-const BILLOWS = 512;
-const TILE = 16;
 /** Off the screen, where a puff that is not shown puts its corners. */
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 /** Turns between successive puffs of a ring, so its dust spreads evenly round it. */
@@ -283,35 +275,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const ground = grounds.as('readonly');
   const drawnPuffs = puffs.as('readonly');
   const drawnOrder = order.as('readonly');
-  const billows = root.createTexture({ size: [BILLOWS, BILLOWS], format: 'rgba16float' }).$usage('storage', 'sampled');
-  const baking = billows.createView(d.textureStorage2d('rgba16float', 'write-only'));
-  const billowed = billows.createView(d.texture2d(d.f32));
-  const tiled = root.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
-  let baked = false;
-  /** Bakes the billows: the noise at a point blended with its copies a tile away, so the tile's edges meet, and the blend's gradient. */
-  const bake = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
-      const at = ((d.vec2f(id.xy) + 0.5) / BILLOWS) * TILE;
-      const t = at / TILE;
-      // Each copy's value and gradient in x, y; the blend's weights change across the tile too
-      const a = perlin2d.sampleWithGradient(at);
-      const b = perlin2d.sampleWithGradient(at - d.vec2f(TILE, 0));
-      const c = perlin2d.sampleWithGradient(at - d.vec2f(0, TILE));
-      const e = perlin2d.sampleWithGradient(at - TILE);
-      const near = std.mix(a, b, t.x);
-      const far = std.mix(c, e, t.x);
-      const blend = std.mix(near, far, t.y);
-      const across = std.mix(b.x - a.x, e.x - c.x, t.y) / TILE;
-      const down = (far.x - near.x) / TILE;
-      std.textureStore(baking.$, id.xy, d.vec4f(blend.x, blend.y + across, blend.z + down, 0) * 1.4 + d.vec4f(0, 0, 0, 1));
-    }),
-  });
-  /** The billows' noise at a point, in the noise's cells, and its gradient there. */
-  const billowAt = (at: d.v2f) => {
-    'use gpu';
-    return std.textureSampleLevel(billowed.$, tiled.$, at / TILE, 0).xyz;
-  };
+  const billows = billowsOf.create(root);
   /**
    * The two axes across a puff's card at `at`, turned to the eye at `eye` rather than to the view's
    * plane, so looking round turns no puff and only moving does; `fallback` where the eye is
@@ -466,16 +430,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const pixelOf = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
     const across = std.length(corner.local);
-    // Billows: a puff's lumps, larger and smaller, which round its edge and its surface
-    const large = billowAt(corner.local * 1.4 + corner.seed);
-    const small = billowAt(corner.local * 3.4 + corner.seed * 1.7);
-    const lump = large.x;
-    const billow = lump * 0.6 + small.x * 0.4;
-    // How the billows rise across the puff
-    const slope = large.yz * (0.6 * 1.4) + small.yz * (0.4 * 3.4);
-    // A thinning puff frays: its billows eat into it, so it goes ragged and holed, not faint and round
-    const thin = 1 - corner.alpha;
-    const density = std.smoothstep(1, 0.72 - 0.3 * thin, across + (0.2 + 0.9 * thin) * lump + 0.35 * thin);
+    const lumps = billows.lumps(corner.local, corner.seed, 1 - corner.alpha, d.f32(1));
+    const density = lumps.density;
+    const billow = lumps.billow;
+    const lump = lumps.lump;
     if (density <= 0.002) {
       std.discard();
     }
@@ -483,7 +441,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     const facingEye = std.cross(corner.right, corner.up);
     const facing = std.sqrt(std.max(1 - across * across, 0));
     const ball = corner.right * corner.local.x + corner.up * corner.local.y + facingEye * facing;
-    const bumped = std.clamp(slope, d.vec2f(-3), d.vec2f(3)) * BUMPY;
+    const bumped = lumps.slope;
     const normal = std.normalize(corner.normal + ball * 0.8 - corner.right * bumped.x - corner.up * bumped.y);
     // Smoke lets light wrap a little past its edge; the hollows between billows see less sky
     const sunward = std.saturate((std.dot(normal, shading.towardsSun()) + 0.2) / 1.2);
@@ -582,15 +540,14 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       if (!shown()) return;
       state.write({ now, bursts });
       const pass = frame.encoder.beginComputePass();
-      if (!baked) bake.with(pass).dispatchWorkgroups(BILLOWS / 8, BILLOWS / 8);
-      baked = true;
+      billows.bake(pass);
       place.with(pass).dispatchWorkgroups(ALL / 64);
       hide.with(pass).dispatchWorkgroups((PUFFS + RING) / 64, PLUMES);
       sort.sort(pass);
       pass.end();
     },
 
-    initAsync: () => Promise.all([sort.initAsync(), place.initAsync(), hide.initAsync(), bake.initAsync()]),
+    initAsync: () => Promise.all([sort.initAsync(), place.initAsync(), hide.initAsync(), billows.initAsync()]),
 
     destroy() {
       puffs.destroy();

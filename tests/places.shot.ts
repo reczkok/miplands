@@ -39,9 +39,25 @@ const OUT = process.env.OUT;
 /**
  * Each site's hero frame at golden hour, composed by hand from the `scout` stills: the eye's bearing
  * from the hearth in degrees round from the sun, how far out and how far over the ground it stands,
- * and the aim, across to the right of the line from the eye and up from the hearth.
+ * and the aim, across to the right of the line from the eye and up from the hearth. With `level`
+ * the eye stands `up` over the hearth instead, lifted clear of rock, for ground too rough to stand on.
  */
-const HEROES: Partial<Record<SiteName, { bearing: number; far: number; up: number; aim: [number, number]; exposure?: number }>> = {};
+const HEROES: Partial<Record<SiteName, { bearing: number; far: number; up: number; aim: [number, number]; level?: boolean; exposure?: number }>> = {
+  // The chapel's tower among the thatch, the peaks behind across open fields
+  meadow: { bearing: 240, far: 50, up: 5, aim: [0, 7] },
+  // The clearing in the woods, the chapel over it, the lake and the red mesa past the trees
+  forest: { bearing: 80, far: 70, up: 9, aim: [0, 5] },
+  // The town along its beach, the bay's curve leading in, the mesa over it
+  coast: { bearing: 45, far: 80, up: 10, aim: [0, 4] },
+  // The towers on the red rock's top, its steps in front, the peaks behind
+  redrock: { bearing: 215, far: 55, up: 5, aim: [0, 7] },
+  // The houses stepping up the slope, the hillside rising behind them
+  slope: { bearing: 110, far: 55, up: 6, aim: [0, 6] },
+  // The town on the lakeshore under the peaks and the red cliffs
+  lake: { bearing: 270, far: 80, up: 10, aim: [0, 4] },
+  // The houses clinging between the spires, the valleys far below in the evening haze
+  high: { bearing: 0, far: 85, up: 12, aim: [0, 5] },
+};
 const STEP = 300_000;
 /**
  * How many of the best-ranked eyes the depth test tries, distinct in place or aim, and the share of the frame's middle that
@@ -535,7 +551,12 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
     const capture = async (file: string, pick: Pick, hour: number, exposure?: number) => {
       day.hour = hour;
       loam.expose(exposure);
-      const rough = pick()[0];
+      // An eye near the houses finds nothing while the volume is still round an eye far off
+      let rough = pick()[0];
+      if (!rough) {
+        await hoverAt([hx, hy + 20, hz]);
+        rough = pick()[0];
+      }
       if (!rough) return { missing: true };
       await hoverAt(rough.eye);
       const ranked = pick();
@@ -647,12 +668,22 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
     const approach = async () => {
       day.hour = 12;
       loam.expose(undefined);
-      const street = eyes.street!.pick()[0];
-      if (!street) return { missing: true };
-      await hoverAt(street.eye);
-      const to = eyes.street!.pick()[0] ?? street;
       const far = eyes.far!.pick()[0];
       if (!far) return { missing: true };
+      // The street eye of the ten best on the far eye's side of the town, so the descent comes in, not over
+      const facingTen = (shots: Shot[]) =>
+        shots.slice(0, 10).sort((a, b) => (b.eye[0] - hx) * (far.eye[0] - hx) + (b.eye[2] - hz) * (far.eye[2] - hz) - ((a.eye[0] - hx) * (far.eye[0] - hx) + (a.eye[2] - hz) * (far.eye[2] - hz)));
+      const street = facingTen(eyes.street!.pick())[0];
+      if (!street) return { missing: true };
+      await hoverAt(street.eye);
+      // Of those, the first that nothing near screens, as the street view takes its eye
+      let to = street;
+      for (const shot of facingTen(eyes.street!.pick())) {
+        if (shot.near === undefined || (await screenOf(shot)).share <= SCREEN) {
+          to = shot;
+          break;
+        }
+      }
       await hoverAt(far.eye);
       const from = eyes.far!.pick()[0] ?? far;
       const file = `approach-${name}`;
@@ -662,15 +693,25 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       const changes: number[] = [];
       let last: Uint8Array | undefined;
       const lerp = (a: readonly number[], b: readonly number[], f: number): V3 => [0, 1, 2].map((i) => a[i]! + (b[i]! - a[i]!) * f) as V3;
+      let lift = 0;
       for (let n = 0; n <= COUNT; n++) {
         const f = n / COUNT;
         const along = f * f * (3 - 2 * f);
-        // The height falls ahead of the distance, so the town comes up under the eye before the street
-        const down = 1 - (1 - along) ** 2;
+        // The height falls a little behind the distance, the eye kept 5 over whatever stands under it until
+        // the last stretch, and the aim easing from the town to the street over the last two thirds
         const eye = lerp(from.eye, to.eye, along);
-        eye[1] = from.eye[1] + (to.eye[1] - from.eye[1]) * down;
+        eye[1] = from.eye[1] + (to.eye[1] - from.eye[1]) * along ** 1.1;
+        const [cx, cz] = [Math.floor(eye[0]), Math.floor(eye[2])];
+        if (f < 0.96 && blocks.holds(cx, cz)) {
+          // Over the highest cell standing within 8 under the eye or 3 over it, by a margin that shrinks to none
+          let top = -Infinity;
+          for (let y = Math.floor(eye[1]) - 8; y <= Math.floor(eye[1]) + 3; y++) if (blocks.solid(cx, y, cz)) top = y + 1;
+          lift = Math.max(lift * 0.96, top + 5 * (1 - Math.min(1, Math.max(0, (f - 0.7) / 0.26))) - eye[1]);
+        } else lift *= 0.85;
+        eye[1] += Math.max(0, lift) * Math.min(1, (1 - f) / 0.03);
         player.position.splice(0, 3, eye[0], eye[1] - (player.eye[1] - player.position[1]), eye[2]);
-        lookAt(lerp(from.target, to.target, along));
+        const turn = Math.min(1, Math.max(0, (f - 0.3) / 0.7));
+        lookAt(lerp(from.target, to.target, turn * turn * (3 - 2 * turn)));
         await frames(1, 1 / 30);
         const pixels = await pixelsOf(s.shot.root, s.shot.surface.texture);
         written.push(new Promise((done) => video.stdin.write(pixels, () => done())));
@@ -714,7 +755,8 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       }
     }
     // `hero`: each site's frame at golden hour, its eye and aim set by hand in `HEROES`
-    const hero = HEROES[name];
+    // `HERO` overrides the frame with JSON in the same shape, for trying one before setting it
+    const hero = process.env.HERO ? (JSON.parse(process.env.HERO) as (typeof HEROES)[SiteName]) : HEROES[name];
     if (VIEWS.includes('hero') && hero) {
       notes.hero = await step(`hero-${name}`, async () => {
         const golden = hourAt(0.12);
@@ -725,7 +767,8 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
         const [x, z] = [hx + Math.cos(bearing) * hero.far, hz + Math.sin(bearing) * hero.far];
         await hoverAt([x, hy + hero.up, z]);
         const g = blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : hy;
-        const eye: V3 = [x, Math.max(g, SEA) + hero.up, z];
+        const eye: V3 = [x, (hero.level ? hy : Math.max(g, SEA)) + hero.up, z];
+        while (blocks.solid(Math.floor(x), Math.floor(eye[1]), Math.floor(z)) || blocks.solid(Math.floor(x), Math.floor(eye[1]) - 1, Math.floor(z))) eye[1] += 1;
         const side = bearing + Math.PI / 2;
         const target: V3 = [hx + Math.cos(side) * hero.aim[0], hy + hero.aim[1], hz + Math.sin(side) * hero.aim[0]];
         player.position.splice(0, 3, eye[0], eye[1] - (player.eye[1] - player.position[1]), eye[2]);

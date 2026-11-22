@@ -236,6 +236,16 @@ export async function stage(width: number, height: number, options?: Options & {
       frameTiming?.(began, recorded, completed);
       return [recorded - began, completed - recorded] as const;
     },
+    /** Runs `count` frames back to back, the GPU kept busy, and returns the milliseconds each took on average, start to the last one's completion. */
+    async busy(count: number) {
+      const began = wallClock();
+      for (let n = 0; n < count; n++) {
+        loop.run(seconds);
+        seconds += 1 / 60;
+      }
+      await root.device.queue.onSubmittedWorkDone();
+      return (wallClock() - began) / count;
+    },
     pixels: () => pixelsOf(root, surface.texture),
     async shoot(name: string) {
       savePng(name, surface.width, surface.height, await pixelsOf(root, surface.texture));

@@ -48,8 +48,11 @@ const CLOTHS: V3[] = [
 /** A lantern's flame at full dark, and the pool it lays on the wall and ground under `night-b`. */
 const LANTERN: V3 = [3.2, 1.5, 0.5];
 const POOL = { color: [1, 0.6, 0.28] as V3, intensity: 2.2, range: 5.5 };
-/** The hearth's own light under `night-b`, raised to the flames so it lights the faces and ground round it. */
-const HEARTH = { color: [1, 0.55, 0.22] as V3, intensity: 7, range: 11 };
+/** The hearth's own light under `night-b`, raised to the flames so it lights the faces and ground round it, a pool of five to eight cells. */
+const HEARTH = { color: [1, 0.55, 0.22] as V3, intensity: 7, range: 4.5 };
+/** A small pool on the threshold of the doors nearest the square, where the lanes meet it: two to four cells. */
+const THRESHOLD = { color: [1, 0.6, 0.28] as V3, intensity: 1.6, range: 3 };
+const THRESHOLDS = 2;
 /**
  * A lantern's glow from afar: a cube that grows with distance, in cells across a cell away, so it
  * stays a point of a few pixels; shown past `GLOW_FROM` cells, where the lantern itself shrinks
@@ -144,22 +147,25 @@ function tipped(yaw: number, pitch: number): Q {
 
 export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
   const cube = meshes.box();
-  const log = meshes.cylinder({ radius: 0.5, height: 1, radialSegments: 8 });
-  const pool = meshPool.create(root, meshPool.roomFor([cube, log]));
+  const pool = meshPool.create(root, meshPool.roomFor([cube]));
   const box = pool.add(cube);
-  const round = pool.add(log);
   const set = instances.create(root, pool, { capacity: CAPACITY });
   /** The rows that glow after dark, and how lit they were last written. */
   let glowing: { id: instances.Id; light: V3 }[] = [];
   /** The lanterns' far glows, each with where it hangs and its size as last written. */
   let farGlows: { id: instances.Id; at: V3; size: number }[] = [];
   let pools: Id[] = [];
+  /** How many of the last pools are thresholds. */
+  let thresholds = 0;
   /** Where the forges glow, for `night-b`'s pools. */
   let forges: V3[] = [];
   /** Each building's rows with their sizes, hidden past `FADE` from the eye, and the group rows go into now. */
   let groups: { at: V3; rows: { id: instances.Id; scale: V3 }[]; hidden: boolean }[] = [];
-  /** The water wheels' rims, spokes and paddles, each with its building's group and its ends as the wheel has turned. */
-  let wheels: { group: (typeof groups)[number]; rows: { id: instances.Id; ends: (turn: number) => [V3, V3] }[] }[] = [];
+  /**
+   * The water wheels, each with its building's group, how its blocks turn about the axle (its house's
+   * yaw, and which way the house's back lies from it) and where each block stands as the wheel has turned.
+   */
+  let wheels: { group: (typeof groups)[number]; yaw: number; handed: number; rows: { id: instances.Id; at: (turn: number) => V3 }[] }[] = [];
   let wheelTurn = 0;
   let group: { id: instances.Id; scale: V3 }[] | undefined;
   let shading = -1;
@@ -263,14 +269,14 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     const { plot, floor } = house;
     const [W, D] = [plot.width, plot.depth];
     const wood = scaled(TIMBER, 1.4);
-    const along = (s: number, y: number, t0: number, t1: number, radius: number, color: V3) => beam(at(s, y, t0), at(s, y, t1), radius * 2, radius * 2, color, round, 0.9);
+    const along = (s: number, y: number, t0: number, t1: number, radius: number, color: V3) => beam(at(s, y, t0), at(s, y, t1), radius * 2, radius * 2, color, box, 0.9);
     switch (plot.use) {
       case 'smithy': {
-        add(round, at(W / 2, floor + 0.3, 1.4), turned(0), [0.55, 0.6, 0.55], scaled(BARK, 1.3));
+        add(box, at(W / 2, floor + 0.3, 1.4), turned(0), [0.55, 0.6, 0.55], scaled(BARK, 1.3));
         add(box, at(W / 2, floor + 0.72, 1.4), turned(yaw), [0.8, 0.24, 0.32], IRON, 0.4);
         add(box, at(W / 2 + 0.5, floor + 0.76, 1.4), turned(yaw), [0.3, 0.14, 0.18], IRON, 0.4);
-        add(round, at(W - 1.4, floor + 0.3, 1.2), turned(0), [0.7, 0.6, 0.7], scaled(TIMBER, 1.2));
-        add(round, at(W - 1.4, floor + 0.58, 1.2), turned(0), [0.58, 0.04, 0.58], WATER, 0.1);
+        add(box, at(W - 1.4, floor + 0.3, 1.2), turned(0), [0.7, 0.6, 0.7], scaled(TIMBER, 1.2));
+        add(box, at(W - 1.4, floor + 0.58, 1.2), turned(0), [0.58, 0.04, 0.58], WATER, 0.1);
         // The forge's coals glowing on the hearth by day as by night, and the bellows beside it
         const coals = at(1.5, floor + 1.05, D - 2 + 0.5);
         lit(box, coals, turned(yaw), [1.6, 0.12, 0.7], [0.05, 0.03, 0.02], FORGE);
@@ -296,10 +302,10 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
           const shade = house.eave + 1;
           for (const [s, t] of [[0.5, 0.5], [W - 0.5, 0.5], [0.5, D - 0.5], [W - 0.5, D - 0.5], [0.5, Math.floor(D / 2) + 0.5], [W - 0.5, Math.floor(D / 2) + 0.5]] as const) {
             const lean = (random() - 0.5) * 0.12;
-            beam(at(s, floor - 0.3, t), at(s + lean, shade - 0.1, t + lean), 0.24, 0.24, peeled(), round, 0.9);
+            beam(at(s, floor - 0.3, t), at(s + lean, shade - 0.1, t + lean), 0.24, 0.24, peeled(), box, 0.9);
           }
-          for (const s of [0.5, W - 0.5]) beam(at(s, shade, -0.4), at(s, shade, D + 0.4), 0.22, 0.22, peeled(), round, 0.9);
-          for (let t = 0.1; t < D; t += 0.8) beam(at(-0.3, shade + 0.18, t + (random() - 0.5) * 0.15), at(W + 0.3, shade + 0.18, t + (random() - 0.5) * 0.15), 0.1, 0.1, peeled(), round, 0.9);
+          for (const s of [0.5, W - 0.5]) beam(at(s, shade, -0.4), at(s, shade, D + 0.4), 0.22, 0.22, peeled(), box, 0.9);
+          for (let t = 0.1; t < D; t += 0.8) beam(at(-0.3, shade + 0.18, t + (random() - 0.5) * 0.15), at(W + 0.3, shade + 0.18, t + (random() - 0.5) * 0.15), 0.1, 0.1, peeled(), box, 0.9);
           for (let k = 0; k < 3; k++) add(box, at(1 + random() * (W - 2), shade + 0.3, 1 + random() * (D - 2)), turned(yaw + random() * 3), [1.2, 0.08, 0.6], scaled(BRUSH, 0.8 + random() * 0.4), 0.95);
         }
         break;
@@ -329,7 +335,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       }
       case 'granary': {
         for (const [u, v] of [[0, 0], [W - 1, 0], [0, D - 1], [W - 1, D - 1], [Math.floor(W / 2), 0], [Math.floor(W / 2), D - 1], [0, Math.floor(D / 2)], [W - 1, Math.floor(D / 2)]] as const) {
-          add(round, at(u + 0.5, floor - 1.88, v + 0.5), turned(0), [1.15, 0.24, 1.15], colorOf(Kind.stone), 0.9);
+          add(box, at(u + 0.5, floor - 1.88, v + 0.5), turned(0), [1.15, 0.24, 1.15], colorOf(Kind.stone), 0.9);
         }
         add(box, at(plot.door + 0.5, floor - 0.62, -0.55), turned(yaw), [0.9, 0.12, 0.6], wood);
         add(box, at(plot.door + 0.5, floor - 1.3, -1.05), turned(yaw), [0.9, 0.12, 0.6], wood);
@@ -348,7 +354,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
             const p = at(s + 0.75 + (k % 2) * 1.2, floor + 1.15, 0.35 + Math.floor(k / 2) * 0.1);
             const kind = Math.floor(random() * 3);
             if (kind === 0) add(box, p, turned(yaw + random() * 0.3), [0.45, 0.3, 0.4], scaled(TIMBER, 2), 0.9);
-            else if (kind === 1) add(round, p, turned(0), [0.45, 0.28, 0.45], [0.42, 0.3, 0.14], 0.95);
+            else if (kind === 1) add(box, p, turned(0), [0.45, 0.28, 0.45], [0.42, 0.3, 0.14], 0.95);
             else for (let n = 0; n < 4; n++) add(box, [p[0] + (n % 2) * 0.16 - 0.08, p[1] - 0.05 + Math.floor(n / 2) * 0.1, p[2]], turned(yaw + n), [0.15, 0.15, 0.15], PRODUCE[Math.floor(random() * PRODUCE.length)]!, 0.7);
           }
         }
@@ -356,31 +362,31 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       }
       case 'shrine': {
         const niche = at(1.5, floor + 1.15, 0.8);
-        add(round, niche, turned(0), [0.12, 0.3, 0.12], [0.6, 0.55, 0.45], 0.6);
+        add(box, niche, turned(0), [0.12, 0.3, 0.12], [0.6, 0.55, 0.45], 0.6);
         add(box, [niche[0], niche[1] + 0.22, niche[2]], turned(yaw), [0.05, 0.09, 0.05], [0.4, 0.3, 0.1], 0.5, CANDLE);
         for (let k = 0; k < 5; k++) add(box, at(0.6 + k * 0.45, floor + 0.08, -0.35 - (k % 2) * 0.2), turned(yaw + k), [0.14, 0.16, 0.14], PRODUCE[k % PRODUCE.length]!, 0.8);
         break;
       }
       case 'well': {
-        add(round, at(1.5, floor - 2.4, 1.5), turned(0), [0.95, 0.04, 0.95], WATER, 0.1);
+        add(box, at(1.5, floor - 2.4, 1.5), turned(0), [0.95, 0.04, 0.95], WATER, 0.1);
         for (const s of [0.3, 2.7]) add(box, at(s, floor + 1.2, 1.5), turned(yaw), [0.16, 2.4, 0.16], wood);
-        beam(at(0.2, floor + 1.75, 1.5), at(2.8, floor + 1.75, 1.5), 0.18, 0.18, scaled(TIMBER, 1.2), round);
+        beam(at(0.2, floor + 1.75, 1.5), at(2.8, floor + 1.75, 1.5), 0.18, 0.18, scaled(TIMBER, 1.2), box);
         const shingles = colorOf(house.roof === Kind.adobe ? Kind.plank : house.roof);
         for (const side of [-1, 1]) add(box, at(1.5, floor + 2.5, 1.5 + side * 0.45), turned(yaw + Math.PI / 2, side * 0.6), [1.2, 0.08, 2.9], shingles, 0.95);
-        add(round, at(0.55, floor + 1.2, 0.55), turned(0), [0.36, 0.38, 0.36], scaled(TIMBER, 1.5));
+        add(box, at(0.55, floor + 1.2, 0.55), turned(0), [0.36, 0.38, 0.36], scaled(TIMBER, 1.5));
         beam(at(1.5, floor + 1.75, 1.5), at(1.5, floor + 0.2, 1.5), 0.02, 0.02, [0.45, 0.42, 0.36]);
         add(box, at(W - 0.5, floor + 0.98, 1.5), turned(yaw), [0.6, 0.04, 2.4], WATER, 0.1);
         break;
       }
       case 'mill': {
         if (plot.mill === 'wind') {
-          // Four sails on a shaft out of the cap's front, each a stock with a lattice of bars and a cloth
+          // Four sails on a shaft out of the cap's front, each a stock with a lattice of bars and a cloth,
+          // at rest square to the walls so every part is a block on the house's grid
           const hub = at(W / 2, floor + 2 * STOREY + 2.6, 0.2);
-          beam(at(W / 2, hub[1] + 0.3, 1.6), hub, 0.34, 0.34, BARK, round);
-          add(round, hub, turned(yaw, Math.PI / 2), [0.6, 0.5, 0.6], scaled(TIMBER, 0.8));
-          const lean = 0.35 + random() * 0.6;
+          beam(at(W / 2, hub[1], 1.6), hub, 0.34, 0.34, BARK);
+          add(box, hub, turned(yaw), [0.6, 0.6, 0.5], scaled(TIMBER, 0.8));
           for (let k = 0; k < 4; k++) {
-            const angle = lean + (k * Math.PI) / 2;
+            const angle = (k * Math.PI) / 2;
             const [c, s] = [Math.cos(angle), Math.sin(angle)];
             const tip = (r: number, side: number) => at(W / 2 + c * r - s * side, hub[1] + s * r + c * side, -0.05);
             beam(tip(0.2, 0), tip(5.2, 0), 0.16, 0.12, wood);
@@ -397,28 +403,33 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
           const tc = D + WHEEL_OUT + 0.4;
           const s0 = W - 0.5;
           const on = (a: number, out: number, radius = r) => at(s0 - 0.7 + out, y + Math.sin(a) * radius, tc + Math.cos(a) * radius);
-          beam(at(s0 - 1, y, tc), at(s0 + 1, y, tc), 0.3, 0.3, BARK, round);
+          beam(at(s0 - 1, y, tc), at(s0 + 1, y, tc), 0.3, 0.3, BARK, box);
           for (const side of [-0.85, 0.85]) {
             beam(at(s0 + side, SEA - 1.2, tc), at(s0 + side, y + 0.2, tc), 0.24, 0.24, scaled(TIMBER, 0.7));
             beam(at(s0 + side, SEA - 1.2, tc - r - 0.4), at(s0 + side, floor - 0.1, tc - r - 0.4), 0.2, 0.2, scaled(TIMBER, 0.7));
           }
           add(box, at(s0 - 1.2, floor - 0.15, (D + tc - r - 0.2) / 2), turned(yaw), [0.9, 0.12, tc - r - 0.2 - D], wood);
-          beam(at(s0 - 1.2, y, D), at(s0 - 1.2, y, tc), 0.22, 0.22, BARK, round);
+          beam(at(s0 - 1.2, y, D), at(s0 - 1.2, y, tc), 0.22, 0.22, BARK, box);
           const dark = scaled(TIMBER, 0.7);
-          const wheel: (typeof wheels)[number] = { group: groups.at(-1)!, rows: [] };
+          // Blocks on a grid a fifth of the radius across, turning together as one: two stepped rims with a
+          // cross of spokes, and paddles stepping out past them between the rims
+          const wheel: (typeof wheels)[number] = { group: groups.at(-1)!, yaw, handed: Math.sign(Math.sin(yaw) * (at(0, 0, 1)[0] - at(0, 0, 0)[0]) + Math.cos(yaw) * (at(0, 0, 1)[2] - at(0, 0, 0)[2])), rows: [] };
           wheels.push(wheel);
-          /** A part of the wheel from angle `a0` at `r0` to `a1` at `r1`, `out` from the wall, turning with it. */
-          const part = (a0: number, r0: number, a1: number, r1: number, out: number, w: number, d: number, color: V3) => {
-            const ends = (turn: number): [V3, V3] => [on(a0 - turn, out, r0), on(a1 - turn, out, r1)];
-            wheel.rows.push({ id: beam(...ends(0), w, d, color), ends });
+          const q = r / 5;
+          const block = (i: number, j: number, out: number, deep: number, color: V3) => {
+            const where = (turn: number) => on(Math.atan2(j, i) - turn, out, Math.hypot(i, j) * q);
+            wheel.rows.push({ id: add(box, where(0), turned(yaw), [deep, q, q], color), at: where });
           };
-          for (const out of [0.35, 1.05]) {
-            for (let k = 0; k < 16; k++) part((k * Math.PI) / 8, r, ((k + 1) * Math.PI) / 8, r, out, 0.14, 0.12, dark);
-            for (let k = 0; k < 4; k++) part((k * Math.PI) / 4 + 0.2 + Math.PI, r, (k * Math.PI) / 4 + 0.2, r, out, 0.12, 0.1, dark);
+          for (let j = -6; j <= 6; j++) {
+            for (let i = -6; i <= 6; i++) {
+              const from = Math.hypot(i, j);
+              const crossed = i === 0 || j === 0;
+              if (Math.abs(from - 5) < 0.5 || (crossed && from > 0 && from < 4.5)) for (const out of [0.35, 1.05]) block(i, j, out, 0.16, dark);
+              else if (from > 5.5 && from < 6.5 && (crossed || Math.abs(i) === Math.abs(j))) block(i, j, 0.7, 0.86, wood);
+            }
           }
-          for (let k = 0; k < 12; k++) part((k * Math.PI) / 6, r - 0.55, (k * Math.PI) / 6, r + 0.05, 0.7, 0.06, 0.82, wood);
-          add(box, on(Math.PI / 2, 0.7, r + 0.35), turned(yaw), [0.8, 0.12, 0.9], wood);
-          add(box, on(Math.PI / 2, 0.7, r + 0.42), turned(yaw), [0.7, 0.04, 0.7], WATER, 0.1);
+          add(box, on(Math.PI / 2, 0.7, r + 0.75), turned(yaw), [0.8, 0.12, 0.9], wood);
+          add(box, on(Math.PI / 2, 0.7, r + 0.82), turned(yaw), [0.7, 0.04, 0.7], WATER, 0.1);
         }
         break;
       }
@@ -427,9 +438,9 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         const mid = Math.floor(W / 2) + 0.5;
         const [yoke, t] = plot.style && STYLES[plot.style].flat ? [house.eave + 3.8, 0.5] : [house.top - 5.2, 2.5];
         beam(at(mid - 0.5, yoke, t), at(mid + 0.5, yoke, t), 0.12, 0.12, scaled(TIMBER, 0.8));
-        add(round, at(mid, yoke - 0.35, t), turned(0), [0.36, 0.32, 0.36], BRONZE, 0.35);
-        add(round, at(mid, yoke - 0.7, t), turned(0), [0.56, 0.42, 0.56], BRONZE, 0.35);
-        add(round, at(mid, yoke - 0.95, t), turned(0), [0.66, 0.1, 0.66], scaled(BRONZE, 0.85), 0.35);
+        add(box, at(mid, yoke - 0.35, t), turned(0), [0.36, 0.32, 0.36], BRONZE, 0.35);
+        add(box, at(mid, yoke - 0.7, t), turned(0), [0.56, 0.42, 0.56], BRONZE, 0.35);
+        add(box, at(mid, yoke - 0.95, t), turned(0), [0.66, 0.1, 0.66], scaled(BRONZE, 0.85), 0.35);
         break;
       }
     }
@@ -537,7 +548,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
             const ends = wall.name === 'front' || wall.name === 'back';
             for (let y = base; y < base + STOREY; y++) {
               if ((y % 2 === 0) !== ends) continue;
-              for (const a of [-0.3, L + 0.3]) onto(wall, a, y + 0.5, -0.5, [0.5, 0.34, 0.5], scaled(BARK, 1.6), 0.9, Math.PI / 2, round);
+              for (const a of [-0.3, L + 0.3]) onto(wall, a, y + 0.5, -0.5, [0.5, 0.34, 0.5], scaled(BARK, 1.6), 0.9, Math.PI / 2, box);
             }
           }
         }
@@ -594,7 +605,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       // The vigas' round ends through the side walls under the top roof, every other cell
       const y = house.eave - 0.45;
       for (let t = (plot.storeys === 2 ? 2 : 0) + 1.5; t < plot.depth - 1; t += 2) {
-        for (const [s0, s1] of [[0.2, -0.5], [house.body.width - 0.2, house.body.width + 0.5]] as const) beam(at(s0, y, t), at(s1, y, t), 0.22, 0.22, scaled(TIMBER, 1.5), round);
+        for (const [s0, s1] of [[0.2, -0.5], [house.body.width - 0.2, house.body.width + 0.5]] as const) beam(at(s0, y, t), at(s1, y, t), 0.22, 0.22, scaled(TIMBER, 1.5), box);
       }
     }
     if ((looks('depth-a') || looks('depth-b')) && !flat && use !== 'stalls' && use !== 'well' && plot.mill !== 'wind') {
@@ -654,7 +665,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         // The door's frame and lintel, granite on stone walls as at Maison Cornec, a peeled pole over a
         // Taos doorway, and a threshold stone on its step
         const d0 = plot.door;
-        if (flat) beam(onWall(doorWall, d0 - 0.45, floor + 2.12, 0.08), onWall(doorWall, d0 + 1.45, floor + 2.12, 0.08), 0.24, 0.24, pale, round, 0.9);
+        if (flat) beam(onWall(doorWall, d0 - 0.45, floor + 2.12, 0.08), onWall(doorWall, d0 + 1.45, floor + 2.12, 0.08), 0.24, 0.24, pale, box, 0.9);
         else {
           const color = styleOf(0) === 'stone' ? GRANITE : scaled(TIMBER, 0.7);
           for (const k of [-0.1, 1.1]) onto(doorWall, d0 + k, floor + 1.02, 0.06, [0.2, 2.04, 0.12], color, 0.9);
@@ -737,7 +748,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
           for (let row = 0; row < 4; row++) {
             for (let n = 0; n < 7; n++) {
               const d = 0.28 + random() * 0.06;
-              add(round, onWall(wall, c - 1.04 + n * 0.32 + (row % 2) * 0.16, g + 0.16 + row * 0.29, 0.42), out, [d, 0.72, d], scaled(PEELED, 0.6 + random() * 0.3), 0.9);
+              add(box, onWall(wall, c - 1.04 + n * 0.32 + (row % 2) * 0.16, g + 0.16 + row * 0.29, 0.42), out, [d, 0.72, d], scaled(PEELED, 0.6 + random() * 0.3), 0.9);
             }
           }
           for (const k of [-1.25, 1.25]) onto(wall, c + k, g + 0.9, 0.95, [0.14, 1.8, 0.14], scaled(TIMBER, 1.1));
@@ -750,10 +761,10 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         const a = plot.door < W / 2 ? W - 1.2 : 1.2;
         const g = house.door[1];
         const top = (plot.storeys === 2 ? floor + STOREY + 1 : eave + 1) + 1.1;
-        for (const k of [-0.28, 0.28]) beam(onWall(walls[0], a + k, g, 1.1), onWall(walls[0], a + k, top, 0.1), 0.1, 0.1, pale, round, 0.9);
+        for (const k of [-0.28, 0.28]) beam(onWall(walls[0], a + k, g, 1.1), onWall(walls[0], a + k, top, 0.1), 0.1, 0.1, pale, box, 0.9);
         for (let y = g + 0.4; y < top - 1.1; y += 0.4) {
           const o = 1.1 - ((y - g) / (top - g)) * 1;
-          beam(onWall(walls[0], a - 0.3, y, o), onWall(walls[0], a + 0.3, y, o), 0.06, 0.06, pale, round, 0.9);
+          beam(onWall(walls[0], a - 0.3, y, o), onWall(walls[0], a + 0.3, y, o), 0.06, 0.06, pale, box, 0.9);
         }
       }
       const [hornoSide, rackSide] = plot.door < W / 2 ? [walls[3], walls[2]] : [walls[2], walls[3]];
@@ -763,15 +774,15 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         const p = onWall(hornoSide, a, 0, 1.6);
         const g = groundAt(p);
         const clay = scaled(colorOf(Kind.adobe), 0.92);
-        for (const [r, h, y] of [[1.5, 0.45, 0.22], [1.36, 0.4, 0.62], [1.08, 0.34, 0.97], [0.68, 0.26, 1.25]] as const) add(round, [p[0], g + y, p[2]], turned(0), [r, h, r], clay, 0.95);
+        for (const [r, h, y] of [[1.5, 0.45, 0.22], [1.36, 0.4, 0.62], [1.08, 0.34, 0.97], [0.68, 0.26, 1.25]] as const) add(box, [p[0], g + y, p[2]], turned(0), [r, h, r], clay, 0.95);
         onto(hornoSide, a, g + 0.55, 2.28, [0.42, 0.42, 0.06], [0.03, 0.025, 0.02], 0.95);
       }
       if (kit.has('rack')) {
         // A rack of peeled poles beside the house, chile and corn hung along its lower rail
         const c = Math.min(2.5, D - 1.5);
         const g = groundAt(onWall(rackSide, c, 0, 1.4));
-        for (const k of [-1.2, 1.2]) beam(onWall(rackSide, c + k, g - 0.2, 1.4), onWall(rackSide, c + k, g + 2.3, 1.4), 0.14, 0.14, pale, round, 0.9);
-        for (const y of [1.5, 2.15]) beam(onWall(rackSide, c - 1.5, g + y, 1.4), onWall(rackSide, c + 1.5, g + y, 1.4), 0.09, 0.09, pale, round, 0.9);
+        for (const k of [-1.2, 1.2]) beam(onWall(rackSide, c + k, g - 0.2, 1.4), onWall(rackSide, c + k, g + 2.3, 1.4), 0.14, 0.14, pale, box, 0.9);
+        for (const y of [1.5, 2.15]) beam(onWall(rackSide, c - 1.5, g + y, 1.4), onWall(rackSide, c + 1.5, g + y, 1.4), 0.09, 0.09, pale, box, 0.9);
         for (let n = 0; n < 7; n++) onto(rackSide, c - 0.9 + n * 0.3, g + 1.2, 1.4, [0.13, 0.55, 0.13], n % 3 === 2 ? [0.55, 0.42, 0.12] : scaled(CHILE, 0.8 + random() * 0.4), 0.7);
       }
 
@@ -793,21 +804,21 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
         } else if (house.roof === Kind.shingle) {
           const slope = Math.atan(pitch);
           for (const side of [-1, 1]) add(box, point(mid + side * 0.27 * Math.cos(slope), top + 0.22 - 0.27 * Math.sin(slope), m), turned(lengthwise, -side * slope), [0.6, 0.07, length + 0.4], scaled(TIMBER, 1.1), 0.9);
-          for (const b of [l0 - 0.15, l1 + 0.15]) add(round, point(mid, top + 0.6, b), turned(0), [0.13, 1, 0.13], scaled(TIMBER, 1.1), 0.9);
-        } else add(round, point(mid, top + 0.02, m), tipped(lengthwise, Math.PI / 2), [0.62, length + 0.1, 0.62], scaled(colorOf(house.roof), 0.65), 0.6);
+          for (const b of [l0 - 0.15, l1 + 0.15]) add(box, point(mid, top + 0.6, b), turned(0), [0.13, 1, 0.13], scaled(TIMBER, 1.1), 0.9);
+        } else add(box, point(mid, top + 0.02, m), tipped(lengthwise, Math.PI / 2), [0.62, length + 0.1, 0.62], scaled(colorOf(house.roof), 0.65), 0.6);
       }
       if (house.smoke) {
         // The chimney's head: a capstone and a pot or two, or on dry ground two clay pots stacked
         const [cx, sy, cz] = house.smoke;
         const head = sy - 0.2;
         if (flat) {
-          add(round, [cx, head + 0.16, cz], turned(0), [0.46, 0.32, 0.46], scaled(CLAY, 1.3), 0.85);
-          add(round, [cx, head + 0.44, cz], turned(0), [0.36, 0.26, 0.36], scaled(CLAY, 1.15), 0.85);
+          add(box, [cx, head + 0.16, cz], turned(0), [0.46, 0.32, 0.46], scaled(CLAY, 1.3), 0.85);
+          add(box, [cx, head + 0.44, cz], turned(0), [0.36, 0.26, 0.36], scaled(CLAY, 1.15), 0.85);
         } else {
           add(box, [cx, head + 0.07, cz], turned(yaw), [1.22, 0.14, 1.22], scaled(stoneColor, 0.8), 0.9);
           const [rx, rz] = [cellOf(plot, 1, 0)[0] - cellOf(plot, 0, 0)[0], cellOf(plot, 1, 0)[1] - cellOf(plot, 0, 0)[1]];
           const pots = random() < 0.5 ? [0] : [-0.24, 0.24];
-          for (const k of pots) add(round, [cx + rx * k, head + 0.42, cz + rz * k], turned(0), [0.3, 0.56, 0.3], CLAY, 0.8);
+          for (const k of pots) add(box, [cx + rx * k, head + 0.42, cz + rz * k], turned(0), [0.3, 0.56, 0.3], CLAY, 0.8);
         }
       }
     }
@@ -929,7 +940,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
           const count = Math.max(2, Math.round(length / 0.4)) - row;
           for (let n = 0; n < count; n++) {
             const s = 0.75 + (n + row * 0.5) * 0.4;
-            beam(at(s, D + 0.05, 0.21 + row * 0.36), at(s, D + 0.95, 0.21 + row * 0.36), 0.4, 0.4, n % 2 ? BARK : scaled(BARK, 1.25), round, 0.9);
+            beam(at(s, D + 0.05, 0.21 + row * 0.36), at(s, D + 0.95, 0.21 + row * 0.36), 0.4, 0.4, n % 2 ? BARK : scaled(BARK, 1.25), box, 0.9);
           }
         }
       }
@@ -992,21 +1003,23 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     if (!best || best.score < -5) return;
     const { x, z } = best;
     const ground = blocks.ground(Math.floor(x), Math.floor(z));
-    const yaw = Math.atan2(hz - z, hx - x);
+    // Faced square to the grid, towards the hearth's side: a kerb of stone blocks round a square of water
+    const yaw = Math.round(Math.atan2(hz - z, hx - x) / (Math.PI / 2)) * (Math.PI / 2);
     const stone = colorOf(Kind.stone);
-    for (let n = 0; n < 10; n++) {
-      const a = (n / 10) * Math.PI * 2;
-      add(box, [x + Math.cos(a) * 0.82, ground + 0.42, z + Math.sin(a) * 0.82], turned(-a), [0.42, 0.84, 0.55], scaled(stone, 0.85 + ((n * 37) % 10) * 0.03), 0.95);
+    for (let n = 0; n < 4; n++) {
+      const [along, side] = n < 2 ? [2.06, n * 2 - 1] : [1.22, n * 2 - 5];
+      const size: V3 = n < 2 ? [0.42, 0.84, along] : [along, 0.84, 0.42];
+      add(box, [x + (n < 2 ? side * 0.82 : 0), ground + 0.42, z + (n < 2 ? 0 : side * 0.82)], turned(0), size, scaled(stone, 0.88 + n * 0.04), 0.95);
     }
-    add(round, [x, ground + 0.62, z], turned(0), [1.4, 0.04, 1.4], WATER, 0.1);
+    add(box, [x, ground + 0.62, z], turned(0), [1.22, 0.04, 1.22], WATER, 0.1);
     const across: V3 = [Math.cos(yaw + Math.PI / 2), 0, Math.sin(yaw + Math.PI / 2)];
     for (const side of [-1, 1]) add(box, [x + across[0] * 1.1 * side, ground + 1.2, z + across[2] * 1.1 * side], turned(-yaw), [0.16, 2.4, 0.16], scaled(TIMBER, 1.4));
-    beam([x - across[0] * 1.15, ground + 1.75, z - across[2] * 1.15], [x + across[0] * 1.15, ground + 1.75, z + across[2] * 1.15], 0.18, 0.18, scaled(TIMBER, 1.2), round);
+    beam([x - across[0] * 1.15, ground + 1.75, z - across[2] * 1.15], [x + across[0] * 1.15, ground + 1.75, z + across[2] * 1.15], 0.18, 0.18, scaled(TIMBER, 1.2), box);
     for (const side of [-1, 1]) {
       const tilt = side * 0.75;
       add(box, [x + Math.cos(yaw) * side * 0.5, ground + 2.65, z + Math.sin(yaw) * side * 0.5], turned(Math.PI / 2 - yaw, tilt), [1.35, 0.08, 2.7], colorOf(laid.roof), 0.95);
     }
-    add(round, [x + across[0] * 0.55, ground + 1.0, z + across[2] * 0.55], turned(0), [0.36, 0.38, 0.36], scaled(TIMBER, 1.5));
+    add(box, [x + across[0] * 0.55, ground + 1.0, z + across[2] * 0.55], turned(0), [0.36, 0.38, 0.36], scaled(TIMBER, 1.5));
     beam([x, ground + 1.75, z], [x, ground + 1.1, z], 0.02, 0.02, [0.45, 0.42, 0.36]);
     // The trough, along the well's side away from the hearth
     const out: V3 = [Math.cos(yaw), 0, Math.sin(yaw)];
@@ -1056,7 +1069,11 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       const [hx, hy, hz] = laid.hearth as V3;
       pools.push(lamps.add({ position: [hx, hy + 1.1, hz], ...HEARTH }));
       for (const at of forges.slice(0, 2)) pools.push(lamps.add({ position: at, ...FORGE_POOL }));
-      for (const at of lanterns.slice(0, POOLS - Math.min(2, forges.length))) pools.push(lamps.add({ position: at, ...POOL }));
+      const near = laid.houses.filter((house) => dwelt(house.plot.use ?? 'cottage')).sort((a, b) => Math.hypot(a.door[0] - hx, a.door[2] - hz) - Math.hypot(b.door[0] - hx, b.door[2] - hz));
+      const doorsAt = near.slice(0, THRESHOLDS).map((house): V3 => [house.door[0], house.floor + 2.2, house.door[2]]);
+      for (const at of lanterns.slice(0, POOLS - Math.min(2, forges.length) - doorsAt.length)) pools.push(lamps.add({ position: at, ...POOL }));
+      for (const at of doorsAt) pools.push(lamps.add({ position: at, ...THRESHOLD }));
+      thresholds = doorsAt.length;
     }
   }
 
@@ -1103,10 +1120,10 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       wheelTurn = (wheelTurn + dt * WHEEL_TURN) % (Math.PI * 2);
       for (const wheel of dt > 0 ? wheels : []) {
         if (wheel.group.hidden) continue;
+        const rotation = tipped(wheel.yaw, wheel.handed * wheelTurn);
         for (const row of wheel.rows) {
-          pose(...row.ends(wheelTurn));
-          set.fields.position.write(row.id, middle);
-          set.fields.rotation.write(row.id, spin);
+          set.fields.position.write(row.id, row.at(wheelTurn));
+          set.fields.rotation.write(row.id, rotation);
         }
       }
       for (const glow of farGlows) {
@@ -1124,7 +1141,8 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
           lamps.write(pools[0]!, { intensity: HEARTH.intensity * now });
           const forged = Math.min(2, forges.length);
           for (const id of pools.slice(1, 1 + forged)) lamps.write(id, { intensity: FORGE_POOL.intensity * Math.max(now, 0.35) });
-          for (const id of pools.slice(1 + forged)) lamps.write(id, { intensity: POOL.intensity * now });
+          const lit = pools.slice(1 + forged);
+          lit.forEach((id, k) => lamps.write(id, { intensity: (k >= lit.length - thresholds ? THRESHOLD : POOL).intensity * now }));
         }
       }
       set.flush();

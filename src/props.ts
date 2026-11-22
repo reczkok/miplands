@@ -24,15 +24,16 @@ import { COLORS } from './land.ts';
 type V3 = [number, number, number];
 type Q = ReturnType<typeof quat.create>;
 
-/** Rows at most: scaffold, fire, logs and stock; and stand-ins and window panes. */
-const CAPACITY = 2048;
+/** Rows at most: scaffold, fire, logs and stock; the fields' crops; and stand-ins and window panes. */
+const CAPACITY = 4096;
+const CROPS_AT_MOST = 8192;
 const STAND_INS = 2048;
 /** Nearer than this the hearth's fire shows its own light, and its glow stands aside. */
 const GLOWS_FROM = 52;
 /** How far a stand-in stands proud of the cells it covers, so it hides level 0's columns there. */
 const PROUD = 0.04;
 /** How a glow swells with distance, in cells across a cell away, so it stays a few pixels wide; and its least size. */
-const GLOW_GROWTH = 0.0026;
+const GLOW_GROWTH = 0.005;
 const GLOW_LEAST = 0.85;
 /** How far a far pane stands off its wall with the night looks, past the eaves' one-cell overhang. */
 const EAVE_CLEAR = 1.1;
@@ -99,7 +100,7 @@ const FLAMES: V3[] = [
   [2, 0.65, 0.1],
   [2.8, 1.45, 0.45],
 ];
-export const WINDOW_GLOW: V3 = [1.4, 0.66, 0.24];
+export const WINDOW_GLOW: V3 = [1.4, 0.87, 0.46];
 const HEARTH_GLOW: V3 = [2.2, 0.9, 0.2];
 const UP: V3 = [0, 1, 0];
 const colorOf = (kind: number): V3 => [COLORS[kind]!.x, COLORS[kind]!.y, COLORS[kind]!.z];
@@ -157,12 +158,11 @@ interface StandIn {
 
 export function create(root: TgpuRoot) {
   const cube = meshes.box();
-  const log = meshes.cylinder({ radius: 0.5, height: 1, radialSegments: 10 });
-  const pool = meshPool.create(root, meshPool.roomFor([cube, log, gable]));
+  const pool = meshPool.create(root, meshPool.roomFor([cube, gable]));
   const box = pool.add(cube);
-  const round = pool.add(log);
   const roofed = pool.add(gable);
   const set = instances.create(root, pool, { capacity: CAPACITY });
+  const crops = instances.create(root, pool, { capacity: CROPS_AT_MOST });
   const outer = instances.create(root, pool, { kind: StandIn, capacity: STAND_INS });
   const frames = root.createUniform(d.u32);
   let frame = 0;
@@ -237,6 +237,8 @@ export function create(root: TgpuRoot) {
 
   return {
     renderer: set.renderer(),
+    /** The fields' crops, thousands of rows too low to cast a shadow worth drawing, in colour passes only. */
+    crops: crops.renderer(),
     /** The stand-ins and window panes, drawn in colour passes only. */
     outer: outer.renderer().pipe((cfg) => cfg.with(ticks, frames)),
 
@@ -322,7 +324,7 @@ export function create(root: TgpuRoot) {
           const stack = Math.floor(rows / bottom);
           const count = bottom - row;
           for (let n = 0; n < count && units.length < room; n++) {
-            part(round, place(stack * 2.1, 0.21 + row * 0.36, (n - (count - 1) / 2) * 0.42), [0.4, 1.8, 0.4], n % 2 ? BARK : [BARK[0] * 1.2, BARK[1] * 1.15, BARK[2]], lying);
+            part(box, place(stack * 2.1, 0.21 + row * 0.36, (n - (count - 1) / 2) * 0.42), [0.4, 1.8, 0.4], n % 2 ? BARK : [BARK[0] * 1.2, BARK[1] * 1.15, BARK[2]], lying);
             next();
           }
         }
@@ -357,9 +359,9 @@ export function create(root: TgpuRoot) {
           // The bundle's foot out from the rack, its head against the top rail, tied two thirds up, its tops paler
           const foot = 0.45 * side;
           const along = (t: number): V3 => place(a, 0.05 + 1.35 * t * Math.cos(0.3), foot - side * 1.35 * t * Math.sin(0.3));
-          part(round, along(0.42), [0.28, 1.0, 0.28], shade(STRAW, n), rotation);
-          part(round, along(0.88), [0.26, 0.32, 0.26], [STRAW[0] * 1.25, STRAW[1] * 1.22, STRAW[2] * 1.1], rotation);
-          part(round, along(0.66), [0.3, 0.07, 0.3], BAND, rotation);
+          part(box, along(0.42), [0.28, 1.0, 0.28], shade(STRAW, n), rotation);
+          part(box, along(0.88), [0.26, 0.32, 0.26], [STRAW[0] * 1.25, STRAW[1] * 1.22, STRAW[2] * 1.1], rotation);
+          part(box, along(0.66), [0.3, 0.07, 0.3], BAND, rotation);
           next();
         }
       } else {
@@ -401,8 +403,8 @@ export function create(root: TgpuRoot) {
      * stage of `CROPS`, the earth darker while fresh.
      */
     crop(cells: readonly V3[], alongX: boolean): Crop {
-      const ridges = cells.map(([x, y, z]) => set.add(box, { position: [x + 0.5, y + 0.06, z + 0.5], scale: alongX ? [1.0, 0.12, 0.5] : [0.5, 0.12, 1.0], color: CROPS[0]!.earth, roughness: 1 }));
-      const stems = cells.flatMap((cell) => [-0.33, 0, 0.33].map((along) => ({ cell, along, stem: set.add(box, { position: [cell[0] + 0.5, cell[1], cell[2] + 0.5], scale: 0, color: CROPS[1]!.color, roughness: 0.95 }), ear: set.add(box, { position: [cell[0] + 0.5, cell[1], cell[2] + 0.5], scale: 0, color: [0, 0, 0], roughness: 0.9 }) })));
+      const ridges = cells.map(([x, y, z]) => crops.add(box, { position: [x + 0.5, y + 0.06, z + 0.5], scale: alongX ? [1.0, 0.12, 0.5] : [0.5, 0.12, 1.0], color: CROPS[0]!.earth, roughness: 1 }));
+      const stems = cells.flatMap((cell) => [-0.25, 0.25].map((along) => ({ cell, along, stem: crops.add(box, { position: [cell[0] + 0.5, cell[1], cell[2] + 0.5], scale: 0, color: CROPS[1]!.color, roughness: 0.95 }), ear: crops.add(box, { position: [cell[0] + 0.5, cell[1], cell[2] + 0.5], scale: 0, color: [0, 0, 0], roughness: 0.9 }) })));
       let at = -1;
       return {
         stage(n: number) {
@@ -411,7 +413,7 @@ export function create(root: TgpuRoot) {
           const { earth, color, height: tall, ears } = CROPS[n]!;
           ridges.forEach((id, k) => {
             const vary = 0.92 + (((k * 2654435761) >>> 0) % 13) * 0.012;
-            set.fields.color.set(id, earth[0] * vary, earth[1] * vary, earth[2] * vary);
+            crops.fields.color.set(id, earth[0] * vary, earth[1] * vary, earth[2] * vary);
           });
           stems.forEach(({ cell: [x, y, z], along, stem, ear }, k) => {
             // Each stem a little taller or shorter, lighter or darker, and set aside, than its neighbours
@@ -422,16 +424,16 @@ export function create(root: TgpuRoot) {
             const aside = (((vary * 3) % 1) - 0.5) * 0.14;
             const [ox, oz] = alongX ? [along, aside] : [aside, along];
             const base = y + 0.12;
-            set.fields.position.set(stem, x + 0.5 + ox, base + height / 2, z + 0.5 + oz);
-            scale.set(stem, height ? wide : 0, height, height ? wide : 0);
-            set.fields.color.set(stem, color[0] * shade, color[1] * shade, color[2] * shade);
-            set.fields.position.set(ear, x + 0.5 + ox, base + height + 0.08, z + 0.5 + oz);
-            scale.set(ear, ears ? wide * 1.3 : 0, ears ? 0.2 : 0, ears ? wide * 1.3 : 0);
-            if (ears) set.fields.color.set(ear, ears[0] * shade, ears[1] * shade, ears[2] * shade);
+            crops.fields.position.set(stem, x + 0.5 + ox, base + height / 2, z + 0.5 + oz);
+            crops.fields.scale.set(stem, height ? wide : 0, height, height ? wide : 0);
+            crops.fields.color.set(stem, color[0] * shade, color[1] * shade, color[2] * shade);
+            crops.fields.position.set(ear, x + 0.5 + ox, base + height + 0.08, z + 0.5 + oz);
+            crops.fields.scale.set(ear, ears ? wide * 1.3 : 0, ears ? 0.2 : 0, ears ? wide * 1.3 : 0);
+            if (ears) crops.fields.color.set(ear, ears[0] * shade, ears[1] * shade, ears[2] * shade);
           });
         },
         remove() {
-          for (const id of [...ridges, ...stems.flatMap(({ stem, ear }) => [stem, ear])]) set.remove(id);
+          for (const id of [...ridges, ...stems.flatMap(({ stem, ear }) => [stem, ear])]) crops.remove(id);
         },
       };
     },
@@ -496,11 +498,11 @@ export function create(root: TgpuRoot) {
       const span = (from: V3, to: V3, w: number, color: V3, mesh = box) => beam(world(...from), world(...to), w, w, color, mesh);
       const groundUnder = (u: number, v: number) => groundAt(...cellOf(plot, Math.floor(u + 0.5), Math.floor(v + 0.5)));
       if (kind === 'well') {
-        span([-0.2, floor + 2.45, 1], [2.2, floor + 2.45, 1], 0.32, BARK, round);
+        span([-0.2, floor + 2.45, 1], [2.2, floor + 2.45, 1], 0.32, BARK, box);
         span([2.25, floor + 2.45, 1], [2.25, floor + 2.1, 1.25], 0.07, WEATHERED);
         span([1, floor + 2.3, 1], [1, floor + 0.4, 1], 0.03, STRAW);
-        piece(world(1, floor + 0.25, 1), [0.3, 0.32, 0.3], WEATHERED, round);
-        piece(world(0.15, floor + 1.18, 0.1), [0.34, 0.34, 0.34], WOOD, round);
+        piece(world(1, floor + 0.25, 1), [0.3, 0.32, 0.3], WEATHERED, box);
+        piece(world(0.15, floor + 1.18, 0.1), [0.34, 0.34, 0.34], WOOD, box);
       } else if (kind === 'boatshed') {
         // The boat bottom up on two trestles, bow to the water, with oars along its side
         for (const v of [1.8, 4.6]) {
@@ -531,19 +533,19 @@ export function create(root: TgpuRoot) {
           span([0.1, floor + 0.4, v], [1.9, floor + 0.4, v], 0.16, WEATHERED);
           for (const u of [0.1, 1.9]) span([u, floor, v], [u, floor + 0.4, v], 0.12, WEATHERED);
         }
-        span([1, floor + 0.78, 0.6], [1, floor + 0.78, 4.4], 0.6, BARK, round);
+        span([1, floor + 0.78, 0.6], [1, floor + 0.78, 4.4], 0.6, BARK, box);
         piece(world(1, floor + 0.7, 2.6), [0.04, 2.9, 0.16], [0.3, 0.3, 0.32]);
         piece(world(1, floor + 2.12, 2.6), [0.5, 0.06, 0.06], WOOD);
         for (let n = 0; n < 6; n++) piece(world(3.2, floor + 0.06 + n * 0.11, 2.5), [0.62, 0.1, 3.2 - (n % 2) * 0.2], n % 2 ? WOOD : WEATHERED);
       } else if (kind === 'smithy') {
-        piece(world(1.6, floor + 0.3, 1.6), [0.5, 0.6, 0.5], BARK, round);
+        piece(world(1.6, floor + 0.3, 1.6), [0.5, 0.6, 0.5], BARK, box);
         piece(world(1.6, floor + 0.72, 1.6), [0.55, 0.24, 0.28], [0.1, 0.1, 0.11]);
         piece(world(1.95, floor + 0.76, 1.6), [0.2, 0.12, 0.14], [0.1, 0.1, 0.11]);
-        piece(world(3.3, floor + 0.28, 1.4), [0.56, 0.56, 0.56], WEATHERED, round);
-        piece(world(3.3, floor + 0.55, 1.4), [0.48, 0.03, 0.48], [0.04, 0.05, 0.06], round);
+        piece(world(3.3, floor + 0.28, 1.4), [0.56, 0.56, 0.56], WEATHERED, box);
+        piece(world(3.3, floor + 0.55, 1.4), [0.48, 0.03, 0.48], [0.04, 0.05, 0.06], box);
         piece(world(3.35, floor + 0.55, 2.7), [0.5, 0.3, 0.9], [0.2, 0.14, 0.09]);
       } else if (kind === 'granary') {
-        for (const [u, v] of [[2.4, -0.9], [2.85, -0.9], [2.6, -0.95]] as const) piece(world(u, groundUnder(u, v) + 0.27, v), [0.4, 0.54, 0.34], [0.34, 0.28, 0.17], round);
+        for (const [u, v] of [[2.4, -0.9], [2.85, -0.9], [2.6, -0.95]] as const) piece(world(u, groundUnder(u, v) + 0.27, v), [0.4, 0.54, 0.34], [0.34, 0.28, 0.17], box);
       } else if (kind === 'shrine') {
         for (const [u, color] of [[0.25, [0.36, 0.1, 0.06]], [0.6, [0.38, 0.32, 0.08]], [1.75, [0.3, 0.26, 0.18]]] as const) piece(world(u, floor + 1.07, 1), [0.18, 0.14, 0.18], color as V3);
       }
@@ -562,7 +564,7 @@ export function create(root: TgpuRoot) {
       const [x, y, z] = at as V3;
       for (let n = 0; n < 4; n++) {
         const a = (n / 4) * Math.PI;
-        beam([x - Math.cos(a) * 0.55, y + 0.12, z - Math.sin(a) * 0.55], [x + Math.cos(a) * 0.55, y + 0.12, z + Math.sin(a) * 0.55], 0.16, 0.16, BARK, round);
+        beam([x - Math.cos(a) * 0.55, y + 0.12, z - Math.sin(a) * 0.55], [x + Math.cos(a) * 0.55, y + 0.12, z + Math.sin(a) * 0.55], 0.16, 0.16, BARK, box);
       }
       FLAMES.forEach((heat, n) => {
         const size: V3 = [0.3 - n * 0.06, 0.6 - n * 0.12, 0.3 - n * 0.06];
@@ -672,11 +674,13 @@ export function create(root: TgpuRoot) {
       }
       frames.write(frame++);
       set.flush();
+      crops.flush();
       outer.flush();
     },
 
     destroy() {
       set.destroy();
+      crops.destroy();
       pool.destroy();
     },
   };

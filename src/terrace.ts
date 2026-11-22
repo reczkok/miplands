@@ -4,34 +4,43 @@ import { boxShape, columnKey, mark, type House } from './houses.ts';
 
 type V3 = [number, number, number];
 
-/** The square's level part and the band of wall round it, each a square this many cells out from the hearth. */
+/** The square's level part, a square this many cells out from the hearth, with a band of wall a cell wide round it. */
 const PLATFORM = 4;
-const WALL = 5;
 /** The least the land round the square must rise or fall before the square is terraced. */
 const RELIEF = 2;
-/** How far the steps run out, at most. */
-const REACH = 16;
+/** How far the steps run out past the square, at most. */
+const REACH = 12;
+
+/** A level square's size, its level part `platform` cells out from its middle; and whether a hearth's ring and coals stand at that middle. */
+export interface Square {
+  platform: number;
+  hearth: boolean;
+}
 
 /**
  * A level square on sloping ground: the cobbles at the hearth's own level, the bank above cut back
  * behind a stone face and the fall below held by a stone wall with a parapet, and flights of steps
  * from the square out to each door and the shore, so the square opens onto a flat place and every
  * way leaves it by steps. Nothing on ground that rises or falls less than `RELIEF` round the square.
+ * The same cut, smaller and without the ring, levels a pad for a common building on a slope, its
+ * middle standing where `hearth` stands.
  */
-export function terraceOf(hearth: V3, groundAt: (x: number, z: number) => number, houses: readonly House[], toward: readonly (readonly [number, number])[]): Shape[] {
+export function terraceOf(hearth: V3, groundAt: (x: number, z: number) => number, houses: readonly House[], toward: readonly (readonly [number, number])[], square: Square = { platform: PLATFORM, hearth: true }): Shape[] {
   const [hx, hz] = [Math.floor(hearth[0]), Math.floor(hearth[2])];
   const level = Math.floor(hearth[1]) - 1;
   const top = (x: number, z: number) => groundAt(x, z) - 1;
+  const platform = square.platform;
+  const wall = platform + 1;
   let relief = 0;
   for (let n = 0; n < 48; n++) {
     const b = (n / 48) * Math.PI * 2;
-    relief = Math.max(relief, Math.abs(top(Math.floor(hx + 0.5 + Math.cos(b) * 5.3), Math.floor(hz + 0.5 + Math.sin(b) * 5.3)) - level));
+    relief = Math.max(relief, Math.abs(top(Math.floor(hx + 0.5 + Math.cos(b) * (wall + 0.3)), Math.floor(hz + 0.5 + Math.sin(b) * (wall + 0.3))) - level));
   }
   if (relief < RELIEF) return [];
 
   const taken = new Set<number>();
   for (const house of houses) for (const key of house.columns) taken.add(key);
-  const span = REACH + 2;
+  const span = platform + REACH + 2;
   const min: V3 = [hx - span, level - 24, hz - span];
   const size: V3 = [2 * span + 1, 40, 2 * span + 1];
   const stone = boxShape(min, size, Kind.stone);
@@ -46,7 +55,7 @@ export function terraceOf(hearth: V3, groundAt: (x: number, z: number) => number
     for (const side of [-0.5, 0.5]) {
       let at = level;
       let last = -1;
-      for (let r = PLATFORM + 0.3; r < REACH; r += 0.25) {
+      for (let r = platform + 0.3; r < platform + REACH; r += 0.25) {
         const [x, z] = [Math.floor(hx + 0.5 + cx * r - cz * side), Math.floor(hz + 0.5 + cz * r + cx * side)];
         const key = columnKey(x, z);
         if (key === last) continue;
@@ -57,24 +66,24 @@ export function terraceOf(hearth: V3, groundAt: (x: number, z: number) => number
         stepped.add(key);
         for (let y = ground + 1; y <= at; y++) mark(stone, x, y, z);
         for (let y = at + 1; y <= at + 3; y++) mark(air, x, y, z);
-        if (at === ground && Math.hypot(x - hx, z - hz) > WALL) break;
+        if (at === ground && Math.hypot(x - hx, z - hz) > wall) break;
       }
     }
   }
 
   // Square, so its walls run straight between their corners
-  for (let dz = -WALL; dz <= WALL; dz++) {
-    for (let dx = -WALL; dx <= WALL; dx++) {
+  for (let dz = -wall; dz <= wall; dz++) {
+    for (let dx = -wall; dx <= wall; dx++) {
       const r = Math.max(Math.abs(dx), Math.abs(dz));
       const [x, z] = [hx + dx, hz + dz];
       const key = columnKey(x, z);
-      if (r > WALL || taken.has(key)) continue;
+      if (r > wall || taken.has(key)) continue;
       const ground = top(x, z);
-      if (r <= PLATFORM) {
+      if (r <= platform) {
         // The level: filled up to it from below, cleared above it, cobbled, but for the hearth's ring and coals
         for (let y = ground + 1; y < level; y++) mark(stone, x, y, z);
-        const ring = Math.abs(dx) <= 1 && Math.abs(dz) <= 1;
-        if (dx !== 0 || dz !== 0) mark(cobble, x, level, z);
+        const ring = square.hearth && Math.abs(dx) <= 1 && Math.abs(dz) <= 1;
+        if (!square.hearth || dx !== 0 || dz !== 0) mark(cobble, x, level, z);
         for (let y = level + (ring ? 2 : 1); y <= Math.max(level + 6, ground + 1); y++) mark(air, x, y, z);
         continue;
       }

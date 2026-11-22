@@ -158,6 +158,14 @@ const TRAIL_WISPS = {
 } as const;
 const TRAILS = 160;
 /**
+ * A trail's wisp hangs at least `over` cells above the highest cell on the way to the wisps either
+ * side of it, trees and all, sampled every `every` cells, so riding from one to the next never
+ * clips a crown. Within `near` cells of the eye it reads the volume where it holds the way, and
+ * elsewhere the levels' land with the tallest tree on any wooded column; it rises at once and
+ * sinks to a lower reading by `sinks` of the way a second.
+ */
+const CANOPY_CLEAR = { over: 6, every: 4, near: 400, sinks: 1.5 } as const;
+/**
  * A crater's dressing, laid once the eye comes within `near` cells: a coat of black glass on its
  * walls from `rim` cells out, a ring of molten light along its lip, found as far as `lip` cells out
  * at `RING_POINTS` points round it, and embers spat up off its lava, `embers` a second within
@@ -340,6 +348,8 @@ interface Wisp {
   phase: number;
   /** When it was last flown through, or -Infinity. */
   taken: number;
+  /** The least height it hangs at, over the trees on the way to its neighbours, once the eye comes near. */
+  over?: number;
 }
 
 /** A star on its way down: the crater it leaves, where its streak starts, and when it lands and is heard. */
@@ -358,7 +368,9 @@ export interface Needs {
   wisps: { readonly found: number };
   effects: Effects;
   day: { hour: number; readonly night: number };
-  terrain: Pick<Terrain, 'heightAt' | 'landAt'>;
+  terrain: Pick<Terrain, 'heightAt' | 'landAt' | 'treeAt'>;
+  /** How many cells over its foot the tallest tree reaches. */
+  tallest: number;
   /** Puts a kind into a cell as the game does, so a lamp lights. */
   put: (x: number, y: number, z: number, kind: number) => void;
   /** Shapes a big crater at a point, burst by the function it returns. */
@@ -377,7 +389,7 @@ export interface Needs {
 const SEEDED = (Math.imul(Math.round(SEED.x), 73856093) ^ Math.imul(Math.round(SEED.y), 19349663)) >>> 0;
 
 /** Creates the toy: its first monument stands once the land round the spawn is known. */
-export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, put, fall, flare, pour, tell, spawn, struck }: Needs) {
+export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, tallest, put, fall, flare, pour, tell, spawn, struck }: Needs) {
   const core = meshes.icosphere({ radius: 1, segments: 1 });
   const round = meshes.icosphere({ radius: 1, segments: 3 });
   const pool = meshPool.create(root, meshPool.roomFor([core, round]));
@@ -1089,6 +1101,22 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     }
   }
 
+  /** The least height a trail's `n`th wisp may hang at: `CANOPY_CLEAR.over` over the highest cell on the way to the wisps either side. */
+  function overTrees(trail: readonly Wisp[], n: number) {
+    const { at } = trail[n]!;
+    let top = -Infinity;
+    for (const m of [n - 1, n + 1]) {
+      const other = trail[m];
+      if (!other) continue;
+      const span = Math.hypot(other.at[0] - at[0], other.at[2] - at[2]);
+      for (let t = 0; t <= span; t += CANOPY_CLEAR.every) {
+        const [x, z] = [Math.floor(at[0] + ((other.at[0] - at[0]) * t) / (span || 1)), Math.floor(at[2] + ((other.at[2] - at[2]) * t) / (span || 1))];
+        top = Math.max(top, blocks.holds(x, z) ? (blocks.roof(x, z) ?? landOf(x, z)) : landOf(x, z) + (terrain.treeAt(x, z) ? tallest : 0));
+      }
+    }
+    return top + CANOPY_CLEAR.over;
+  }
+
   /**
    * The trail to a star landed at `at`, from the monument nearest it, or from where the player is
    * when there is none: a path that meanders aside of the straight line and leans into the low
@@ -1219,7 +1247,11 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         const { at, along, hover, phase } = wisp;
         if (trailed >= TRAILS) return;
         const away = apart(at, eye);
-        if (away < 1500) at[1] = landOf(at[0], at[2]) + hover;
+        if (away < CANOPY_CLEAR.near) {
+          const over = overTrees(star.trail, n);
+          wisp.over = over >= (wisp.over ?? -Infinity) ? over : wisp.over! + (over - wisp.over!) * Math.min(1, dt * CANOPY_CLEAR.sinks);
+        }
+        if (away < 1500) at[1] = Math.max(landOf(at[0], at[2]) + hover, wisp.over ?? -Infinity);
         // Each wisp lights as the run out from the monument reaches it, flaring as it does
         const since = time - star.lit - along / TRAIL_WISPS.run;
         const gone = time - wisp.taken;

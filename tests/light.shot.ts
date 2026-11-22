@@ -274,6 +274,47 @@ it("keeps stills of the glows: the strike, the trail at dusk and at night, a mon
   }
 }, 1_800_000);
 
+it("clears the trees along the trail", async () => {
+  const toy = await play();
+  const { light, loam, log, frames, hoverAt } = toy;
+  try {
+    await toy.fallStar(false);
+    await frames(240);
+    const star = () => light.debug().stars.at(-1)!;
+    const count = (star().trail as V3[]).length;
+    // Over each way from a wisp to the next: the line between them less the highest cell under it, trees and all
+    let least = { clearance: Infinity, at: [0, 0, 0] as V3, n: 0 };
+    let clipped = 0;
+    let wooded = 0;
+    const lifts: number[] = [];
+    for (let n = 0; n + 1 < count; n++) {
+      const here = (star().trail as V3[])[n]!;
+      await hoverAt([here[0], (loam.terrain.heightAt(here[0], here[2]) ?? here[1]) + 30, here[2]]);
+      // Long enough for the wisps to sink to the volume's reading of the trees
+      await frames(90);
+      const [a, b] = [(star().trail as V3[])[n]!, (star().trail as V3[])[n + 1]!];
+      const span = Math.hypot(b[0] - a[0], b[2] - a[2]);
+      let worst = Infinity;
+      let trees = false;
+      for (let t = 0; t <= span; t += 2) {
+        const [x, z] = [Math.floor(a[0] + ((b[0] - a[0]) * t) / span), Math.floor(a[2] + ((b[2] - a[2]) * t) / span)];
+        if (!loam.blocks.holds(x, z)) continue;
+        const roof = loam.blocks.roof(x, z) ?? 0;
+        if (roof > loam.blocks.ground(x, z) + 2) trees = true;
+        const line = a[1] + ((b[1] - a[1]) * t) / span;
+        if (line - roof < worst) worst = line - roof;
+        if (line - roof < least.clearance) least = { clearance: line - roof, at: [x, Math.round(line), z], n };
+      }
+      lifts.push(a[1] - (loam.terrain.heightAt(a[0], a[2]) ?? a[1]));
+      if (trees) wooded++;
+      if (trees && worst < 0) clipped++;
+    }
+    log(`${count} wisps; ${wooded} ways over trees, ${clipped} clipping one; least clearance ${least.clearance.toFixed(1)} at ${least.at.join(",")} (way ${least.n}); wisps over the land ${lifts.map(Math.round).join(" ")}`);
+  } finally {
+    await toy.finish();
+  }
+}, 1_800_000);
+
 it("rides the trail from wisp to wisp", async () => {
   const toy = await play();
   const { light, player, day, log, notes, frames, record, stop, hoverAt, settle, notch } = toy;

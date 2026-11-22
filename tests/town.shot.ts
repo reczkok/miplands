@@ -6,10 +6,12 @@ import { PNG } from 'pngjs';
 import { it } from 'vitest';
 import { Mode } from '../src/blocks.ts';
 import { Kind, SEA } from '../src/cells.ts';
-import { boxShape, cellOf, columnKey, mark, middleOf } from '../src/houses.ts';
+import { boxShape, cellOf, columnKey, dwelt, mark, middleOf } from '../src/houses.ts';
 import { PARTS, type Characters } from '../src/people.ts';
 import { QUALITY } from '../src/scene.ts';
-import { sunHeightAt } from '../src/sky.ts';
+import { sunHeightAt, towards } from '../src/sky.ts';
+import type { Part } from '../src/town.ts';
+import { findEye, type Subject, type World } from './eyes.ts';
 import { outputPath, pixelsOf, savePng, stage } from './shoot.ts';
 
 /**
@@ -18,8 +20,9 @@ import { outputPath, pixelsOf, savePng, stage } from './shoot.ts';
  * eye no plot can take, into an mp4 and four stills; `air`, a town of a dozen houses more, built at
  * once by the growth rule, from a thousand cells up by day and night and from a hill at dusk;
  * `clip`, its first new house going up, time-lapsed; `stall`, settlers waiting at the foot of a
- * shelf the shot raises, then going up the ramp it cuts; and `cost`, the frame timed with the town
- * and without it at its street and from 300 up, under `gpu-lock time`. Each step logs to
+ * shelf the shot raises, then going up the ramp it cuts; `cost`, the frame timed with the town
+ * and without it at its street and from 300 up, under `gpu-lock time`; and `burn`, a house burnt
+ * out of the town, its ruin by day and night, and the house built again on its footing. Each step logs to
  * `town/steps.txt` and fails after a few minutes rather than hanging.
  */
 const WIDTH = 1600;
@@ -47,10 +50,10 @@ const SEEK = 20;
 type V3 = [number, number, number];
 
 /** Kenney's characters as the page loads them, read from `public/` with their textures decoded by pngjs. */
-async function characters(): Promise<Characters> {
+async function characters(names = CHARACTERS): Promise<Characters> {
   const fetchFile = async (url: string | URL) => new Response(readFileSync(fileURLToPath(url)));
   const models = await Promise.all(
-    CHARACTERS.map((name) => gltf.load(new URL(`../public/town/characters/character-${name}.glb`, import.meta.url).href, { parts: PARTS, fetch: fetchFile as typeof fetch })),
+    names.map((name) => gltf.load(new URL(`../public/town/characters/character-${name}.glb`, import.meta.url).href, { parts: PARTS, fetch: fetchFile as typeof fetch })),
   );
   return {
     models,
@@ -629,11 +632,17 @@ it.runIf(VIEWS.includes('night'))('shoots the grown town at dusk, late night and
     s.shot.destroy();
   }
 }, 3_600_000);
+/**
+ * What the cost view times in turn: `base` for the whole town, `off` for the world without it, a
+ * part of the town to leave out, or `lamps` for its dressing's lights. Interleave them to see the
+ * swing: `COST=base,off,people,base,off,people`. Base, then off, by default.
+ */
+const COSTED = (process.env.COST?.split(',') ?? ['base', 'off']) as ('base' | 'off' | 'lamps' | 'few' | 'still' | Part)[];
 
 it.runIf(VIEWS.includes('cost'))('times the frame with the town and without it, at its street and from 300 up', async () => {
   const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
   const results: Record<string, unknown> = {};
-  /** The steady frame at each eye: three rounds of 120 frames after a warm-up, medians of recording and of the GPU's wait. */
+  /** The steady frame at each eye: five rounds of 120 frames after a warm-up, medians of recording, of the GPU's wait for each frame, and of each frame's share of 120 run back to back. */
   const time = async (shot: Awaited<ReturnType<typeof stage>>, eyes: Record<string, { eye: V3; target: V3 }>, label: string) => {
     const h = helpersOf(shot);
     for (const [view, { eye, target }] of Object.entries(eyes)) {
@@ -643,126 +652,327 @@ it.runIf(VIEWS.includes('cost'))('times the frame with the town and without it, 
       await h.frames(180, 1 / 60);
       const cpu: number[] = [];
       const gpu: number[] = [];
-      for (let round = 0; round < 3; round++) {
+      for (let round = 0; round < 5; round++) {
         const times = [];
         for (let n = 0; n < 120; n++) times.push(await shot.timed());
         cpu.push(median(times.map((t) => t[0])));
         gpu.push(median(times.map((t) => t[1])));
       }
-      results[`${label} ${view}`] = { record: Number(median(cpu).toFixed(2)), wait: Number(median(gpu).toFixed(2)), rounds: { cpu, gpu } };
-      appendFileSync(steps, `  ${label} ${view}: record ${median(cpu).toFixed(2)} ms, wait ${median(gpu).toFixed(2)} ms\n`);
+      // And back to back, so the GPU never idles between frames: a frame's share of a busy GPU
+      const busy: number[] = [];
+      for (let round = 0; round < 5; round++) busy.push(await shot.busy(120));
+      results[`${label} ${view}`] = { record: Number(median(cpu).toFixed(2)), wait: Number(median(gpu).toFixed(2)), busy: Number(median(busy).toFixed(2)), rounds: { cpu: cpu.map((v) => Number(v.toFixed(2))), gpu: gpu.map((v) => Number(v.toFixed(2))), busy: busy.map((v) => Number(v.toFixed(2))) } };
+      appendFileSync(steps, `  ${label} ${view}: record ${median(cpu).toFixed(2)} ms, wait ${median(gpu).toFixed(2)} ms, busy ${median(busy).toFixed(2)} ms\n`);
     }
   };
-  // With the town, grown by a dozen houses: the eyes come from its hearth and shore path
-  const s = await townStage('cost');
-  const { loam, town, hearth } = s;
-  const [hx, hy, hz] = hearth;
-  town.build(12);
-  await s.until(() => !loam.blocks.working, 1800);
-  // COST_HOUR times another hour, such as 23 for the night's light; COST_BARE=0 skips the world without the town
-  loam.day.hour = Number(process.env.COST_HOUR ?? 10.5);
-  loam.freezeHour();
-  const way = town.laid!.shoreWay;
-  const [ex, ez] = way.reduce((best, point) => (Math.abs(Math.hypot(point[0] - hx, point[1] - hz) - 20) < Math.abs(Math.hypot(best[0] - hx, best[1] - hz) - 20) ? point : best), way[0] ?? [hx + 20, hz]);
-  const eyes = {
-    street: { eye: [ex, town.standOn(Math.floor(ex), Math.floor(ez), hy) + 1.6, ez] as V3, target: [hx, hy + 2, hz] as V3 },
-    high: { eye: [hx - 150, hy + 300, hz + 150] as V3, target: [hx, hy, hz] as V3 },
-  };
+  /** The eyes come from the first town's hearth and shore path, so every run is timed from the same place. */
+  let eyes: Record<string, { eye: V3; target: V3 }> | undefined;
   try {
-    await step('cost on', () => time(s.shot, eyes, 'on'), 600_000);
-    results.houses = town.laid!.houses.length;
-    results.people = town.figures.length;
-    results.eyes = eyes;
+    for (const [n, part] of COSTED.entries()) {
+      const label = `${part}#${n}`;
+      if (part === 'off') {
+        // The same world and eyes, without the town
+        const bare = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, light: true, aim: false, seeded: true });
+        try {
+          const h = helpersOf(bare);
+          bare.loam.day.hour = 10;
+          await h.until(() => bare.loam.light!.monuments.length > 0, 900);
+          bare.loam.day.hour = 10.5;
+          bare.loam.freezeHour();
+          await step(`cost ${label}`, () => time(bare, eyes!, label), 600_000);
+        } finally {
+          bare.destroy();
+        }
+        continue;
+      }
+      // With the town, grown by a dozen houses
+      const whole = part === 'base' || part === 'lamps' || part === 'few' || part === 'still';
+      const s = await townStage('cost', undefined, { hamlet: { leaveOut: whole ? [] : [part], lamps: part !== 'lamps' }, ...(part === 'few' ? { characters: await characters(CHARACTERS.slice(0, 2)) } : {}) });
+      const { loam, town, hearth } = s;
+      const [hx, hy, hz] = hearth;
+      try {
+        town.build(12);
+        await s.until(() => !loam.blocks.working, 1800);
+        // COST_HOUR times another hour, such as 23 for the night's light
+        loam.day.hour = Number(process.env.COST_HOUR ?? 10.5);
+        loam.freezeHour();
+        if (part === 'still') loam.freezeTown();
+        if (!eyes) {
+          const way = town.laid!.shoreWay;
+          const [ex, ez] = way.reduce((best, point) => (Math.abs(Math.hypot(point[0] - hx, point[1] - hz) - 20) < Math.abs(Math.hypot(best[0] - hx, best[1] - hz) - 20) ? point : best), way[0] ?? [hx + 20, hz]);
+          eyes = {
+            street: { eye: [ex, town.standOn(Math.floor(ex), Math.floor(ez), hy) + 1.6, ez] as V3, target: [hx, hy + 2, hz] as V3 },
+            high: { eye: [hx - 150, hy + 300, hz + 150] as V3, target: [hx, hy, hz] as V3 },
+          };
+          results.eyes = eyes;
+        }
+        await step(`cost ${label}`, () => time(s.shot, eyes!, label), 600_000);
+        const laid = town.laid!;
+        results[`${label} town`] = { houses: laid.houses.length, people: town.figures.length, fields: laid.fields.length, orchard: laid.orchard, second: laid.second?.houses ?? 0, woodlot: laid.woodlot, civics: laid.civics.map((planned) => planned.kind) };
+      } finally {
+        s.shot.destroy();
+      }
+    }
   } finally {
-    s.shot.destroy();
-  }
-  if (process.env.COST_BARE === '0') {
     writeFileSync(outputPath(`town/notes-${ROUND}-cost.json`), JSON.stringify(results, null, 1));
-    return;
-  }
-  // Without it, the same world and eyes
-  const bare = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, light: true, aim: false, seeded: true });
-  try {
-    const h = helpersOf(bare);
-    bare.loam.day.hour = 10;
-    await h.until(() => bare.loam.light!.monuments.length > 0, 900);
-    bare.loam.day.hour = 10.5;
-    bare.loam.freezeHour();
-    await step('cost off', () => time(bare, eyes, 'off'), 600_000);
-  } finally {
-    writeFileSync(outputPath(`town/notes-${ROUND}-cost.json`), JSON.stringify(results, null, 1));
-    bare.destroy();
   }
 }, 3_600_000);
 
-/** The look branch's forest site: a hearth at a wood's edge, where the town has to clear its ground. */
-const FOREST = { x: 3679, z: -2964 } as const;
-
-it.runIf(VIEWS.includes('forest'))('grows a town in the woods, its plots and lanes cut out of the trees', async () => {
-  const s = await townStage('forest', undefined, undefined, FOREST);
+it.runIf(VIEWS.includes('burn'))('burns a house out of the town and builds it again on its footing', async () => {
+  const s = await townStage('burn');
   const { loam, town, hearth } = s;
-  const [hx, hy, hz] = hearth;
-  const ledger: unknown[] = [];
-  s.notes.ledger = ledger;
-  const tally = () => {
-    const laid = town.laid!;
-    const carrying: Record<string, number> = {};
-    for (const figure of town.figures) carrying[figure.carry] = (carrying[figure.carry] ?? 0) + 1;
-    return JSON.parse(JSON.stringify({ day: laid.days, hour: Number(loam.day.hour.toFixed(1)), houses: laid.houses.length, stores: laid.stores, trees: { standing: laid.trees.left, felled: laid.trees.felled }, cleared: laid.cleared, carrying }));
-  };
+  const [hx, , hz] = hearth;
   try {
-    s.notes.founded = tally();
-    loam.day.hour = 6;
-    await s.hoverAt([hx + 30, hy + 44, hz + 30]);
-    s.lookAt([hx, hy, hz]);
-    // A woodcutter at work at the clearing's edge, from six cells off, the first time one is seen by day
-    let cut = false;
-    const cutter = async () => {
-      const figure = town.figures.find((one) => one.carry === 'axe' && one.working && Math.hypot(one.x - hx, one.z - hz) > 12);
-      if (!figure) return;
-      cut = true;
-      const [dx, dz] = [figure.x - hx, figure.z - hz];
-      const off = Math.hypot(dx, dz) || 1;
-      await s.hoverAt([figure.x - (dx / off) * 6 + (dz / off) * 2, figure.y + 3, figure.z - (dz / off) * 6 - (dx / off) * 2]);
-      await s.capture(`forest-cutter-${ROUND}`, [figure.x, figure.y + 1, figure.z]);
-      await s.hoverAt([hx + 30, hy + 44, hz + 30]);
-    };
-    // Grown to about a dozen houses, or nine days
-    await step('forest grow', async () => {
-      for (let n = 0; town.laid!.houses.length < 12 && town.laid!.days < 9; n++) {
-        await s.frames(18, 0.25);
-        if (!cut && n % 8 === 0 && loam.day.hour > 8 && loam.day.hour < 16) await cutter();
-        if (n % 40 === 0) {
-          ledger.push(tally());
-          appendFileSync(steps, `  ${JSON.stringify(ledger.at(-1))}\n`);
-        }
-      }
-    }, 1_500_000);
-    // Then a working morning, for the stills
-    while (loam.day.hour < 10 || loam.day.hour > 10.5) await s.frames(18, 0.25);
+    town.build(10);
+    await s.until(() => !loam.blocks.working, 1800);
+    loam.day.hour = 10.5;
     loam.freezeHour();
     await s.frames(60, 1 / 30);
     const laid = town.laid!;
-    // No trunk left standing in a house's walls
-    let trunks = 0;
-    for (const { plot } of laid.houses) for (let v = 0; v < plot.depth; v++) for (let u = 0; u < plot.width; u++) if (loam.terrain.treeAt(...cellOf(plot, u, v))) trunks++;
-    s.notes.end = { ...tally(), trunksInHouses: trunks };
-    await s.hoverAt([hx + 30, hy + 44, hz + 30]);
-    await s.capture(`forest-air-${ROUND}`, [hx, hy, hz]);
-    // Down a lane: from ten cells out on the walk to the farthest house, looking along it at the houses
+    // The lived-in house nearest the hearth
     const out = (house: (typeof laid.houses)[number]) => Math.hypot(middleOf(house.plot)[0] - hx, middleOf(house.plot)[1] - hz);
-    const far = laid.houses.reduce((best, house) => (out(house) > out(best) ? house : best));
-    const [fx, fz] = middleOf(far.plot);
-    const away = Math.hypot(fx - hx, fz - hz) || 1;
-    const [ex, ez] = [hx + ((fx - hx) / away) * 10, hz + ((fz - hz) / away) * 10];
-    await s.hoverAt([ex, town.standOn(Math.floor(ex), Math.floor(ez), hy) + 1.7, ez]);
-    await s.capture(`forest-street-${ROUND}`, [hx, hy + 2, hz]);
-    if (!cut) await cutter();
+    const house = laid.houses.filter((h) => h !== laid.site?.house && dwelt(h.plot.use ?? 'cottage')).sort((a, b) => out(a) - out(b))[0]!;
+    const [mx, mz] = middleOf(house.plot);
+    const subject = [[mx, house.floor, mz] as V3, Math.max(house.plot.width, house.plot.depth) + 2, house.top, [house.door[0], house.door[2]]] as const;
+    const tally = () => {
+      const now = town.laid!;
+      return { day: now.days, hour: Number(loam.day.hour.toFixed(2)), houses: now.houses.length, people: town.figures.length, away: now.away, ruins: now.ruins, lit: now.lit, site: now.site && middleOf(now.site.house.plot).map(Math.round) };
+    };
+    // Every still from the eye finder's pick for the house standing, raised so the footing shows over what stands before it
+    await foundStill(s, `burn-found-${ROUND}`, ...subject);
+    const eye: V3 = [loam.player.eye[0]!, loam.player.eye[1]! + 4, loam.player.eye[2]!];
+    const target: V3 = [mx, house.floor, mz];
+    const still = async (file: string) => {
+      await s.hoverAt(eye);
+      await s.capture(file, target);
+    };
+    s.notes.before = tally();
+    await still(`burn-before-${ROUND}`);
+    town.burn(house);
+    await s.until(() => !loam.blocks.working, 600);
+    await s.frames(120, 1 / 30);
+    s.notes.burnt = tally();
+    await still(`burn-ruin-${ROUND}`);
+    // That night: its neighbours lit, it dark
+    loam.day.hour = 21.5;
+    await s.frames(600, 1 / 30);
+    s.notes.night = tally();
+    await still(`burn-night-${ROUND}`);
+    // On until a house stands on the footing again, lived in
+    loam.freezeHour();
+    const ledger: unknown[] = [];
+    const standing = () => town.laid!.houses.some((h) => h !== town.laid!.site?.house && Math.hypot(middleOf(h.plot)[0] - mx, middleOf(h.plot)[1] - mz) < 0.5);
+    await step('burn rebuilt', async () => {
+      for (let n = 0; !standing() && n < 1200; n++) {
+        await s.frames(18, 0.25);
+        if (n % 40 === 0) ledger.push(tally());
+      }
+    }, 2_400_000);
+    s.notes.ledger = ledger;
+    s.notes.rebuilt = { ...tally(), standing: standing() };
+    while (loam.day.hour < 10 || loam.day.hour > 10.5) await s.frames(18, 0.25);
+    loam.freezeHour();
+    await s.frames(120, 1 / 30);
+    s.notes.after = tally();
+    await still(`burn-rebuilt-${ROUND}`);
+    // Four more burn at once: more people than the houses left have room for, so some leave
+    for (const other of town.laid!.houses.filter((h) => h !== town.laid!.site?.house && dwelt(h.plot.use ?? 'cottage')).slice(0, 4)) town.burn(other);
+    await s.frames(600, 1 / 30);
+    s.notes.four = { ...tally(), hidden: town.figures.filter((f) => f.inside).length };
   } finally {
     s.save();
     s.shot.destroy();
   }
-}, 1_800_000);
+}, 3_000_000);
+
+/** The look branch's sites, by its places harness: a wood's edge, a coast, high ground under the snow. */
+const SITES = { forest: { x: 3679, z: -2964 }, coast: { x: 4177, z: -2975 }, high: { x: 2215, z: -7017 } } as const;
+const GROWN = (process.env.SITE?.split(',') ?? ['forest']) as (keyof typeof SITES)[];
+/** The houses a site's town grows to, and the most days it is given. */
+const GROWN_HOUSES = Number(process.env.GROWN_HOUSES ?? 15);
+const GROWN_DAYS = 9;
+
+/**
+ * A still of the town from the air, `up` over `at` and `out` to the side, looking at it: from the
+ * south-west, else the nearest bearing round from there that sees `at` well over the land between,
+ * else the most open one, so a peak beside the town neither lifts the eye nor fills the frame.
+ */
+async function airStill(s: Awaited<ReturnType<typeof townStage>>, file: string, at: V3, up: number, out: number) {
+  const groundAt = (x: number, z: number) => s.loam.terrain.heightAt(Math.floor(x), Math.floor(z)) ?? at[1];
+  const from = Math.atan2(0.8, -0.6);
+  const eyeAt = (b: number): V3 => [at[0] + Math.cos(b) * out, at[1] + up, at[2] + Math.sin(b) * out];
+  /** How far the sight line passes over the land at its lowest, past the town's own first stretch. */
+  const clearance = (eye: V3) => Math.min(...Array.from({ length: 40 }, (_, k) => 0.1 + (0.9 * k) / 40).map((t) => at[1] + (eye[1] - at[1]) * t - groundAt(at[0] + (eye[0] - at[0]) * t, at[2] + (eye[2] - at[2]) * t)));
+  const bearings = Array.from({ length: 24 }, (_, k) => from + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * ((Math.PI * 2) / 24));
+  // The nearest bearing with the land well below the line; else the most open one
+  const open = bearings.map((bearing) => ({ bearing, over: clearance(eyeAt(bearing)) }));
+  const widest = open.reduce((best, side) => (side.over > best.over ? side : best));
+  const b = (open.find((side) => side.over >= 30) ?? (widest.over > 6 ? widest : undefined))?.bearing;
+  const eye = b === undefined ? eyeAt(from) : eyeAt(b);
+  if (b === undefined) eye[1] = Math.max(at[1], groundAt(eye[0], eye[2])) + up;
+  await s.hoverAt(eye);
+  s.loam.holdAt(at);
+  await s.until(() => !s.loam.blocks.working, 600);
+  await s.capture(file, at);
+  s.loam.holdAt(s.hearth);
+}
+
+for (const site of GROWN) {
+  it.runIf(VIEWS.includes('grown'))(`grows a town at the ${site} site with its economy and shoots it from the air and the street`, async () => {
+    const s = await townStage(site, undefined, undefined, SITES[site]);
+    const { loam, town, hearth } = s;
+    const [hx, hy, hz] = hearth;
+    const ledger: unknown[] = [];
+    s.notes.ledger = ledger;
+    const tally = () => {
+      const laid = town.laid!;
+      const carrying: Record<string, number> = {};
+      for (const figure of town.figures) carrying[figure.carry] = (carrying[figure.carry] ?? 0) + 1;
+      return JSON.parse(
+        JSON.stringify({
+          day: laid.days,
+          hour: Number(loam.day.hour.toFixed(1)),
+          houses: laid.houses.length,
+          uses: laid.houses.map((house) => house.plot.use ?? 'cottage'),
+          civics: laid.civics.map((civic) => civic.kind),
+          stores: laid.stores,
+          trees: { standing: laid.trees.left, felled: laid.trees.felled },
+          cleared: laid.cleared,
+          woodlot: laid.woodlot && { at: laid.woodlot.at, trips: laid.woodlot.trips },
+          second: laid.second && { at: laid.second.at, houses: laid.second.houses },
+          hands: laid.hands,
+          roles: laid.roles,
+          why: laid.why,
+          flow: laid.flow,
+          works: laid.works?.kind,
+          lacking: laid.site?.lacking,
+          foot: laid.site?.foot !== undefined,
+          carrying,
+        }),
+      );
+    };
+    try {
+      s.notes.founded = tally();
+      s.notes.style = town.laid!.houses[0]?.plot.style;
+      loam.day.hour = 6;
+      await s.hoverAt([hx + 30, hy + 44, hz + 30]);
+      s.lookAt([hx, hy, hz]);
+      // A woodcutter at work away from the hearth, from six cells off, the first time one is seen by day
+      let cut = false;
+      const cutter = async () => {
+        const figure = town.figures.find((one) => one.carry === 'axe' && one.working && Math.hypot(one.x - hx, one.z - hz) > 12);
+        if (!figure) return;
+        cut = true;
+        const [dx, dz] = [figure.x - hx, figure.z - hz];
+        const off = Math.hypot(dx, dz) || 1;
+        await s.hoverAt([figure.x - (dx / off) * 6 + (dz / off) * 2, figure.y + 3, figure.z - (dz / off) * 6 - (dx / off) * 2]);
+        await s.capture(`${site}-cutter-${ROUND}`, [figure.x, figure.y + 1, figure.z]);
+        await s.hoverAt([hx + 30, hy + 44, hz + 30]);
+      };
+      await step(`${site} grow`, async () => {
+        for (let n = 0; town.laid!.houses.length < GROWN_HOUSES && town.laid!.days < GROWN_DAYS; n++) {
+          await s.frames(18, 0.25);
+          if (!cut && n % 8 === 0 && loam.day.hour > 8 && loam.day.hour < 16) await cutter();
+          if (n % 40 === 0) {
+            ledger.push(tally());
+            appendFileSync(steps, `  ${JSON.stringify(ledger.at(-1))}\n`);
+          }
+        }
+      }, 2_400_000);
+      // Then a working morning, for the stills
+      while (loam.day.hour < 10 || loam.day.hour > 10.5) await s.frames(18, 0.25);
+      loam.freezeHour();
+      await s.frames(60, 1 / 30);
+      const laid = town.laid!;
+      // No trunk left standing in a house's walls
+      let trunks = 0;
+      for (const { plot } of laid.houses) for (let v = 0; v < plot.depth; v++) for (let u = 0; u < plot.width; u++) if (loam.terrain.treeAt(...cellOf(plot, u, v))) trunks++;
+      s.notes.end = { ...tally(), trunksInHouses: trunks };
+      // Aimed at the houses' middle, so the town stands in the frame's middle third
+      const houses = laid.houses.map((house) => middleOf(house.plot));
+      const [mx, mz] = [houses.reduce((sum, [x]) => sum + x, 0) / houses.length, houses.reduce((sum, [, z]) => sum + z, 0) / houses.length];
+      await airStill(s, `${site}-air-${ROUND}`, [mx, hy, mz], 140, 90);
+      // The well and the shrine with the pad round them, which on a slope its builders cut
+      for (const planned of laid.civics.filter((planned) => planned.kind === 'well' || planned.kind === 'shrine')) {
+        await foundStill(s, `${site}-${planned.kind}-${ROUND}`, [planned.middle[0], planned.floor, planned.middle[1]], planned.size + 6, planned.floor + planned.size * 0.8 + 1, planned.front);
+      }
+      // Down a lane: from ten cells out on the walk to the farthest house, looking along it at the houses
+      const out = (house: (typeof laid.houses)[number]) => Math.hypot(middleOf(house.plot)[0] - hx, middleOf(house.plot)[1] - hz);
+      const near = laid.houses.filter((house) => out(house) < 52);
+      const far = near.reduce((best, house) => (out(house) > out(best) ? house : best), near[0]!);
+      const [fx, fz] = middleOf(far.plot);
+      const away = Math.hypot(fx - hx, fz - hz) || 1;
+      const [ex, ez] = [hx + ((fx - hx) / away) * 10, hz + ((fz - hz) / away) * 10];
+      await s.hoverAt([ex, town.standOn(Math.floor(ex), Math.floor(ez), hy) + 1.7, ez]);
+      await s.capture(`${site}-street-${ROUND}`, [hx, hy + 2, hz]);
+      if (laid.second) await airStill(s, `${site}-second-${ROUND}`, [(laid.second.at[0] + hx) / 2, hy, (laid.second.at[1] + hz) / 2], 150, 70);
+      if (laid.woodlot?.track) await airStill(s, `${site}-woodlot-${ROUND}`, [(laid.woodlot.at[0] + hx) / 2, hy, (laid.woodlot.at[1] + hz) / 2], 160, 60);
+      if (!cut) await cutter();
+    } finally {
+      s.save();
+      s.shot.destroy();
+    }
+  }, 2_700_000);
+}
+
+type Loam = Awaited<ReturnType<typeof townStage>>['loam'];
+
+/** Whether the sight line from `eye` to `at` crosses no block, past the subject's own first stretch. */
+function clearLine(loam: Loam, at: V3, eye: V3, from: number) {
+  for (let t = from; t <= 1; t += 0.02) {
+    const [x, y, z] = [at[0] + (eye[0] - at[0]) * t, at[1] + (eye[1] - at[1]) * t, at[2] + (eye[2] - at[2]) * t];
+    if (loam.blocks.holds(Math.floor(x), Math.floor(z)) && loam.blocks.get(Math.floor(x), Math.floor(y), Math.floor(z)) !== Kind.air) return false;
+  }
+  return true;
+}
+
+/** An eye `distance` out and `rise` up from `at`, on the bearing nearest `prefer` with a clear line. */
+function viewOf(loam: Loam, at: V3, distance: number, rise: number, prefer: number, from: number): V3 {
+  const eyeAt = (bearing: number): V3 => [at[0] + Math.cos(bearing) * distance, at[1] + rise, at[2] + Math.sin(bearing) * distance];
+  for (let k = 0; k <= 16; k++) {
+    const eye = eyeAt(prefer + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 12));
+    if (clearLine(loam, at, eye, from)) return eye;
+  }
+  return [at[0] + Math.cos(prefer) * distance * 0.7, at[1] + rise * 2, at[2] + Math.sin(prefer) * distance * 0.7];
+}
+
+/**
+ * A still of a building by day, `size` across from `at` on its floor to `top`, its front towards
+ * `front`: the eye finder's pick where it finds one, the building whole, three-quarter on, the sun
+ * from the side, nothing near in the view, its stand where `keep` allows; else from before its
+ * front, a little to the side and above, on a clear line.
+ */
+async function foundStill(s: Awaited<ReturnType<typeof townStage>>, file: string, at: V3, size: number, top: number, front: readonly number[], keep: (x: number, z: number) => boolean = () => true) {
+  const { loam, town, hearth } = s;
+  const clearShot = async (file: string, at: V3, size: number, front: readonly number[]) => {
+    const eye = viewOf(loam, at, size + 6, size * 0.6 + 4.5, Math.atan2(front[1] - at[2], front[0] - at[0]) + 0.5, (size * 0.6) / (size + 6));
+    loam.holdAt(at);
+    await s.hoverAt(eye);
+    await s.until(() => !loam.blocks.working, 600);
+    await s.capture(file, at);
+    loam.holdAt(hearth);
+  };
+  // The eye finder's pick where it finds one: the building whole, three-quarter on, the sun from the side, nothing near in the view
+  const sun = towards(loam.day.hour);
+  const world: World = { solid: (x, y, z) => loam.blocks.solid(x, y, z), standOn: (x, z, from) => town.standOn(x, z, from), people: town.figures };
+  const found = async (file: string, at: V3, size: number, top: number, front: readonly number[], keep: (x: number, z: number) => boolean = () => true) => {
+    const [mx, floor, mz] = at;
+    const half = size / 2;
+    const outline = [[-half, -half], [half, -half], [-half, half], [half, half]].flatMap(([dx, dz]): V3[] => [[mx + dx!, floor - 0.5, mz + dz!], [mx + dx!, top, mz + dz!]]);
+    const subject: Subject = { outline, middle: [mx, floor + (top - floor) * 0.45, mz], front: Math.atan2(front[1]! - mz, front[0]! - mx), floor };
+    const grounds = [3, 5, 7, 9, 12, 15].flatMap((r) => Array.from({ length: 24 }, (_, n): [number, number] => [mx + Math.cos((n / 24) * Math.PI * 2) * (half + r), mz + Math.sin((n / 24) * Math.PI * 2) * (half + r)])).filter(([x, z]) => keep(x, z));
+    const own = (x: number, z: number) => Math.abs(x + 0.5 - mx) <= half + 1 && Math.abs(z + 0.5 - mz) <= half + 1;
+    const pick = () => findEye({ ...world, own }, subject, grounds, { toSun: [sun.x, sun.y, sun.z], fill: 0.4 });
+    const rough = pick();
+    if (!rough) return clearShot(file, [mx, floor + 1.5, mz], size, front);
+    await s.hoverAt(rough.eye);
+    await s.until(() => !loam.blocks.working, 600);
+    const { eye, target } = pick() ?? rough;
+    await s.hoverAt(eye);
+    await s.capture(file, target);
+  };
+  return found(file, at, size, top, front, keep);
+}
 
 it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and stalls, from a raised eye and the street', async () => {
   const PARTS_ = process.env.LIFE?.split(',') ?? ['air', 'street', 'evening', 'stills'];
@@ -789,6 +999,9 @@ it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and
       site: laid.site && { courses: Number(laid.site.courses.toFixed(2)), of: laid.site.of, delivered: laid.site.delivered, bill: laid.site.bill, lacking: laid.site.lacking ?? null, waiting: laid.site.foot !== undefined },
       carrying,
       about: laid.phases,
+      roles: laid.roles,
+      why: laid.why,
+      flow: laid.flow,
       lit: laid.lit,
       inside: town.figures.filter((figure) => figure.inside).length,
     }));
@@ -958,6 +1171,11 @@ it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and
       savePng(`town/life-grow-end-${ROUND}`, WIDTH, HEIGHT, await pixelsOf(s.shot.root, s.shot.surface.texture));
       s.notes[`life-grow-end-${ROUND}`] = tally();
       await video.close();
+      // The second cluster and the track to the woodlot, from the air
+      const grown = town.laid!;
+      s.notes.grown = { woodlot: grown.woodlot, second: grown.second };
+      if (grown.second) await airStill(s, `life-second-${ROUND}`, [(grown.second.at[0] + hx) / 2, hy, (grown.second.at[1] + hz) / 2], 150, 70);
+      if (grown.woodlot?.track) await airStill(s, `life-woodlot-${ROUND}`, [(grown.woodlot.at[0] + hx) / 2, hy, (grown.woodlot.at[1] + hz) / 2], 160, 60);
     }
 
     if (PARTS_.includes('civic')) {
@@ -965,39 +1183,18 @@ it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and
       loam.day.hour = 10.5;
       await s.frames(20, 0.5);
       loam.freezeHour();
-      /** Whether the sight line from `eye` to `at` crosses no block, past the subject's own first stretch. */
-      const clearLine = (at: V3, eye: V3, from: number) => {
-        for (let t = from; t <= 1; t += 0.02) {
-          const [x, y, z] = [at[0] + (eye[0] - at[0]) * t, at[1] + (eye[1] - at[1]) * t, at[2] + (eye[2] - at[2]) * t];
-          if (loam.blocks.holds(Math.floor(x), Math.floor(z)) && loam.blocks.get(Math.floor(x), Math.floor(y), Math.floor(z)) !== Kind.air) return false;
-        }
-        return true;
-      };
-      /** An eye `distance` out and `rise` up from `at`, on the bearing nearest `prefer` with a clear line. */
-      const viewOf = (at: V3, distance: number, rise: number, prefer: number, from: number): V3 => {
-        const eyeAt = (bearing: number): V3 => [at[0] + Math.cos(bearing) * distance, at[1] + rise, at[2] + Math.sin(bearing) * distance];
-        for (let k = 0; k <= 16; k++) {
-          const eye = eyeAt(prefer + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 12));
-          if (clearLine(at, eye, from)) return eye;
-        }
-        return [at[0] + Math.cos(prefer) * distance * 0.7, at[1] + rise * 2, at[2] + Math.sin(prefer) * distance * 0.7];
-      };
-      const clearShot = async (file: string, at: V3, size: number, front: readonly number[]) => {
-        const eye = viewOf(at, size + 6, size * 0.6 + 4.5, Math.atan2(front[1] - at[2], front[0] - at[0]) + 0.5, (size * 0.6) / (size + 6));
-        loam.holdAt(at);
-        await s.hoverAt(eye);
-        await s.until(() => !loam.blocks.working, 600);
-        await s.capture(file, at);
-        loam.holdAt(hearth);
-      };
       for (const civic of town.laid!.civics) {
         const [mx, mz] = civic.middle;
-        await clearShot(`life-civic-${civic.kind}-${ROUND}`, [mx, civic.floor + 1.5, mz], civic.size, civic.front);
+        // The well upwind of the hearth's smoke and clear of it
+        const keep = civic.kind === 'well' ? (x: number, z: number) => Math.hypot(x - hx, z - hz) > 7 && (x - mx) * DRIFT[0] + (z - mz) * DRIFT[1] < 0 : undefined;
+        await foundStill(s, `life-civic-${civic.kind}-${ROUND}`, [mx, civic.floor, mz], civic.size, civic.floor + civic.size * 0.8 + 1, civic.front, keep);
       }
       for (const [k, house] of town.laid!.rebuilt.entries()) {
         const [mx, mz] = house.middle;
-        await clearShot(`life-civic-rebuilt-${k}-${ROUND}`, [mx, house.floor + 2.5, mz], 8, house.front);
+        await foundStill(s, `life-civic-rebuilt-${k}-${ROUND}`, [mx, house.floor, mz], 8, house.floor + 7, house.front);
       }
+      // Anyone standing well over the land, as on a roof
+      s.notes.aloft = town.figures.filter((f) => f.y - (loam.terrain.landAt(Math.floor(f.x), Math.floor(f.z)) ?? f.y) > 2.5).map((f) => ({ at: [f.x, f.y, f.z].map((v) => Number(v.toFixed(1))), carry: f.carry, working: f.working }));
       loam.freezeHour();
       // Someone at a door in the late afternoon, the leaf swung in: from five cells out to one side, a little up
       loam.day.hour = 17.4;
@@ -1014,7 +1211,7 @@ it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and
         const { door, middle, floor } = open[0]!;
         const [ux, uz] = [door[0] - middle[0], door[2] - middle[1]];
         const length = Math.hypot(ux, uz);
-        const eye = viewOf([door[0], floor + 1, door[2]], 5.5, 1.9, Math.atan2(uz / length, ux / length) + 0.35, 0.15);
+        const eye = viewOf(loam, [door[0], floor + 1, door[2]], 5.5, 1.9, Math.atan2(uz / length, ux / length) + 0.35, 0.15);
         await s.hoverAt(eye);
         s.lookAt([door[0], floor + 1, door[2]]);
         // Framed, it waits for that door to swing again: the next to come home, or a while
@@ -1096,17 +1293,18 @@ it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and
       });
       loam.day.hour = 17.5;
       const video = film(`life-evening-${ROUND}`);
-      const shots = [20.4, 22.6, 23.6];
+      // Dusk, late at night and past two in the morning, as hours past midnight count over 24
+      const shots = [20.4, 23, 26];
       let start = 0;
       await step('life evening film', async () => {
-        for (let n = 0; start < 7; n++) {
+        for (let n = 0; start < 9; n++) {
           await s.frames(2, 0.25);
           start += 0.5 / HOUR;
           hoursRun += 0.5 / HOUR;
           const pixels = await pixelsOf(s.shot.root, s.shot.surface.texture);
           video.add(pixels);
           if (n % 40 === 0) ledger.push(tally());
-          const hour = (17.5 + start) % 24;
+          const hour = 17.5 + start;
           if (shots.length && hour >= shots[0]! && hour < shots[0]! + 1) {
             savePng(`town/life-evening-${String(shots[0]).replace('.', '')}-${ROUND}`, WIDTH, HEIGHT, pixels);
             s.notes[`life-evening-${shots[0]}-${ROUND}`] = { hour: loam.day.hour, ...tally() };
@@ -1213,3 +1411,36 @@ it.runIf(VIEWS.includes('life'))('films the town at work: its trades, stores and
     s.shot.destroy();
   }
 }, 3_600_000);
+
+it.runIf(VIEWS.includes('probe'))('probes the trees round the hearth by ring', async () => {
+  const s = await townStage('probe');
+  const { loam, hearth } = s;
+  const [hx, , hz] = hearth;
+  const rings: Record<string, number> = {};
+  const seen = new Set<number>();
+  for (let dz = -260; dz <= 260; dz++) {
+    for (let dx = -260; dx <= 260; dx++) {
+      const away = Math.hypot(dx, dz);
+      if (away > 260) continue;
+      const [x, z] = [Math.floor(hx) + dx, Math.floor(hz) + dz];
+      if (!loam.terrain.treeAt(x, z) || seen.has(columnKey(x, z))) continue;
+      for (let ez = -2; ez <= 2; ez++) for (let ex = -2; ex <= 2; ex++) seen.add(columnKey(x + ex, z + ez));
+      const ring = `${Math.floor(away / 30) * 30}`;
+      rings[ring] = (rings[ring] ?? 0) + 1;
+    }
+  }
+  s.notes.rings = rings;
+  // What styleAt reads at the hearth: the nearest water on eight bearings, and the water's share 200 round
+  const wetAt = (x: number, z: number) => (loam.terrain.heightAt(x, z) ?? 99) <= SEA;
+  let nearest: number | undefined;
+  for (let out = 2; out <= 64 && nearest === undefined; out += 2) for (let n = 0; n < 8; n++) if (wetAt(Math.round(hx + Math.cos((n / 8) * Math.PI * 2) * out), Math.round(hz + Math.sin((n / 8) * Math.PI * 2) * out))) nearest ??= out;
+  const share = (reach: number) => {
+    let [water, all] = [0, 0];
+    for (let dz = -reach; dz <= reach; dz += 4) for (let dx = -reach; dx <= reach; dx += 4) if (Math.hypot(dx, dz) <= reach) [all, water] = [all + 1, water + (wetAt(Math.round(hx + dx), Math.round(hz + dz)) ? 1 : 0)];
+    return Number((water / all).toFixed(3));
+  };
+  s.notes.coast = { nearestWater: nearest, share200: share(200), share100: share(100), style: s.town.laid!.houses[0]?.plot.style, height: loam.terrain.heightAt(Math.floor(hx), Math.floor(hz)), kind: loam.terrain.surfaceAt(Math.floor(hx), Math.floor(hz))?.kind };
+  await s.hoverAt([hx, hearth[1] + 260, hz - 1]);
+  await s.capture(`probe-${ROUND}`, [hx, hearth[1], hz]);
+  s.save();
+}, 600_000);
