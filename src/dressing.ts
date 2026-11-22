@@ -161,7 +161,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
   /** Where the forges glow, for `night-b`'s pools. */
   let forges: V3[] = [];
   /** Each building's rows with their sizes, hidden past `FADE` from the eye, and the group rows go into now. */
-  let groups: { at: V3; rows: { id: instances.Id; scale: V3 }[]; hidden: boolean }[] = [];
+  let groups: { at: V3; rows: { id: instances.Id; scale: V3 }[]; hidden: boolean; fade?: number }[] = [];
   /**
    * The water wheels, each with its building's group, how its blocks turn about the axle (its house's
    * yaw, and which way the house's back lies from it) and where each block stands as the wheel has turned.
@@ -1066,8 +1066,8 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     }
     for (const edge of edges) {
       group = [];
-      groups.push({ at: edge.at, rows: group, hidden: false });
-      for (const row of edge.rows) add(box, row.at, turned(row.yaw), row.size, row.color, row.roughness);
+      groups.push({ at: edge.at, rows: group, hidden: false, fade: edge.shows });
+      for (const row of edge.rows) add(box, row.at, turned(row.yaw, row.tilt), row.size, row.color, row.roughness);
     }
     group = undefined;
     if (looks('yards')) {
@@ -1128,7 +1128,7 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       }
       // Fine work shows near; past `FADE` the cells and stand-ins carry the building
       for (const g of groups) {
-        const hidden = Math.hypot(g.at[0] - eye[0]!, g.at[1] - eye[1]!, g.at[2] - eye[2]!) > FADE;
+        const hidden = Math.hypot(g.at[0] - eye[0]!, g.at[1] - eye[1]!, g.at[2] - eye[2]!) > (g.fade ?? FADE);
         if (hidden === g.hidden) continue;
         g.hidden = hidden;
         for (const row of g.rows) set.fields.scale.set(row.id, ...(hidden ? ([0, 0, 0] as V3) : row.scale));

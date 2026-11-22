@@ -7,11 +7,11 @@ import type { Effects } from './effects.ts';
 import { smokes } from './households.ts';
 import { looks } from './look.ts';
 import * as buildings from './buildings.ts';
-import { boxShape, cellOf, columnKey, coursesOf, dwelt, houseOf, localOf, mark, middleOf, riseOf, STOREY, STYLES, wades, type House, type Plot, type Use, type Walls } from './houses.ts';
+import { boxShape, cellOf, columnKey, coursesOf, dwelt, houseOf, localOf, mark, middleOf, riseOf, STOREY, STYLES, wades, type House, type Plot, type Style, type Use, type Walls } from './houses.ts';
 import { SEED } from './land.ts';
 import * as peopleOf from './people.ts';
 import * as propsOf from './props.ts';
-import type { Crop, Pile } from './props.ts';
+import type { Crop, Pile, Stock } from './props.ts';
 import { terraceOf } from './terrace.ts';
 import type { Terrain } from './terrain.ts';
 import * as walkersOf from './walkers.ts';
@@ -194,6 +194,39 @@ const RUIN_LIES = 24;
 const LODGERS = 1;
 /** The first of the town, its builders and carriers, who stay by the hearth with no roof left, to build it again. */
 const CAMP = 6;
+/** A founding party's pace in cells a second, and the spacing it keeps in file. */
+const PARTY_PACE = 1.25;
+const FILE = 2.2;
+/** The logs a party's new town stacks after its first house before it builds another. */
+const WOODPILE = 16;
+/** How far from a party's hearth its garden strip lies. */
+const GARDEN = [7, 16] as const;
+
+/** A line's length, the point `at` cells along it, and the part of it between two distances along. */
+const lineLength = (line: walkersOf.Line) => {
+  let length = 0;
+  for (let k = 1; k < line.length; k++) length += Math.hypot(line[k]![0] - line[k - 1]![0], line[k]![1] - line[k - 1]![1]);
+  return length;
+};
+function pointAlong(line: walkersOf.Line, at: number): Point {
+  for (let k = 1; k < line.length; k++) {
+    const [a, b] = [line[k - 1]!, line[k]!];
+    const step = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (at <= step) return [a[0] + ((b[0] - a[0]) * at) / (step || 1), a[1] + ((b[1] - a[1]) * at) / (step || 1)];
+    at -= step;
+  }
+  return [...line.at(-1)!] as Point;
+}
+function lineBetween(line: walkersOf.Line, from: number, to: number): walkersOf.Line {
+  const points: Point[] = [pointAlong(line, from)];
+  let along = 0;
+  for (let k = 1; k < line.length; k++) {
+    along += Math.hypot(line[k]![0] - line[k - 1]![0], line[k]![1] - line[k - 1]![1]);
+    if (along > from && along < to) points.push([...line[k]!] as Point);
+  }
+  points.push(pointAlong(line, Math.max(from, to)));
+  return points;
+}
 /** How near a doorway someone opens its door, in cells, and how fast it swings, in radians a second. */
 const DOOR_NEAR = 1.5;
 const DOOR_SWING = 3.2;
@@ -206,7 +239,7 @@ const DRIFT = [0.6, 0.2] as const;
 
 export interface Needs {
   blocks: Blocks;
-  terrain: Pick<Terrain, 'landAt' | 'treeAt' | 'surfaceAt' | 'fell'>;
+  terrain: Pick<Terrain, 'landAt' | 'heightAt' | 'treeAt' | 'surfaceAt' | 'fell'>;
   effects: Effects;
   /** The first monument's column, once it stands. */
   monument: () => { x: number; z: number } | undefined;
@@ -251,13 +284,15 @@ export interface Options {
   seed?: number;
   /** How a party founds the town: its people, what its cart brings, and no houses but those it builds. Default fifteen people, the usual stores and four houses. */
   party?: { people: number; stores: Partial<Record<Material | 'food', number>> };
+  /** The style the town builds in, read when it is laid, as a party's town reads its land before its hearthstone's flags; else the land's at its hearth. */
+  style?: () => Style | undefined;
 }
 
 /** The parts a timing shot may leave out: the people, the fields' crops, the hedge, the orchard and the second cluster. */
 export type Part = 'people' | 'fields' | 'hedges' | 'orchard' | 'second';
 
 /** What a person is about: abed, up at home before work, at work, at the midday meal or the market, keeping a stall, at the hearth after work, home for the evening, out with a lantern, gone to the shrine, keeping the fire late, or gone from the town, burnt out with no room left for them. */
-type Phase = 'asleep' | 'up' | 'work' | 'meal' | 'market' | 'stall' | 'gather' | 'home' | 'errand' | 'shrine' | 'watch' | 'away' | 'party';
+type Phase = 'asleep' | 'up' | 'work' | 'meal' | 'market' | 'stall' | 'gather' | 'home' | 'errand' | 'shrine' | 'watch' | 'away' | 'party' | 'trade';
 
 /** A draw spread over a span. */
 const within = ([a, b]: readonly [number, number], t: number) => a + (b - a) * t;
@@ -365,7 +400,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   /** The ground at a column: the volume's where it holds it, else as it last held it, else the finest map's. */
   const groundAt = (x: number, z: number) => {
     const key = columnKey(x, z);
-    if (!blocks.holds(x, z)) return seen.get(key) ?? terrain.landAt(x, z) ?? 0;
+    if (!blocks.holds(x, z)) return seen.get(key) ?? terrain.landAt(x, z) ?? terrain.heightAt(x, z) ?? 0;
     const ground = blocks.ground(x, z);
     seen.set(key, ground);
     return ground;
@@ -475,7 +510,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   let burntAt = -Infinity;
   const away = new Set<number>();
   /** The people setting out to found a town, each its way and what it carries, and those gone with it for good. */
-  const leaving = new Map<number, { line: walkersOf.Line; carry: walkersOf.Carry }>();
+  const leaving = new Map<number, { gather: Point; line: walkersOf.Line; carry: walkersOf.Carry; going: boolean }>();
+  /** People carrying to another town and back: out along a way in file with a load, then home along it; `set` once they have the walk in hand. */
+  const trips = new Map<number, { line: walkersOf.Line; carry: walkersOf.Carry; home: boolean; set: boolean }>();
+  /** The columns of ways to other towns worn into the turf, and the ways still to wear where the volume does not hold them yet. */
+  const wornWay = new Set<number>();
+  const wearing: Point[][] = [];
+  let wearIn = 0;
+  /** What the stores keep back from the town's own building, set aside for another town. */
+  const held: Record<Stock, number> = { logs: 0, stone: 0, reed: 0, food: 0 };
+  /** Whether the town has looked for a plot in its footprint and found none. */
+  let full = false;
   const parted = new Set<number>();
   /** How far each house's door stands open. */
   const doors = new Map<House, number>();
@@ -541,7 +586,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     const n = (town?.houses.length ?? 0) + (site && !site.upgrade ? 1 : 0);
     const use = options.uses?.(n) ?? pick<Use>(['cottage', 'cottage', 'cottage', 'hall', 'longhouse', 'workroom']);
     // Without stone in reach the town builds of wood alone
-    return buildings.plan(use, { x: cx, z: cz, toward: [hx, hz], land, materials: { stone: quarry !== undefined, logs: !woodless }, neighbours: town?.houses.map((house) => house.plot) }, random);
+    return buildings.plan(use, { x: cx, z: cz, toward: [hx, hz], land, materials: { stone: quarry !== undefined, logs: !woodless }, neighbours: town?.houses.map((house) => house.plot), style: town?.style }, random);
   }
   /** The land as plans read it. */
   const land: buildings.Land = { ground: (x, z) => groundAt(x, z), surface: (x, z) => terrain.surfaceAt(x, z)?.kind, tree: (x, z) => terrain.treeAt(x, z) === true };
@@ -618,7 +663,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   function plan(hx: number, hz: number) {
     const taken = new Set<number>();
     const houses: House[] = [];
-    const roof = roofAt(hx, hz);
+    const style = options.style?.() ?? buildings.styleAt(land, hx, hz);
+    const roof = STYLES[style].roof;
     const shore = shoreFrom(hx, hz);
     const hearth: V3 = [hx + 0.5, groundAt(hx, hz), hz + 0.5];
     const away = shore ? Math.atan2(hz - shore.z, hx - shore.x) : 0;
@@ -629,7 +675,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       return { at, alongX: Math.abs(uz) > Math.abs(ux) };
     };
     const spots = { logs: spotAt(0), stone: spotAt(1.25), reed: spotAt(-1.25), food: spotAt(2.3) };
-    return { hearth, houses, shore, pile: spots.logs.at, spots, roof, taken, shoreWay: [] as Point[] };
+    return { hearth, houses, shore, pile: spots.logs.at, spots, roof, style, taken, shoreWay: [] as Point[] };
   }
 
   /** The first few houses round the hearth, off the paths worn so far. */
@@ -649,8 +695,6 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     }
   }
 
-  /** The roof of the style the land round a hearth gives, as its buildings' plans read it. */
-  const roofAt = (x: number, z: number) => STYLES[buildings.styleAt(land, x, z)].roof;
 
   // Walking: round houses and a cell about them, the site's scaffold, the woodpile, the fire, trees and water
   const heightAt = (x: number, z: number) => groundAt(x, z);
@@ -703,6 +747,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     return taken ? { carry: 'barrow' as const, most: BARROW } : { carry: 'stone' as const, most: CARRIED };
   };
   const hearthCell = () => cellAt(town!.hearth[0], town!.hearth[2]);
+  /** Whether trees or a woodlot a woodcutter walks to will bring logs. */
+  const woodComes = () => trees.length > 0 || (woodlot !== undefined && !woodlot.beyond);
+  /** Whether the town has a source of its own for a stock: trees, its quarry, its reed bed or its fields. */
+  const sourceOf = (kind: Stock) => (kind === 'logs' ? woodComes() : kind === 'stone' ? quarry !== undefined : kind === 'reed' ? reedAt !== undefined : fields.length > 0);
+  /** What the town's own building still takes of a stock, or for food a basket for each of its people. */
+  const keepOf = (kind: Stock) => (kind === 'food' ? walkers.figures.length - away.size : site ? Math.max(0, site.bill[kind as Material] - site.delivered[kind as Material]) : 0);
 
   /**
    * A flight of steps up or down to a cell no walk reaches: the walk there as if no slope were too
@@ -1068,7 +1118,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     for (let tries = 0; tries < 160; tries++) {
       const angle = random() * Math.PI * 2;
       const out = SQUARE + 8 + Math.sqrt(random()) * (FOOTPRINT - SQUARE - 12);
-      const plot = buildings.plan(use, { x: hx + Math.cos(angle) * out, z: hz + Math.sin(angle) * out, toward: [hx, hz], land, materials: { stone: quarry !== undefined, logs: !woodless }, neighbours: t.houses.map((house) => house.plot) }, random);
+      const plot = buildings.plan(use, { x: hx + Math.cos(angle) * out, z: hz + Math.sin(angle) * out, toward: [hx, hz], land, materials: { stone: quarry !== undefined, logs: !woodless }, neighbours: t.houses.map((house) => house.plot), style: t.style }, random);
       const rank = score(plot);
       if (rank === undefined || !fits(plot, t.taken, hx, hz)) continue;
       found.push({ plot, score: rank });
@@ -1750,7 +1800,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
    * shared edge; each a stage on from the last, so the block shows tilled earth, crop and stubble.
    * Given a shore, it sows a strip of the margin's block beside it instead, all sown at once.
    */
-  function sowField(n: number, shore?: Point) {
+  function sowField(n: number, shore?: Point, garden = false) {
     const t = town!;
     const [hx, hz] = hearthCell();
     /** A strip's cells with its corner at a column, if it lies on gentle dry ground clear of the town. */
@@ -1777,8 +1827,16 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       return high - low > 2 ? undefined : cells;
     };
     const tries: [number, number, number, number, number][] = [];
-    let laid = shore ? margin : block;
-    if (laid) {
+    let laid = shore || garden ? margin : block;
+    if (garden) {
+      for (let k = 0; k < 400; k++) {
+        const angle = random() * Math.PI * 2;
+        const out = GARDEN[0] + (k / 400) * (GARDEN[1] - GARDEN[0]);
+        const [w, l] = random() < 0.5 ? [MARGIN_FIELD[0], MARGIN_FIELD[1]] : [MARGIN_FIELD[1], MARGIN_FIELD[0]];
+        tries.push([Math.round(hx + Math.cos(angle) * out - w / 2), Math.round(hz + Math.sin(angle) * out - l / 2), w, l, 0]);
+      }
+      laid = undefined;
+    } else if (laid) {
       const { cx, cz, w, l } = laid;
       // Beside the strips laid, on either side of the block
       for (const side of [laid.hi + 1, laid.lo - 1]) tries.push(w < l ? [cx + side * w, cz, w, l, side] : [cx, cz + side * l, w, l, side]);
@@ -1809,7 +1867,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       laid ??= { cx, cz, w, l, lo: 0, hi: 0 };
       [laid.lo, laid.hi] = [Math.min(laid.lo, side), Math.max(laid.hi, side)];
       if (shore) margin = laid;
-      else block = laid;
+      else if (!garden) block = laid;
       for (const [x, , z] of cells) t.taken.add(columnKey(x, z));
       // Each strip a stage on from the last: tilled, in leaf, sown, stubble
       const stage = shore ? Field.sown : [Field.tilled, Field.leaf, Field.sown, Field.stubble][n % 4]!;
@@ -1987,10 +2045,20 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       const inner = pointIn(plot, plot.door, 1);
       return { kind: 'stand', line: [...walk(from, doorCell(home)).line, pointIn(plot, plot.door, 0), inner], face: pointIn(plot, plot.door, 2), working: false, carry: 'none', inside: true };
     }
+    if (phase === 'trade') {
+      // Out along the way in file with a load, or home along it with what came back, at one pace
+      const { line, carry, home } = trips.get(n)!;
+      const start = home ? [] : walk(from, cellAt(...line[0]!), 0.5, SCRAMBLE).line;
+      const [end, before] = [line.at(-1)!, line.at(-2) ?? line[0]!];
+      return { kind: 'stand', line: [...start, ...line], face: [end[0] * 2 - before[0], end[1] * 2 - before[1]], working: false, carry, pace: PARTY_PACE };
+    }
     if (phase === 'party') {
-      const { line, carry } = leaving.get(n)!;
+      // In file at the start of the way, then off along it together at one pace
+      const { gather, line, carry, going } = leaving.get(n)!;
+      const ahead = line[1] ?? line[0]!;
+      if (!going) return { kind: 'stand', line: [...walk(from, cellAt(...gather), 0.5, SCRAMBLE).line, gather], face: ahead, working: false, carry };
       const end = line.at(-1)!;
-      return { kind: 'stand', line: [...walk(from, cellAt(...line[0]!), 1, SCRAMBLE).line, ...line], face: [end[0] + 1, end[1]], working: false, carry };
+      return { kind: 'stand', line, face: [end[0] * 2 - (line.at(-2) ?? ahead)[0], end[1] * 2 - (line.at(-2) ?? ahead)[1]], working: false, carry, pace: PARTY_PACE };
     }
     if (parted.has(n)) return { kind: 'stand', line: [[figure.x, figure.z]], face: [figure.x + 1, figure.z], working: false, carry: 'none', inside: true };
     if (phase === 'away') {
@@ -2097,7 +2165,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       // What the site lacks most for its next two courses, from a store that has it if any does
       const ahead = aheadOf(s);
       const short = MATERIALS.filter((m) => s.delivered[m] + s.coming[m] < ahead[m]);
-      const stocked = short.filter((m) => st[m].count > 0 || (m === 'stone' && quarry && quarry.rim.count > 0));
+      const stocked = short.filter((m) => st[m].count > held[m] || (m === 'stone' && quarry && quarry.rim.count > 0));
       const m = stocked.length ? stocked[crew % stocked.length] : short[crew % Math.max(1, short.length)];
       // With the woodpile empty, a carrier brings logs to the site straight from a felled tree's stack
       const stack = m === 'logs' && st.logs.count === 0 ? trees.find((tree) => !tree.standing && tree.left > 0 && tree.logsAt) : undefined;
@@ -2201,7 +2269,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
               return false;
             }
             load = 0;
-            while (load < Math.min(CARRIED, wanted) && take(st[m])) load++;
+            while (load < Math.min(CARRIED, wanted) && st[m].count > held[m] && take(st[m])) load++;
             s.coming[m] += load;
             // Out of this, and another the site lacks is stocked: carry that instead
             if (load === 0) {
@@ -2481,6 +2549,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
 
   /** What person `n` is about at an hour, from the day's turns, their draws and their house's bedtime. */
   function phaseOf(n: number, hour: number): Phase {
+    if (trips.has(n)) return 'trade';
     if (leaving.has(n)) return 'party';
     if (away.has(n)) return 'away';
     const [a, b, c, e, f] = turns[n]!;
@@ -2581,6 +2650,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     for (const house of t.houses) clearRound(middleOf(house.plot), Math.hypot(house.plot.width, house.plot.depth) / 2, CLEAR.plot);
     refence();
     const sown: Shape[] = [];
+    // A party's first strip is a garden by the hearth, in leaf already from the seed it brought
+    if (options.party) {
+      const garden = sowField(1, undefined, true);
+      if (garden) sown.push(garden);
+      hands.wood = HANDS;
+    }
     for (let n = 0; n < FIELDS; n++) {
       const field = sowField(n);
       if (field) sown.push(field);
@@ -2730,7 +2805,12 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
             refence();
             retask();
           } else if (next !== 'short') {
-            site = ruinSite() ?? rebuildSite() ?? nextSite();
+            // A party's town fills its woodpile after its first house, before it builds another, while
+            // trees or a woodlot it can walk to will fill it; it raises no house before the first,
+            // round the gable it carried, which its founding lays
+            const stocking = options.party && (!t.houses.length || (woodComes() && stores!.logs.count < WOODPILE));
+            site = stocking ? undefined : (ruinSite() ?? rebuildSite() ?? nextSite());
+            full = !stocking && !site;
             if (site && !site.foot) begin(site);
             if (site) retask();
           }
@@ -2802,11 +2882,41 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
         if (before < 1.5 && plot.courses >= 1.5) for (let n = 0; n < builders; n++) pending.add(n);
         raise(site);
       }
+      // The party sets out once all of it stands in file
+      if (leaving.size && [...leaving].some(([, one]) => !one.going) && [...leaving.keys()].every((n) => phases[n] === 'party' && walkers.standing(n))) {
+        for (const [n, one] of leaving) {
+          one.going = true;
+          pending.add(n);
+        }
+      }
+      // The ways out to other towns worn in where the volume holds them now
+      if (wearing.length && (wearIn -= dt) <= 0) {
+        wearIn = 1;
+        const runs: Point[][] = [];
+        for (const line of wearing) {
+          let run: Point[] = [];
+          for (const point of line) {
+            const [x, z] = cellAt(...point);
+            const fresh = blocks.holds(x, z) && !wornWay.has(columnKey(x, z));
+            if (fresh) run.push(point);
+            if (!fresh && run.length) {
+              runs.push(run);
+              run = [];
+            }
+          }
+          if (run.length) runs.push(run);
+        }
+        for (const run of runs) for (const point of run) wornWay.add(columnKey(...cellAt(...point)));
+        const shapes = runs.length ? worn(runs, true) : [];
+        if (shapes.length) blocks.stamp(shapes);
+      }
       let tasked = 0;
       for (const n of pending) {
         if (tasked++ >= TASKS_A_FRAME) break;
         pending.delete(n);
         walkers.assign(n, taskOf(n), false);
+        const trip = trips.get(n);
+        if (trip) trip.set = true;
       }
       if ((idleIn -= dt) <= 0) {
         idleIn = IDLE_RECHECK;
@@ -2907,11 +3017,94 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       retask();
     },
 
-    /** The walk from the hearth to a point, over the land as far as the town's walks search, and whether it gets there. */
-    wayTo(goal: Point) {
+    /** The walk from the hearth to a point, over the land as far as the town's walks search, keeping to `keep`'s columns, and whether it gets there. */
+    wayTo(goal: Point, keep?: (x: number, z: number) => boolean) {
       if (!town) return undefined;
       const to = cellAt(...goal);
-      return walk(hearthSide(to), to, 2.5, 1);
+      const from = hearthSide(to);
+      // A long way searches the land between its ends, wide enough to go round a ridge or a lake
+      const middle: Point = [Math.round((from[0] + to[0]) / 2), Math.round((from[1] + to[1]) / 2)];
+      const reach = Math.ceil(Math.max(Math.abs(to[0] - from[0]), Math.abs(to[1] - from[1])) / 2 + Math.hypot(to[0] - from[0], to[1] - from[1]) * 0.3 + 24);
+      // What keeps the way is asked once a column in a search
+      const kept = new Map<number, boolean>();
+      const out = keep && ((x: number, z: number) => {
+        const key = columnKey(x, z);
+        let k = kept.get(key);
+        if (k === undefined) kept.set(key, (k = keep(x, z)));
+        return !k;
+      });
+      return wayBetween(from, (x, z) => Math.hypot(x - to[0], z - to[1]) <= 2.5, to, middle, reach, heightAt, out ? (x, z) => blocked(x, z) || out(x, z) : blocked);
+    },
+    /**
+     * Sends people out along `line` in file to another town, each with what they carry, from those
+     * still about the town; says who went, or nothing when too few are free.
+     */
+    carry(line: walkersOf.Line, carries: readonly walkersOf.Carry[]) {
+      const going: number[] = [];
+      for (let n = walkers.figures.length - 1; n >= CAMP && going.length < carries.length; n--) if (!away.has(n) && !leaving.has(n) && !trips.has(n)) going.push(n);
+      if (going.length < carries.length) return undefined;
+      const length = lineLength(line);
+      going.forEach((n, k) => {
+        trips.set(n, { line: lineBetween(line, 0, length - k * FILE), carry: carries[k]!, home: false, set: false });
+        pending.add(n);
+      });
+      return going;
+    },
+    /** Turns carriers home along `line`, back from where they stand to the town, each with what they carry back. */
+    turn(members: readonly number[], line: walkersOf.Line, carries: readonly walkersOf.Carry[]) {
+      const length = lineLength(line);
+      members.forEach((n, k) => {
+        trips.set(n, { line: lineBetween(line, 0, length - k * FILE), carry: carries[k] ?? 'none', home: true, set: false });
+        pending.add(n);
+      });
+    },
+    /** Whether carriers all stand at the end of their way. */
+    landed: (members: readonly number[]) => members.every((n) => trips.get(n)?.set === true && walkers.standing(n)),
+    /** Takes carriers back into the town's work. */
+    end(members: readonly number[]) {
+      for (const n of members) {
+        trips.delete(n);
+        pending.add(n);
+      }
+    },
+    /** Wears a way out to another town into the turf, as the volume holds its columns. */
+    wear(line: readonly Point[]) {
+      wearing.push([...line]);
+    },
+    /** What the town lacks, the most pressing first, and whether it has no source of its own for it. */
+    short(): { kind: Stock; urgent: boolean }[] {
+      if (!town || !stores) return [];
+      const out: { kind: Stock; urgent: boolean }[] = [];
+      const waiting = site && !site.foot ? lacking(site) : undefined;
+      if (waiting) out.push({ kind: waiting, urgent: !sourceOf(waiting) });
+      if (options.party && town.houses.length && stores.logs.count < WOODPILE && !out.some((one) => one.kind === 'logs')) out.push({ kind: 'logs', urgent: !woodComes() });
+      if (stores.food.count < keepOf('food') / 2) out.push({ kind: 'food', urgent: false });
+      return out;
+    },
+    /**
+     * How many of a stock the town can send: past what its own building and people keep, or past a
+     * little when the other has no source of it, or all it has set aside.
+     */
+    spare(kind: Stock, urgent: boolean) {
+      if (!stores) return 0;
+      const keep = held[kind] > 0 ? 0 : urgent && kind !== 'food' ? Math.min(keepOf(kind), 2) + 2 : keepOf(kind) + 2;
+      return Math.max(0, stores[kind].count - keep);
+    },
+    /** Whether the town has a source of its own for a stock. */
+    makes: (kind: Stock) => town !== undefined && sourceOf(kind),
+    /** Sets `count` of a stock aside from the town's own building as it comes in, for another town; 0 lets it go. */
+    hold(kind: Stock, count: number) {
+      held[kind] = count;
+    },
+    /** Takes up to `most` of a stock out of the stores; says how many. */
+    take(kind: Stock, most: number) {
+      let taken = 0;
+      while (taken < most && stores && take(stores[kind])) taken++;
+      return taken;
+    },
+    /** Puts `count` of a stock into the stores. */
+    give(kind: Stock, count: number) {
+      for (let n = 0; n < count && stores; n++) give(stores[kind]);
     },
     /**
      * Sends the last `carries.length` people still in the town off along `line` to found a town,
@@ -2920,19 +3113,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     depart(line: walkersOf.Line, carries: readonly walkersOf.Carry[]) {
       const going: number[] = [];
       for (let n = walkers.figures.length - 1; n >= CAMP && going.length < carries.length; n--) if (!away.has(n) && !leaving.has(n)) going.push(n);
+      const length = lineLength(line);
       going.forEach((n, k) => {
-        // Each stops a step back from the last, so the party stands together at the end
-        const end = line.at(-1)!;
-        const before = line.at(-2) ?? end;
-        const off = Math.hypot(end[0] - before[0], end[1] - before[1]) || 1;
-        const stop: Point = [end[0] - ((end[0] - before[0]) / off) * k * 1.2 + (k % 2) * 0.8, end[1] - ((end[1] - before[1]) / off) * k * 1.2];
-        leaving.set(n, { line: [...line.slice(0, -1), stop], carry: carries[k]! });
+        // In file, the first carry leading: each a spacing behind the one before, at the start and at the end
+        const from = (going.length - 1 - k) * FILE;
+        leaving.set(n, { gather: pointAlong(line, from), line: lineBetween(line, from, length - k * FILE), carry: carries[k]!, going: false });
         pending.add(n);
       });
       return going;
     },
     /** Whether every one of `party` stands at the end of their way. */
-    arrived: (party: readonly number[]) => party.every((n) => phases[n] === 'party' && walkers.standing(n)),
+    arrived: (party: readonly number[]) => party.every((n) => leaving.get(n)?.going === true && walkers.standing(n)),
     /** Takes `party` out of the town for good, as the town they found takes them in. */
     part(party: readonly number[]) {
       for (const n of party) {
@@ -2942,6 +3133,15 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
         pending.add(n);
       }
       retask();
+    },
+    /** Begins a party's first house on a plot planned round its gable, through the town's own way of building; says whether it began. */
+    raiseFirst(plot: Plot) {
+      if (!town || site) return false;
+      const first = siteOf(houseOf({ ...plot, courses: 0 }, groundAt, roofOf(plot)), false);
+      site = first;
+      begin(first);
+      retask();
+      return true;
     },
     /** Limits the land the town may build on, as a shot does to stage a stall; `undefined` frees all its footprint. */
     only(where: ((x: number, z: number) => boolean) | undefined) {
@@ -2997,6 +3197,11 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           orchard: orchard.length,
           second: second && { at: [second.x, second.z], by: second.by, lane: second.lane, houses: clustered(second) },
           rebuilt: rebuilt.map((plot) => ({ middle: middleOf(plot), front: pointIn(plot, plot.door, -7), floor: town!.houses.find((house) => house.plot === plot)?.floor ?? 0 })),
+          full,
+          style: town.style,
+          rows: props.rows,
+          leaving: leaving.size,
+          trips: trips.size,
           site: site && { house: site.house, foot: site.foot, upgrade: site.upgrade, rebuild: site.shuttered !== undefined, courses: site.house.plot.courses ?? 0, of: coursesOf(site.house.plot), bill: site.bill, delivered: site.delivered, lacking: lacking(site) },
         }
       );

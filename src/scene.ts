@@ -31,6 +31,7 @@ import * as fireOf from './fire.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
+import { DWELLINGS } from './faces.ts';
 import * as grassOf from './grass.ts';
 import { surfaceOf, wetOf } from './land.ts';
 import * as leavesOf from './leaves.ts';
@@ -52,7 +53,9 @@ import { terraceOf } from './terrace.ts';
 import * as tarnOf from './tarn.ts';
 import * as townOf from './town.ts';
 import * as dressingOf from './dressing.ts';
-import * as foundingOf from './founding.ts';
+import type { Edge } from './edges.ts';
+import * as settlersOf from './settlers.ts';
+import * as tradeOf from './trade.ts';
 import { dwellingsOf } from './households.ts';
 import type { House } from './houses.ts';
 import { setLooks } from './look.ts';
@@ -173,6 +176,8 @@ export const SPAWN = { position: [3850.5, 60, -2735.5], yaw: 0.35, pitch: 0.04 }
 
 /** How many houses the tarn toy's town stands with when it is staged. */
 const STAGED = 9;
+/** How far the eye moves before the faces' dwellings are picked again from the nearest houses. */
+const REPICK = 32;
 
 /**
  * The light that glows: above the threshold, with a single bright texel eased down by its own
@@ -276,6 +281,8 @@ export interface Options {
   readonly water?: boolean;
   /** Lets the town offer to found another, toy 6, as `?light&town&found` asks. Default off. */
   readonly found?: boolean;
+  /** Whether the founded towns trade along the lit way between them. Default on with `found`. */
+  readonly trade?: boolean;
 }
 
 /** A town's house as the fire burns it: the box round its shapes, from under its floor to its top. */
@@ -444,6 +451,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain);
+  /** What the mother town's dressing shows beside its own: the tarn's pieces and the founding's while it stands by her. */
+  let tarnEdges: readonly Edge[] = [];
+  let foundEdges: readonly Edge[] = [];
   const tarn = options.water && options.light
     ? tarnOf.create({
         blocks,
@@ -452,7 +462,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         steam: (at) => effects.steam(at),
         land: { ground: (x, z) => blocks.ground(x, z), surface: (x, z) => blocks.get(x, blocks.ground(x, z) - 1, z), tree: (x, z) => terrain.treeAt(x, z) === true },
         hour: () => day.hour,
-        edges: (laid) => dressing?.setEdges(laid),
+        edges: (laid) => {
+          tarnEdges = laid;
+          dressing?.setEdges([...laid, ...foundEdges]);
+        },
       })
     : undefined;
   if (tarn) blocks.listen((x0, z0, x1, z1) => tarn.edited(x0, z0, x1, z1));
@@ -480,6 +493,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         struck: (at) => {
           if (!tarn?.struck(at)) fire?.ignite(at);
         },
+        wet: (x, z) => (fluid.waterAt(x, z) ?? 0) > 0.05 || (tarn?.waterAt(x, z) ?? 0) > 0.05,
+        dust: (at, radius, kind, count) => motes.rumble(at, radius, kind, count),
       })
     : undefined;
   const fire = fireGrid
@@ -532,21 +547,48 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           dusk: () => windowsLit,
           hour: () => day.hour,
           keepOut: (x, z) => daughterDressing.blocks(x, z),
-          at: (): { x: number; z: number } | undefined => founding?.site,
+          // Laid once the volume holds the hearthstone, so its houses stand on the land's own cells
+          at: (): { x: number; z: number } | undefined => {
+            const site = founding?.site;
+            return site && blocks.holds(site.x, site.z) ? site : undefined;
+          },
         },
-        { characters: options.characters, seed: 0x5eed2, party: { people: 5, stores: { logs: 24, food: 8, stone: 0 } } },
+        { characters: options.characters, seed: 0x5eed2, party: { people: 5, stores: { logs: 24, food: 24, stone: 0 } }, style: () => founding?.style },
       )
     : undefined;
-  const founding: ReturnType<typeof foundingOf.create> | undefined = town && daughter
-    ? foundingOf.create(root, {
+  /** The ground at a column: the volume's, else the finest land, else the coarse height far off. */
+  const groundOf = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? terrain.heightAt(x, z) ?? 0));
+  const founding: ReturnType<typeof settlersOf.create> | undefined = town && daughter
+    ? settlersOf.create(root, {
         player,
-        groundAt: (x, z) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0)),
-        tree: (x, z) => terrain.treeAt(x, z) === true,
-        wet: (x, z) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0)) <= SEA || (fluid.waterAt(x, z) ?? 0) > 0.3,
-        reaches: (x, z) => toy!.nodes.some((node) => (node.monument !== undefined || node.lit < Infinity) && Math.hypot(node.at[0] - x, node.at[2] - z) <= node.range),
+        land: {
+          ground: groundOf,
+          surface: (x, z) => (blocks.holds(x, z) ? blocks.get(x, blocks.ground(x, z) - 1, z) : terrain.surfaceAt(x, z)?.kind),
+          tree: (x, z) => terrain.treeAt(x, z) === true,
+        },
+        wet: (x, z) => groundOf(x, z) <= SEA || (fluid.waterAt(x, z) ?? 0) > 0.3,
+        stamp: (shapes) => blocks.stamp(shapes, putOutTaken),
+        dress: (mother, daughter) => {
+          foundEdges = mother;
+          dressing?.setEdges([...tarnEdges, ...mother]);
+          if (daughter.length) daughterDressing!.setEdges(daughter);
+        },
+        reaches: (x, z) => toy!.reaches(x, z),
+        lights: () => toy!.nodes.map((node) => node.at),
+        glimmer: (shown) => toy!.glimmer(shown),
+        hearth: (at, reached) => toy!.hearth(at, reached),
         tell: (words) => options.tell?.(words),
         mother: town,
         daughter,
+      })
+    : undefined;
+  // Once both towns stand in the lit network, they trade along the way between them
+  const trade = founding && options.trade !== false
+    ? tradeOf.create({
+        towns: [town!, daughter!],
+        linked: () => founding.laid.lit && town!.laid !== undefined && toy!.reaches(town!.laid.hearth[0], town!.laid.hearth[2]),
+        lights: () => toy!.nodes,
+        tell: (words) => options.tell?.(words),
       })
     : undefined;
   /** Each town with its yards, and how many houses stood when its square was last terraced. */
@@ -556,8 +598,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   ];
   /** How brightly the town's windows are lit, from the sun's height: from just before sunset to well after it. */
   let windowsLit = 0;
-  /** The towns' houses as the faces last learned them. */
-  const dwelt: { houses: (readonly unknown[] | undefined)[]; count: number; site: unknown[] } = { houses: [], count: -1, site: [] };
+  /**
+   * The towns' houses as the faces last learned them, and where the eye stood. The faces read the
+   * houses near the eye only, the volume's and the finest ring's, so they take the nearest
+   * `DWELLINGS`, picked again as the eye moves on, however many towns stand.
+   */
+  const dwelt: { houses: (readonly unknown[] | undefined)[]; counts: number[]; site: unknown[]; at: number[] } = { houses: [], counts: [], site: [], at: [Infinity, 0] };
   // The fire reads what the player and the town lay on the land: a path, a dug strip, a house
   if (fire) blocks.listen((x0, z0, x1, z1) => fire.edited(x0, z0, x1, z1));
   const brushes = brushesOf.create(root, {
@@ -637,7 +683,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...towns.flatMap((one) => [...one.town.drawings, ...one.town.unshadowed, ...(one.dressing ? [one.dressing.renderer] : [])]).map((drawing) => scene.add(drawing)), ...(founding ? [scene.add(founding.renderer)] : [])],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), scene.add(toy.rising), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...towns.flatMap((one) => [...one.town.drawings, ...one.town.unshadowed, ...(one.dressing ? [one.dressing.renderer] : [])]).map((drawing) => scene.add(drawing)), ...(founding ? [scene.add(founding.renderer)] : [])],
     },
     // The toy's light is added over the sky, which would cover it where nothing stands behind it
     {
@@ -1324,19 +1370,22 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           if (shapes.length) blocks.stamp(shapes);
         }
         one.dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt * pace);
-        if (laid && (laid.houses !== dwelt.houses[k] || laid.site?.house !== dwelt.site[k])) {
+        if (laid && (laid.houses !== dwelt.houses[k] || laid.houses.length !== dwelt.counts[k] || laid.site?.house !== dwelt.site[k])) {
           dwelt.houses[k] = laid.houses;
+          dwelt.counts[k] = laid.houses.length;
           dwelt.site[k] = laid.site?.house;
           changed = true;
         }
       });
-      const houses = towns.flatMap((one) => one.town.laid?.houses ?? []);
-      if (changed || houses.length !== dwelt.count) {
-        dwelt.count = houses.length;
-        shown.patch({ dwellings: dwellingsOf(houses) });
-        fire?.homes(houses.map(burnable));
+      if (changed || Math.hypot(eye[0]! - dwelt.at[0]!, eye[2]! - dwelt.at[1]!) > REPICK) {
+        dwelt.at = [eye[0]!, eye[2]!];
+        const houses = towns.flatMap((one) => one.town.laid?.houses ?? []);
+        const away = (house: (typeof houses)[number]) => Math.hypot(house.door[0] - eye[0]!, house.door[2] - eye[2]!);
+        shown.patch({ dwellings: dwellingsOf(houses.length > DWELLINGS ? [...houses].sort((a, b) => away(a) - away(b)) : houses) });
+        if (changed) fire?.homes(houses.map(burnable));
       }
       founding?.update(frame.dt * pace, eye);
+      trade?.update(frozen.town ? 0 : frame.dt * pace);
     }
     fire?.update(frame.dt);
     if (tarn) {
@@ -1472,6 +1521,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** The town a party founds, and the offer that founds it, with `?light&town&found`. */
     daughter,
     founding,
+    trade,
     /** The fire, with `?light&fire`. */
     fire,
     /** The tarn toy, with `?light&town&water`. */

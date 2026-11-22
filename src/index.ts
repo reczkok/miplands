@@ -204,6 +204,8 @@ web.host(
             if (event.code === 'KeyE') return light.use();
             if (event.code === 'KeyX') return light.sight(true);
             if (event.code === 'KeyC') return scene.founding?.haul() || light.haul();
+            // A debug key while the owner picks how a monument stands up: . hands over a star's core
+            if (event.code === 'Period') return light.hand();
             // Toy 6's key: 9 has the town offer its gable now, rather than once it has grown to it
             if (scene.founding && event.code === 'Digit9') return ui.tell(scene.founding.offer() ? 'The town offers a gable' : 'No town to offer yet');
             if (event.code === 'KeyY') {

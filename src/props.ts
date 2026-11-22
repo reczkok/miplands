@@ -25,7 +25,7 @@ type V3 = [number, number, number];
 type Q = ReturnType<typeof quat.create>;
 
 /** Rows at most: scaffold, fire, logs and stock; the fields' crops; and stand-ins and window panes. */
-const CAPACITY = 4096;
+const CAPACITY = 16384;
 const CROPS_AT_MOST = 8192;
 const STAND_INS = 2048;
 /** Nearer than this the hearth's fire shows its own light, and its glow stands aside. */
@@ -676,6 +676,11 @@ export function create(root: TgpuRoot) {
       set.flush();
       crops.flush();
       outer.flush();
+    },
+
+    /** How many rows the set holds, for shots. */
+    get rows() {
+      return set.count;
     },
 
     destroy() {

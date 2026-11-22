@@ -6,7 +6,9 @@ import { Mode, type Blocks, type Shape } from './blocks.ts';
 import { Kind, SEA, woody } from './cells.ts';
 import type { Effects } from './effects.ts';
 import { SEED } from './land.ts';
+import { sunHeightAt } from './sky.ts';
 import { facing, type Player } from './player.ts';
+import * as risingOf from './rising.ts';
 import type { Terrain } from './terrain.ts';
 
 /**
@@ -42,6 +44,50 @@ const RELAYS = 32;
 const LAST = 4;
 /** How far light runs out of the last relay along its other links before it dies: a share of the link, at most `most` cells. */
 const DRY = { share: 0.3, most: 70 };
+/**
+ * The ground the dawn light reaches, where a hearth may be staked: a column within `SHINES[step]`
+ * cells of a node the light reaches at that step from its source, a monument at 0, whose ground
+ * stands in sight of the node's light.
+ */
+const SHINES = [200, 160, 130, 100, 70] as const;
+/**
+ * While the player carries a gable, motes glimmer over ground a hearth may be staked on: one over a
+ * column in each `spacing` cells out to `radius`, all of them within `near` and fewer further off,
+ * so they lie about as thick on the screen near and far. Each hangs `over` cells above the ground,
+ * rises `rise` cells over a life of `life` seconds, and at its brightest shines `glow` and is as big
+ * as `size` of its distance from the eye, by day and by night, so it stays a point near and far. The
+ * ground is read for at most `budget` milliseconds a frame, and the motes fade in and out over
+ * `fades` seconds.
+ *
+ * Under a high sun, from `high[0]` to `high[1]` of the sun's height, they read against bright land:
+ * as much as `sunlit.glow` brighter and `sunlit.size` bigger, two to a column within
+ * `sunlit.close` cells, and twinkling down by as much as `sunlit.twinkle` once
+ * every `sunlit.every` seconds.
+ */
+const GLIMMER = {
+  spacing: 8,
+  radius: 360,
+  near: 60,
+  over: [1.4, 3.2],
+  rise: 1.6,
+  life: [2.5, 4.5],
+  glow: { day: 9, night: 2 },
+  size: { day: 0.0026, night: 0.0016 },
+  budget: 1,
+  fades: 0.5,
+  high: [0.25, 0.45],
+  sunlit: { glow: 0.7, size: 0.5, close: 80, twinkle: 0.65, every: [1.6, 3] },
+} as const;
+const GLIMMERS = 768;
+/** A glimmer's light: pale gold, dimmer than any lamp of the network. */
+const GLIMMERING = [1, 0.8, 0.45] as const;
+/**
+ * The hearths the dawn reaches, the most at once, and a lit hearth's light, `over` cells above its
+ * stone, shining `glow` by day and by night, as big as `size` of its distance from the eye and at
+ * least `least` cells.
+ */
+const HEARTHS = 8;
+const HEARTH = { over: 1.4, glow: { day: 10, night: 3.5 }, size: 0.0045, least: 0.3 } as const;
 /** A monument's light hangs this far over its top. */
 const BEACON = 5;
 /** The hour the light sets out each day, a little before the sun clears the land, and how fast it runs, in cells a second. */
@@ -72,6 +118,17 @@ const GROW = 0.3;
 const STAGGER = 0.1;
 const RISE = 0.08;
 const WAVE = 1500;
+/**
+ * Where a star or a relay is set: on the land the view meets within `AIM` cells, its footprint's
+ * ground climbing at most `UNEVEN` cells across, `CLEAR` cells clear of other stones, and its ghost
+ * `GHOSTS` lines at most, its edges `EDGE` points wide and its cells' `CELL`.
+ */
+const AIM = 80;
+const UNEVEN = { monument: 8, relay: 1 } as const;
+const CLEAR = 4;
+const GHOSTS = 520;
+const EDGE = 4.5;
+const CELL = 2;
 /** How far off a relay can be taken back from. */
 const TAKES = 40;
 /** How long a light that dies takes to gutter out, and how far the comet behind a light reaches. */
@@ -100,10 +157,9 @@ const STAR = { hours: [21.5, 26.5], away: [6000, 12000], clear: 700, streak: 1.8
 const DUSK = 20;
 /** What a crater holds: `wisps` wisps, `ring` cells round its middle at least and at most, read again every `every` seconds within `near` cells. */
 const CRATER = { wisps: 30, ring: [10, 40] as const, every: 0.5, near: 700 };
-/** How near a body catches a crater's wisp, how near it lifts the core, and how near a monument a star goes into it. */
+/** How near a body catches a crater's wisp, and how near it lifts the core. */
 const CATCH = 3.2;
 const LIFTS = 6;
-const INTO = 16;
 /** Crater wisps and star cores drawn at once. */
 const GLEAMS = 96;
 const CORES = 8;
@@ -385,27 +441,66 @@ export interface Needs {
   site?: readonly [number, number];
   /** Hears of a star striking the land at a point, as it lands. Default nothing. */
   struck?: (at: readonly number[]) => void;
+  /** Whether standing water covers a column, where no hearth stands. Default none but the sea. */
+  wet?: (x: number, z: number) => boolean;
+  /** Rolls dust out over the ground at the foot of what stands up, as `rising` asks. Default none. */
+  dust?: (at: readonly number[], radius: number, kind: number, count: number) => void;
+}
+
+/** Where the view would set a monument or a relay: its middle column, the ground under each cell of its footprint, and whether it may stand there, or why not. */
+interface Site {
+  x: number;
+  z: number;
+  y: number;
+  half: number;
+  grounds: number[];
+  ok: boolean;
+  why: string;
+  /** The monument aimed at, which a star goes into. */
+  into?: Monument;
+}
+
+/** A hearth the dawn light runs to: where its stone stands, whether a dawn has lit it, and what hears of each dawn that reaches it. */
+interface Hearth {
+  at: V3;
+  lit: boolean;
+  flare: number;
+  reached?: (first: boolean) => void;
+}
+
+/** The light running down from the node that shines on a hearth to it, from `start` seconds into a search. */
+interface Kindling {
+  hearth: Hearth;
+  from: Node;
+  start: number;
+  length: number;
+  ends: number;
+  ended: boolean;
 }
 
 /** The world's seed, as a whole number for the stars' falls. */
 const SEEDED = (Math.imul(Math.round(SEED.x), 73856093) ^ Math.imul(Math.round(SEED.y), 19349663)) >>> 0;
 
 /** Creates the toy: its first monument stands once the land round the spawn is known. */
-export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, tallest, put, fall, flare, pour, tell, spawn, site: placed, struck }: Needs) {
+export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, tallest, put, fall, flare, pour, tell, spawn, site: placed, struck, wet, dust }: Needs) {
   const core = meshes.icosphere({ radius: 1, segments: 1 });
   const round = meshes.icosphere({ radius: 1, segments: 3 });
   const pool = meshPool.create(root, meshPool.roomFor([core, round]));
   const ball = pool.add(core);
   const smooth = pool.add(round);
-  const set = instances.create(root, pool, { kind: Light, capacity: MONUMENTS + RELAYS + BALLS + GLEAMS + CORES + TRAILS });
+  const set = instances.create(root, pool, { kind: Light, capacity: MONUMENTS + RELAYS + BALLS + GLEAMS + CORES + TRAILS + GLIMMERS + HEARTHS });
   const lights = Array.from({ length: MONUMENTS + RELAYS }, () => set.add(ball, { scale: 0 }));
   const balls = Array.from({ length: BALLS }, () => set.add(ball, { scale: 0 }));
   const gleams = Array.from({ length: GLEAMS }, () => set.add(ball, { scale: 0 }));
   const cores = Array.from({ length: CORES }, () => set.add(smooth, { scale: 0 }));
   const trails = Array.from({ length: TRAILS }, () => set.add(ball, { scale: 0 }));
+  const glimmers = Array.from({ length: GLIMMERS }, () => set.add(ball, { scale: 0 }));
+  const fires = Array.from({ length: HEARTHS }, () => set.add(ball, { scale: 0 }));
   const ribbons = lines.create(root, { capacity: RIBBONS, length: BENDS, units: 'points', blend: 'opaque', shade: banded, label: 'light links' });
   const glows = lines.create(root, { capacity: GLOWS, length: BENDS, units: 'points', blend: 'add', shade: glowing, label: 'light runs' });
   const dashes = lines.create(root, { capacity: DASHES, length: 2, units: 'points', blend: 'opaque', shade: dashing, startCap: lines.caps.butt, endCap: lines.caps.butt, label: 'light reach' });
+  const outlines = lines.create(root, { capacity: GHOSTS, length: 2, units: 'points', blend: 'opaque', shade: banded, label: 'light ghost' });
+  const rising = risingOf.create(root, { blocks, dust, ground: (x, z) => Math.round(landOf(x, z)) });
   const positions = new Float32Array(BENDS * 3);
   const widths = new Float32Array(BENDS);
   const tint = new Float32Array(4);
@@ -433,13 +528,30 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   /** The links the last dawn's light ran along, which carry a glider and lift it over their relays. */
   let route = new Set<Link>();
   /** What a relay set at `from` would see, and the step it would light at. */
-  let sight: { foot: V3; from: V3; seen: { to: V3; clear: boolean }[]; far: V3[]; fits: boolean; step: number } | undefined;
+  let sight: { foot: V3; from: V3; seen: { to: V3; clear: boolean }[]; far: V3[]; fits: boolean; step: number; site?: Site } | undefined;
+  /** Where the carried star would go now, and the ghost drawn last, by what it showed. */
+  let starSite: Site | undefined;
+  let outlined = '';
+  /** Whether a monument or a relay is standing up now, which counts against the toy's most. */
+  let standing: 'monument' | 'relay' | undefined;
   let sighting = false;
   let sighted = 0;
   /** The relay E would take back now, if any. */
   let aimed: Node | undefined;
   /** The search under way: its lights, how far into it, and the links its light has run along. */
-  let search: { time: number; pulses: Pulse[]; ends: number; lit: Set<Link> } | undefined;
+  let search: { time: number; pulses: Pulse[]; kindlings: Kindling[]; ends: number; lit: Set<Link> } | undefined;
+  const hearths: Hearth[] = [];
+  /**
+   * Whether the glimmer shows, how far it has faded in, how many motes it drew, and the ground it
+   * read: the height of each grid column's mote, NaN where no hearth may be staked, for the network
+   * as it stood at `era`.
+   */
+  let staking = false;
+  let glimmered = 0;
+  let glimmering = 0;
+  let era = 0;
+  let readAt = -1;
+  const stakeable = new Map<number, number>();
   /** The ride under way: the link's nodes it runs from and towards, its speed, and how long it has been held back. */
   let ride: { from: Node; to: Node; speed: number; stuck: number; along: number } | undefined;
   /** Whether the glider let go or coasted out and has not yet left every stream, which keeps them from catching it. */
@@ -469,7 +581,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   const audio = thumper();
 
   const relays = () => nodes.filter((node) => node.cells);
-  const carried = () => START + given + wisps.found - relays().length;
+  const carried = () => START + given + wisps.found - relays().length - (standing === 'relay' ? 1 : 0);
   const apart = (a: readonly number[], b: readonly number[]) => Math.hypot(b[0]! - a[0]!, b[1]! - a[1]!, b[2]! - a[2]!);
   const toward = (a: readonly number[], b: readonly number[], t: number): V3 => [a[0]! + (b[0]! - a[0]!) * t, a[1]! + (b[1]! - a[1]!) * t, a[2]! + (b[2]! - a[2]!) * t];
   const other = (one: Link, node: Node) => (one.a === node ? one.b : one.b === node ? one.a : undefined);
@@ -531,6 +643,17 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
    * Its links grow out once it stands.
    */
   function raise(x: number, z: number, ring: (lx: number, lz: number) => number, tall: number) {
+    const { monument, shape } = plan(x, z, ring, tall);
+    const node = stand(monument);
+    blocks.stamp([shape], () => {
+      if (raising) raising.laid = true;
+      stood(node);
+    });
+    return monument;
+  }
+
+  /** A monument with one star at a column, `tall` over the highest ground under its core and its base under the lowest of its box, and its stamp. */
+  function plan(x: number, z: number, ring: (lx: number, lz: number) => number, tall: number) {
     const inset = (BOX - CORE) / 2;
     let [high, low] = [-Infinity, Infinity];
     for (let lz = 0; lz < BOX; lz++) {
@@ -541,6 +664,12 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       }
     }
     const monument: Monument = { x, z, top: high + tall, base: low - 6, stars: 1 };
+    return { monument, shape: shapeOf(x, z, monument.base, monument.top, ring) };
+  }
+
+  /** A monument joins the toy: its light, before its links grow. */
+  function stand(monument: Monument) {
+    const { x, z } = monument;
     monuments.push(monument);
     const node: Node = {
       at: [x + 0.5, monument.top + BEACON, z + 0.5],
@@ -554,13 +683,158 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       warm: true,
     };
     nodes.push(node);
-    blocks.stamp([shapeOf(x, z, monument.base, monument.top, ring)], () => {
-      if (raising) raising.laid = true;
-      warmFrom(node, link(node, time + RISE));
-      rings.start([x + 0.5, monument.top, z + 0.5]);
-      effects.burst(node.at, { count: 600, scatter: 50, color: [7, 4.5, 1.8, 1], size: 1, life: 2.6 });
-    });
-    return monument;
+    return node;
+  }
+
+  /** A monument stands: its beacon lights, its ring spreads and its links grow out. */
+  function stood(node: Node) {
+    const { monument } = node;
+    node.flare = 1;
+    warmFrom(node, link(node, time + RISE));
+    rings.start([monument!.x + 0.5, monument!.top, monument!.z + 0.5]);
+    effects.burst(node.at, { count: 600, scatter: 50, color: [7, 4.5, 1.8, 1], size: 1, life: 2.6 });
+  }
+
+  /** The cells a stamp marks, each with its kind. */
+  function cellsOf(shape: Shape) {
+    const [sx, sy, sz] = shape.size;
+    const cells: { at: V3; kind: number }[] = [];
+    for (let ly = 0; ly < sy; ly++) {
+      for (let lz = 0; lz < sz; lz++) {
+        for (let lx = 0; lx < sx; lx++) {
+          const bit = lx + sx * (lz + sz * ly);
+          if (shape.bits[bit >> 5]! & (1 << (bit & 31))) cells.push({ at: [shape.min[0] + lx, shape.min[1] + ly, shape.min[2] + lz], kind: shape.kind });
+        }
+      }
+    }
+    return cells;
+  }
+
+  /** Where the view meets the land or a block within `AIM` cells. */
+  function aimedCell(): V3 | undefined {
+    const eye = player.eye;
+    const ray = facing(player.yaw, player.pitch);
+    for (let t = 0.5; t <= AIM; t += 0.25) {
+      const [x, y, z] = [eye[0] + ray[0] * t, eye[1] + ray[1] * t, eye[2] + ray[2] * t];
+      const [cx, cy, cz] = [Math.floor(x), Math.floor(y), Math.floor(z)];
+      if (blocks.holds(cx, cz) ? blocks.solid(cx, cy, cz) : y <= landOf(x, z)) return [cx, cy, cz];
+    }
+    return undefined;
+  }
+
+  /** Where the view would set a monument, `big`, or a relay, and whether it may stand there, or why not; none where the view meets no land. */
+  function siteFor(big: boolean): Site | undefined {
+    const hit = aimedCell();
+    if (!hit) return undefined;
+    const [x, hy, z] = hit;
+    const half = big ? (BOX - 1) / 2 : 1;
+    if (big) {
+      const into = monuments.find((one) => Math.abs(x - one.x) <= half && Math.abs(z - one.z) <= half && hy >= one.base && hy <= one.top + 1);
+      if (into) return { x: into.x, z: into.z, y: into.top, half, grounds: [], ok: into.stars < RANGE.monument.length, why: into.stars < RANGE.monument.length ? '' : 'This monument holds three stars', into };
+    }
+    const grounds: number[] = [];
+    let [far, soaked, wooded] = [false, false, false];
+    for (let dz = -half; dz <= half; dz++) {
+      for (let dx = -half; dx <= half; dx++) {
+        const [cx, cz] = [x + dx, z + dz];
+        if (!blocks.holds(cx, cz)) {
+          far = true;
+          grounds.push(Math.round(landOf(cx, cz)));
+          continue;
+        }
+        const soil = soilOf(cx, cz);
+        if (blocks.ground(cx, cz) !== soil) wooded = true;
+        if (soil <= SEA || wet?.(cx, cz)) soaked = true;
+        grounds.push(soil);
+      }
+    }
+    const y = grounds[grounds.length >> 1]!;
+    const spread = Math.max(...grounds) - Math.min(...grounds);
+    const [px, py, pz] = player.position;
+    const near = monuments.some((one) => Math.max(Math.abs(x - one.x), Math.abs(z - one.z)) <= half + (BOX - 1) / 2 + CLEAR) || relays().some(({ foot }) => Math.max(Math.abs(x - foot![0]), Math.abs(z - foot![2])) <= half + 1 + CLEAR);
+    const inside = Math.abs(px! - x - 0.5) < half + 1 && Math.abs(pz! - z - 0.5) < half + 1 && py! < y + (big ? TALL.raised + 10 : STONE + 2);
+    const why = far
+      ? 'Too far to read the ground'
+      : soaked
+        ? 'Not in water'
+        : wooded
+          ? 'A tree stands in the way'
+          : spread > (big ? UNEVEN.monument : UNEVEN.relay)
+            ? 'The ground is too uneven'
+            : near
+              ? 'Too near another stone'
+              : inside
+                ? 'Stand clear of it'
+                : rising.busy
+                  ? 'Wait for the last to stand'
+                  : big && monuments.length >= MONUMENTS
+                    ? 'No more monuments in this toy'
+                    : !big && search
+                      ? 'Wait for the light to pass'
+                      : !big && carried() < 1
+                        ? 'No wisps left'
+                        : !big && relays().length >= RELAYS
+                          ? 'No more relays'
+                          : '';
+    return { x, z, y, half, grounds, ok: why === '', why };
+  }
+
+  /** Draws a site's ghost: each cell of its footprint outlined on its ground, its edge bolder; or the top of the monument a star goes into. */
+  function outline(site: Site | undefined) {
+    const key = site ? `${site.x},${site.z},${site.ok},${site.into ? 1 : 0},${site.grounds.join(',')}` : '';
+    if (key === outlined) return;
+    outlined = key;
+    let n = 0;
+    const color = site?.ok ? GHOST : UNFIT;
+    const segment = (from: readonly number[], to: readonly number[], width: number) => {
+      if (n >= GHOSTS) return;
+      tint.set([color[0], color[1], color[2], RIM]);
+      outlines.write(n++, [...from, ...to], { width, color: tint });
+    };
+    if (site?.into) {
+      const { x, z, top } = site.into;
+      const [x0, x1, z0, z1, y] = [x - site.half, x + site.half + 1, z - site.half, z + site.half + 1, top + 0.05];
+      segment([x0, y, z0], [x1, y, z0], EDGE);
+      segment([x1, y, z0], [x1, y, z1], EDGE);
+      segment([x1, y, z1], [x0, y, z1], EDGE);
+      segment([x0, y, z1], [x0, y, z0], EDGE);
+    } else if (site) {
+      const { x, z, half, grounds } = site;
+      const side = half * 2 + 1;
+      grounds.forEach((ground, n) => {
+        const [cx, cz] = [x - half + (n % side), z - half + Math.floor(n / side)];
+        const y = ground + 0.05;
+        const [lx, lz] = [n % side, Math.floor(n / side)];
+        segment([cx, y, cz], [cx + 1, y, cz], lz === 0 ? EDGE : CELL);
+        segment([cx + 1, y, cz], [cx + 1, y, cz + 1], lx === side - 1 ? EDGE : CELL);
+        segment([cx + 1, y, cz + 1], [cx, y, cz + 1], lz === side - 1 ? EDGE : CELL);
+        segment([cx, y, cz + 1], [cx, y, cz], lx === 0 ? EDGE : CELL);
+      });
+    }
+    outlines.shown = n;
+  }
+
+  /** Stands a monument up at a site, its links growing out once it stands. */
+  function standMonument(site: Site) {
+    const { x, z, grounds } = site;
+    const { monument, shape } = plan(x, z, (lx, lz) => grounds[lx + BOX * lz]!, TALL.raised);
+    standing = 'monument';
+    return rising.start(
+      {
+        x,
+        z,
+        half: (BOX - 1) / 2,
+        pit: (CORE - 1) / 2,
+        big: true,
+        cells: cellsOf(shape),
+        crown: [x + 0.5, monument.top + 0.6, z + 0.5],
+        lay: (rubble, laid) => blocks.stamp([shape, ...risingOf.shapesOf(rubble)], () => laid()),
+        stood: () => {
+          standing = undefined;
+          stood(stand(monument));
+        },
+      },
+    );
   }
 
   /** The stream a glider at `position` falls into, heading the way it moves, or the way it looks when it moves across. */
@@ -690,6 +964,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
 
   /** Each node's step from the nearest monument over the links as they stand: the light passes on from each node short of the last. */
   function restep() {
+    era++;
     for (const node of nodes) node.step = node.monument ? 0 : Infinity;
     const open = nodes.filter((node) => node.monument);
     while (open.length) {
@@ -760,8 +1035,12 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
 
   /** Reads the land from where the player stands, or from the ground under them in the air, as a relay set there would. */
   function look() {
-    const [x, feet, z] = player.position.map(Math.floor) as V3;
-    const y = blocks.solid(x, feet - 1, z) ? feet : Math.round(landOf(x, z));
+    const site = siteFor(false);
+    if (!site) {
+      sight = undefined;
+      return;
+    }
+    const { x, y, z } = site;
     const from: V3 = [x + 0.5, y + RELAY_EYE, z + 0.5];
     const seen: { to: V3; clear: boolean }[] = [];
     const far: V3[] = [];
@@ -778,8 +1057,7 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       seen.push({ to: hidden ?? node.at, clear: !hidden });
       if (!hidden && passes(node)) step = Math.min(step, node.step + 1);
     }
-    const fits = !search && carried() > 0 && relays().length < RELAYS && y === feet && blocks.solid(x, y - 1, z) && !aimed;
-    sight = { foot: [x, y, z], from, seen, far, fits, step };
+    sight = { foot: [x, y, z], from, seen, far, fits: site.ok && !aimed, step, site };
   }
 
   /** Sets the light out from every monument through the network, every link at once, and plans its run. */
@@ -827,8 +1105,20 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       }
     }
     for (const pulse of pulses) pulse.leads = pulse.to.monument !== undefined || pulses.some((next) => next.from === pulse.to);
-    const ends = Math.max(0, ...pulses.map((pulse) => pulse.ends)) + FADES;
-    search = { time: 0, pulses, ends, lit: new Set() };
+    // Each hearth the light shines on is lit from the node whose light comes to it first
+    const kindlings: Kindling[] = [];
+    for (const hearth of hearths) {
+      const to = hearthLight(hearth);
+      let first: Kindling | undefined;
+      for (const [node, { at }] of reached) {
+        if (!shinesOn(node, to)) continue;
+        const length = apart(node.at, to);
+        if (!first || at + length / PULSE < first.ends) first = { hearth, from: node, start: at, length, ends: at + length / PULSE, ended: false };
+      }
+      if (first) kindlings.push(first);
+    }
+    const ends = Math.max(0, ...pulses.map((pulse) => pulse.ends), ...kindlings.map((one) => one.ends)) + FADES;
+    search = { time: 0, pulses, kindlings, ends, lit: new Set() };
     for (const node of sources) {
       node.flare = 1;
       node.reached = true;
@@ -843,28 +1133,167 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     effects.burst(node.at, { count: node.monument ? 160 : 80, scatter: node.monument ? 20 : 10, color: [5, 3.6, 1.6, 1], size: 0.35, life: 0.9 });
   }
 
-  /** Sets a relay where the player stands and stands them on its top, its links growing out from it. */
-  function place() {
-    const [x, y, z] = player.position.map(Math.floor) as V3;
-    if (search || carried() < 1 || relays().length >= RELAYS || !blocks.solid(x, y - 1, z)) return;
-    player.position[1] = y + STONE + 1;
-    const cells: V3[] = [];
-    for (let up = 0; up <= STONE; up++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const lamp = up === STONE;
-          if (lamp && (dx || dz)) continue;
-          if (blocks.get(x + dx, y + up, z + dz) !== Kind.air) continue;
-          put(x + dx, y + up, z + dz, lamp ? Kind.lamp : Kind.stone);
-          cells.push([x + dx, y + up, z + dz]);
+  /** Where a hearth's light hangs, over its stone. */
+  const hearthLight = (hearth: Hearth): V3 => [hearth.at[0], hearth.at[1] + HEARTH.over, hearth.at[2]];
+
+  /** A light coming down to a hearth: it lights, and hears of the dawn. */
+  function kindle(hearth: Hearth) {
+    const first = !hearth.lit;
+    hearth.lit = true;
+    hearth.flare = 1;
+    effects.burst(hearthLight(hearth), { count: 160, scatter: 6, color: [6, 3.4, 1.2, 1], size: 0.35, life: 1.2 });
+    hearth.reached?.(first);
+  }
+
+  /** Whether a node the dawn light reaches shines on a point: within its pool, by its step, and in sight of its light. */
+  function shinesOn(node: Node, at: readonly number[]) {
+    const pool = SHINES[node.step];
+    if (pool === undefined || Math.hypot(at[0]! - node.at[0], at[2]! - node.at[2]) > pool) return false;
+    return !blocking(node.at, at, [skipOf(node), 1]);
+  }
+
+  /** Whether the dawn light reaches a column's ground through the network as it stands. */
+  function reaches(x: number, z: number) {
+    const [cx, cz] = [Math.floor(x) + 0.5, Math.floor(z) + 0.5];
+    const at = [cx, landOf(cx, cz) + 1.5, cz];
+    return nodes.some((node) => shinesOn(node, at));
+  }
+
+  /** Whether a hearth could stand on a column: known, dry land over the sea, no tree, and no steeper than a step in three cells. */
+  function openAt(x: number, z: number) {
+    const land = terrain.landAt(x, z);
+    if (land === undefined || land < SEA || terrain.treeAt(x, z) !== false || wet?.(x, z)) return false;
+    const y = landOf(x, z);
+    return Math.abs(landOf(x + 3, z) - y) <= 1 && Math.abs(landOf(x - 3, z) - y) <= 1 && Math.abs(landOf(x, z + 3) - y) <= 1 && Math.abs(landOf(x, z - 3) - y) <= 1;
+  }
+
+  /** The glimmer's grid columns round the eye's, nearest first. */
+  const around = (() => {
+    const most = Math.ceil(GLIMMER.radius / GLIMMER.spacing);
+    const out: [number, number][] = [];
+    for (let dz = -most; dz <= most; dz++) {
+      for (let dx = -most; dx <= most; dx++) if (Math.hypot(dx, dz) * GLIMMER.spacing <= GLIMMER.radius + GLIMMER.spacing) out.push([dx, dz]);
+    }
+    return out.sort((a, b) => Math.hypot(...a) - Math.hypot(...b));
+  })();
+  /** A number in [0, 1) fixed for a grid column and a salt, so each column keeps its mote. */
+  const scatter = (gx: number, gz: number, salt: number) => {
+    let h = Math.imul(gx, 73856093) ^ Math.imul(gz, 19349663) ^ Math.imul(salt + 1, 83492791) ^ SEEDED;
+    h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+    h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+
+  /** Draws the motes over the ground round the eye where a hearth may be staked, reading more of it while the frame's budget lasts. */
+  function drawGlimmer(dt: number, eye: readonly number[]) {
+    glimmering = Math.max(0, Math.min(1, glimmering + (staking ? dt : -dt) / GLIMMER.fades));
+    let shown = 0;
+    if (glimmering > 0) {
+      if (readAt !== era || stakeable.size > 60000) {
+        stakeable.clear();
+        readAt = era;
+      }
+      const until = performance.now() + GLIMMER.budget;
+      const glow = GLIMMER.glow.day + (GLIMMER.glow.night - GLIMMER.glow.day) * day.night;
+      const size = GLIMMER.size.day + (GLIMMER.size.night - GLIMMER.size.day) * day.night;
+      const sun = Math.max(0, Math.min(1, (sunHeightAt(day.hour) - GLIMMER.high[0]) / (GLIMMER.high[1] - GLIMMER.high[0])));
+      const high = sun * sun * (3 - 2 * sun);
+      const [ex, ez] = [Math.floor(eye[0]! / GLIMMER.spacing), Math.floor(eye[2]! / GLIMMER.spacing)];
+      for (const [dx, dz] of around) {
+        if (shown >= GLIMMERS) break;
+        const [gx, gz] = [ex + dx, ez + dz];
+        const [x, z] = [(gx + scatter(gx, gz, 0)) * GLIMMER.spacing, (gz + scatter(gx, gz, 1)) * GLIMMER.spacing];
+        const away = Math.hypot(x - eye[0]!, z - eye[2]!);
+        if (away > GLIMMER.radius || scatter(gx, gz, 2) > (GLIMMER.near / Math.max(GLIMMER.near, away)) ** 2) continue;
+        const key = (gx + 32768) * 65536 + gz + 32768;
+        let y = stakeable.get(key);
+        if (y === undefined) {
+          if (performance.now() > until) continue;
+          y = openAt(x, z) && reaches(x, z) ? landOf(x, z) : NaN;
+          stakeable.set(key, y);
+        }
+        if (Number.isNaN(y)) continue;
+        // Under a high sun a column near the eye carries a second mote, a cell or two from the first
+        const motes = high > 0.5 && away < GLIMMER.sunlit.close ? 2 : 1;
+        for (let m = 0; m < motes && shown < GLIMMERS; m++) {
+          const salt = m * 8;
+          const [mx, mz] = m ? [x + (scatter(gx, gz, 9) - 0.5) * 4, z + (scatter(gx, gz, 10) - 0.5) * 4] : [x, z];
+          const life = GLIMMER.life[0] + (GLIMMER.life[1] - GLIMMER.life[0]) * scatter(gx, gz, 3 + salt);
+          const k = (time / life + scatter(gx, gz, 4 + salt)) % 1;
+          const at: V3 = [mx, y + GLIMMER.over[0] + (GLIMMER.over[1] - GLIMMER.over[0]) * scatter(gx, gz, 5 + salt) + GLIMMER.rise * k, mz];
+          const every = GLIMMER.sunlit.every[0] + (GLIMMER.sunlit.every[1] - GLIMMER.sunlit.every[0]) * scatter(gx, gz, 6 + salt);
+          const twinkle = 1 - high * GLIMMER.sunlit.twinkle * (0.5 + 0.5 * Math.sin((time / every + scatter(gx, gz, 7 + salt)) * Math.PI * 2));
+          const shine = Math.sin(Math.PI * k) ** 2 * glimmering * twinkle;
+          set.write(glimmers[shown++]!, {
+            position: at,
+            scale: apart(at, eye) * size * (1 + GLIMMER.sunlit.size * high) * (0.5 + 0.5 * shine),
+            glow: glow * (1 + GLIMMER.sunlit.glow * high) * shine,
+            tint: GLIMMERING as unknown as V3,
+          });
         }
       }
     }
-    const node: Node = { at: [x + 0.5, y + RELAY_EYE, z + 0.5], range: RANGE.relay, cells, foot: [x, y, z], flare: 0.8, reached: false, step: Infinity, lit: Infinity, warmAt: Infinity, warm: false };
-    nodes.push(node);
-    warmFrom(node, link(node, time + RISE));
+    for (let n = shown; n < glimmered; n++) set.write(glimmers[n]!, { scale: 0 });
+    glimmered = shown;
+  }
+
+  /** Draws each lit hearth's light, flaring as a dawn reaches it. */
+  function drawHearths(dt: number, eye: readonly number[]) {
+    for (let n = 0; n < HEARTHS; n++) {
+      const hearth = hearths[n];
+      if (!hearth?.lit) {
+        set.write(fires[n]!, { scale: 0 });
+        continue;
+      }
+      hearth.flare = Math.max(0, hearth.flare - dt * 0.8);
+      const at = hearthLight(hearth);
+      const flicker = 0.88 + 0.12 * Math.sin(time * 9 + n * 2.1) * Math.sin(time * 5.3 + n);
+      const glow = HEARTH.glow.day + (HEARTH.glow.night - HEARTH.glow.day) * day.night;
+      set.write(fires[n]!, { position: at, scale: Math.max(HEARTH.least, apart(at, eye) * HEARTH.size) * (1 + 0.8 * hearth.flare), glow: glow * flicker * (1 + 3 * hearth.flare * hearth.flare), tint: WARM as unknown as V3 });
+    }
+  }
+
+  /** Sets a relay where the player stands and stands them on its top, its links growing out from it. */
+  function place() {
+    const site = siteFor(false);
+    if (!site) return tell('Aim at the ground to set a relay');
+    if (!site.ok) return tell(site.why);
+    const { x, y, z } = site;
+    // Its pillar, on a footing of stone down to under the lowest ground round it, and its lamp
+    const floor = Math.min(...site.grounds) - 1;
+    const plan: { at: V3; kind: number }[] = [];
+    for (let up = floor; up < y + STONE; up++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) plan.push({ at: [x + dx, up, z + dz], kind: Kind.stone });
+    plan.push({ at: [x, y + STONE, z], kind: Kind.lamp });
+    const cells: V3[] = [];
+    standing = 'relay';
+    rising.start(
+      {
+        x,
+        z,
+        half: 1,
+        pit: 1,
+        big: false,
+        cells: plan,
+        crown: [x + 0.5, y + STONE + 0.5, z + 0.5],
+        lay: (rubble, laid) => {
+          for (const { at, kind } of plan) {
+            if (blocks.get(...at) !== Kind.air) continue;
+            put(...at, kind);
+            if (at[1] >= y) cells.push(at);
+          }
+          for (const { at, kind } of rubble) if (blocks.get(...at) === Kind.air) put(...at, kind);
+          laid();
+        },
+        stood: () => {
+          standing = undefined;
+          const node: Node = { at: [x + 0.5, y + RELAY_EYE, z + 0.5], range: RANGE.relay, cells, foot: [x, y, z], flare: 0.8, reached: false, step: Infinity, lit: Infinity, warmAt: Infinity, warm: false };
+          nodes.push(node);
+          warmFrom(node, link(node, time + RISE));
+          effects.burst([x + 0.5, y + STONE + 1, z + 0.5], { count: 70, scatter: 3, color: [1.4, 1.6, 2, 1], size: 0.25, life: 0.6 });
+        },
+      },
+    );
     used.place = true;
-    effects.burst([x + 0.5, y + 1, z + 0.5], { count: 70, scatter: 3, color: [1.4, 1.6, 2, 1], size: 0.25, life: 0.6 });
   }
 
   /** Takes a relay back: its cells go, its wisp returns and what it joined to the light cools. */
@@ -959,17 +1388,15 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
   }
 
   /**
-   * Sets the carried core down: into a monument within `INTO` cells, stretching its reach; on the
-   * ground where the player stands, raising a monument; in the air it falls to the land under them.
+   * Sets the carried core down where the view aims: into the monument it meets, stretching its
+   * reach, or on open ground, where a monument stands up.
    */
   function setDown(star: Star) {
-    const [x, y, z] = player.position.map(Math.floor) as V3;
-    const near = monuments.find((one) => Math.max(Math.abs(x - one.x), Math.abs(z - one.z)) <= INTO && y >= one.base - 4 && y <= one.top + 8);
+    const site = siteFor(true);
+    if (!site) return tell('Aim at the ground to set the star down');
+    if (!site.ok) return tell(site.why);
+    const near = site.into;
     if (near) {
-      if (near.stars >= RANGE.monument.length) {
-        tell('This monument holds three stars');
-        return;
-      }
       near.stars++;
       const node = nodes.find((one) => one.monument === near)!;
       node.range = RANGE.monument[near.stars - 1]!;
@@ -978,20 +1405,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       rings.start([near.x + 0.5, near.top, near.z + 0.5]);
       effects.burst(node.at, { count: 600, scatter: 50, color: [7, 4.5, 1.8, 1], size: 1, life: 2.6 });
       tell(`The monument holds ${near.stars} stars: its links reach ${node.range} cells`);
-    } else if (player.grounded && blocks.solid(x, y - 1, z)) {
-      if (monuments.length >= MONUMENTS) {
-        tell('No more monuments in this toy');
-        return;
-      }
-      const half = (BOX - 1) / 2;
-      const monument = raise(x, z, (lx, lz) => blocks.ground(x + lx - half, z + lz - half), TALL.raised);
-      raising = { top: [x + 0.5, monument.top, z + 0.5], laid: false };
-      tell(`A monument rises: monument ${monuments.length}`);
     } else {
-      // Let go in the air, it falls and lies on the land below
-      star.core = [x + 0.5, landOf(x, z) + 1.2, z + 0.5];
-      carrying = undefined;
-      return;
+      if (!standMonument(site)) return tell('Wait for the last to stand');
+      tell(`A monument rises: monument ${monuments.length + 1}`);
     }
     star.core = undefined;
     carrying = undefined;
@@ -1389,7 +1805,9 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     monuments,
     nodes,
     renderer: set.renderer(),
-    ribbons: [ribbons.drawing, dashes.drawing],
+    ribbons: [ribbons.drawing, dashes.drawing, outlines.drawing],
+    /** What stands up, block by block, until it is laid into the land. */
+    rising: rising.renderer,
     /** The light running over the links, a falling star and the rings, added after the sky. */
     overSky: [glows.drawing, rings.drawing],
 
@@ -1440,6 +1858,57 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       else sight = undefined;
     },
 
+    reaches,
+
+    /** Shows the motes over ground a hearth may be staked on, as while the player carries a gable, or hides them. */
+    glimmer(shown: boolean) {
+      staking = shown;
+    },
+
+    /** Whether the glimmer shows. */
+    get glimmering() {
+      return staking;
+    },
+
+    /**
+     * Adds a hearth whose stone stands at `at`: each dawn whose light shines on it runs down to it
+     * from the node that reaches it first, and lights it. `reached` hears of each, and whether it
+     * was the first. Returns whether it is lit and a way to take it back, or none when `HEARTHS` stand.
+     */
+    hearth(at: readonly number[], reached?: (first: boolean) => void) {
+      if (hearths.length >= HEARTHS) return undefined;
+      const hearth: Hearth = { at: [at[0]!, at[1]!, at[2]!], lit: false, flare: 0, reached };
+      hearths.push(hearth);
+      return {
+        get lit() {
+          return hearth.lit;
+        },
+        remove() {
+          const n = hearths.indexOf(hearth);
+          if (n >= 0) hearths.splice(n, 1);
+        },
+      };
+    },
+
+    /** Hands the player a star's core to carry, as if lifted from its crater: a debug key. */
+    hand() {
+      if (carrying) return;
+      const star: Star = { at: [1e9, 0, 1e9], wisps: [], core: [...player.eye], poured: true, readIn: Infinity, trail: [], lit: 0, faded: 1, dressed: true, lip: [], ring: [], owed: 0 };
+      stars.push(star);
+      carrying = star;
+    },
+
+    /** Where the view would set the carried star, `big`, or a relay now, and whether it may: for a test or the console. */
+    aim(big: boolean) {
+      const site = siteFor(big);
+      return site && { x: site.x, y: site.y, z: site.z, ok: site.ok, why: site.why, into: site.into !== undefined };
+    },
+
+    /** What stands up now, if anything. */
+    get standing() {
+      return standing;
+    },
+
     /** Calls the next first light at once. */
     dawn() {
       if (search) return;
@@ -1469,8 +1938,13 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
 
     /** A line for the corner: what the sight says a relay here would get. */
     get note() {
-      if (carrying) return '★ carrying a star';
+      if (carrying) {
+        if (!starSite) return '★ carrying a star: aim at open ground';
+        if (!starSite.ok) return `★ ${starSite.why}`;
+        return starSite.into ? '★ set the star into this monument' : '★ a monument will rise here';
+      }
       if (!sight) return '';
+      if (sight.site && !sight.site.ok) return sight.site.why;
       if (!sight.fits) return sight.step < Infinity ? `light here: step ${sight.step} of ${LAST}` : 'no light reaches here';
       return sight.step <= LAST ? `a relay here: step ${sight.step} of ${LAST}${sight.step === LAST ? ', the last' : ''}` : 'a relay here: no light reaches it';
     },
@@ -1510,6 +1984,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       hour = now;
       if (passed && !search && nodes.length) dawn();
       aimed = search ? undefined : aiming();
+      starSite = carrying ? siteFor(true) : undefined;
+      outline(starSite ?? (sighting ? sight?.site : undefined));
       if (sighting && (sighted -= dt) <= 0) {
         sighted = 0.1;
         look();
@@ -1543,6 +2019,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         if (grown < 1) bead(end, eye, 120, WHITE, 0.006);
       }
       // What a relay set here would see, and its ghost, warm where the light would reach it
+      const core = rising.update(dt);
+      if (core) bead(core, eye, 10, STARRY, 0.006);
       if (sight) {
         ghost(sight.foot, eye, !sight.fits ? UNFIT : sight.step <= LAST ? GHOST : DARK);
         for (const { to, clear } of sight.seen) {
@@ -1593,6 +2071,22 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
             if (k < 1) bead(position, eye, 120 * (1 - k) ** 2 * (0.55 + 0.45 * Math.sin(time * 47 + pulse.start * 13)), mix(WHITE, EMBER, k), 0.006 * (1 - 0.5 * k));
           }
         }
+        // The light coming down to each hearth it shines on
+        for (const kindling of search.kindlings) {
+          const along = (search.time - kindling.start) * PULSE;
+          if (along < 0) continue;
+          const to = hearthLight(kindling.hearth);
+          const position = toward(kindling.from.at, to, Math.min(along, kindling.length) / kindling.length);
+          if (along >= kindling.length && !kindling.ended) {
+            kindling.ended = true;
+            kindle(kindling.hearth);
+          }
+          glow(kindling.from.at, position, eye, TRAIL, 3.5);
+          if (!kindling.ended) {
+            glow(toward(kindling.from.at, to, Math.max(0, along - COMET) / kindling.length), position, eye, TRAIL, 3.5, HOT);
+            bead(position, eye, 120, WHITE, 0.006);
+          }
+        }
         if (search.time > search.ends) {
           route = search.lit;
           for (const node of nodes) node.lit = node.reached ? node.step : Infinity;
@@ -1627,6 +2121,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
         });
       });
       for (let n = nodes.length; n < lights.length; n++) set.write(lights[n]!, { scale: 0 });
+      drawGlimmer(dt, eye);
+      drawHearths(dt, eye);
       for (let n = balled; n < BALLS; n++) set.write(balls[n]!, { scale: 0 });
       set.flush();
       ribbons.shown = ribboned;
@@ -1662,6 +2158,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       route: [...route].map(({ a, b }) => [nodes.indexOf(a), nodes.indexOf(b)]),
       stars: stars.map((star) => ({ at: star.at.map(Math.round), core: star.core?.map(Math.round), wisps: star.wisps.filter((wisp) => !wisp.caught).length, trail: star.trail.map((wisp) => wisp.at.map(Math.round)), path: star.trail.map((wisp) => ({ along: Math.round(wisp.along), hover: Math.round(wisp.hover), taken: wisp.taken })), dressed: star.dressed })),
       falling: falling && { at: falling.star.at.map(Math.round), landed: falling.landed },
+      hearths: hearths.map((hearth) => ({ at: hearth.at.map(Math.round), lit: hearth.lit })),
+      glimmers: glimmered,
       nights,
       due,
     }),
@@ -1673,6 +2171,8 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
       glows.destroy();
       dashes.destroy();
       rings.destroy();
+      outlines.destroy();
+      rising.destroy();
       audio.close();
     },
   };

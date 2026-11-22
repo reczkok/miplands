@@ -64,6 +64,8 @@ export interface Stand {
   working: boolean;
   carry: Carry;
   inside?: boolean;
+  /** Walks it at one speed, as a party in file keeps its spacing. */
+  pace?: number;
 }
 
 export type Task = Shuttle | Stand;
@@ -95,7 +97,7 @@ const LANTERNS = 0.35;
 /** How often someone waiting at an empty pile looks again, in seconds. */
 const RECHECK = 1;
 
-const speedOf = (walker: Walker) => (walker.task?.kind === 'shuttle' && walker.task.pace) || walker.speed;
+const speedOf = (walker: Walker) => walker.task?.pace || walker.speed;
 const workOf = (task: Shuttle) => (typeof task.work === 'function' ? task.work() : (task.work ?? 0));
 
 const lengthsOf = (line: Line) => {

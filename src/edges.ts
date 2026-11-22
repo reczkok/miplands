@@ -19,11 +19,12 @@ import { boxShape, columnKey, mark } from './houses.ts';
 type V2 = readonly [number, number];
 type V3 = [number, number, number];
 
-/** A box of the fine work: its middle, size, turn about the vertical, colour and roughness. */
+/** A box of the fine work: its middle, size, turn about the vertical and then about its own back, colour and roughness. */
 export interface Row {
   at: V3;
   size: V3;
   yaw: number;
+  tilt?: number;
   color: V3;
   roughness: number;
 }
@@ -34,6 +35,8 @@ export interface Edge {
   rows: Row[];
   at: V3;
   marks: Record<string, V3>;
+  /** How far from the eye its boxes show, where it must read further than the dressing's fine work. */
+  shows?: number;
 }
 
 export type EdgeKind = 'ford' | 'outfall' | 'pond';
@@ -111,7 +114,7 @@ export function plan(kind: EdgeKind, shore: Shore, random: () => number): Edge {
 }
 
 /** A shape over cells: their bounding box with each one marked. */
-function shapeOver(cells: readonly V3[], kind: number, mode: number): Shape {
+export function shapeOver(cells: readonly V3[], kind: number, mode: number): Shape {
   const min = [0, 1, 2].map((i) => Math.min(...cells.map((cell) => cell[i]!))) as V3;
   const size = [0, 1, 2].map((i) => Math.max(...cells.map((cell) => cell[i]!)) - min[i]! + 1) as V3;
   const shape = boxShape(min, size, kind, mode);

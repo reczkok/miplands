@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
 import { Kind, SEA } from '../src/cells.ts';
-import { boxShape, cellOf, columnKey, dwelt, middleOf, STYLES, type House, type Use } from '../src/houses.ts';
+import { boxShape, cellOf, columnKey, dwelt, middleOf, STYLES, type House, type Style, type Use } from '../src/houses.ts';
 import { knollTally, WHEEL_OUT, type Land } from '../src/buildings.ts';
 import { Mode, type Shape } from '../src/blocks.ts';
 import { plan, type Edge } from '../src/edges.ts';
+import { plan as found } from '../src/founding.ts';
 import { ALPINE, SNOW } from '../src/land.ts';
 import { PARTS, type Characters } from '../src/people.ts';
 import { facing } from '../src/player.ts';
@@ -840,7 +841,8 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
      * planned with `edges.plan` on the cells as they stand, stamped, dressed, and shot at street
      * height and from 200 up.
      */
-    const benchEdges = async () => {
+    const benchEdges = async (founding = false) => {
+      const dir = founding ? 'founding' : 'edges';
       const fluid = loam.fluid;
       let seed = 0x9e3779b9;
       const random = () => {
@@ -855,7 +857,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       const land: Land = { ground, surface: (x, z) => blocks.get(x, ground(x, z) - 1, z), tree: (x, z) => loam.terrain.treeAt(x, z) === true };
       const built = new Set(laid.houses.flatMap((house) => [...house.columns]));
       const busy = (x: number, z: number) =>
-        built.has(columnKey(x, z)) || land.tree(x, z) || (loam.dressing?.blocks(x, z) ?? false) || blocks.get(x, ground(x, z) - 1, z) === Kind.path || (fluid.waterAt(x, z) ?? 0) > 0.05 || ground(x, z) <= SEA + 1;
+        built.has(columnKey(x, z)) || land.tree(x, z) || (founding && blocks.get(x, ground(x, z) - 1, z) === Kind.soil) || (loam.dressing?.blocks(x, z) ?? false) || blocks.get(x, ground(x, z) - 1, z) === Kind.path || (fluid.waterAt(x, z) ?? 0) > 0.05 || ground(x, z) <= SEA + 1;
       const disc = (cx: number, cz: number, r: number) => {
         const cells: [number, number][] = [];
         for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dz * dz <= r * r) cells.push([Math.floor(cx) + dx, Math.floor(cz) + dz]);
@@ -869,9 +871,9 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       const spots: { x: number; z: number; r: number }[] = [];
       const apart = (x: number, z: number, r: number) => spots.every((s) => Math.hypot(s.x - x, s.z - z) > s.r + r + 6);
       const DIRS = Array.from({ length: 8 }, (_, k) => [Math.round(Math.cos((k * Math.PI) / 4) * 100) / 100, Math.round(Math.sin((k * Math.PI) / 4) * 100) / 100] as const);
-      /** A flat spot `r` across, 18 to 50 out from the hearth, nearest first. */
-      const flatSpot = (r: number, rough: number) => {
-        for (let far = 18 + r; far <= 54; far += 2) {
+      /** A flat spot `r` across, from `near` past its reach to 54 out from the hearth, nearest first. */
+      const flatSpot = (r: number, rough: number, near = 18) => {
+        for (let far = near + r; far <= 54; far += 2) {
           for (let k = 0; k < 32; k++) {
             const b = (k / 32) * Math.PI * 2;
             const [x, z] = [Math.floor(hx + Math.cos(b) * far), Math.floor(hz + Math.sin(b) * far)];
@@ -937,7 +939,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
         radii.flatMap((r) => [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6, 2.2, -2.2, Math.PI].map((turn): EyeAt => [at[0] + Math.cos(toward + turn) * r, at[2] + Math.sin(toward + turn) * r, at]));
 
       // The tarns first, where the ground falls away enough under the cut to take its water off
-      for (const [name, drop] of [['sill', 2], ['spillway', 6]] as const) {
+      if (!founding) for (const [name, drop] of [['sill', 2], ['spillway', 6]] as const) {
         const r = 7;
         const spot = tarnSpot(r, 4) ?? tarnSpot(r, -Infinity);
         if (!spot) {
@@ -992,7 +994,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
         });
       }
       // The pond: a blasted basin, its level a cell under the ground round it
-      {
+      if (!founding) {
         const r = 7;
         const spot = flatSpot(r, 3);
         if (!spot) notes.pond = { missing: true };
@@ -1019,7 +1021,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       }
       // The ford: a drained arm three cells down with water standing shallow over its bed, a cell
       // deeper along its low side
-      {
+      if (!founding) {
         const spot = flatSpot(9, 3) ?? flatSpot(9, 5);
         if (!spot) notes.ford = { missing: true };
         else {
@@ -1052,6 +1054,52 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
             ],
             pour: { x: cx, z: cz, reach: 4, columns: water, surface: rim - 2.4 },
             edge: () => plan('ford', { land, water, level: rim - 2, toward: [hx, hz], from: [cx - across[0] * 9, cz - across[1] * 9], to: [cx + across[0] * 9, cz + across[1] * 9] }, random),
+          });
+        }
+      }
+      // `founding`: the town's gable on its trestles beside the square, and further out on open ground a
+      // hearthstone with the first house raised round that gable behind it, facing the way from the town
+      if (founding) {
+        // The town's own style, as the town would pass it
+        const styles = laid.houses.map((house) => house.plot.style).filter((style) => style !== undefined);
+        // `FOUND_STYLE` paints another style's pieces at the town, to show every style
+        const style = (process.env.FOUND_STYLE as Style | undefined) ?? styles.sort((a, b) => styles.filter((s) => s === b).length - styles.filter((s) => s === a).length)[0];
+        notes.style = style;
+        const square = flatSpot(4, 2, 8);
+        if (!square) notes.gable = { missing: true };
+        else {
+          const { x: gx, z: gz } = square;
+          const toSquare = Math.atan2(hz - gz, hx - gx);
+          sites.push({
+            name: 'gable',
+            focus: [gx, ground(Math.floor(gx), Math.floor(gz)) + 3, gz],
+            stills: [
+              { name: 'street', eyes: (form) => ringAround([form.at[0], form.at[1] - 0.5, form.at[2]], [8, 10, 12], toSquare) },
+            ],
+            edge: () => found('gable', { land, x: gx, z: gz, toward: [hx, hz], style }, random),
+          });
+        }
+        // Open ground for the house and the hearthstone; on broken ground a rougher spot, the house's base takes up the slope
+        const open = flatSpot(8, 3) ?? flatSpot(7, 6) ?? flatSpot(6, 8);
+        if (!open) notes.first = { missing: true };
+        else {
+          const away = Math.atan2(open.z - hz, open.x - hx);
+          const [fx, fz] = [open.x - Math.cos(away) * 5, open.z - Math.sin(away) * 5];
+          const fg = ground(Math.floor(fx), Math.floor(fz));
+          sites.push({
+            name: 'hearthstone',
+            focus: [fx, fg, fz],
+            stills: [{ name: 'close', eyes: (form) => ringAround(form.marks.fire!, [3, 4, 5], away + Math.PI + 0.5) }],
+            edge: () => found('hearthstone', { land, x: fx, z: fz, toward: [hx, hz], style }, random),
+          });
+          sites.push({
+            name: 'first',
+            focus: [open.x, fg + 3, open.z],
+            stills: [
+              // From the way the party came, over the hearthstone to the house's gable front
+              { name: 'street', eyes: (form) => ringAround([form.marks.apex![0], form.marks.apex![1] - 2, form.marks.apex![2]], [14, 17, 11], away + Math.PI) },
+            ],
+            edge: () => found('first', { land, x: fx, z: fz, toward: [hx, hz], style }, random),
           });
         }
       }
@@ -1097,7 +1145,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
             const [cx, cz] = [Math.floor(x), Math.floor(z)];
             if (!blocks.holds(cx, cz) || (fluid.waterAt(cx, cz) ?? 0) > 0.2) continue;
             // Clear of the houses and what stands round them
-            if (disc(cx, cz, site.name === 'pond' ? 2 : 4).some(([hx2, hz2]) => built.has(columnKey(hx2, hz2)))) continue;
+            if (disc(cx, cz, site.name === 'pond' || founding ? 2 : 4).some(([hx2, hz2]) => built.has(columnKey(hx2, hz2)))) continue;
             const eye: V3 = [x, ground(cx, cz) + 1.7, z];
             if (blocks.solid(cx, Math.floor(eye[1]), cz) || things(x, eye[1], z)) continue;
             let blocked = false;
@@ -1118,7 +1166,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
           await frames(70, 1 / 60);
           lookAt(target);
           await frames(10, 1 / 60);
-          keep(`edges/${name}-${site.name}-${still.name}`, await pixelsOf(s.shot.root, s.shot.surface.texture));
+          keep(`${dir}/${name}-${site.name}-${still.name}`, await pixelsOf(s.shot.root, s.shot.surface.texture));
           (notes[site.name] as Record<string, unknown>)[still.name] = chosen.eye.map((v) => Math.round(v * 10) / 10);
         }
         // From 200 up, 40 off on the sun's side, so the piece stays inside the fluid's window round the eye
@@ -1126,7 +1174,9 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
         const sunward = Math.atan2(sun[2], sun[0]);
         const ups = process.env.EDGE_UPS ? process.env.EDGE_UPS.split(',').map(Number) : [200];
         for (const up of ups) {
-          const eye: V3 = [fx + Math.cos(sunward) * up * 0.2, fy + up, fz + Math.sin(sunward) * up * 0.2];
+          // A founding piece from the air at 45 degrees, as a glide comes on it; its paint stands upright
+          const off = founding ? 1 : 0.2;
+          const eye: V3 = [fx + Math.cos(sunward) * up * off, fy + up, fz + Math.sin(sunward) * up * off];
           loam.holdAt([fx, fy, fz]);
           player.position.splice(0, 3, eye[0], eye[1] - (player.eye[1] - player.position[1]), eye[2]);
           lookAt([fx, fy, fz]);
@@ -1135,7 +1185,7 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
           await frames(70, 1 / 60);
           lookAt([fx, fy, fz]);
           await frames(10, 1 / 60);
-          keep(`edges/${name}-${site.name}-air${up === 200 ? '' : up}`, await pixelsOf(s.shot.root, s.shot.surface.texture));
+          keep(`${dir}/${name}-${site.name}-air${up === 200 ? '' : up}`, await pixelsOf(s.shot.root, s.shot.surface.texture));
           (notes[site.name] as Record<string, unknown>)[`map${up}`] = { height: loam.terrain.heightAt(fx, fz), ground: blocks.holds(Math.floor(fx), Math.floor(fz)) ? blocks.ground(Math.floor(fx), Math.floor(fz)) : undefined, eye: player.eye.map(Math.round) };
         }
         loam.holdAt(undefined);
@@ -1164,7 +1214,8 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
       }
       return notes;
     };
-    if (VIEWS.includes('edges')) notes.edges = await step(`${name}-edges`, benchEdges, 1_200_000);
+    if (VIEWS.includes('edges')) notes.edges = await step(`${name}-edges`, () => benchEdges(), 1_200_000);
+    if (VIEWS.includes('founding')) notes.founding = await step(`${name}-founding`, () => benchEdges(true), 1_200_000);
     if (VIEWS.includes('wheel')) notes.wheel = await step(`${name}-wheel`, wheelClip, 300_000);
     if (VIEWS.includes('approach')) notes.approach = await step(`${name}-approach`, approach, 600_000);
     // `cost` times the street, the air and the eye 300 up instead of shooting them

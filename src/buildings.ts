@@ -38,10 +38,14 @@ export interface Site {
   materials?: Partial<Materials>;
   /** The town's other plots, so a building never comes out its neighbour's twin. */
   neighbours?: readonly Plot[];
+  /** A style to build in other than the land's, as a founding party builds its own town's way. */
+  style?: Style;
+  /** A gable the building is raised round: one storey, its width and pitch, its ridge front to back. */
+  gable?: { width: number; pitch: number };
 }
 
 /** A style's roof pitches, its own first: thatch at 45 degrees or steeper, slate low or at 45, high ground broad or steep. */
-const PITCHES: Record<Style, readonly number[]> = { meadow: [1, 1.5], woods: [1.5, 1], coast: [0.67, 1], dry: [0], high: [0.5, 1], snow: [1.5, 2] };
+export const PITCHES: Record<Style, readonly number[]> = { meadow: [1, 1.5], woods: [1.5, 1], coast: [0.67, 1], dry: [0], high: [0.5, 1], snow: [1.5, 2] };
 
 /** Whether the town can make a roof of a kind: thatch from reed, shingles from logs, slate and tile from stone, earth anywhere. */
 const roofMade = (kind: number, have: Materials) => (kind === Kind.thatch ? have.reed : kind === Kind.shingle ? have.logs : kind === Kind.slate || kind === Kind.tile ? have.stone : true);
@@ -302,10 +306,12 @@ function groundUnder(plot: Plot, land: Land) {
  */
 export function plan(use: Use, site: Site, random: () => number): Plot {
   const { land } = site;
-  const style = styleOf(land, site.toward[0], site.toward[1]);
+  const style = site.style ?? styleOf(land, site.toward[0], site.toward[1]);
   let { width, depth, storeys } = sizeOf(use, style, random);
+  const { gable } = site;
+  if (gable) [width, storeys] = [gable.width, 1];
   // A pitched house turns its long side to the path now and then, its ridge across the front
-  let across = dwelt(use) && use !== 'workroom' && !STYLES[style].flat && random() < 0.4;
+  let across = !gable && dwelt(use) && use !== 'workroom' && !STYLES[style].flat && random() < 0.4;
   if (across && depth > width) [width, depth] = [depth, width];
   // A mill where its power is: a wheel in a stream, river or lake close by, else sails on the town's best knoll
   const power = use === 'mill' ? millAt(site, style) : undefined;
@@ -317,13 +323,13 @@ export function plan(use: Use, site: Site, random: () => number): Plot {
   const water = use === 'boatshed' || mill === 'water' ? waterNear(land, site.x, site.z, use === 'boatshed' ? 24 : 8) : undefined;
   if (water) facing = facingTo(water.x, water.z, site.x, site.z);
   // Now and then a house turns its gable to the slope rather than the path
-  else if (dwelt(use) && random() < 0.2) facing = ((facing + (random() < 0.5 ? 1 : 3)) % 4) as Plot['facing'];
+  else if (!gable && dwelt(use) && random() < 0.2) facing = ((facing + (random() < 0.5 ? 1 : 3)) % 4) as Plot['facing'];
   const bodyWidth = use === 'workroom' ? width - 2 : width;
   const have: Materials = { logs: true, stone: true, reed: true, ...site.materials };
   const { walls, roof } = madeOf(style, have);
   // A pitch of the style's
   const pitches = PITCHES[style];
-  let pitch = pitches[random() < 0.65 ? 0 : pitches.length - 1]!;
+  let pitch = gable?.pitch ?? pitches[random() < 0.65 ? 0 : pitches.length - 1]!;
   const plot: Plot = {
     x: 0,
     z: 0,
@@ -360,7 +366,7 @@ export function plan(use: Use, site: Site, random: () => number): Plot {
     .map((other) => ({ other, away: Math.hypot(middleOf(other)[0] - mx, middleOf(other)[1] - mz) }))
     .filter(({ away }) => away < 22)
     .sort((a, b) => a.away - b.away)[0]?.other;
-  if (near && !STYLES[style].flat && (near.pitch ?? 1) === pitch && (near.across === true) === across && near.storeys === storeys) {
+  if (near && !gable && !STYLES[style].flat && (near.pitch ?? 1) === pitch && (near.across === true) === across && near.storeys === storeys) {
     if (pitches.length > 1) pitch = pitches.find((other) => other !== pitch)!;
     else {
       // The ridge turned with the house, its long side under the ridge
