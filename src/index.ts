@@ -52,19 +52,17 @@ ui.select(Kind.soil);
 /** With `?light`: the First Light toy, and its corner: the wisps carried as pips, a note, and the one prompt needed now. */
 const lightToy = query.has('light');
 
-/** With `?light&town`: a hamlet by the first monument, its people Kenney's characters, or Elementa's figures with `people=b`. */
+/** With `?light&town`: a hamlet by the first monument, its people Kenney's characters; `&look=depth-a,wear,…` turns on look variants. */
 const town = lightToy && query.has('town');
-const people = query.get('people') === 'b' ? 'b' : 'a';
-const characters =
-  town && people === 'a'
-    ? {
-        models: await Promise.all(
-          ['a', 'b', 'c', 'e', 'f', 'i', 'k', 'm', 'n', 'q'].map((name) =>
-            gltf.load(`${import.meta.env.BASE_URL}town/characters/character-${name}.glb`, { parts: PARTS }),
-          ),
+const characters = town
+  ? {
+      models: await Promise.all(
+        ['a', 'b', 'c', 'e', 'f', 'i', 'k', 'm', 'n', 'q'].map((name) =>
+          gltf.load(`${import.meta.env.BASE_URL}town/characters/character-${name}.glb`, { parts: PARTS }),
         ),
-      }
-    : undefined;
+      ),
+    }
+  : undefined;
 const corner = document.createElement('p');
 corner.style.cssText = 'position:fixed;top:10px;right:14px;margin:0;font-size:15px;line-height:1.5;text-align:right;white-space:pre;pointer-events:none;color:#fff;text-shadow:0 1px 3px #000';
 const pips = corner.appendChild(document.createElement('span'));
@@ -87,7 +85,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, people, characters, tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],

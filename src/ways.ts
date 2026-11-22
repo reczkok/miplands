@@ -4,7 +4,7 @@
  * eased into a line of points.
  */
 
-type Point = [number, number];
+export type Point = [number, number];
 
 /** What a step up or down a cell costs over a step on the level, and the most a step may climb. */
 const CLIMB = 2.5;
@@ -20,10 +20,36 @@ const STEPS: readonly [number, number, number][] = [
   [-1, -1, Math.SQRT2],
 ];
 
+export interface Way {
+  /** The middles of the walk's cells, eased. */
+  line: Point[];
+  /** Whether it ends where `arrived` accepts; otherwise it ends at the cell nearest the goal it could reach. */
+  reached: boolean;
+}
+
 /**
  * The cheapest walk from cell `from` to the first cell `arrived` accepts, within `reach` cells of
- * `middle`, as the middles of its cells, or undefined if there is none.
+ * `middle`; or, if there is none, the walk to the cell nearest `goal` it can reach. A walk that
+ * starts on blocked cells may cross them until it first leaves them, as from a doorstep.
  */
+/**
+ * The search's arrays, kept between walks and cleared for each: each cell's cost and the cell it
+ * was reached from; its height and whether it is blocked, read once, 0 not yet read, 1 open, 2
+ * blocked; whether it was walked on from, at its cheapest; and whether it was reached over blocked
+ * cells only, from a blocked start.
+ */
+let scratch: ReturnType<typeof scratchOf> | undefined;
+const scratchOf = (cells: number) => ({ cost: new Float32Array(cells), came: new Int32Array(cells), heights: new Float32Array(cells), read: new Uint8Array(cells), done: new Uint8Array(cells), leaving: new Uint8Array(cells) });
+function scratchFor(cells: number) {
+  if (scratch?.cost.length !== cells) scratch = scratchOf(cells);
+  scratch.cost.fill(Infinity);
+  scratch.came.fill(-1);
+  scratch.read.fill(0);
+  scratch.done.fill(0);
+  scratch.leaving.fill(0);
+  return scratch;
+}
+
 export function wayBetween(
   from: Point,
   arrived: (x: number, z: number) => boolean,
@@ -32,47 +58,106 @@ export function wayBetween(
   reach: number,
   heightAt: (x: number, z: number) => number,
   blocked: (x: number, z: number) => boolean,
-): Point[] | undefined {
+): Way {
   const side = reach * 2 + 1;
   const [ox, oz] = [middle[0] - reach, middle[1] - reach];
-  const index = (x: number, z: number) => (x - ox) + (z - oz) * side;
+  const index = (x: number, z: number) => x - ox + (z - oz) * side;
   const inside = (x: number, z: number) => x >= ox && z >= oz && x < ox + side && z < oz + side;
-  const cost = new Float32Array(side * side).fill(Infinity);
-  const came = new Int32Array(side * side).fill(-1);
-  const open: { at: number; x: number; z: number; f: number }[] = [];
   const guess = (x: number, z: number) => Math.hypot(goal[0] - x, goal[1] - z);
-  if (!inside(...from)) return undefined;
-  cost[index(...from)] = 0;
-  open.push({ at: index(...from), x: from[0], z: from[1], f: guess(...from) });
-  while (open.length) {
-    // The open list stays small in a town: a linear pick of the cheapest is enough
-    let best = 0;
-    for (let n = 1; n < open.length; n++) if (open[n]!.f < open[best]!.f) best = n;
-    const { at, x, z } = open[best]!;
-    open[best] = open[open.length - 1]!;
-    open.pop();
-    if (arrived(x, z)) {
-      const cells: Point[] = [];
-      for (let k = at; k !== -1; k = came[k]!) cells.push([ox + (k % side) + 0.5, oz + Math.floor(k / side) + 0.5]);
-      return eased(cells.reverse());
+  if (!inside(...from)) return { line: [[from[0] + 0.5, from[1] + 0.5]], reached: false };
+  const { cost, came, heights, read, done, leaving } = scratchFor(side * side);
+  const look = (x: number, z: number, k: number) => {
+    if (read[k] === 0) {
+      heights[k] = heightAt(x, z);
+      read[k] = blocked(x, z) ? 2 : 1;
     }
-    const height = heightAt(x, z);
+    return read[k] === 2;
+  };
+  const shut = (x: number, z: number) => inside(x, z) && look(x, z, index(x, z));
+  const open = heap();
+  const start = index(...from);
+  let nearest = { at: start, away: guess(...from) };
+  cost[start] = 0;
+  leaving[start] = look(from[0], from[1], start) ? 1 : 0;
+  open.push(start, guess(...from));
+  const lineTo = (at: number, reached: boolean): Way => {
+    const cells: Point[] = [];
+    for (let k = at; k !== -1; k = came[k]!) cells.push([ox + (k % side) + 0.5, oz + Math.floor(k / side) + 0.5]);
+    return { line: eased(cells.reverse()), reached };
+  };
+  while (open.size) {
+    const at = open.pop();
+    if (done[at]) continue;
+    done[at] = 1;
+    const [x, z] = [ox + (at % side), oz + Math.floor(at / side)];
+    if (arrived(x, z)) return lineTo(at, true);
+    const away = guess(x, z);
+    if (away < nearest.away) nearest = { at, away };
+    const height = heights[at]!;
     for (const [dx, dz, step] of STEPS) {
       const [nx, nz] = [x + dx, z + dz];
-      if (!inside(nx, nz) || (blocked(nx, nz) && !arrived(nx, nz))) continue;
-      // A diagonal step may not cut a blocked corner
-      if (dx && dz && (blocked(x + dx, z) || blocked(x, z + dz))) continue;
-      const climb = Math.abs(heightAt(nx, nz) - height);
-      if (climb > STEEPEST) continue;
-      const next = cost[at]! + step + climb * CLIMB;
+      if (!inside(nx, nz)) continue;
       const k = index(nx, nz);
-      if (next >= cost[k]!) continue;
+      if (done[k]) continue;
+      const free = leaving[at] === 1 || arrived(nx, nz);
+      const shutHere = look(nx, nz, k);
+      if (shutHere && !free) continue;
+      // A diagonal step may not cut a blocked corner
+      if (dx && dz && !free && (shut(x + dx, z) || shut(x, z + dz))) continue;
+      const climb = Math.abs(heights[k]! - height);
+      // An unknown height, NaN, is no step at all
+      if (!(climb <= STEEPEST)) continue;
+      const next = cost[at]! + step + climb * CLIMB;
+      if (!(next < cost[k]!)) continue;
       cost[k] = next;
       came[k] = at;
-      open.push({ at: k, x: nx, z: nz, f: next + guess(nx, nz) });
+      leaving[k] = leaving[at] === 1 && shutHere ? 1 : 0;
+      open.push(k, next + guess(nx, nz));
     }
   }
-  return undefined;
+  return lineTo(nearest.at, false);
+}
+
+/** A binary heap of indices by priority, cheapest first; an index pushed again is popped at its cheapest first, and its later pops are skipped. */
+function heap() {
+  const items: number[] = [];
+  const keys: number[] = [];
+  const swap = (a: number, b: number) => {
+    [items[a], items[b]] = [items[b]!, items[a]!];
+    [keys[a], keys[b]] = [keys[b]!, keys[a]!];
+  };
+  return {
+    get size() {
+      return items.length;
+    },
+    push(item: number, key: number) {
+      items.push(item);
+      keys.push(key);
+      for (let n = items.length - 1; n > 0; ) {
+        const up = (n - 1) >> 1;
+        if (keys[up]! <= keys[n]!) break;
+        swap(n, up);
+        n = up;
+      }
+    },
+    pop() {
+      const top = items[0]!;
+      const last = items.length - 1;
+      swap(0, last);
+      items.pop();
+      keys.pop();
+      for (let n = 0; ; ) {
+        const [l, r] = [n * 2 + 1, n * 2 + 2];
+        let least = n;
+        if (l < items.length && keys[l]! < keys[least]!) least = l;
+        if (r < items.length && keys[r]! < keys[least]!) least = r;
+        if (least === n) break;
+        swap(n, least);
+        n = least;
+      }
+      return top;
+    },
+  };
 }
 
 /** A walk's cells eased into a line: each point drawn a little towards its neighbours, the ends kept. */

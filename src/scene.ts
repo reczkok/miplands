@@ -46,7 +46,11 @@ import * as waterOf from './water.ts';
 import * as wispsOf from './wisps.ts';
 import * as lightOf from './light.ts';
 import type { Characters } from './people.ts';
+import { terraceOf } from './terrace.ts';
 import * as townOf from './town.ts';
+import * as dressingOf from './dressing.ts';
+import { dwellingsOf } from './households.ts';
+import { setLooks } from './look.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
 
@@ -226,15 +230,18 @@ export interface Options {
   readonly without?: readonly ('twigs' | 'leaves')[];
   /** Stands the grey-box First Light toy in the land, as `?light` asks. Default off. */
   readonly light?: boolean;
-  /** Lays a hamlet near the toy's first monument, as `?light&town` asks. Default off. */
+  /** Lays a hamlet near the toy's first monument, as `?light&town` asks, its people the `characters` given. Default off. */
   readonly town?: boolean;
-  /** Which people walk the town, as `?people=a` or `b` asks: Kenney's characters or round figures. Default `a`. */
-  readonly people?: 'a' | 'b';
-  /** Kenney's characters for people `a`, read with their parts. */
+  /** Kenney's characters for the town's people, read with their parts. */
   readonly characters?: Characters;
+  /** The town's look variants on, as `look.ts` names them. Default none. */
+  readonly looks?: readonly string[];
+  /** Where a shot founds the town and what it builds, rather than by the first monument with the land's houses. */
+  readonly hamlet?: Pick<townOf.Needs, 'at'> & Pick<townOf.Options, 'uses'>;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
+  setLooks(options.looks ?? []);
   const view = cameras.custom(root, { reversed: true });
   // Past the volume's floor and top, the land's height comes from the levels' maps
   const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
@@ -406,7 +413,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         spawn: SPAWN.position,
       })
     : undefined;
-  const town = toy && options.town
+  const dressing = toy && options.town && options.characters ? dressingOf.create(root, blocks, lamps) : undefined;
+  const town = toy && options.town && options.characters
     ? townOf.create(
         root,
         {
@@ -415,13 +423,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           effects,
           monument: () => toy.monuments[0],
           put: (x, y, z, kind) => put(x, y, z, kind),
+          fell: (x, y, z) => fell(x, y, z),
           dusk: () => windowsLit,
+          hour: () => day.hour,
+          keepOut: (x, z) => dressing?.blocks(x, z) ?? false,
+          at: options.hamlet?.at,
         },
-        { people: options.people ?? 'a', characters: options.characters },
+        { characters: options.characters, uses: options.hamlet?.uses },
       )
     : undefined;
   /** How brightly the town's windows are lit, from the sun's height: from just before sunset to well after it. */
   let windowsLit = 0;
+  /** How many houses stood when the square was last terraced. */
+  let terraced = -1;
+  /** The town's houses as the faces last learned them. */
+  const dwelt: { houses?: readonly unknown[]; count: number; site?: unknown } = { count: -1 };
   const brushes = brushesOf.create(root, {
     blocks,
     solid,
@@ -499,7 +515,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...(town ? town.drawings.map((drawing) => scene.add(drawing)) : [])],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...(town ? [...town.drawings, ...town.unshadowed, ...(dressing ? [dressing.renderer] : [])].map((drawing) => scene.add(drawing)) : [])],
     },
     // The toy's light is added over the sky, which would cover it where nothing stands behind it
     {
@@ -544,7 +560,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const rushing = [overlay.add(effects.overlay)];
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
-  const still = [...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster));
+  // The town's fine work stands still, so it casts with the land, redrawn when the blocks change
+  const still = [...[...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster)), ...(dressing ? [shadow.add(dressing.renderer)] : [])];
   const moving = [shadow.add(bodies.renderer), ...(town ? town.drawings.map((drawing) => shadow.add(drawing)) : [])];
 
   // Turning off TAA exposes the active world region to post-processing.
@@ -605,7 +622,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   player.face(spawn.yaw, spawn.pitch);
   let selected: number = Kind.soil;
   /** Whether the water and the hour stand still, and a frame with no time passing for what stands still. */
-  const frozen = { water: false, hour: false };
+  const frozen = { water: false, hour: false, town: false };
+  /** Where the volume is held instead of round the eye, as a shot from afar asks. */
+  let holding: readonly number[] | undefined;
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
   let levels = false;
   let started = false;
@@ -1098,7 +1117,26 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (town) {
       windowsLit = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
       showing.windows = windowsLit;
-      town.update(frame.dt, eye);
+      town.update(frozen.town ? 0 : frame.dt, eye);
+      const laid = town.laid;
+      if (laid && laid.houses.length !== terraced) {
+        // On sloping ground the square is levelled, with steps out to each door and the shore
+        terraced = laid.houses.length;
+        const ground = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0));
+        const toward = [...laid.houses.map((house) => [house.door[0], house.door[2]] as const), ...(laid.shore ? [[laid.shore.x, laid.shore.z] as const] : [])];
+        const shapes = terraceOf(laid.hearth as [number, number, number], ground, laid.houses, toward);
+        if (shapes.length) blocks.stamp(shapes);
+      }
+      dressing?.update(laid, windowsLit, eye);
+      if (laid && laid.houses !== dwelt.houses) {
+        dwelt.houses = laid.houses;
+        dwelt.count = -1;
+      }
+      if (laid && (laid.houses.length !== dwelt.count || laid.site?.house !== dwelt.site)) {
+        dwelt.count = laid.houses.length;
+        dwelt.site = laid.site?.house;
+        shown.patch({ dwellings: dwellingsOf(laid.houses) });
+      }
     }
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
@@ -1107,7 +1145,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     showing.resolved = width / resolve.width;
     showing.depths[0] = -near / (FAR - near);
     showing.depths[1] = (-near * FAR) / (FAR - near);
-    shown.write(showing);
+    shown.patch(showing);
 
     for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + SURGE_GUST * player.surge);
     effects.wind(eye, gliding ? gust : calm, skimmed);
@@ -1150,7 +1188,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       while (sweeps.length && performance.now() - began < STAMPING) if (sweeps[0]!.next().done) sweeps.shift();
     }
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
-    const { stale, moved, wet, edited } = terrain.record(frame, eye[0], eye[1], eye[2]);
+    const centre = holding ?? eye;
+    const { stale, moved, wet, edited } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
     sea.record(frame, wet, moved, eye);
@@ -1195,11 +1234,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     light: toy,
     /** The town by the first monument, with `?light&town`. */
     town,
+    /** The town's finer work and yards, with `?light&town`. */
+    dressing,
     put,
     /** Brush mode's tools, which index.ts drives. */
     brushes,
     /** Whether the water and the hour stand still. */
     frozen: frozen as Readonly<typeof frozen>,
+    /** Holds the volume round a point rather than the eye, as a shot from afar does to keep a town whole; `undefined` follows the eye again. */
+    holdAt(point: readonly number[] | undefined) {
+      holding = point && [...point];
+    },
     /** Stops the water where it is, or lets it run again; says whether it stands still. */
     freezeWater() {
       return (frozen.water = !frozen.water);
@@ -1207,6 +1252,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Stops the hour, or lets it run again; says whether it stands still. */
     freezeHour() {
       return (frozen.hour = !frozen.hour);
+    },
+    /** Stops the town's people where they stand, or lets them go on; says whether they stand still. */
+    freezeTown() {
+      return (frozen.town = !frozen.town);
     },
     /** Blasts a crater at a point at once, as a charge bursting there does. */
     blast: explode,
@@ -1328,6 +1377,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       mainDrawn = parts.flatMap((part) => (part === omitted ? [] : part.drawn));
     },
 
+    /** Holds the exposure at a value, as matched shots do; `undefined` lets it adapt again. */
+    expose(value: number | undefined) {
+      adapted.settings.patch(value === undefined ? { lowest: 0.05, highest: 24 - 21 * keyed } : { lowest: value, highest: value });
+    },
+
     /** Takes the picture as it is at once, after a jump of place or hour. */
     settle() {
       aa.reset();
@@ -1343,7 +1397,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

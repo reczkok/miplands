@@ -44,6 +44,8 @@ const MATERIALS = [
   [d.vec3f(0.02, 0.022, 0.025), 0.15],
   [d.vec3f(0.27, 0.25, 0.22), 0.8],
   [d.vec3f(0.17, 0.12, 0.075), 0.95],
+  [d.vec3f(0.5, 0.33, 0.19), 0.95],
+  [d.vec3f(0.16, 0.11, 0.075), 0.85],
 ] as const;
 
 export const COLORS = MATERIALS.map(([color]) => color);

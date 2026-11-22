@@ -417,6 +417,23 @@ const TINTS = tgpu.const(d.arrayOf(d.vec3f, REGIONS), [
   d.vec3f(0.35, 0.9, 0.9),
 ]);
 
+/** The most houses the shader knows, for their wear and their households' lit windows. */
+export const DWELLINGS = 48;
+/** A house as the shader knows it. */
+export const Dwelling = d.struct({
+  /** Its plot's front left corner, x and z, its floor and its eaves' height. */
+  place: d.vec4f,
+  /** Its across and back directions, x and z each. */
+  axes: d.vec4f,
+  /** Its width and depth, its age from 0 to 1, and its household's warmth. */
+  size: d.vec4f,
+  /** A number of its own from 0 to 1, the row of its roof that was mended, and its lit windows, a bit each. */
+  seed: d.f32,
+  mended: d.f32,
+  lit: d.u32,
+});
+/** The town's houses, the looks on as `look.ts` numbers them, and how bright a lit window burns with the night looks. */
+export const Dwellings = d.struct({ count: d.u32, looks: d.u32, level: d.f32, homes: d.arrayOf(Dwelling, DWELLINGS) });
 /**
  * What the faces show: `levels` 1 tints each level its own colour, 2 and 3 fill the bands between
  * levels with the finer or the coarser alone; `frame` counts the frames TAA blends; `drawn` is
@@ -427,7 +444,7 @@ const TINTS = tgpu.const(d.arrayOf(d.vec3f, REGIONS), [
  * trees' fine twigs, 0 only the wood that carries a mass; `windows` how brightly the town's
  * windows are lit from within, from 0 by day to 1 after dusk.
  */
-export const Shown = d.struct({ levels: d.u32, frame: d.u32, drawn: d.vec2f, focal: d.f32, depths: d.vec2f, resolved: d.f32, twigs: d.u32, windows: d.f32 });
+export const Shown = d.struct({ levels: d.u32, frame: d.u32, drawn: d.vec2f, focal: d.f32, depths: d.vec2f, resolved: d.f32, twigs: d.u32, windows: d.f32, dwellings: Dwellings });
 
 const Corner = d.struct({
   position: d.vec4f,
@@ -477,11 +494,17 @@ const SPREAD = 2;
  * trunk's ends. Ash and clay borrow stone's and sand's.
  */
 const SIDES = Kind.bark + 1;
-/** The town's patterns after the trunk's ends, one for each of its kinds but the window, in their order. */
+/** The town's patterns after the trunk's ends, one for each of its kinds but the window and the path, in their order. */
 const TOWN = SIDES + 1;
-export const PATTERNS = TOWN + Kind.cobble - Kind.plank;
+export const PATTERNS = TOWN + Kind.shingle - Kind.plank - 1;
 /** A lit window's light, at full dusk. */
-const WINDOW_LIGHT = d.vec3f(2.2, 1.05, 0.38);
+const WINDOW_LIGHT = d.vec3f(1.4, 0.66, 0.24);
+/** The looks' bits the shader reads, in `look.ts`'s order. */
+const WEAR = 1 << 2;
+const NIGHTS = (1 << 4) | (1 << 5);
+/** Old timber's silver and moss's green on an old roof. */
+const SILVER = d.vec3f(0.34, 0.32, 0.29);
+const MOSSED = d.vec3f(0.16, 0.19, 0.08);
 const PLAIN = Array.from({ length: PATTERNS }, () => ({ width: 1, height: 1, pixels: new Uint8Array([128, 0, 0, 255]) }));
 
 /**
@@ -518,6 +541,102 @@ export function create(
   const stale = root.createUniform(d.u32);
   /** The regions drawn, a bit each: a ring the eye stands too high over to see is left out. */
   const drawn = root.createUniform(d.u32, (1 << REGIONS) - 1);
+  /** The house a cell of the volume or the finest ring stands in, its roof's overhang included, or -1. */
+  const homeAt = (cell: d.v3f) => {
+    'use gpu';
+    let found = d.i32(-1);
+    const count = std.min(shown.$.dwellings.count, DWELLINGS);
+    for (let n = d.u32(0); n < count; n++) {
+      const home = shown.$.dwellings.homes[n]!;
+      const dx = cell.x - home.place.x;
+      const dz = cell.z - home.place.y;
+      const u = dx * home.axes.x + dz * home.axes.y;
+      const v = dx * home.axes.z + dz * home.axes.w;
+      if (u >= -1 && v >= -1 && u <= home.size.x && v <= home.size.y && cell.y >= home.place.z - 4 && cell.y <= home.place.w + home.size.x) found = d.i32(n);
+    }
+    return found;
+  };
+  /**
+   * A house's cell weathered by its age: rain splash dark along its foot, old timber silvered and
+   * old daub yellowed with a patch of fresh plaster, new work clean; an old roof greyed and mossed
+   * low down, with one row mended. The marks soften to their mean before they are finer than a pixel.
+   */
+  const weathered = (color: d.v3f, kind: number, at: d.v3f, axis: number, n: number, footprint: number) => {
+    'use gpu';
+    const home = shown.$.dwellings.homes[n]!;
+    const age = home.size.z;
+    const fine = std.saturate(1.5 - footprint * 5);
+    const uv = planeOf(at, axis);
+    const rise = at.y - home.place.z;
+    let out = d.vec3f(color);
+    if (axis !== 1 && (kind === Kind.plank || kind === Kind.daub || kind === Kind.cobble || kind === Kind.window || kind === Kind.adobe)) {
+      // Rain splash darkens a plinth's height of the wall's foot, its top edge ragged
+      const edge = 1.05 + 0.35 * perlin2d.sample(d.vec2f(uv.x * 1.3, home.seed * 31)) * fine;
+      const splash = 1 - std.smoothstep(edge - std.mix(0.5, 0.2, fine), edge, rise);
+      out = std.mix(out, out * std.select(d.vec3f(0.34, 0.29, 0.22), d.vec3f(0.62, 0.52, 0.42), kind === Kind.adobe), splash * (0.8 + 0.2 * age));
+    }
+    if (kind === Kind.plank) {
+      const grey = std.dot(out, d.vec3f(0.3, 0.55, 0.15));
+      out = std.mix(out * std.mix(1.12, 0.8, age), SILVER * (grey / 0.31), age * 0.75);
+    }
+    if (kind === Kind.daub || kind === Kind.adobe) {
+      out = std.mix(out * 1.12, out * d.vec3f(0.78, 0.66, 0.46), age);
+      // Patches of fresh plaster on an old wall, clustered, their edges sharp where the pixels are fine
+      const patch = perlin2d.sample(d.vec2f(uv.x * 0.3 + home.seed * 57, uv.y * 0.42 + home.seed * 13));
+      const fresh = std.smoothstep(0.16, 0.16 + std.mix(0.25, 0.03, fine), patch) * std.select(d.f32(0), d.f32(1), age > 0.35);
+      out = std.mix(out, color * d.vec3f(1.3, 1.3, 1.3), fresh);
+      // Rain runs down from under the eaves
+      const drip = std.smoothstep(home.place.w - 1.4, home.place.w, at.y) * (0.5 + 0.5 * perlin2d.sample(d.vec2f(uv.x * 2.1, 3.3 + home.seed * 7))) * fine;
+      out = out * (1 - drip * 0.4 * age);
+    }
+    if (kind === Kind.thatch || kind === Kind.tile || kind === Kind.slate || kind === Kind.shingle) {
+      const row = std.floor(at.y - home.place.w + 0.001);
+      const thatch = kind === Kind.thatch;
+      const young = out * std.select(d.vec3f(1.05, 1.05, 1.08), d.vec3f(1.14, 1.06, 0.82), thatch);
+      const old = out * std.select(d.vec3f(0.72, 0.75, 0.74), d.vec3f(0.55, 0.54, 0.5), thatch);
+      out = std.mix(young, old, age);
+      const low = 1 - std.smoothstep(1, 3, row);
+      const moss = std.saturate(perlin2d.sample(d.vec2f(at.x * 0.45 + home.seed * 9, at.z * 0.45)) * 2 + 0.2) * low * age;
+      out = std.mix(out, MOSSED * std.select(d.f32(0.9), d.f32(1.2), thatch), moss * 0.85);
+      // The mended row stands out fresh on an old roof
+      out = std.select(out, young * 1.06, row === home.mended && age > 0.4);
+    }
+    return out;
+  };
+  /**
+   * Cobbles on a square as stone sets, three to a cell in courses offset by half, each its own tone,
+   * dark joints between them; they even out to their mean before a set is finer than a pixel.
+   */
+  const setsOf = (color: d.v3f, xz: d.v2f, footprint: number) => {
+    'use gpu';
+    const fine = std.saturate(1.5 - footprint * 12);
+    const course = std.floor(xz.y * 3);
+    const along = xz.x * 3 + std.select(d.f32(0), d.f32(0.5), course % 2 === 1);
+    const set = d.vec2f(std.floor(along), course);
+    const inside = d.vec2f(along - set.x, xz.y * 3 - course);
+    randf.seed2(set + 0.37);
+    const tone = 0.62 + 0.62 * randf.sample();
+    const edge = std.min(std.min(inside.x, 1 - inside.x), std.min(inside.y, 1 - inside.y));
+    const joint = std.smoothstep(0.04, 0.13, edge);
+    // A set's face domes a little, lighter at its middle
+    const dome = 0.9 + 0.18 * std.saturate(edge * 4);
+    const laid = color * tone * dome * std.mix(0.3, 1, joint);
+    return std.mix(color * 0.82, laid, fine);
+  };
+  /** How a lit window of a house burns with the night looks on: dark where its room is, else its household's warmth. */
+  const litAt = (cell: d.v3f, n: number) => {
+    'use gpu';
+    const home = shown.$.dwellings.homes[n]!;
+    const dx = cell.x - home.place.x;
+    const dz = cell.z - home.place.y;
+    const u = d.i32(dx * home.axes.x + dz * home.axes.y);
+    const v = d.i32(dx * home.axes.z + dz * home.axes.w);
+    const course = d.i32(cell.y - home.place.z);
+    const bit = (((u * 7 + v * 13 + course * 5) % 32) + 32) % 32;
+    const on = d.f32((home.lit >>> d.u32(bit)) & 1);
+    const warmth = home.size.w;
+    return d.vec3f(1, 1.12 - 0.3 * warmth, 1.25 - 0.6 * warmth) * (on * shown.$.dwellings.level);
+  };
   let drawnNow = (1 << REGIONS) - 1;
   const counted = readback.create(root, draws, {
     bytes: true,
@@ -1254,7 +1373,10 @@ export function create(
         const off = std.abs(d.vec2f(trunk) + 0.5 - centre);
         const palm = tree.leaf === Kind.leaf && tree.tall === PALM_TALL;
         const fine = shown.$.twigs !== 0 && (palm || std.length(off) < TWIGS_FADE[1] + GROVE * 2);
-        const word = d.i32(recipes.wordOf(trunk, column)) | std.select(d.i32(CARRYING_ONLY), d.i32(0), fine);
+        // A felled tree's word is 0: nothing stands there to list
+        const grown = recipes.wordOf(trunk, column);
+        if (grown === 0) continue;
+        const word = d.i32(grown) | std.select(d.i32(CARRYING_ONLY), d.i32(0), fine);
         const at = std.atomicAdd(nearCount.$, 1);
         woodsListing.$.nearTrees[at] = d.vec4i(trunk.x, heightOf(column) + tree.rise, trunk.y, word);
       }
@@ -1922,7 +2044,7 @@ export function create(
     if (kind === Kind.wood && axis === 1) layer = SIDES;
     if (barky(kind)) layer = std.select(d.i32(Kind.wood), d.i32(Kind.bark), kind === Kind.palmBark);
     if (kind === Kind.frond) layer = Kind.fir;
-    if (built(kind)) layer = TOWN + d.i32(kind) - Kind.plank - std.select(0, 1, kind > Kind.window);
+    if (built(kind)) layer = TOWN + d.i32(kind) - Kind.plank - std.select(0, 1, kind > Kind.window) - std.select(0, 1, kind > Kind.path);
     if (kind === Kind.window) layer = Kind.lamp;
     if (kind === Kind.path) layer = Kind.soil;
     // Ground and leaves blend two turned, stretched readings of their pattern, so it never
@@ -1946,6 +2068,10 @@ export function create(
       detail = std.select(loose, pattern.x * 2, aligned);
     }
 
+    // The house a town's cell stands in, for its wear and its household's windows
+    const homeCell = std.floor(at - facing * 0.5);
+    let home = d.i32(-1);
+    if (built(kind) && region <= 1 && shown.$.dwellings.count > 0 && (shown.$.dwellings.looks & (WEAR | NIGHTS)) !== 0) home = homeAt(homeCell);
     const dry = d.f32((corner.shade >>> DRY_AT) & DRY_MASK) / DRY_MASK;
     let color = d.vec3f();
     if (nearMaterial) {
@@ -1995,9 +2121,11 @@ export function create(
       // A crown takes its grain from its painted leaves, not the pattern's
       const calm = std.select(d.f32(1), d.f32(0), leafy(kind));
       color *= std.max(1 + (detail - 1) * (std.select(2.8, 2.2, aligned) * calm), 0.35);
+      if (kind === Kind.cobble && axis === 1 && facing.y > 0) color = setsOf(color, at.xz, footprint);
       // Each block of the volume and the finest ring differs a little in tone from the next
       randf.seed3(std.floor(at - facing * 0.5));
       color *= 1 + (randf.sample() - 0.5) * 0.08 * (1 - parent) * std.select(d.f32(0), d.f32(1), level === 0);
+      if (home >= 0 && (shown.$.dwellings.looks & WEAR) !== 0) color = weathered(color, kind, at, axis, home, footprint);
     }
     let farRelief = d.f32(0);
     if (FAR_SHARE > 0) {
@@ -2111,7 +2239,11 @@ export function create(
     material.occlusion = (0.22 + 0.78 * creased * creased) * sky;
     if (kind === Kind.lamp) material.emission = d.vec3f(1.1, 0.48, 0.12) * (0.1 + pattern.y);
     // Far off a window's frame and panes blend to its mean glow
-    if (kind === Kind.window) material.emission = WINDOW_LIGHT * (shown.$.windows * std.mix(0.55, pattern.y, bumping));
+    if (kind === Kind.window) {
+      let household = d.vec3f(1);
+      if (home >= 0 && (shown.$.dwellings.looks & NIGHTS) !== 0) household = litAt(homeCell, home);
+      material.emission = WINDOW_LIGHT * household * (shown.$.windows * std.mix(0.55, pattern.y, bumping));
+    }
     let lit = d.vec3f();
     let leafSky = d.f32(1);
     if (leafing) {

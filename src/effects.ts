@@ -91,6 +91,26 @@ const vapour = (particle: particles.Particle, local: d.v2f) => {
   return d.vec4f(disc.xyz * light, disc.w * thins);
 };
 
+/**
+ * A puff of chimney smoke: grey, lit by the sky, thinning as it swells. It takes the sun only
+ * while the sun is up, as the day keeps its sunlight on until it is well under the horizon, and a
+ * lamp's light, such as the hearth's, at a share, so smoke over a town at night stays grey.
+ */
+const smoky = (particle: particles.Particle, local: d.v2f) => {
+  'use gpu';
+  const disc = particles.softDisc(particle, local);
+  const age = particle.age / particle.life;
+  const air = shading.settings();
+  const point = shading.Point();
+  point.position = d.vec3f(particle.position);
+  const sun = air.sunColor * (air.sunIntensity * shading.sunShare(point));
+  const sky = (air.skyTop + air.skyBottom) * (0.5 * air.skyIntensity);
+  const lamps = shading.incoming(particle.position) - sun - sky;
+  const risen = std.saturate(shading.towardsSun().y * 10);
+  const light = (sky + sun * risen + lamps * 0.4) * 0.3 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.7;
+  return d.vec4f(disc.xyz * light, disc.w * (1 - 0.75 * age));
+};
+
 /** A big charge's body: a dark iron ball, lit as it falls. */
 const iron = (particle: particles.Particle, local: d.v2f) => {
   'use gpu';
@@ -154,6 +174,15 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     shade: vapour,
     settings: { gravity: [0, 1.2, 0], drag: 0.9 },
   });
+  const smokes = particles.create(root, view, {
+    label: 'smoke',
+    capacity: 2048,
+    step: sim.step,
+    blend: 'over',
+    place: billow,
+    shade: smoky,
+    settings: { gravity: [0, 0.5, 0], drag: 0.6 },
+  });
   // A big charge's body as it falls, its plume and the ring of dust its blast drives out, recorded
   // only while one is about
   const shells = particles.create(root, view, {
@@ -177,7 +206,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     shade: air,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
-  const ordinary = [chips, dust, vapours, glints, winds];
+  const ordinary = [chips, dust, vapours, smokes, glints, winds];
   const withShells = [...ordinary, shells];
   const owned = [plumes, ...withShells];
   const gustAt: [number, number, number] = [0, 0, 0];
@@ -234,7 +263,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
   return {
     /** What the world hides: chips, dust, sparks, motes and fireflies. */
-    drawings: [chips.drawing, dust.drawing, vapours.drawing, glints.drawing],
+    drawings: [chips.drawing, dust.drawing, vapours.drawing, smokes.drawing, glints.drawing],
     /** A big charge's body, plume and ring of dust, while `heavy` says they are about. */
     heavyDrawings: [shells.drawing, plumes.cores, plumes.drawing] as const,
     get heavy() {
@@ -356,7 +385,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
     /** A puff of a chimney's or a hearth's smoke at a point, drifting downwind as `drift` says: a thin grey thread over time. */
     smoke(at: readonly number[], drift: readonly number[]) {
-      vapours.burst({ count: 1, position: [at[0]!, at[1]!, at[2]!], area: [0.15, 0.1, 0.15], velocity: [drift[0]!, 0.8, drift[1]!], scatter: 0.3, color: [0.24, 0.23, 0.22, 0.38], size: 0.45, life: 10 });
+      smokes.burst({ count: 1, position: [at[0]!, at[1]!, at[2]!], area: [0.2, 0.1, 0.2], velocity: [drift[0]!, 0.7, drift[1]!], scatter: 0.25, color: [0.36, 0.35, 0.34, 0.6], size: 0.75, life: 12 });
     },
 
     /** Spray where a fall lands at a point, as thick as `strength` from 0 to 1: a puff of mist that drifts up and spreads. */

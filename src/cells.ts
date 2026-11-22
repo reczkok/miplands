@@ -69,12 +69,16 @@ export const Kind = {
   cobble: 27,
   /** Earth worn bare by feet, along a town's paths. */
   path: 28,
+  /** Sun-dried earth, the walls and flat roofs of dry country. */
+  adobe: 29,
+  /** A roof of split wooden shingles, in the woods and on high ground. */
+  shingle: 30,
 } as const;
 
 /** Whether a kind is a town's building material, which the land never grows. */
 export const built = (kind: number) => {
   'use gpu';
-  return kind >= Kind.plank && kind <= Kind.path;
+  return kind >= Kind.plank && kind <= Kind.shingle;
 };
 
 /**
