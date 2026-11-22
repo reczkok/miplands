@@ -83,6 +83,8 @@ const REFILLS = [2, 0.75] as const;
 /** The most clearings and houses the fire is told of at once. */
 const CLEARINGS = 16;
 const HOUSES = 32;
+/** The readbacks that may be in flight when the houses are told again. */
+const READS_IN_FLIGHT = 2;
 
 /** The side of a chunk of the record of columns laid bare. */
 const BARE = 64;
@@ -454,6 +456,8 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       'use gpu';
       if (id.x >= GRID || id.y >= GRID) return;
       const i = index(id.xy);
+      // The houses were told again, in a new order: each one's catching counts afresh
+      if (i < HOUSES) std.atomicStore(counted.$[TILES * TILES + i], 0);
       const found = houseOf(columnOf(id.xy));
       const word = cell.$[i];
       if (found >= HOUSES || (word & (HOUSE | BURNT)) !== 0) return;
@@ -765,6 +769,8 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
   let refilledFor = 0;
   let refillIn = 0;
   let houses: House[] = [];
+  /** Readbacks still to pass over since the houses were told again. */
+  let rehomed = 0;
   let lit = 0;
   let out = 0;
   /** Whether the houses changed since their cells were laid. */
@@ -981,6 +987,7 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       });
       write();
       homed = true;
+      rehomed = READS_IN_FLIGHT;
     },
 
     /** Tells the fire the land changed from `x0, z0` up to `x1, z1`: it reads what lies on top there, bare or fuel. */
@@ -999,9 +1006,12 @@ export function create(root: TgpuRoot, { uniform, cells }: Grid, { view, wetAt, 
       if (told) {
         lit = told[TILES * TILES + HOUSES]!;
         out = told[TILES * TILES + HOUSES + 1]!;
-        houses.forEach((house, n) => {
-          if (house.caught === Infinity && told[TILES * TILES + n]! > 0) house.caught = fireTime;
-        });
+        // A count read back from before the houses were told again belongs to the old order
+        if (rehomed > 0) rehomed--;
+        else
+          houses.forEach((house, n) => {
+            if (house.caught === Infinity && told[TILES * TILES + n]! > 0) house.caught = fireTime;
+          });
         refillIn -= dt;
         if (refillIn <= 0) {
           refillIn = REFILLS[speed > 1 ? 1 : 0];

@@ -49,6 +49,7 @@ import * as wispsOf from './wisps.ts';
 import * as lightOf from './light.ts';
 import type { Characters } from './people.ts';
 import { terraceOf } from './terrace.ts';
+import * as tarnOf from './tarn.ts';
 import * as townOf from './town.ts';
 import * as dressingOf from './dressing.ts';
 import { dwellingsOf } from './households.ts';
@@ -169,6 +170,9 @@ const PIECE = 4000;
  */
 export const SPAWN = { position: [3850.5, 60, -2735.5], yaw: 0.35, pitch: 0.04 } as const;
 
+/** How many houses the tarn toy's town stands with when it is staged. */
+const STAGED = 9;
+
 /**
  * The light that glows: above the threshold, with a single bright texel eased down by its own
  * brightness, as Karis weights bloom's first taps, so one hot pixel never blooms into a blot.
@@ -267,6 +271,8 @@ export interface Options {
   readonly hamlet?: Pick<townOf.Needs, 'at'> & Pick<townOf.Options, 'uses' | 'leaveOut'> & { lamps?: boolean };
   /** Lets a star that lands in woods set them burning, with the light toy, as `?light&fire` asks. Default off. */
   readonly fire?: boolean;
+  /** Stages the tarn toy, a perched tarn over a dry town, and starts the player there, as `?light&town&water` asks. Default off. */
+  readonly water?: boolean;
 }
 
 /** A town's house as the fire burns it: the box round its shapes, from under its floor to its top. */
@@ -435,6 +441,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain);
+  const tarn = options.water && options.light
+    ? tarnOf.create({
+        blocks,
+        landAt: (x, z) => terrain.landAt(x, z),
+        pour: (x, z, poured) => fluid.pour(x, z, poured),
+        steam: (at) => effects.steam(at),
+      })
+    : undefined;
+  if (tarn) blocks.listen((x0, z0, x1, z1) => tarn.edited(x0, z0, x1, z1));
+  /** Whether the stage's town has been grown to the houses it stands with. */
+  let staged = false;
   // The toy needs the scene's put and fall, which follow; it reaches them through these
   const toy = options.light
     ? lightOf.create(root, {
@@ -446,13 +463,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         terrain,
         tallest: recipes.tallest,
         put: (x, y, z, kind) => put(x, y, z, kind),
-        fall: (at) => fall(at),
+        // A star that falls into the tarn swells it rather than blasting a crater
+        fall: (at) => (tarn?.holds(at) ? () => undefined : fall(at)),
         flare: (towards, light) => day.flare(towards, light),
-        // Lava pours once the water's window holds the crater
-        pour: (at) => fluid.depthsAt(at[0]!, at[2]!) !== undefined && fluid.pour(at[0]!, at[2]!, { reach: 8, lava: 3, seconds: 14 }),
+        // Lava pours once the water's window holds the crater; a star in the tarn has none
+        pour: (at) => !tarn?.holds(at) && fluid.depthsAt(at[0]!, at[2]!) !== undefined && fluid.pour(at[0]!, at[2]!, { reach: 8, lava: 3, seconds: 14 }),
         tell: (words) => options.tell?.(words),
-        spawn: SPAWN.position,
-        struck: (at) => fire?.ignite(at),
+        spawn: tarn ? tarnOf.STAGE.spawn.position : SPAWN.position,
+        site: tarn && tarnOf.STAGE.monument,
+        struck: (at) => {
+          if (!tarn?.struck(at)) fire?.ignite(at);
+        },
       })
     : undefined;
   const fire = fireGrid
@@ -481,7 +502,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           dusk: () => windowsLit,
           hour: () => day.hour,
           keepOut: (x, z) => dressing?.blocks(x, z) ?? false,
-          at: options.hamlet?.at,
+          at: options.hamlet?.at ?? (tarn && (() => (tarn.standing ? tarnOf.STAGE.hearth : undefined))),
+          water: tarn && ((x, z) => tarn.waterAt(x, z)),
+          quarryNear: tarn && tarnOf.STAGE.quarry,
         },
         { characters: options.characters, uses: options.hamlet?.uses, leaveOut: options.hamlet?.leaveOut },
       )
@@ -684,7 +707,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(fire ? [fire] : []), ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = options.stats ? performance.now() - compiling : 0;
 
-  const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
+  const spawn = benched ? recipesOf.BENCH_SPAWN : tarn ? tarnOf.STAGE.spawn : SPAWN;
   player.position.splice(0, 3, ...spawn.position);
   player.face(spawn.yaw, spawn.pitch);
   let selected: number = Kind.soil;
@@ -1011,7 +1034,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       // The sea's water lies outside the fluid's: its surface is the sea's
       const surface = Math.max(ground + (fluid.waterAt(x, z) ?? 0), ground < SEA ? SEA : -Infinity);
       motes.splash([x, surface, z], down);
-      bodies.ripple(x, surface, z, 1.2 + down * 0.08);
     } else if (player.grounded && !was.grounded && !player.swimming) {
       motes.landed([x, y, z], was.gliding ? Math.max(down, slide) : down, kind);
     } else if (!player.grounded && was.grounded && feet.rising > 0) {
@@ -1269,6 +1291,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     }
     fire?.update(frame.dt);
+    if (tarn) {
+      tarn.update(frame.dt);
+      if (tarn.changed) town?.watered();
+      // The stage's town stands grown, as the toy finds it
+      if (town?.laid && !staged) {
+        staged = true;
+        town.build(STAGED);
+      }
+    }
     // A house the fire burnt through is gone from the town, which lodges its people and rebuilds it
     if (fire && town?.laid) {
       for (const told of fire.houses) {
@@ -1384,6 +1415,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     dressing,
     /** The fire, with `?light&fire`. */
     fire,
+    /** The tarn toy, with `?light&town&water`. */
+    tarn,
     put,
     /** Brush mode's tools, which index.ts drives. */
     brushes,

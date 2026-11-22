@@ -1,4 +1,5 @@
 import { cameras, clock, environment, particles, shading, type Frame } from '@typegpu/kit';
+import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { WIND } from './air.ts';
 import * as billowsOf from './billows.ts';
@@ -20,7 +21,22 @@ const SLIDE = { every: 0.8, from: 3 } as const;
  * arc up and fall back; a foam ring on the surface spreading `spreads` times its size; and a
  * moment's spray.
  */
-const SPLASH = { drops: [14, 40], spreads: 5, foam: 1.6 } as const;
+const SPLASH = { drops: [14, 40], spreads: 5, foam: 1.8 } as const;
+/**
+ * A splash's ring of foam: broken into clumps `clumps` across its circle, a clump where the noise
+ * passes `broken`, and each clump into flecks `flecks` across its radius; its line wanders `wander`
+ * of its radius; `width` of its radius thick at first and at last; and the swell under it, its
+ * crest lit `crest` and its trough darkened `trough`.
+ */
+const RIPPLE = {
+  clumps: 5,
+  broken: [0, 0.3],
+  flecks: 22,
+  wander: 0.025,
+  width: [0.045, 0.012],
+  crest: 0.07,
+  trough: 0.06,
+} as const;
 /**
  * The foot of a fall churning `strength` from 0 to 1: `mist` puffs a second that roll out low over
  * the water away from the fall, `foam` patches a second sliding out on it, and `drops` glinting
@@ -185,15 +201,34 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       'use gpu';
       const t = particle.age / particle.life;
       const r = std.length(local);
-      // Broken by the billows into flecks, as foam is
-      const flecks = std.smoothstep(-0.15, 0.35, billows.billowAt(local * 2.6 + particle.seed * 9.1).x + 0.3 - 0.5 * t);
-      const band = std.smoothstep(0.6, 0.8, r) * (1 - std.smoothstep(0.86, 1, r));
-      const patch = std.smoothstep(1, 0.35, r);
-      const alpha = particle.color.w * std.mix(patch, band, particle.ring) * flecks * std.smoothstep(0, 0.06, t) * (1 - t) * (1 - t);
-      if (alpha <= 0.002) {
+      const fading = std.smoothstep(0, 0.06, t) * (1 - t) * (1 - t);
+      const lit = particle.color.xyz * litBy(d.vec3f(0, 1, 0), 0.5);
+      if (particle.ring < 0.5) {
+        // A patch, broken by the billows into flecks, as foam is
+        const flecks = std.smoothstep(-0.15, 0.35, billows.billowAt(local * 2.6 + particle.seed * 9.1).x + 0.3 - 0.5 * t);
+        const alpha = particle.color.w * std.smoothstep(1, 0.35, r) * flecks * fading;
+        if (alpha <= 0.002) {
+          std.discard();
+        }
+        return d.vec4f(lit * alpha, alpha);
+      }
+      // A ring: a thin line of foam broken into clumps along its length, thinning as it spreads
+      const around = perlin2d.sample((local / std.max(r, 1e-4)) * RIPPLE.clumps + particle.seed * 13.7 + t * 0.8);
+      const clumps = std.smoothstep(RIPPLE.broken[0], RIPPLE.broken[1], around + 0.1 * (1 - t));
+      const fine = perlin2d.sample(local * RIPPLE.flecks + particle.seed * 5.3);
+      const flecks = std.smoothstep(-0.2, 0.25, fine + 0.15 * (1 - t));
+      const width = std.mix(RIPPLE.width[0], RIPPLE.width[1], t);
+      const line = std.abs(r - 0.9 - around * RIPPLE.wander);
+      const foamed = particle.color.w * (1 - std.smoothstep(0, width, line)) * clumps * flecks * fading;
+      // The swell it rides: a lit crest just inside it and a soft trough ahead, so it moves as a wave
+      const swell = (1 - t) * (1 - t) * std.smoothstep(0, 0.08, t);
+      const crest = std.exp(-std.pow((r - 0.82) / 0.05, 2)) * RIPPLE.crest * swell;
+      const trough = std.exp(-std.pow((r - 0.97) / 0.04, 2)) * RIPPLE.trough * swell;
+      const alpha = foamed + trough;
+      if (alpha + crest <= 0.002) {
         std.discard();
       }
-      return d.vec4f(particle.color.xyz * litBy(d.vec3f(0, 1, 0), 0.5) * alpha, alpha);
+      return d.vec4f(lit * (foamed + crest), alpha);
     },
     settings: { gravity: [0, 0, 0], drag: 0.9 },
   });
@@ -270,9 +305,9 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         const [cos, sin, out] = [Math.cos(angle), Math.sin(angle), 1.6 + speed * 0.08 + Math.random()];
         bits.burst({ count: 1, position: [x + cos * 0.8, y + 0.1, z + sin * 0.8], area: [0.1, 0, 0.1], velocity: [cos * out, 4.5 + speed * 0.15 + Math.random() * 2, sin * out], scatter: 0.4, color: [0.92, 0.96, 1, 1], size: 0.022, life: 1.1, fields: { heat: 0, sheen: 1, shape: Shape.drop } });
       }
-      // A ring of foam lying on the water, spreading, and a patch where the body went in
-      foam.burst({ count: 1, position: [x, y + 0.04, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.95, 0.97, 1, 0.9], size: 0.7, life: SPLASH.foam, fields: { spread: SPLASH.spreads, ring: 1 } });
-      foam.burst({ count: 1, position: [x, y + 0.03, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.95, 0.97, 1, 0.7], size: 1.1, life: SPLASH.foam * 0.7, fields: { spread: 1.6, ring: 0 } });
+      // A thin ring of foam on the water, spreading, and a faint patch where the body went in
+      foam.burst({ count: 1, position: [x, y + 0.04, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.9], size: 0.7, life: SPLASH.foam, fields: { spread: SPLASH.spreads, ring: 1 } });
+      foam.burst({ count: 1, position: [x, y + 0.03, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.3], size: 0.5, life: 0.8, fields: { spread: 1.4, ring: 0 } });
       puffs.burst({ count: 4, position: [x, y + 0.4, z], area: [0.8, 0.1, 0.8], velocity: [0, 1.5, 0], scatter: 0.8, color: [0.92, 0.95, 0.98, 0.3], size: 0.35, life: 0.5, fields: { swell: 2, sheen: 1 } });
     },
 

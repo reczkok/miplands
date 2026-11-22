@@ -381,6 +381,8 @@ export interface Needs {
   pour: (at: readonly number[]) => boolean;
   tell: (words: string) => void;
   spawn: readonly number[];
+  /** The first monument's column, as a staged toy sets it; else the best footing near the spawn. */
+  site?: readonly [number, number];
   /** Hears of a star striking the land at a point, as it lands. Default nothing. */
   struck?: (at: readonly number[]) => void;
 }
@@ -389,7 +391,7 @@ export interface Needs {
 const SEEDED = (Math.imul(Math.round(SEED.x), 73856093) ^ Math.imul(Math.round(SEED.y), 19349663)) >>> 0;
 
 /** Creates the toy: its first monument stands once the land round the spawn is known. */
-export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, tallest, put, fall, flare, pour, tell, spawn, struck }: Needs) {
+export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, terrain, tallest, put, fall, flare, pour, tell, spawn, site: placed, struck }: Needs) {
   const core = meshes.icosphere({ radius: 1, segments: 1 });
   const round = meshes.icosphere({ radius: 1, segments: 3 });
   const pool = meshPool.create(root, meshPool.roomFor([core, round]));
@@ -502,7 +504,12 @@ export function create(root: TgpuRoot, { blocks, player, wisps, effects, day, te
     if (!blocks.ready || terrain.landAt(sx, sz) === undefined) return;
     const half = (BOX - 1) / 2;
     let best = { x: sx, z: sz, low: -Infinity };
-    for (let dz = -NEAR[1]; dz <= NEAR[1]; dz += 4) {
+    if (placed) {
+      if (!blocks.holds(placed[0], placed[1])) return;
+      best = { x: placed[0], z: placed[1], low: Infinity };
+      for (let z = -4; z <= 4; z++) for (let x = -4; x <= 4; x++) best.low = Math.min(best.low, terrain.landAt(placed[0] + x, placed[1] + z) ?? Infinity);
+    }
+    for (let dz = -NEAR[1]; dz <= NEAR[1] && !placed; dz += 4) {
       for (let dx = -NEAR[1]; dx <= NEAR[1]; dx += 4) {
         const out = Math.hypot(dx, dz);
         if (out < NEAR[0] || out > NEAR[1]) continue;

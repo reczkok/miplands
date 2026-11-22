@@ -231,9 +231,10 @@ const Events = d.struct({ written: d.atomic(d.u32), items: d.arrayOf(d.vec4i, RI
 /**
  * Water or lava poured on the columns within `reach` of a column, in cells a second each; lava
  * only on hot rock when `hot`. The water goes into the space of each column at height `y`, or
- * the one over a floor `y` lies less than a cell under.
+ * the one over a floor `y` lies less than a cell under. Water with a `top` over 0 tops the ground's
+ * space up to that surface and no higher.
  */
-const Pour = d.struct({ at: d.vec2i, reach: d.f32, water: d.f32, lava: d.f32, hot: d.u32, y: d.f32 });
+const Pour = d.struct({ at: d.vec2i, reach: d.f32, water: d.f32, lava: d.f32, hot: d.u32, y: d.f32, top: d.f32 });
 const Pours = d.struct({ count: d.u32, items: d.arrayOf(Pour, POURS) });
 
 /** The columns at the window's edge over which its water's drift fades to the far water's none. */
@@ -440,6 +441,7 @@ interface Running {
   water: number;
   lava: number;
   hot: boolean;
+  top: number;
   left: number;
   /** Seconds of steps it has been held back for, since it last ran. */
   held: number;
@@ -1239,7 +1241,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const pour = poured.$.items[n];
         const off = d.vec2f(thread.xy - pour.at);
         if (std.dot(off, off) > pour.reach * pour.reach) continue;
-        if (pour.water > 0 && pouredInto(slot, ground, pour.y) === 0) water += STEP * pour.water;
+        if (pour.water > 0 && pouredInto(slot, ground, pour.y) === 0) water += std.select(STEP * pour.water, std.clamp(pour.top - ground - water, 0, STEP * pour.water), pour.top > 0);
         if (pour.hot === 0 || (here.flags & HEATED) !== 0) welled += STEP * pour.lava;
       }
       const laked = (here.flags & LAKED) !== 0;
@@ -1586,7 +1588,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       for (let n = d.u32(0); n < poured.$.count; n++) {
         const pour = poured.$.items[n];
         const off = d.vec2f(column - pour.at);
-        if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && farPouredInto(own, lid, pour.y) === 0) water += STEP * pour.water;
+        if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && farPouredInto(own, lid, pour.y) === 0) water += std.select(STEP * pour.water, std.clamp(pour.top - bed.$[own.x * COLUMNS + lid] - water, 0, STEP * pour.water), pour.top > 0);
       }
       if (water < WET) water -= STEP * DRIES;
       water = std.max(water, 0);
@@ -2018,7 +2020,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
   const running: Running[] = [];
   const pouring: Running[] = [];
-  const pourUpload = { count: 0, items: Array.from({ length: POURS }, () => ({ at: d.vec2i(), reach: 0, water: 0, lava: 0, hot: 0, y: 0 })) };
+  const pourUpload = { count: 0, items: Array.from({ length: POURS }, () => ({ at: d.vec2i(), reach: 0, water: 0, lava: 0, hot: 0, y: 0, top: 0 })) };
   const probePoint = d.vec2i();
 
   /** The window's least tile when it last took its columns. */
@@ -2371,12 +2373,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      * less than a cell over it, its highest without. With `hot`, lava wells only from hot rock, a volcano's. Lava pours
      * only in the window. Returns whether it runs: past 16 running at once, a pour is refused. A
      * pour held back for 30 seconds of steps by a tile past the window that is never stepped is
-     * dropped, and calls `dropped`.
+     * dropped, and calls `dropped`. With `top`, the water tops each column's ground space up to that
+     * surface and pours none past it.
      */
-    pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; lava?: number; hot?: boolean; y?: number; dropped?: () => unknown }) {
+    pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; lava?: number; hot?: boolean; y?: number; top?: number; dropped?: () => unknown }) {
       if (running.length >= POURS) return false;
-      const { seconds, reach = 0.5, water = 0, lava = 0, hot = false, y = SKY / 2, dropped } = options;
-      const pour: Running = { at: [Math.floor(x), Math.floor(z)], reach, water, lava, hot, left: seconds, held: 0, y, dropped };
+      const { seconds, reach = 0.5, water = 0, lava = 0, hot = false, y = SKY / 2, top = 0, dropped } = options;
+      const pour: Running = { at: [Math.floor(x), Math.floor(z)], reach, water, lava, hot, top, left: seconds, held: 0, y, dropped };
       running.push(pour);
       // Whoever steps a column pours on it: the window's tiles take slots, the tiles past it wake
       sourcedTiles(pour, (bx, bz) => {
@@ -2659,6 +2662,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           item.lava = pour?.lava ?? 0;
           item.hot = pour?.hot ? 1 : 0;
           item.y = pour?.y ?? 0;
+          item.top = pour?.top ?? 0;
         }
         pours.write(pourUpload);
       }

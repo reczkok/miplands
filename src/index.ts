@@ -87,7 +87,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, fire: query.has('fire'), looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, fire: query.has('fire'), water: town && query.has('water'), looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],

@@ -100,6 +100,9 @@ const OUT = REMOTE + 8;
 /** Game hours a store stays empty before another hand takes up an axe, sickle or pick, the most hands a store calls, and the stock that counts as empty and as filled again. */
 const EMPTY_FOR = 12;
 const HANDS = 3;
+/** How deep standing water may be for people and barrows to wade it, and past how far from the hearth the water is fetched by a line of carriers. */
+const WADE = 0.3;
+const CARRY = { far: 55, hands: 5 };
 /** The most hands a hard-pressed trade takes: woodcutters ranging out to the woodlot, masons cutting for a town of stone. */
 const PRESSED = 5;
 const EMPTY = [2, 6] as const;
@@ -182,9 +185,11 @@ const REBUILD_AT = 9;
 const MILL_AT = 10;
 const CHAPEL_AT = 14;
 const REBUILD_EVERY = 30;
-/** Hours a burnt house's footings lie before the town builds on them again, and the lodgers a house takes in past its own. */
+/** Hours a burnt house's footings lie before the town builds on them again, or anything else after the last house burnt; and the lodgers a house takes in past its own. */
 const RUIN_LIES = 24;
 const LODGERS = 1;
+/** The first of the town, its builders and carriers, who stay by the hearth with no roof left, to build it again. */
+const CAMP = 6;
 /** How near a doorway someone opens its door, in cells, and how fast it swings, in radians a second. */
 const DOOR_NEAR = 1.5;
 const DOOR_SWING = 3.2;
@@ -213,6 +218,10 @@ export interface Needs {
   keepOut?: (x: number, z: number) => boolean;
   /** Where to lay the hearth, as a shot does to found a town at a chosen site; else near the first monument. */
   at?: () => { x: number; z: number } | undefined;
+  /** The settled surface of standing water over a column above the sea's, a tarn's or a pond's, or undefined. Default none. */
+  water?: (x: number, z: number) => number | undefined;
+  /** Where to cut the quarry, as a staged toy sets it; else the best face within reach of the hearth. */
+  quarryNear?: { x: number; z: number };
 }
 
 export interface Options {
@@ -407,7 +416,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   let hours = 0;
   let hourWas: number | undefined;
   /** How many fell trees and cut reed, and the game hours the woodpile and the reed rack have stood empty. */
-  const hands = { wood: 1, reed: 1, mason: 1 };
+  const hands = { wood: 1, reed: 1, mason: 1, water: 1 };
   const emptyFor = { logs: 0, reed: 0, stone: 0 };
   /** The common building going up, those standing, and the store the granary holds the harvest in once it stands. */
   let works: Works | undefined;
@@ -419,6 +428,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   const rebuilt: Plot[] = [];
   /** Burnt houses' plots, their footings left, and the hour each burnt; and the people who left the town for want of room, the last to have come. */
   const ruins: { plot: Plot; at: number }[] = [];
+  /** The hour the last house burnt: the town starts nothing new for `RUIN_LIES` after, so it builds nothing into a fire still burning. */
+  let burntAt = -Infinity;
   const away = new Set<number>();
   /** How far each house's door stands open. */
   const doors = new Map<House, number>();
@@ -467,9 +478,10 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     for (let n = 0; n < 16; n++) {
       const [ux, uz] = [Math.cos((n / 16) * Math.PI * 2), Math.sin((n / 16) * Math.PI * 2)];
       for (let out = from; out <= SHORE[1] && (!best || out < best.away); out += 2) {
-        const h = terrain.landAt(Math.round(x + ux * out), Math.round(z + uz * out));
+        const [wx, wz] = [Math.round(x + ux * out), Math.round(z + uz * out)];
+        const h = terrain.landAt(wx, wz);
         if (h === undefined) break;
-        if (h <= SEA) {
+        if (h <= SEA || (needs.water?.(wx, wz) ?? -Infinity) > h + WADE) {
           best = { x: Math.round(x + ux * out), z: Math.round(z + uz * out), away: out };
           break;
         }
@@ -596,7 +608,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
 
   // Walking: round houses and a cell about them, the site's scaffold, the woodpile, the fire, trees and water
   const heightAt = (x: number, z: number) => groundAt(x, z);
-  const wet = (x: number, z: number) => groundAt(x, z) <= SEA;
+  /** Whether water stands too deep to wade over a column: the sea's, or a tarn's or pond's settled surface. */
+  const wet = (x: number, z: number) => groundAt(x, z) <= SEA || (needs.water?.(x, z) ?? -Infinity) > groundAt(x, z) + WADE;
   /** The columns no one walks through, as the houses, the site, the fire and the woodpile stand now. */
   const fence = new Set<number>();
   function refence() {
@@ -1131,7 +1144,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
    * Takes a house that burnt out of the town: its household and its lights go, its cells above the
    * footing with whatever stood on them, leaving charred stumps of its corner and door posts; its
    * people lodge with the houses left, one to a house, and the rest leave the town until a house is
-   * built for them. The town builds on the footing again once it has lain `RUIN_LIES` hours.
+   * built for them. The town starts nothing for `RUIN_LIES` hours after the last house burns, then
+   * builds on the footings first.
    */
   function burn(house: House) {
     const t = town!;
@@ -1158,9 +1172,10 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     blocks.stamp([gone, stumps]);
     groundOf(plot);
     ruins.push({ plot, at: hours });
+    burntAt = hours;
     // Lodgers where there is room, one to a house; the last to have come leave
     const room = t.houses.filter((other) => other !== site?.house && dwelt(other.plot.use ?? 'cottage')).length * (PER_HOUSE + LODGERS);
-    for (let n = walkers.figures.length - 1; n >= 0 && walkers.figures.length - away.size > room; n--) away.add(n);
+    for (let n = walkers.figures.length - 1; n >= CAMP && walkers.figures.length - away.size > Math.max(room, CAMP); n--) away.add(n);
     refence();
     retask();
     return true;
@@ -1299,6 +1314,9 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     refence();
     retask();
   }
+
+  /** How many carry water: a line of them while the water is far and the town has no well, else one. */
+  const thirst = () => (town?.shore && town.shore.away > CARRY.far && !civics.some((planned) => planned.kind === 'well') ? CARRY.hands : 1);
 
   /** Has everyone take a task again, a few a frame. */
   const retask = () => walkers.figures.forEach((_, n) => pending.add(n));
@@ -1563,12 +1581,17 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
   function findQuarry(): Quarry | undefined {
     const t = town!;
     const [hx, hz] = hearthCell();
+    // Near where a staged toy sets it, else in a ring round the hearth
+    const near = needs.quarryNear;
+    const [cx, cz, reach] = near ? [Math.floor(near.x), Math.floor(near.z), 12] : [hx, hz, STONE_WITHIN];
     let best: { x: number; z: number; d: Point; score: number } | undefined;
-    for (let dz = -STONE_WITHIN; dz <= STONE_WITHIN; dz += 2) {
-      for (let dx = -STONE_WITHIN; dx <= STONE_WITHIN; dx += 2) {
+    for (let dz = -reach; dz <= reach; dz += 2) {
+      for (let dx = -reach; dx <= reach; dx += 2) {
         const out = Math.hypot(dx, dz);
-        if (out < SQUARE + 10 || out > STONE_WITHIN) continue;
-        const [x, z] = [hx + dx, hz + dz];
+        if ((!near && out < SQUARE + 10) || out > reach) continue;
+        const [x, z] = [cx + dx, cz + dz];
+        // A staged quarry keeps its bench off the water
+        if (near && [[0, 0], [6, 0], [-6, 0], [0, 6], [0, -6]].some(([sx, sz]) => wet(x + sx!, z + sz!))) continue;
         if (t.taken.has(columnKey(x, z)) || trodden.has(columnKey(x, z)) || built(topAt(x, z) ?? 0)) continue;
         // Well clear of the houses, so no roof or wall counts as a face
         let clear = true;
@@ -1831,8 +1854,8 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       hearth: true,
     };
     // The trades the building calls for first, each up to as many hands as its store calls for: a farmer to each field, a hauler for each mason so the stone cut reaches the town, as many at the workshop as it has places
-    const trades: Role[] = ['wood', 'mason', 'haul', 'farm', 'reed', 'wood', 'mason', 'haul', 'farm', 'craft', 'fish', 'water', 'reed', 'wood', 'mason', 'haul', 'farm', 'craft', 'hearth', 'errand', 'fish', 'wood', 'mason', 'haul', 'farm', 'reed', 'wood', 'mason', 'haul', 'hearth', 'errand', 'errand'];
-    const most: Partial<Record<Role, number>> = { farm: fields.length, wood: hands.wood, reed: hands.reed, mason: hands.mason, haul: hands.mason, craft: shop?.stands.length ?? 0 };
+    const trades: Role[] = ['wood', 'mason', 'water', 'haul', 'water', 'farm', 'water', 'reed', 'wood', 'mason', 'haul', 'farm', 'craft', 'fish', 'water', 'reed', 'wood', 'mason', 'haul', 'farm', 'craft', 'hearth', 'errand', 'fish', 'wood', 'mason', 'haul', 'farm', 'reed', 'wood', 'mason', 'haul', 'hearth', 'errand', 'errand'];
+    const most: Partial<Record<Role, number>> = { farm: fields.length, wood: hands.wood, reed: hands.reed, mason: hands.mason, haul: hands.mason, craft: shop?.stands.length ?? 0, water: hands.water };
     const taken: Partial<Record<Role, number>> = {};
     for (let k = 0; roles.length < count && k < trades.length * 4; k++) {
       const role = trades[k % trades.length]!;
@@ -1917,7 +1940,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       return { kind: 'stand', line: [...walk(from, cellAt(...spot), 0.5).line, spot], face: [hx, hz], working: true, carry: 'none' };
     }
     if (phase === 'meal') return { ...(ring(n, count, 3.6) as walkersOf.Stand), working: false, carry: 'basket' };
-    if (phase === 'errand') {
+    if (phase === 'errand' && t.houses.length) {
       const door = t.houses[(n * 5) % t.houses.length]!;
       return { kind: 'shuttle', line: walk(doorCell(door), hearthCell(), SQUARE - 0.5).line, lead: walk(from, doorCell(door)).line, out: 'none', home: 'none' };
     }
@@ -2329,7 +2352,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       }
     }
     const well = civics.find((planned) => planned.kind === 'well');
-    if (role === 'water' && well) {
+    if (role === 'water' && well && t.houses.length) {
       // From the well to a door with a full bucket, drawing it first
       const door = t.houses[(n * 3 + days) % t.houses.length]!;
       const at = well.stands[0]!.at;
@@ -2342,7 +2365,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
     }
     // Nothing for their trade to do now: they look again in a while
     if (role !== 'hearth' && role !== 'errand') idle.add(n);
-    if (role !== 'hearth' && n % 2 === 0) {
+    if (role !== 'hearth' && n % 2 === 0 && t.houses.length) {
       const door = t.houses[(n * 7) % t.houses.length]!;
       return { kind: 'shuttle', line: walk(doorCell(door), hearthCell(), SQUARE - 0.5).line, lead: walk(from, doorCell(door)).line, out: figure.seed < 0.5 ? 'basket' : 'none', home: 'none' };
     }
@@ -2483,6 +2506,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
       hands.wood = HANDS;
     }
     findShore();
+    hands.water = thirst();
     stores = {
       logs: store(ROOM.logs, START.logs, props.pile('logs', t.spots.logs.at, t.spots.logs.alongX, ROOM.logs)),
       stone: store(ROOM.stone, quarry ? START.stone : 0, props.pile('stone', t.spots.stone.at, t.spots.stone.alongX, ROOM.stone)),
@@ -2606,7 +2630,7 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
           unfelled.splice(unfelled.indexOf(tree), 1);
           chop(tree);
         }
-        if (!site && !works && growing) {
+        if (!site && !works && growing && hours - burntAt >= RUIN_LIES) {
           // A common building when the town has grown to it, then a house rebuilt when stone is spare, else a new one
           const next = nextWorks();
           if (next && next !== 'short') {
@@ -2759,6 +2783,20 @@ export function create(root: TgpuRoot, needs: Needs, options: Options) {
      * left or leave, and the town builds on the footing again later. Says whether it was the town's.
      */
     burn: (house: House) => (town ? burn(house) : false),
+
+    /**
+     * Tells the town the standing water changed, as a tarn's settling does: it finds its shore
+     * again, how many fetch water, and every way round or across the water.
+     */
+    watered() {
+      const t = town;
+      if (!t) return;
+      t.shore = shoreFrom(t.hearth[0], t.hearth[2]);
+      t.shoreWay = t.shore ? walk(hearthSide([t.shore.x, t.shore.z]), [t.shore.x, t.shore.z], 1.5).line : [];
+      hands.water = thirst();
+      refence();
+      retask();
+    },
 
     /** Limits the land the town may build on, as a shot does to stage a stall; `undefined` frees all its footprint. */
     only(where: ((x: number, z: number) => boolean) | undefined) {
