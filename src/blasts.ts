@@ -30,6 +30,16 @@ export function cellNoise(x: number, y: number, z: number, seed: number) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
+/** Smooth noise from -1 to 1 over cells `scale` across, the same for the same seed: `cellNoise` at its lattice's corners, eased between. */
+export function smoothNoise(x: number, z: number, scale: number, seed: number) {
+  const [fx, fz] = [x / scale, z / scale];
+  const [ix, iz] = [Math.floor(fx), Math.floor(fz)];
+  const [tx, tz] = [fx - ix, fz - iz].map((t) => t * t * (3 - 2 * t)) as [number, number];
+  const at = (dx: number, dz: number) => cellNoise(ix + dx, 0, iz + dz, seed) * 2 - 1;
+  const [a, b, c, e] = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+  return a + (b - a) * tx + (c - a) * tz + (a - b - c + e) * tx * tz;
+}
+
 /**
  * Stamps of the cells in a box around `centre`, `reach` cells to each side and `down` and `up`
  * under and over it, one to each kind and mode in `stamps`: `which` tells, from a cell's offset

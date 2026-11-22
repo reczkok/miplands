@@ -3,6 +3,7 @@ import { meshes } from '@typegpu/kit/geometry';
 import { type TgpuRoot } from 'typegpu';
 import { mat3, quat } from 'wgpu-matrix';
 import type { Blocks } from './blocks.ts';
+import type { Edge } from './edges.ts';
 import { WHEEL_OUT } from './buildings.ts';
 import { Kind, SEA } from './cells.ts';
 import { householdOf, NEAR_LEVEL, plotRandom, windowLight } from './households.ts';
@@ -193,6 +194,9 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
   /** The houses and site last dressed. */
   let built: House[] = [];
   let siteWas: House | undefined;
+  /** The water's edges laid at the town, dressed with its houses. */
+  let edges: readonly Edge[] = [];
+  let edgesWere: readonly Edge[] = [];
   /** The yards laid, each with its house, its middle and its depth. */
   let placed: { house: House; middle: V3; depth: number }[] = [];
   /** Where the lanterns hang, for `night-b`'s pools. */
@@ -1060,6 +1064,11 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
       groups.push({ at: [mx, house.floor, mz], rows: group, hidden: false });
       dress(house);
     }
+    for (const edge of edges) {
+      group = [];
+      groups.push({ at: edge.at, rows: group, hidden: false });
+      for (const row of edge.rows) add(box, row.at, turned(row.yaw), row.size, row.color, row.roughness);
+    }
     group = undefined;
     if (looks('yards')) {
       if (!laid.houses.some((house) => house.plot.use === 'well')) well(laid);
@@ -1089,6 +1098,10 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     kit: (house: House) => kits.get(house),
     /** Each water wheel's hub and the way its axle runs out from the mill's side, for shots. */
     wheels: () => wheels.map(({ hub, axle }) => ({ hub, axle })),
+    /** Dresses the water's edges, from `edges.plan`, at the next update; their cells the caller stamps. */
+    setEdges(laid: readonly Edge[]) {
+      edges = laid;
+    },
     /** How many rows it holds, for shots. */
     get rows() {
       return set.count;
@@ -1107,9 +1120,10 @@ export function create<Id>(root: TgpuRoot, blocks: Blocks, lamps?: Lamps<Id>) {
     update(laid: Laid | undefined, dusk: number, eye: readonly number[], dt = 0) {
       if (!laid) return;
       const site = laid.site?.house;
-      if (site !== siteWas || laid.houses.length !== built.length || laid.houses.some((house, n) => built[n] !== house)) {
+      if (edges !== edgesWere || site !== siteWas || laid.houses.length !== built.length || laid.houses.some((house, n) => built[n] !== house)) {
         built = [...laid.houses];
         siteWas = site;
+        edgesWere = edges;
         rebuild(laid);
       }
       // Fine work shows near; past `FADE` the cells and stand-ins carry the building

@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
 import { Kind, SEA } from '../src/cells.ts';
-import { cellOf, columnKey, dwelt, middleOf, STYLES, type House, type Use } from '../src/houses.ts';
-import { knollTally, WHEEL_OUT } from '../src/buildings.ts';
+import { boxShape, cellOf, columnKey, dwelt, middleOf, STYLES, type House, type Use } from '../src/houses.ts';
+import { knollTally, WHEEL_OUT, type Land } from '../src/buildings.ts';
+import { Mode, type Shape } from '../src/blocks.ts';
+import { plan, type Edge } from '../src/edges.ts';
 import { ALPINE, SNOW } from '../src/land.ts';
 import { PARTS, type Characters } from '../src/people.ts';
 import { facing } from '../src/player.ts';
@@ -831,6 +833,338 @@ async function shootSite(name: SiteName, site: Found, looks: string[]) {
         return { hour: golden, eye: eye.map(Math.round), target: target.map(Math.round) };
       });
     }
+    /**
+     * `edges`: the water's edges benched beside the town, on ground carved as the water would leave
+     * it: a drained stone shelf for the ford, a blasted basin filled to its level for the pond, and a
+     * tarn cut through its rim twice, a sill keeping a reserve and a spillway emptying it. Each is
+     * planned with `edges.plan` on the cells as they stand, stamped, dressed, and shot at street
+     * height and from 200 up.
+     */
+    const benchEdges = async () => {
+      const fluid = loam.fluid;
+      let seed = 0x9e3779b9;
+      const random = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      await hoverAt([hx, hy + 20, hz]);
+      await until(() => !blocks.working, 900);
+      const ground = (x: number, z: number) => blocks.ground(x, z);
+      const land: Land = { ground, surface: (x, z) => blocks.get(x, ground(x, z) - 1, z), tree: (x, z) => loam.terrain.treeAt(x, z) === true };
+      const built = new Set(laid.houses.flatMap((house) => [...house.columns]));
+      const busy = (x: number, z: number) =>
+        built.has(columnKey(x, z)) || land.tree(x, z) || (loam.dressing?.blocks(x, z) ?? false) || blocks.get(x, ground(x, z) - 1, z) === Kind.path || (fluid.waterAt(x, z) ?? 0) > 0.05 || ground(x, z) <= SEA + 1;
+      const disc = (cx: number, cz: number, r: number) => {
+        const cells: [number, number][] = [];
+        for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dz * dz <= r * r) cells.push([Math.floor(cx) + dx, Math.floor(cz) + dz]);
+        return cells;
+      };
+      const heights = (cells: [number, number][]) => {
+        const gs = cells.map(([x, z]) => ground(x, z)).sort((a, b) => a - b);
+        return { low: gs[0]!, high: gs.at(-1)!, middle: gs[Math.floor(gs.length / 2)]! };
+      };
+      const clear = (cells: [number, number][]) => cells.every(([x, z]) => blocks.holds(x, z) && !busy(x, z));
+      const spots: { x: number; z: number; r: number }[] = [];
+      const apart = (x: number, z: number, r: number) => spots.every((s) => Math.hypot(s.x - x, s.z - z) > s.r + r + 6);
+      const DIRS = Array.from({ length: 8 }, (_, k) => [Math.round(Math.cos((k * Math.PI) / 4) * 100) / 100, Math.round(Math.sin((k * Math.PI) / 4) * 100) / 100] as const);
+      /** A flat spot `r` across, 18 to 50 out from the hearth, nearest first. */
+      const flatSpot = (r: number, rough: number) => {
+        for (let far = 18 + r; far <= 54; far += 2) {
+          for (let k = 0; k < 32; k++) {
+            const b = (k / 32) * Math.PI * 2;
+            const [x, z] = [Math.floor(hx + Math.cos(b) * far), Math.floor(hz + Math.sin(b) * far)];
+            if (!apart(x, z, r)) continue;
+            const cells = disc(x, z, r + 2);
+            if (!clear(cells)) continue;
+            const { low, high } = heights(cells);
+            if (high - low > rough) continue;
+            spots.push({ x, z, r });
+            return { x, z };
+          }
+        }
+        return undefined;
+      };
+      /** A tarn's spot: flat behind a lip whose ground falls away ahead of it, the tarn behind it. */
+      const tarnSpot = (r: number, least: number) => {
+        let best: { x: number; z: number; out: readonly [number, number]; fall: number } | undefined;
+        for (let far = 18; far <= 54; far += 2) {
+          for (let k = 0; k < 32; k++) {
+            const b = (k / 32) * Math.PI * 2;
+            const [lx, lz] = [Math.floor(hx + Math.cos(b) * far), Math.floor(hz + Math.sin(b) * far)];
+            for (const out of DIRS) {
+              const [cx, cz] = [lx - out[0] * r, lz - out[1] * r];
+              if (!apart(cx, cz, r + 6)) continue;
+              const cells = disc(cx, cz, r + 1);
+              if (!clear(cells)) continue;
+              const { low, high, middle } = heights(cells);
+              if (high - low > 3) continue;
+              const ahead = [10, 12, 14, 16].map((s) => [Math.floor(lx + out[0] * s), Math.floor(lz + out[1] * s)] as const);
+              if (!ahead.every(([x, z]) => blocks.holds(x, z) && !built.has(columnKey(x, z)))) continue;
+              const fall = middle - ahead.reduce((sum, [x, z]) => sum + ground(x, z), 0) / ahead.length;
+              if (fall >= least && (!best || fall > best.fall)) best = { x: cx, z: cz, out, fall };
+            }
+          }
+          if (best) break;
+        }
+        if (best) spots.push({ x: best.x, z: best.z, r: r + 8 });
+        return best;
+      };
+      const carve: Shape[] = [];
+      /** A box of cells, every one laid. */
+      const solidBox = (min: V3, size: V3, kind: number, mode: number) => {
+        const shape = boxShape(min, size, kind, mode);
+        shape.bits.fill(0xffffffff);
+        return shape;
+      };
+      const cut = (cells: [number, number, number, number][]) => {
+        // Each column cut down to `floor`, and clear over its ground, so no tree standing on it is left in the air
+        for (const [x, z, floor, top] of cells) if (top > floor) carve.push(solidBox([x, floor, z], [1, top + 16 - floor, 1], Kind.air, Mode.all));
+      };
+      const notes: Record<string, unknown> = {};
+      type EyeAt = readonly [number, number, V3];
+      const sites: {
+        name: string;
+        edge: () => Edge;
+        focus: V3;
+        /** Each still's name and its eyes in order, given the piece as planned. */
+        stills: { name: string; eyes: (edge: Edge) => EyeAt[] }[];
+        /** The water poured in up to `surface`, and a thin run kept pouring at `run` while it is shot. */
+        pour?: { x: number; z: number; reach: number; columns: [number, number][]; surface: number; run?: readonly [number, number] };
+      }[] = [];
+      const ringAround = (at: V3, radii: number[], toward: number) =>
+        radii.flatMap((r) => [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6, 2.2, -2.2, Math.PI].map((turn): EyeAt => [at[0] + Math.cos(toward + turn) * r, at[2] + Math.sin(toward + turn) * r, at]));
+
+      // The tarns first, where the ground falls away enough under the cut to take its water off
+      for (const [name, drop] of [['sill', 2], ['spillway', 6]] as const) {
+        const r = 7;
+        const spot = tarnSpot(r, 4) ?? tarnSpot(r, -Infinity);
+        if (!spot) {
+          notes[name] = { missing: true };
+          continue;
+        }
+        const { x: cx, z: cz, out } = spot;
+        const basin = disc(cx, cz, r).filter(([x, z]) => Math.hypot(x + 0.5 - cx, z + 0.5 - cz) < r - 0.2 + random() * 0.6);
+        const rim = heights(disc(cx, cz, r + 1)).middle;
+        const was = rim - 1;
+        const level = was - drop;
+        const deepest = name === 'sill' ? 5 : 10;
+        cut(basin.map(([x, z]) => [x, z, rim - 2 - Math.round((deepest - 2) * (1 - Math.hypot(x + 0.5 - cx, z + 0.5 - cz) / r)), ground(x, z)]));
+        const lip = [Math.floor(cx + out[0] * (r - 0.5)), Math.floor(cz + out[1] * (r - 0.5))] as const;
+        const half = name === 'sill' ? 3 : 1;
+        const across = [-out[1], out[0]] as const;
+        const column = (s: number, side: number) => [Math.floor(lip[0] + 0.5 + out[0] * s + across[0] * side), Math.floor(lip[1] + 0.5 + out[1] * s + across[1] * side)] as const;
+        // The cut through the rim, its floor where the sill's course goes or at the spillway's level, then
+        // past it one clean face down to an apron as low as the land ahead
+        const base = Math.min(level - 2, ...[12, 14, 16, 18].map((s) => ground(...column(s, 0))));
+        const cells = new Map<number, [number, number, number, number]>();
+        for (let s = -2; s <= 20; s += 0.5) {
+          const wide = s < 4 ? half : half + 5;
+          for (let side = -wide; side <= wide; side++) {
+            const [x, z] = column(s, side);
+            const floor = s < 4 ? (name === 'sill' ? level - 1 : level) : base;
+            const had = cells.get(columnKey(x, z));
+            if (!had || floor < had[2]) cells.set(columnKey(x, z), [x, z, floor, ground(x, z)]);
+          }
+        }
+        cut([...cells.values()]);
+        const bed = basin.map(([x, z]) => [x, z] as [number, number]);
+        const focus: V3 = [lip[0] + 0.5, level, lip[1] + 0.5];
+        sites.push({
+          name,
+          focus,
+          // From the apron below, looking back up the face at the lip, the tarn behind it; else on the rim beside the cut
+          stills: [
+            {
+              name: 'street',
+              eyes: (edge) => {
+                const lipAt: V3 = [edge.marks.lip![0], level + 1, edge.marks.lip![2]];
+                return [
+                  ...[14, 12, 16, 10].flatMap((k) => [2, -2, 0, 4, -4].map((side): EyeAt => [lip[0] + 0.5 + out[0] * k + across[0] * side, lip[1] + 0.5 + out[1] * k + across[1] * side, lipAt])),
+                  ...[3, 5, 7].flatMap((far) => [1, -1].flatMap((hand) => [0, 3, -2].map((k): EyeAt => [lip[0] + 0.5 + across[0] * hand * (half + far) + out[0] * k, lip[1] + 0.5 + across[1] * hand * (half + far) + out[1] * k, edge.marks.channel!]))),
+                ];
+              },
+            },
+          ],
+          pour: { x: cx - out[0] * 2, z: cz - out[1] * 2, reach: 2, columns: bed, surface: level - 0.15, run: [lip[0] - out[0] * 2, lip[1] - out[1] * 2] },
+          edge: () => plan('outfall', { land, water: bed.filter(([x, z]) => ground(x, z) < was), level, was, lip, out, toward: [hx, hz] }, random),
+        });
+      }
+      // The pond: a blasted basin, its level a cell under the ground round it
+      {
+        const r = 7;
+        const spot = flatSpot(r, 3);
+        if (!spot) notes.pond = { missing: true };
+        else {
+          const { x: cx, z: cz } = spot;
+          const basin = disc(cx, cz, r).filter(([x, z]) => Math.hypot(x + 0.5 - cx, z + 0.5 - cz) < r - 0.6 + random() * 1.2);
+          const rim = heights(disc(cx, cz, r + 1)).middle;
+          const level = rim - 1;
+          cut(basin.map(([x, z]) => [x, z, rim - 1 - Math.round(3 * (1 - Math.hypot(x + 0.5 - cx, z + 0.5 - cz) / r)), ground(x, z)]));
+          const toTown = Math.atan2(hz - cz, hx - cx);
+          sites.push({
+            name: 'pond',
+            focus: [cx, level, cz],
+            stills: [
+              // From the town's side of the bank, a little round either way
+              { name: 'street', eyes: () => [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2].flatMap((turn) => [r + 6, r + 4, r + 8].map((far): EyeAt => [cx + Math.cos(toTown + turn) * far, cz + Math.sin(toTown + turn) * far, [cx, level, cz]])) },
+              // The dipping step from the bank, three-quarter on
+              { name: 'step', eyes: (edge) => (edge.marks.step ? ringAround(edge.marks.step, [4.5, 5.5, 6.5], Math.atan2(edge.marks.step[2] - cz, edge.marks.step[0] - cx) + 0.6) : []) },
+            ],
+            pour: { x: cx, z: cz, reach: r - 2, columns: basin, surface: level - 0.2 },
+            edge: () => plan('pond', { land, water: basin.filter(([x, z]) => ground(x, z) < level), level, toward: [hx, hz], age: 15 }, random),
+          });
+        }
+      }
+      // The ford: a drained arm three cells down with water standing shallow over its bed, a cell
+      // deeper along its low side
+      {
+        const spot = flatSpot(9, 3) ?? flatSpot(9, 5);
+        if (!spot) notes.ford = { missing: true };
+        else {
+          const { x: cx, z: cz } = spot;
+          const toTown = Math.atan2(hz - cz, hx - cx);
+          const across = [Math.cos(toTown), Math.sin(toTown)] as const;
+          const along = [-across[1], across[0]] as const;
+          const rim = heights(disc(cx, cz, 9)).middle;
+          const arm = new Map<number, [number, number, number, number]>();
+          for (let s = -11; s <= 11; s += 0.5) {
+            for (let t = -4; t <= 4; t += 0.5) {
+              const [x, z] = [Math.floor(cx + along[0] * s + across[0] * t), Math.floor(cz + along[1] * s + across[1] * t)];
+              arm.set(columnKey(x, z), [x, z, rim - (t < -1.5 ? 4 : 3), ground(x, z)]);
+            }
+          }
+          cut([...arm.values()]);
+          const water = [...arm.values()].map(([x, z]) => [x, z] as [number, number]);
+          sites.push({
+            name: 'ford',
+            focus: [cx, rim - 2, cz],
+            stills: [
+              {
+                name: 'street',
+                // Down the approach from the town's bank along the crossing, then from the bank beside it
+                eyes: (edge) => [
+                  ...[9, 11].flatMap((far) => [1.5, -1.5, 3, -3, 0].map((side): EyeAt => [cx + across[0] * far + along[0] * side, cz + across[1] * far + along[1] * side, edge.marks.crossing!])),
+                  ...ringAround(edge.marks.crossing!, [8, 10], toTown + 0.9),
+                ],
+              },
+            ],
+            pour: { x: cx, z: cz, reach: 4, columns: water, surface: rim - 2.4 },
+            edge: () => plan('ford', { land, water, level: rim - 2, toward: [hx, hz], from: [cx - across[0] * 9, cz - across[1] * 9], to: [cx + across[0] * 9, cz + across[1] * 9] }, random),
+          });
+        }
+      }
+      notes.spots = sites.map((site) => ({ name: site.name, at: site.focus.map(Math.round) }));
+      blocks.stamp(carve);
+      await until(() => !blocks.working, 1800);
+      await frames(30);
+      // Planned on the cells as they now stand, stamped and dressed
+      const laidEdges = sites.map((site) => ({ site, edge: site.edge() }));
+      blocks.stamp(laidEdges.flatMap(({ edge }) => edge.shapes));
+      loam.dressing?.setEdges(laidEdges.map(({ edge }) => edge));
+      await until(() => !blocks.working, 1800);
+      await frames(30);
+      // The water poured in to its surface, topped up as it settles
+      for (const site of sites) {
+        const p = site.pour;
+        if (!p) continue;
+        for (let round = 0; round < 5; round++) {
+          const short = p.columns.reduce((sum, [x, z]) => sum + Math.max(0, p.surface - ground(x, z) - (fluid.waterAt(x, z) ?? 0)), 0);
+          if (short < p.columns.length * 0.08) break;
+          const under = disc(p.x, p.z, Math.floor(p.reach)).length;
+          const rate = 2;
+          fluid.pour(p.x, p.z, { water: rate, reach: p.reach, seconds: short / under / rate });
+          await frames(Math.ceil((short / under / rate) * 30) + 240, 1 / 30);
+        }
+        const surface = p.columns.filter(([x, z]) => (fluid.waterAt(x, z) ?? 0) > 0.1).map(([x, z]) => ground(x, z) + fluid.waterAt(x, z)!);
+        notes[`${site.name}-water`] = { surface: p.surface, settled: surface.length ? Math.round((surface.reduce((a, b) => a + b, 0) / surface.length) * 10) / 10 : undefined, wet: surface.length, of: p.columns.length };
+      }
+      // A thin run over each cut, poured in behind its lip, running a few seconds before the water stops
+      const runs = sites.filter((site) => site.pour?.run);
+      for (const site of runs) fluid.pour(site.pour!.run![0], site.pour!.run![1], { water: 0.6, reach: 1, seconds: 30 });
+      if (runs.length) await frames(240, 1 / 30);
+      loam.freezeWater();
+      day.hour = 10.5;
+      loam.expose(undefined);
+      for (const { site, edge } of laidEdges) {
+        notes[site.name] = { ...(notes[site.name] as object), shapes: edge.shapes.length, cells: edge.shapes.reduce((sum, shape) => sum + shape.size[0] * shape.size[1] * shape.size[2], 0), rows: edge.rows.length, at: edge.at.map(Math.round), marks: Object.fromEntries(Object.entries(edge.marks).map(([k, v]) => [k, v.map(Math.round)])) };
+        const [fx, fy, fz] = site.focus;
+        for (const still of site.stills) {
+          // Street height: the first eye on dry ground with nothing solid or standing on the line to its aim
+          let chosen: { eye: V3; target: V3 } | undefined;
+          for (const [x, z, aim] of still.eyes(edge)) {
+            const [cx, cz] = [Math.floor(x), Math.floor(z)];
+            if (!blocks.holds(cx, cz) || (fluid.waterAt(cx, cz) ?? 0) > 0.2) continue;
+            // Clear of the houses and what stands round them
+            if (disc(cx, cz, site.name === 'pond' ? 2 : 4).some(([hx2, hz2]) => built.has(columnKey(hx2, hz2)))) continue;
+            const eye: V3 = [x, ground(cx, cz) + 1.7, z];
+            if (blocks.solid(cx, Math.floor(eye[1]), cz) || things(x, eye[1], z)) continue;
+            let blocked = false;
+            for (let n = 0; n < 24 && !blocked; n++) {
+              const f = (n / 24) * 0.85;
+              const [px, py, pz] = [eye[0] + (aim[0] - eye[0]) * f, eye[1] + (aim[1] - eye[1]) * f, eye[2] + (aim[2] - eye[2]) * f];
+              blocked = blocks.solid(Math.floor(px), Math.floor(py), Math.floor(pz)) || things(px, py, pz);
+            }
+            if (blocked) continue;
+            chosen = { eye, target: aim };
+            break;
+          }
+          if (!chosen) continue;
+          const { target } = chosen;
+          player.position.splice(0, 3, chosen.eye[0], chosen.eye[1] - (player.eye[1] - player.position[1]), chosen.eye[2]);
+          lookAt(target);
+          loam.settle();
+          await frames(70, 1 / 60);
+          lookAt(target);
+          await frames(10, 1 / 60);
+          keep(`edges/${name}-${site.name}-${still.name}`, await pixelsOf(s.shot.root, s.shot.surface.texture));
+          (notes[site.name] as Record<string, unknown>)[still.name] = chosen.eye.map((v) => Math.round(v * 10) / 10);
+        }
+        // From 200 up, 40 off on the sun's side, so the piece stays inside the fluid's window round the eye
+        const sun = toSun(10.5);
+        const sunward = Math.atan2(sun[2], sun[0]);
+        const ups = process.env.EDGE_UPS ? process.env.EDGE_UPS.split(',').map(Number) : [200];
+        for (const up of ups) {
+          const eye: V3 = [fx + Math.cos(sunward) * up * 0.2, fy + up, fz + Math.sin(sunward) * up * 0.2];
+          loam.holdAt([fx, fy, fz]);
+          player.position.splice(0, 3, eye[0], eye[1] - (player.eye[1] - player.position[1]), eye[2]);
+          lookAt([fx, fy, fz]);
+          loam.settle();
+          await until(() => blocks.ready && !blocks.working, 600);
+          await frames(70, 1 / 60);
+          lookAt([fx, fy, fz]);
+          await frames(10, 1 / 60);
+          keep(`edges/${name}-${site.name}-air${up === 200 ? '' : up}`, await pixelsOf(s.shot.root, s.shot.surface.texture));
+          (notes[site.name] as Record<string, unknown>)[`map${up}`] = { height: loam.terrain.heightAt(fx, fz), ground: blocks.holds(Math.floor(fx), Math.floor(fz)) ? blocks.ground(Math.floor(fx), Math.floor(fz)) : undefined, eye: player.eye.map(Math.round) };
+        }
+        loam.holdAt(undefined);
+        await hoverAt([fx, fy + 20, fz]);
+      }
+      // `EDGE_COST=1`: the steady frame at the pond's street eye with the edges' rows dressed and without, in turns
+      const pondEye = (notes.pond as { street?: V3 } | undefined)?.street;
+      if (process.env.EDGE_COST === '1' && pondEye) {
+        const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
+        const pond = laidEdges.find(({ site }) => site.name === 'pond')!.site;
+        await hoverAt(pondEye);
+        lookAt([pond.focus[0], pond.focus[1], pond.focus[2]]);
+        if (loam.frozen.town) loam.freezeTown();
+        const rounds: Record<'with' | 'without', { cpu: number; gpu: number }[]> = { with: [], without: [] };
+        for (let round = 0; round < 6; round++) {
+          const dressed = round % 2 === 0;
+          loam.dressing?.setEdges(dressed ? laidEdges.map(({ edge }) => edge) : []);
+          loam.settle();
+          await frames(120, 1 / 60);
+          const times = [];
+          for (let n = 0; n < 120; n++) times.push(await s.shot.timed());
+          rounds[dressed ? 'with' : 'without'].push({ cpu: median(times.map((t) => t[0])), gpu: median(times.map((t) => t[1])) });
+        }
+        const of = (list: { cpu: number; gpu: number }[]) => ({ record: Number(median(list.map((r) => r.cpu)).toFixed(2)), wait: Number(median(list.map((r) => r.gpu)).toFixed(2)) });
+        notes.cost = { eye: pondEye.map(Math.round), rows: loam.dressing?.rows, with: of(rounds.with), without: of(rounds.without), rounds };
+      }
+      return notes;
+    };
+    if (VIEWS.includes('edges')) notes.edges = await step(`${name}-edges`, benchEdges, 1_200_000);
     if (VIEWS.includes('wheel')) notes.wheel = await step(`${name}-wheel`, wheelClip, 300_000);
     if (VIEWS.includes('approach')) notes.approach = await step(`${name}-approach`, approach, 600_000);
     // `cost` times the street, the air and the eye 300 up instead of shooting them

@@ -447,6 +447,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         landAt: (x, z) => terrain.landAt(x, z),
         pour: (x, z, poured) => fluid.pour(x, z, poured),
         steam: (at) => effects.steam(at),
+        land: { ground: (x, z) => blocks.ground(x, z), surface: (x, z) => blocks.get(x, blocks.ground(x, z) - 1, z), tree: (x, z) => terrain.treeAt(x, z) === true },
+        hour: () => day.hour,
+        edges: (laid) => dressing?.setEdges(laid),
       })
     : undefined;
   if (tarn) blocks.listen((x0, z0, x1, z1) => tarn.edited(x0, z0, x1, z1));
@@ -505,6 +508,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           at: options.hamlet?.at ?? (tarn && (() => (tarn.standing ? tarnOf.STAGE.hearth : undefined))),
           water: tarn && ((x, z) => tarn.waterAt(x, z)),
           quarryNear: tarn && tarnOf.STAGE.quarry,
+          crossing: tarn && ((x, z) => tarn.crossing(x, z)),
+          ...(tarn && tarnOf.TOWN),
         },
         { characters: options.characters, uses: options.hamlet?.uses, leaveOut: options.hamlet?.leaveOut },
       )

@@ -46,6 +46,12 @@ const BAND: V = [0.3, 0.22, 0.1];
 const SCALES: V = [0.42, 0.47, 0.52];
 const HANDLE: V = [0.36, 0.25, 0.13];
 const STEEL: V = [0.22, 0.22, 0.24];
+/** The water in a full bucket, a barrow's boards and its wheel. */
+const DRAWN: V = [0.16, 0.34, 0.42];
+const BOARDS: V = [0.4, 0.27, 0.14];
+const WHEEL: V = [0.12, 0.08, 0.05];
+/** The rows a figure's load or tool takes at most: a yoke, and a rope, bucket and water at each end. */
+const ITEMS = 7;
 /** The tools of the trades, held in the right hand; the loads carried. */
 const TOOLS = new Set<Carry>(['axe', 'pick', 'hoe', 'sickle', 'rod']);
 /**
@@ -72,14 +78,14 @@ export function create(root: TgpuRoot, count: number, characters: Characters) {
   const pool = meshPool.create(root, { ...meshPool.roomFor([cube, ...partsOf.flat()]), decode: characters.decode });
   const box = pool.add(cube);
   const added = partsOf.map((parts) => parts.map((part) => pool.add(part)));
-  const set_ = instances.create(root, pool, { capacity: count * (PARTS.length + 3) });
+  const set_ = instances.create(root, pool, { capacity: count * (PARTS.length + ITEMS) });
   const { position, rotation, scale, color, emission } = set_.fields;
   const DARK: V = [0, 0, 0];
 
-  /** Each person's rows: its body's parts, then three for what it carries. */
+  /** Each person's rows: its body's parts, then `ITEMS` for what it carries. */
   const rows = Array.from({ length: count }, (_, n) => ({
     body: added[n % added.length]!.map((model) => set_.add(model, { scale: 0 })),
-    items: [0, 1, 2].map(() => set_.add(box, { scale: 0 })),
+    items: Array.from({ length: ITEMS }, () => set_.add(box, { scale: 0 })),
   }));
   const shown = Array.from({ length: count }, () => false);
 
@@ -120,7 +126,7 @@ export function create(root: TgpuRoot, count: number, characters: Characters) {
    * way in the world.
    */
   function item(rowsOf: Id[], f: Figure, hand: V, shoulder: V, grip: V, handle: V, crown: V) {
-    const [a, b, c] = rowsOf as [Id, Id, Id];
+    const [a, b, c, e, g, h, i] = rowsOf as [Id, Id, Id, Id, Id, Id, Id];
     for (const id of rowsOf) scale.set(id, 0, 0, 0);
     quat.fromAxisAngle(UP, f.heading, turn);
     /** A point `t` along the handle from the grip, and `s` across it in the swing's plane. */
@@ -131,22 +137,48 @@ export function create(root: TgpuRoot, count: number, characters: Characters) {
       return set(into, grip[0] + ux * t + cx * s, grip[1] + uy * t + cy * s, grip[2] + uz * t + cz * s);
     };
     const tip = vec();
+    if (f.carry === 'bucket' || f.carry === 'yoke') {
+      // A yoke across the shoulders, a bucket on a rope at each end, full of water coming home
+      const k = looks('people') ? BIG.item : 1.15;
+      const sway = Math.sin(f.phase) * f.moving * 0.05;
+      quat.fromAxisAngle(UP, f.heading + Math.PI / 2, spin);
+      const [sx, sy, sz] = [shoulder[0] - side[0] * 0.18, shoulder[1] + 0.06, shoulder[2] - side[2] * 0.18];
+      put(a, set(p, sx, sy, sz), spin, 0.08, 0.08, 1.7);
+      tinted(a, HANDLE);
+      for (const [rope, pail, water, out] of [[b, c, e, 0.78], [g, h, i, -0.78]] as const) {
+        const [ex, ez] = [sx + side[0] * out + fwd[0] * sway, sz + side[2] * out + fwd[2] * sway];
+        put(rope, set(p, ex, sy - 0.25, ez), turn, 0.03, 0.5, 0.03);
+        tinted(rope, BAND);
+        put(pail, set(p, ex, sy - 0.66, ez), turn, 0.36 * k, 0.36 * k, 0.36 * k);
+        tinted(pail, STAVES);
+        if (f.carry === 'yoke') continue;
+        put(water, set(p, ex, sy - 0.66 + 0.17 * k, ez), turn, 0.3 * k, 0.04, 0.3 * k);
+        tinted(water, DRAWN);
+      }
+      return;
+    }
+    if (f.carry === 'barrow') {
+      // A barrow pushed ahead: a tray of boards on a wheel, its handles in the hands, stones heaped in it
+      const roll = f.phase * 0.8;
+      put(a, at(f, 0, 0.62, 1.2, p), turn, 0.8, 0.34, 1.0);
+      tinted(a, BOARDS);
+      quat.fromAxisAngle(side, roll, local);
+      quat.multiply(local, turn, spin);
+      put(b, at(f, 0, 0.27, 1.82, p), spin, 0.14, 0.52, 0.52);
+      tinted(b, WHEEL);
+      lay(c, hand, at(f, 0.32, 0.66, 0.72, q), 0.07, 0.07, HANDLE);
+      lay(e, grip, at(f, -0.32, 0.66, 0.72, q), 0.07, 0.07, HANDLE);
+      put(g, at(f, 0.12, 0.92, 1.05, p), turn, 0.36, 0.3, 0.34);
+      put(h, at(f, -0.14, 0.9, 1.38, q), turn, 0.32, 0.28, 0.36);
+      tinted(g, QUARRIED);
+      tinted(h, QUARRIED);
+      return;
+    }
     if (looks('people')) {
       const k = BIG.item;
       if (f.carry === 'beam') {
         put(a, shoulder, turn, 0.2, 0.2, 3.1);
         tinted(a, TIMBER);
-        return;
-      }
-      if (f.carry === 'bucket') {
-        // A yoke across the shoulders, a bucket hanging at each end
-        quat.fromAxisAngle(UP, f.heading + Math.PI / 2, spin);
-        put(a, set(p, shoulder[0] - side[0] * 0.18, shoulder[1] + 0.05, shoulder[2] - side[2] * 0.18), spin, 0.07, 0.07, 1.5);
-        tinted(a, HANDLE);
-        for (const [id, out] of [[b, 0.55], [c, -0.9]] as const) {
-          put(id, set(q, shoulder[0] + side[0] * out, shoulder[1] - 0.55, shoulder[2] + side[2] * out), turn, 0.3 * k, 0.34 * k, 0.3 * k);
-          tinted(id, STAVES);
-        }
         return;
       }
       if (f.carry === 'basket') {
@@ -188,12 +220,6 @@ export function create(root: TgpuRoot, count: number, characters: Characters) {
           put(id, set(q, hand[0] + side[0] * s, hand[1] - 0.24, hand[2] + side[2] * s), turn, 0.07, 0.34, 0.12);
           tinted(id, SCALES);
         }
-        break;
-      case 'bucket':
-        put(a, set(p, hand[0], hand[1] - 0.22, hand[2]), turn, 0.3, 0.32, 0.3);
-        put(b, set(q, hand[0], hand[1] - 0.12, hand[2]), turn, 0.33, 0.05, 0.33);
-        tinted(a, STAVES);
-        tinted(b, IRON);
         break;
       case 'basket':
         put(a, set(p, hand[0], hand[1] - 0.15, hand[2]), turn, 0.4, 0.26, 0.32);
@@ -254,12 +280,13 @@ export function create(root: TgpuRoot, count: number, characters: Characters) {
       if (name === 'leg-left') swing = stride * SWING.leg;
       if (name === 'leg-right') swing = -stride * SWING.leg;
       if (name === 'arm-left') {
-        swing = onShoulder ? -2.3 : f.carry === 'stone' ? -1.15 : f.carry === 'none' || tool ? -stride * SWING.arm : f.carry === 'basket' ? (big ? -2.9 : -0.9) : f.carry === 'bucket' && big ? -2.6 : -0.25;
+        swing = onShoulder ? -2.3 : f.carry === 'stone' ? -1.15 : f.carry === 'barrow' ? -0.55 : f.carry === 'bucket' || f.carry === 'yoke' ? -2.6 : f.carry === 'none' || tool ? -stride * SWING.arm : f.carry === 'basket' ? (big ? -2.9 : -0.9) : -0.25;
         // Both hands to the haft of a chopping axe or pick
         if (f.working && (f.carry === 'axe' || f.carry === 'pick')) swing = -1.5 - 0.9 * work;
       }
       if (name === 'arm-right') {
         if (f.carry === 'stone') swing = -1.15;
+        else if (f.carry === 'barrow') swing = -0.55;
         else if (!tool) swing = f.working ? -1.4 - 0.5 * work : stride * SWING.arm;
         else if (!f.working) swing = -2.5;
         else if (f.carry === 'axe' || f.carry === 'pick') swing = -1.5 - 0.9 * work;

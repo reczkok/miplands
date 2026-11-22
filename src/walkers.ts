@@ -9,7 +9,7 @@
  * a bucket, a lantern, a basket or a catch of fish; or the tool of a trade, an axe, a pick, a hoe,
  * a sickle, a rod or a hammer.
  */
-export type Carry = 'none' | 'beam' | 'log' | 'stone' | 'sheaf' | 'bucket' | 'lantern' | 'basket' | 'fish' | 'axe' | 'pick' | 'hoe' | 'sickle' | 'rod' | 'hammer';
+export type Carry = 'none' | 'beam' | 'log' | 'stone' | 'barrow' | 'sheaf' | 'bucket' | 'yoke' | 'lantern' | 'basket' | 'fish' | 'axe' | 'pick' | 'hoe' | 'sickle' | 'rod' | 'hammer';
 
 export interface Figure {
   x: number;
@@ -35,8 +35,9 @@ export type Line = readonly (readonly [number, number])[];
  * Walk `lead` to the start of `line`, then `line` out and back for good, carrying `out` on the way
  * out and `home` on the way back. At the start it works `work` seconds with `tool`, facing `face`,
  * then takes a load with `pick`: none yet, and it waits there; `'again'`, and it works again
- * first. At the end it leaves the load with `drop`. A load taken and never left goes back by
- * `lost` when the task changes.
+ * first. At the end it leaves the load with `drop` and rests `rest` seconds, or a while. A load
+ * taken and never left goes back by `lost` when the task changes. `pace` walks it at one speed,
+ * so people sent out together stay together.
  */
 export interface Shuttle {
   kind: 'shuttle';
@@ -50,6 +51,8 @@ export interface Shuttle {
   pick?: () => boolean | 'again';
   drop?: () => void;
   lost?: () => void;
+  rest?: number;
+  pace?: number;
 }
 
 /** Walk `line` once, then stand at its end, `y` up if given, facing `face`, working or not; or go `inside`, as through a door. */
@@ -92,6 +95,7 @@ const LANTERNS = 0.35;
 /** How often someone waiting at an empty pile looks again, in seconds. */
 const RECHECK = 1;
 
+const speedOf = (walker: Walker) => (walker.task?.kind === 'shuttle' && walker.task.pace) || walker.speed;
 const workOf = (task: Shuttle) => (typeof task.work === 'function' ? task.work() : (task.work ?? 0));
 
 const lengthsOf = (line: Line) => {
@@ -181,7 +185,7 @@ export function create(random: () => number) {
           // Rested at the line's end: back along it
           if (walker.wait <= 0 && task.kind === 'shuttle' && !walker.leading && walker.along >= total) walker.way = -1;
         } else {
-          walker.along += walker.way * walker.speed * dt;
+          walker.along += walker.way * speedOf(walker) * dt;
           if (walker.leading && walker.along >= total) {
             // At the start of its line: on to it
             walker.leading = false;
@@ -197,7 +201,7 @@ export function create(random: () => number) {
             walker.along = total;
             if (walker.loaded) task.drop?.();
             walker.loaded = false;
-            walker.wait = RESTS[0] + random() * (RESTS[1] - RESTS[0]);
+            walker.wait = task.rest ?? RESTS[0] + random() * (RESTS[1] - RESTS[0]);
           } else if (walker.along >= total) {
             walker.along = total;
           }
@@ -207,7 +211,7 @@ export function create(random: () => number) {
         figure.working = working;
         figure.inside = there && task.kind === 'stand' && task.inside === true;
         if (working) figure.phase += dt * 5;
-        figure.phase += ((walker.speed * dt) / STRIDE) * Math.PI * 2 * figure.moving;
+        figure.phase += ((speedOf(walker) * dt) / STRIDE) * Math.PI * 2 * figure.moving;
         const [x, z, heading] = pointOn(walker);
         figure.x = x;
         figure.z = z;
