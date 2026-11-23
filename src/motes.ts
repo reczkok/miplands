@@ -45,12 +45,6 @@ const RIPPLE = {
 const FALL = { mist: 4, foam: 4, drops: 30, out: 1.6, size: [1, 1.8], life: [2.5, 3.5], swell: 2.4 } as const;
 /** All the falls together throw at most this many a second, however many cells churn. */
 const FALLS = { mist: 10, foam: 14, drops: 90 } as const;
-/**
- * A star striking: `debris` lumps of hot rock thrown up out of a crater `radius` across, glowing
- * as they cool over their flight, and a ring of `dust` puffs rolling out over its rim. On water,
- * a column of steam boils up for `boils` seconds, `steam` puffs a second at first.
- */
-const STRIKE = { debris: 110, throw: [26, 40], dust: 70, ring: 30, steam: 26, boils: 4 } as const;
 /** How much brighter a mist puff glows looking toward the sun through it, and how tight that glow is. */
 const SHEEN = { gain: 0.45, tight: 4 } as const;
 
@@ -64,8 +58,7 @@ const Puff = particles.schema('Puff', {
   sheen: d.f32,
 });
 const Bit = particles.schema('Bit', {
-  /** How hot it glows at birth, cooling over its life; how much it glints, water's 1; its `Shape`. */
-  heat: d.f32,
+  /** How much it glints, water's 1; its `Shape`. */
   sheen: d.f32,
   shape: d.f32,
 });
@@ -104,8 +97,8 @@ const litBy = (normal: d.v3f, wrap: number) => {
 
 /**
  * Creates the motes the world kicks up: dust and turf under a landing and a takeoff, a splash on
- * water, mist, foam and spray at the foot of falls, and the debris, dust and steam of a star's
- * strike. They draw with the world's airborne things.
+ * water, mist, foam and spray at the foot of falls, and the dust at the foot of a pillar as it
+ * rises. They draw with the world's airborne things.
  */
 export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const sim = clock.fixedStep({ step: 1 / 60 });
@@ -115,7 +108,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     particles.create(root, view, {
       label,
       capacity,
-      // A strike's ring of dust is a burst a puff
       bursts: 160,
       particle: Puff,
       step: sim.step,
@@ -151,8 +143,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       settings: { gravity: [0, 0.3, 0], drag },
     });
   const puffs = puffsOf('mote puffs', 2048, 1.3);
-  // Steam keeps its rise far longer than dust
-  const steam = puffsOf('mote steam', 1024, 0.3);
   const bits = particles.create(root, view, {
     label: 'mote bits',
     capacity: 3072,
@@ -174,14 +164,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       }
       const t = particle.age / particle.life;
       const normal = std.normalize(ballAt(local * std.select(d.f32(1), d.f32(0.6), chip)));
-      // Water glints where the ball turns the sun to the eye; hot rock glows as it cools
+      // Water glints where the ball turns the sun to the eye
       const half = std.normalize(shading.towardsSun() + cameras.towards(cameras.current.$, particle.position));
       const air = shading.settings();
       const glint = air.sunColor * (air.sunIntensity * 0.5 * particle.sheen * std.pow(std.saturate(std.dot(normal, half)), 16));
-      const cooled = particle.heat * (1 - t) * (1 - t);
-      const glow = d.vec3f(1.6, 0.5, 0.1) * cooled + d.vec3f(1.4, 1.1, 0.6) * (cooled * cooled);
       const alpha = std.smoothstep(1, 0.7, across) * (1 - std.smoothstep(0.7, 1, t)) * particle.color.w;
-      return d.vec4f((particle.color.xyz * litBy(normal, 0.2) + glint + glow) * alpha, alpha);
+      return d.vec4f((particle.color.xyz * litBy(normal, 0.2) + glint) * alpha, alpha);
     },
     settings: { gravity: [0, -20, 0], drag: 0.35 },
   });
@@ -232,12 +220,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
     settings: { gravity: [0, 0, 0], drag: 0.9 },
   });
-  const systems = [puffs, steam, bits, foam];
+  const systems = [puffs, bits, foam];
   /** What all the falls asked to throw since the last frame, and the share of it they may. */
   const asked = { mist: 0, foam: 0, drops: 0 };
   const share = { mist: 1, foam: 1, drops: 1 };
-  /** The steam columns boiling up from strikes on water: where, how wide, and the seconds left. */
-  const columns: { at: [number, number, number]; radius: number; left: number }[] = [];
 
   /** Landing dust off ground of a kind: its own colour toward a pale dry dust, paler for snow and sand. */
   const dustOf = (kind: number): [number, number, number] => {
@@ -264,17 +250,17 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const blade = COLORS[Kind.grass]!;
       // Sunlit blade tips, paler than the sward they fly over, and seeds paler still
       const lifted = { ...thrown, velocity: [0, 4 + speed * 0.15, 0] as [number, number, number] };
-      bits.burst({ count: flung, position, ...lifted, color: [blade.x * 1.5 + 0.08, blade.y * 1.35 + 0.06, blade.z * 1.2, 1], size: 0.16, life: 0.9, variance: 0.3, fields: { heat: 0, sheen: 0, shape: Shape.blade } });
-      bits.burst({ count: flung, position, ...lifted, color: [0.95, 0.88, 0.6, 1], size: 0.03, life: 1, variance: 0.3, fields: { heat: 0, sheen: 0, shape: Shape.drop } });
+      bits.burst({ count: flung, position, ...lifted, color: [blade.x * 1.5 + 0.08, blade.y * 1.35 + 0.06, blade.z * 1.2, 1], size: 0.16, life: 0.9, variance: 0.3, fields: { sheen: 0, shape: Shape.blade } });
+      bits.burst({ count: flung, position, ...lifted, color: [0.95, 0.88, 0.6, 1], size: 0.03, life: 1, variance: 0.3, fields: { sheen: 0, shape: Shape.drop } });
     } else {
       const own = COLORS[kind] ?? COLORS[Kind.soil]!;
-      bits.burst({ count: flung, position, ...thrown, color: [own.x, own.y, own.z, 1], size: 0.04, life: 0.6, variance: 0.3, fields: { heat: 0, sheen: 0, shape: Shape.chip } });
+      bits.burst({ count: flung, position, ...thrown, color: [own.x, own.y, own.z, 1], size: 0.04, life: 0.6, variance: 0.3, fields: { sheen: 0, shape: Shape.chip } });
     }
   };
 
   return {
-    /** The foam under everything, then the bits, the puffs and the steam, which the world hides. */
-    drawings: [foam.drawing, bits.drawing, puffs.drawing, steam.drawing],
+    /** The foam under everything, then the bits and the puffs, which the world hides. */
+    drawings: [foam.drawing, bits.drawing, puffs.drawing],
 
     /** A landing at the feet `at`, `speed` cells a second down onto ground of a kind. */
     landed(at: readonly number[], speed: number, kind: number) {
@@ -303,7 +289,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       for (let n = 0; n < count; n++) {
         const angle = turn + (n / count) * Math.PI * 2;
         const [cos, sin, out] = [Math.cos(angle), Math.sin(angle), 1.6 + speed * 0.08 + Math.random()];
-        bits.burst({ count: 1, position: [x + cos * 0.8, y + 0.1, z + sin * 0.8], area: [0.1, 0, 0.1], velocity: [cos * out, 4.5 + speed * 0.15 + Math.random() * 2, sin * out], scatter: 0.4, color: [0.92, 0.96, 1, 1], size: 0.022, life: 1.1, fields: { heat: 0, sheen: 1, shape: Shape.drop } });
+        bits.burst({ count: 1, position: [x + cos * 0.8, y + 0.1, z + sin * 0.8], area: [0.1, 0, 0.1], velocity: [cos * out, 4.5 + speed * 0.15 + Math.random() * 2, sin * out], scatter: 0.4, color: [0.92, 0.96, 1, 1], size: 0.022, life: 1.1, fields: { sheen: 1, shape: Shape.drop } });
       }
       // A thin ring of foam on the water, spreading, and a faint patch where the body went in
       foam.burst({ count: 1, position: [x, y + 0.04, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.9], size: 0.7, life: SPLASH.foam, fields: { spread: SPLASH.spreads, ring: 1 } });
@@ -332,7 +318,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       }
       const thrown = drops * share.drops;
       const count = Math.floor(thrown) + (Math.random() < thrown % 1 ? 1 : 0);
-      if (count) bits.burst({ count, position: [x + ax * 0.4, y + 0.2, z + az * 0.4], area: [0.5, 0.1, 0.5], velocity: [ax * 1.5, 4.5, az * 1.5], scatter: 2 + 1.5 * strength, color: [0.92, 0.96, 1, 1], size: 0.06, life: 0.8, fields: { heat: 0, sheen: 1, shape: Shape.drop } });
+      if (count) bits.burst({ count, position: [x + ax * 0.4, y + 0.2, z + az * 0.4], area: [0.5, 0.1, 0.5], velocity: [ax * 1.5, 4.5, az * 1.5], scatter: 2 + 1.5 * strength, color: [0.92, 0.96, 1, 1], size: 0.06, life: 0.8, fields: { sheen: 1, shape: Shape.drop } });
     },
 
     /**
@@ -348,42 +334,14 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         puffs.burst({ count: 1, position: [at[0]! + cos * radius, at[1]! + 0.3, at[2]! + sin * radius], area: [0.4, 0.15, 0.4], velocity: [cos * out, 0.35, sin * out], scatter: 0.5, color: [...color, 0.4], size: 0.35 + radius * 0.08, life: 1.6 + radius * 0.1, variance: 0.4, fields: { swell: 2.6, sheen: 0.3 } });
       }
       const own = COLORS[kind] ?? COLORS[Kind.soil]!;
-      bits.burst({ count: Math.round(count * 1.5), position: [at[0]!, at[1]! + 0.2, at[2]!], area: [radius, 0.1, radius], velocity: [0, 3, 0], scatter: 2, color: [own.x, own.y, own.z, 1], size: 0.05, life: 0.7, variance: 0.3, fields: { heat: 0, sheen: 0, shape: Shape.chip } });
+      bits.burst({ count: Math.round(count * 1.5), position: [at[0]!, at[1]! + 0.2, at[2]!], area: [radius, 0.1, radius], velocity: [0, 3, 0], scatter: 2, color: [own.x, own.y, own.z, 1], size: 0.05, life: 0.7, variance: 0.3, fields: { sheen: 0, shape: Shape.chip } });
     },
 
-    /** A star's strike at the crater's middle `at`, `radius` across, on water when `wet`, the land round it of a kind. */
-    strike(at: readonly number[], radius: number, wet: boolean, kind: number) {
-      const position: [number, number, number] = [at[0]!, at[1]! + 1, at[2]!];
-      const rock = COLORS[Kind.basalt]!;
-      bits.burst({ count: STRIKE.debris, position, area: [radius * 0.3, 0.5, radius * 0.3], velocity: [0, STRIKE.throw[0], 0], scatter: STRIKE.throw[1] - STRIKE.throw[0] + 12, color: [rock.x, rock.y, rock.z, 1], size: 2, life: 2.8, variance: 0.5, fields: { heat: 2.2, sheen: 0, shape: Shape.chip } });
-      if (wet) columns.push({ at: [at[0]!, at[1]!, at[2]!], radius, left: STRIKE.boils });
-      // Rock ground to powder is paler than the ground it was; on water a low ring of steam rolls out under the column
-      const color = wet ? ([0.9, 0.92, 0.95] as const) : (dustOf(kind).map((v) => v + (0.8 - v) * 0.2) as [number, number, number]);
-      const [count, alpha] = wet ? [STRIKE.ring, 0.16] : [STRIKE.dust, 0.38];
-      const turn = Math.random() * Math.PI * 2;
-      for (let n = 0; n < count; n++) {
-        const angle = turn + (n / count) * Math.PI * 2;
-        const [cos, sin, out] = [Math.cos(angle), Math.sin(angle), 0.3 + 0.4 * Math.random()];
-        puffs.burst({ count: 1, position: [at[0]! + cos * radius * out, at[1]! + radius * 0.06, at[2]! + sin * radius * out], area: [2, 1, 2], velocity: [cos * radius * 0.16, 1 + Math.random() * 2, sin * radius * 0.16], scatter: 2, color: [...color, alpha], size: radius * 0.16, life: 6, variance: 0.4, fields: { swell: 2.8, sheen: 0.35 } });
-      }
-    },
-
-    /** Steps the motes by the frame's time, and boils the steam columns on. */
+    /** Steps the motes by the frame's time. */
     record(frame: Frame) {
       for (const key of ['mist', 'foam', 'drops'] as const) {
         share[key] = Math.min(1, (FALLS[key] * frame.dt) / Math.max(asked[key], 1e-6));
         asked[key] = 0;
-      }
-      for (let n = columns.length - 1; n >= 0; n--) {
-        const column = columns[n]!;
-        // Hard at first, easing off as the water closes over the crater
-        const boil = column.left / STRIKE.boils;
-        const rate = STRIKE.steam * boil * frame.dt;
-        const count = Math.floor(rate) + (Math.random() < rate % 1 ? 1 : 0);
-        const [x, y, z] = column.at;
-        if (count) steam.burst({ count, position: [x, y + 2, z], area: [column.radius * 0.22, 1, column.radius * 0.22], velocity: [WIND[0], 10 + 8 * boil, WIND[1]], scatter: 3, color: [0.93, 0.95, 0.97, 0.4], size: column.radius * 0.1, life: 7, variance: 0.35, fields: { swell: 3.5, sheen: 0.4 } });
-        column.left -= frame.dt;
-        if (column.left <= 0) columns.splice(n, 1);
       }
       const pass = frame.encoder.beginComputePass();
       billows.bake(pass);

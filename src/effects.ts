@@ -9,8 +9,6 @@ const SWARM = 16;
 const LIFE = 7;
 /** Lamps whose warm air shows as rising motes, and the motes each sheds a second. */
 const WARMED = 16;
-/** The monuments' thermals that show motes at once. */
-const COLUMNS = 8;
 const MOTES = 5;
 /** Wind streaks a second, per cell a second of speed past `STREAKING`. */
 const STREAKING = 16;
@@ -91,28 +89,6 @@ const vapour = (particle: particles.Particle, local: d.v2f) => {
   return d.vec4f(disc.xyz * light, disc.w * thins);
 };
 
-/**
- * A puff of chimney smoke: grey, lit by the sky, thinning as it swells. It takes the sun only
- * while the sun is up, as the day keeps its sunlight on until it is well under the horizon, and a
- * lamp's light, such as the hearth's, only in its first two cells of rise, where it leaves a pool
- * of light, so smoke over a town at night stays grey.
- */
-const smoky = (particle: particles.Particle, local: d.v2f) => {
-  'use gpu';
-  const disc = particles.softDisc(particle, local);
-  const age = particle.age / particle.life;
-  const air = shading.settings();
-  const point = shading.Point();
-  point.position = d.vec3f(particle.position);
-  const sun = air.sunColor * (air.sunIntensity * shading.sunShare(point));
-  const sky = (air.skyTop + air.skyBottom) * (0.5 * air.skyIntensity);
-  const lamps = shading.incoming(particle.position) - sun - sky;
-  const risen = std.saturate(shading.towardsSun().y * 10);
-  const low = 1 - std.smoothstep(1.2, 2.4, particle.age);
-  const light = (sky + sun * risen + lamps * (0.4 * low)) * 0.3 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.7;
-  return d.vec4f(disc.xyz * light, disc.w * (1 - 0.75 * age));
-};
-
 /** A big charge's body: a dark iron ball, lit as it falls. */
 const iron = (particle: particles.Particle, local: d.v2f) => {
   'use gpu';
@@ -176,15 +152,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     shade: vapour,
     settings: { gravity: [0, 1.2, 0], drag: 0.9 },
   });
-  const smokes = particles.create(root, view, {
-    label: 'smoke',
-    capacity: 2048,
-    step: sim.step,
-    blend: 'over',
-    place: billow,
-    shade: smoky,
-    settings: { gravity: [0, 0.5, 0], drag: 0.6 },
-  });
   // A big charge's body as it falls, its plume and the ring of dust its blast drives out, recorded
   // only while one is about
   const shells = particles.create(root, view, {
@@ -208,7 +175,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     shade: air,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
-  const ordinary = [chips, dust, vapours, smokes, glints, winds];
+  const ordinary = [chips, dust, vapours, glints, winds];
   const withShells = [...ordinary, shells];
   const owned = [plumes, ...withShells];
   const gustAt: [number, number, number] = [0, 0, 0];
@@ -247,12 +214,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     size: 0.06,
     life: 0.45,
   });
-  // Thermals over the monuments of `?light`: motes rising through each column
-  const columns = Array.from({ length: COLUMNS }, () => {
-    const at: [number, number, number] = [0, 0, 0];
-    const motes = glints.stream(0, { position: at, area: [18, 150, 18], velocity: [0, 16, 0], scatter: 1, color: [2.6, 1.7, 0.7, 1], size: 0.35, life: 3 });
-    return { at, motes };
-  });
   const around: [number, number, number] = [0, 0, 0];
   const flies = glints.stream(0, {
     position: around,
@@ -265,7 +226,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
   return {
     /** What the world hides: chips, dust, sparks, motes and fireflies. */
-    drawings: [chips.drawing, dust.drawing, vapours.drawing, smokes.drawing, glints.drawing],
+    drawings: [chips.drawing, dust.drawing, vapours.drawing, glints.drawing],
     /** A big charge's body, plume and ring of dust, while `heavy` says they are about. */
     heavyDrawings: [shells.drawing, plumes.cores, plumes.drawing] as const,
     get heavy() {
@@ -300,15 +261,15 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
 
     /**
-     * A wisp caught by a body moving along `course`: a flash of cold light where it was, `bright`
-     * as strong, and a rush of air past the eye.
+     * A wisp caught by a body moving along `course`: a flash of cold light where it was, and a rush
+     * of air past the eye.
      */
-    caught(at: readonly number[], eye: readonly number[], course: readonly number[], bright = 1) {
+    caught(at: readonly number[], eye: readonly number[], course: readonly number[]) {
       glints.burst({
-        count: Math.round(140 * bright),
+        count: 140,
         position: [at[0]!, at[1]!, at[2]!],
         scatter: 11,
-        color: [1.2 * bright, 2.2 * bright, 3.2 * bright, 1],
+        color: [1.2, 2.2, 3.2, 1],
         size: 0.22,
         life: 0.9,
       });
@@ -324,14 +285,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         size: 0.05,
         life: 0.4,
       });
-    },
-
-    /** Sends motes up thermal `n`'s column round a point, so many a second. */
-    column(n: number, at: readonly number[], rate: number) {
-      const column = columns[n];
-      if (!column) return;
-      column.motes.rate = rate;
-      column.at.splice(0, 3, at[0]!, at[1]!, at[2]!);
     },
 
     /** A burst of glowing sparks at a point. */
@@ -383,11 +336,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     /** Steam off water that lava meets at a point: pale puffs that boil up and swell into a plume. */
     steam(at: readonly number[]) {
       vapours.burst({ count: 5, position: [at[0]!, at[1]!, at[2]!], area: [0.6, 0.2, 0.6], velocity: [0, 4.5, 0], scatter: 1.6, color: [0.9, 0.92, 0.95, 0.55], size: 1.3, life: 4 });
-    },
-
-    /** A puff of a chimney's or a hearth's smoke at a point, drifting downwind as `drift` says: a thin grey thread over time. */
-    smoke(at: readonly number[], drift: readonly number[]) {
-      smokes.burst({ count: 1, position: [at[0]!, at[1]!, at[2]!], area: [0.2, 0.1, 0.2], velocity: [drift[0]!, 0.7, drift[1]!], scatter: 0.25, color: [0.36, 0.35, 0.34, 0.6], size: 0.75, life: 12 });
     },
 
     /** Spray where a fall lands at a point, as thick as `strength` from 0 to 1: a puff of mist that drifts up and spreads. */

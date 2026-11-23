@@ -16,8 +16,7 @@ const DUSTED = d.vec3f(0.62, 0.55, 0.45);
 const MOON = 0.08;
 /**
  * The moonlit sky's fill at full night, deep blue, on every surface by how much sky it sees, most on
- * what faces up: enough that the edges of roofs and paths can just be made out, so the town is a
- * place at night.
+ * what faces up: enough that the land's edges can just be made out at night.
  */
 const NIGHT_FILL = d.vec3f(0.01, 0.021, 0.06);
 /** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
@@ -88,9 +87,6 @@ const GLOW = 0.12;
 const NARROW = 8;
 /** How much of the air's glow the open sky shows, where the air the volume holds lies before it. */
 const SKY_GLOW = 0.6;
-/** A far light's glow in the sky: how fast its wide spill and its hot heart narrow away from it, and the spill's share. */
-const FLARE = { wide: 16, hot: 400, spill: 0.25 };
-const Flare = d.struct({ towards: d.vec3f, light: d.vec3f });
 
 /** The hours `skip` goes through: dawn, noon, golden hour and night. */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
@@ -143,9 +139,6 @@ export function create(
   const { sunlit, sunAt: reaches, warmthAt, cloudAt, skyAt } = shade;
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
-  /** A far light behind the land, such as a star's strike: the direction towards it and its light. */
-  const flared = root.createUniform(Flare);
-  let flaring = false;
 
   const sunForward = (direction: d.v3f) => {
     'use gpu';
@@ -417,10 +410,7 @@ export function create(
     const backdrop = std.select(environment.backdrop(direction), airUnder(direction), direction.y < 0.02);
     const settings = shading.settings();
     const glow = settings.sunColor * (settings.sunIntensity * SKY_GLOW * glowAlong(direction));
-    // A far strike's light, wide and soft with a hot heart low over where it is
-    const towards = std.saturate(std.dot(direction, flared.$.towards));
-    const flare = flared.$.light * (std.pow(towards, FLARE.wide) * FLARE.spill + std.pow(towards, FLARE.hot));
-    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_DISC - 1) * held.$.night)) + stars + glow + flare;
+    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_DISC - 1) * held.$.night)) + stars + glow;
   };
 
   let hour: number = HOURS[2];
@@ -469,17 +459,6 @@ export function create(
     get towards() {
       return lightTowards;
     },
-    /**
-     * Lights the sky towards a far light, `towards` a unit direction, as bright as `light`; a light
-     * of zero puts it out.
-     */
-    flare(towards: readonly number[], light: readonly number[]) {
-      const lit = light.some((v) => v > 0);
-      if (!lit && !flaring) return;
-      flaring = lit;
-      flared.write({ towards: d.vec3f(towards[0]!, towards[1]!, towards[2]!), light: d.vec3f(light[0]!, light[1]!, light[2]!) });
-    },
-
     /** The sky with its sun or moon and its stars, for the pixels nothing else covers. */
     background: environment.background(tgpu.fn(behind).pipe(sky.inject()).pipe(light.inject()), {
       label: 'sky',

@@ -2,13 +2,12 @@ import { instances, meshPool } from '@typegpu/kit';
 import { meshes } from '@typegpu/kit/geometry';
 import type { TgpuRoot } from 'typegpu';
 import { quat } from 'wgpu-matrix';
-import type { Blocks, Shape } from './blocks.ts';
-import { Mode } from './bricks.ts';
+import type { Blocks } from './blocks.ts';
 import { Kind } from './cells.ts';
 import { COLORS } from './land.ts';
 
 /**
- * A monument or a relay standing up where it was set, drawn as blocks until it stands and then laid
+ * A pillar standing up where it was set, drawn as blocks until it stands and then laid
  * into the land at once with the rubble round its foot. It grows out of the ground, pushing up
  * through turf that splits and tumbles off its shoulders with dust rolling out at its foot, the core
  * riding up inside it.
@@ -20,8 +19,8 @@ type V3 = [number, number, number];
 const CUBES = 3072;
 /** How fast loose blocks fall, in cells a second a second. */
 const GRAVITY = 32;
-/** How long a monument and a relay take to stand, in seconds. */
-const SECONDS = { big: 7, small: 1.6 } as const;
+/** How long a pillar takes to stand, in seconds. */
+const SECONDS = 1.6;
 /**
  * Growing: the column's top climbs as `1 - (1 - t) ** ease` of the way; the turf over it comes loose,
  * each block slipping off between `slips` of the way up, sliding out over the shoulder at `slide`
@@ -53,8 +52,6 @@ export interface Job {
   z: number;
   half: number;
   pit: number;
-  /** Whether it is a monument rather than a relay, which sets its time. */
-  big: boolean;
   /** Every cell it holds once it stands. */
   cells: readonly { at: V3; kind: number }[];
   /** Where its core shines once it stands. */
@@ -86,33 +83,9 @@ interface Loose {
   turned: number;
 }
 
-/** Shapes that fill air with the cells given, one a kind, to lay in one stamp. */
-export function shapesOf(cells: readonly { at: V3; kind: number }[]): Shape[] {
-  const kinds = new Map<number, { ats: V3[]; min: V3; max: V3 }>();
-  for (const { at, kind } of cells) {
-    let one = kinds.get(kind);
-    if (!one) kinds.set(kind, (one = { ats: [], min: [...at], max: [...at] }));
-    one.ats.push(at);
-    for (let axis = 0; axis < 3; axis++) {
-      one.min[axis] = Math.min(one.min[axis]!, at[axis]!);
-      one.max[axis] = Math.max(one.max[axis]!, at[axis]!);
-    }
-  }
-  return [...kinds].map(([kind, { ats, min, max }]) => {
-    const size: V3 = [max[0] - min[0] + 1, max[1] - min[1] + 1, max[2] - min[2] + 1];
-    const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32));
-    for (const [x, y, z] of ats) {
-      const bit = x - min[0] + size[0] * (z - min[2] + size[2] * (y - min[1]));
-      bits[bit >> 5]! |= 1 << (bit & 31);
-    }
-    return { min, size, kind, mode: Mode.fill, bits };
-  });
-}
-
 interface Standing {
   job: Job;
   start: number;
-  seconds: number;
   cubes: Cube[];
   /** The lowest cell drawn, the floor of the pit it pushes out of, and the column's top. */
   floor: number;
@@ -169,7 +142,6 @@ export function create(root: TgpuRoot, needs: Needs) {
   /** Starts a job standing up. Says whether it could: one stands at a time. */
   function start(job: Job) {
     if (standing) return false;
-    const seconds = SECONDS[job.big ? 'big' : 'small'];
     // The pit the column pushes out of: one under the lowest ground over it
     let floor = Infinity;
     for (let dz = -job.pit; dz <= job.pit; dz++) for (let dx = -job.pit; dx <= job.pit; dx++) floor = Math.min(floor, blocks.ground(job.x + dx, job.z + dz) - 1);
@@ -177,7 +149,7 @@ export function create(root: TgpuRoot, needs: Needs) {
     const cells = shown(job, floor);
     if (cells.length + count() > CUBES) return false;
     piled.clear();
-    const one: Standing = { job, start: time, seconds, cubes: [], floor, top, dusted: 0, laying: false };
+    const one: Standing = { job, start: time, cubes: [], floor, top, dusted: 0, laying: false };
     // The turf over the column comes loose; the land under it stays until the stamp lays the column over it
     for (let dz = -job.pit; dz <= job.pit; dz++) {
       for (let dx = -job.pit; dx <= job.pit; dx++) {
@@ -192,7 +164,7 @@ export function create(root: TgpuRoot, needs: Needs) {
           kind,
           rest: y,
           // The edge's blocks slip first, the middle's ride higher
-          slip: one.start + seconds * (GROW.slips[0] + (GROW.slips[1] - GROW.slips[0]) * (1 - edge) * random()),
+          slip: one.start + SECONDS * (GROW.slips[0] + (GROW.slips[1] - GROW.slips[0]) * (1 - edge) * random()),
           axis: unit(),
           spin: between(GROW.spin) * Math.PI * 2,
           turned: 0,
@@ -310,7 +282,7 @@ export function create(root: TgpuRoot, needs: Needs) {
       let top: number | undefined;
       let core: V3 | undefined;
       if (one && !one.laying) {
-        const t = Math.min(1, (time - one.start) / one.seconds);
+        const t = Math.min(1, (time - one.start) / SECONDS);
         const { crown } = one.job;
         top = stepGrow(one, t);
         core = [crown[0], Math.min(crown[1], top + 0.6), crown[2]];

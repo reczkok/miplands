@@ -27,11 +27,9 @@ import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
 import * as motesOf from './motes.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
-import * as fireOf from './fire.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
-import { DWELLINGS } from './faces.ts';
 import * as grassOf from './grass.ts';
 import { surfaceOf, wetOf } from './land.ts';
 import * as leavesOf from './leaves.ts';
@@ -47,18 +45,7 @@ import * as skyOf from './sky.ts';
 import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
 import * as wispsOf from './wisps.ts';
-import * as lightOf from './light.ts';
-import type { Characters } from './people.ts';
-import { terraceOf } from './terrace.ts';
-import * as tarnOf from './tarn.ts';
-import * as townOf from './town.ts';
-import * as dressingOf from './dressing.ts';
-import type { Edge } from './edges.ts';
-import * as settlersOf from './settlers.ts';
-import * as tradeOf from './trade.ts';
-import { dwellingsOf } from './households.ts';
-import type { House } from './houses.ts';
-import { setLooks } from './look.ts';
+import * as pillarsOf from './pillars.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
 
@@ -97,8 +84,6 @@ const FLASH = { intensity: 600, fades: 0.5, most: 2 };
  * far off it whitens it whole and at least; how far out it burns the land; how hard its front
  * shoves a player within two radii; and the milliseconds a frame its crater takes to shape and carve.
  */
-/** How far past a crater's own radius its blast puts out a fire burning round it. */
-const SNUFFS = 1.5;
 const BIG = {
   radius: 48,
   scale: 230,
@@ -115,10 +100,6 @@ const BIG = {
   shaping: 1,
   carving: 4,
 };
-/** How white a falling star's burst turns the picture at most, seen from far. */
-const STAR_WHITE = 0;
-/** How strongly a falling star's burst lights the land, as a share of a big charge's. */
-const STAR_FLASH = 0.12;
 /** How far, in cells, the view shakes at most, and how fast a shake dies. */
 const SHAKE = { reach: 0.35, dies: 5 };
 /** How wide a mound the raise tool heaps. */
@@ -174,11 +155,6 @@ const PIECE = 4000;
  */
 export const SPAWN = { position: [3850.5, 60, -2735.5], yaw: 0.35, pitch: 0.04 } as const;
 
-/** How many houses the tarn toy's town stands with when it is staged. */
-const STAGED = 9;
-/** How far the eye moves before the faces' dwellings are picked again from the nearest houses. */
-const REPICK = 32;
-
 /**
  * The light that glows: above the threshold, with a single bright texel eased down by its own
  * brightness, as Karis weights bloom's first taps, so one hot pixel never blooms into a blot.
@@ -195,10 +171,9 @@ const glowing = (color: d.v3f) => {
  */
 const CANOPY = { reach: 6, step: 3, height: 32, every: 6, key: 0.4 } as const;
 /**
- * The night's exposure, fixed rather than adapted, so the lit panes never set it and the moonlit
- * town keeps one brightness; between day and night the adapted range closes in on it. From dusk,
- * as the windows light, bloom's threshold rises to `threshold`, so the lamps' cores spill, warm,
- * and the walls they light do not.
+ * The night's exposure, fixed rather than adapted, so the moonlit land keeps one brightness;
+ * between day and night the adapted range closes in on it. From dusk bloom's threshold rises to
+ * `threshold`, so the lamps' cores spill, warm, and the walls they light do not.
  */
 const NIGHT = { exposure: 3, threshold: 0.5 } as const;
 /** The adapted exposure's range by day. */
@@ -265,36 +240,9 @@ export interface Options {
    * Omits fine twigs and vines or falling leaves. Carrying wood remains visible.
    */
   readonly without?: readonly ('twigs' | 'leaves')[];
-  /** Stands the grey-box First Light toy in the land, as `?light` asks. Default off. */
-  readonly light?: boolean;
-  /** Lays a hamlet near the toy's first monument, as `?light&town` asks, its people the `characters` given. Default off. */
-  readonly town?: boolean;
-  /** Kenney's characters for the town's people, read with their parts. */
-  readonly characters?: Characters;
-  /** The town's look variants on, as `look.ts` names them. Default none. */
-  readonly looks?: readonly string[];
-  /** Where a shot founds the town and what it builds, rather than by the first monument with the land's houses. */
-  readonly hamlet?: Pick<townOf.Needs, 'at'> & Pick<townOf.Options, 'uses' | 'leaveOut'> & { lamps?: boolean };
-  /** Lets a star that lands in woods set them burning, with the light toy, as `?light&fire` asks. Default off. */
-  readonly fire?: boolean;
-  /** Stages the tarn toy, a perched tarn over a dry town, and starts the player there, as `?light&town&water` asks. Default off. */
-  readonly water?: boolean;
-  /** Lets the town offer to found another, toy 6, as `?light&town&found` asks. Default off. */
-  readonly found?: boolean;
-  /** Whether the founded towns trade along the lit way between them. Default on with `found`. */
-  readonly trade?: boolean;
-}
-
-/** A town's house as the fire burns it: the box round its shapes, from under its floor to its top. */
-function burnable(house: House) {
-  let [x0, z0, x1, z1] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (const { min, size } of house.shapes) [x0, z0, x1, z1] = [Math.min(x0, min[0]), Math.min(z0, min[2]), Math.max(x1, min[0] + size[0]), Math.max(z1, min[2] + size[2])];
-  const y0 = house.floor - 1;
-  return { min: [x0, y0, z0] as const, size: [x1 - x0, house.top - y0, z1 - z0] as const };
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
-  setLooks(options.looks ?? []);
   const view = cameras.custom(root, { reversed: true });
   // Past the volume's floor and top, the land's height comes from the levels' maps
   const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
@@ -315,7 +263,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (lava && lava.lava > LAVA_THERMAL.deep && y - ground < THERMAL.height) {
       rise = Math.max(rise, LAVA_THERMAL.rise * lava.melt * (1 - (y - ground) / THERMAL.height));
     }
-    return Math.max(rise, air.updraft(x, y, z), toy?.updraft(x, y, z) ?? 0);
+    return Math.max(rise, air.updraft(x, y, z));
   };
   /**
    * Whether a point is in water: in the window, under the water a column holds and over its ground,
@@ -342,14 +290,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     updraft,
     surface: skimmed,
     firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
-    carry: (...args) => toy?.carry(...args),
+    carry: (...args) => pillars.carry(...args),
   });
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
-  // The fire's grid is made before the land and its trees, which read where it burnt
-  const fireGrid = options.fire && options.light ? fireOf.grid(root) : undefined;
-  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : [], fireGrid?.scorched);
-  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes, fireGrid?.scorched);
+  const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : []);
+  const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
@@ -451,161 +397,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain);
-  /** What the mother town's dressing shows beside its own: the tarn's pieces and the founding's while it stands by her. */
-  let tarnEdges: readonly Edge[] = [];
-  let foundEdges: readonly Edge[] = [];
-  const tarn = options.water && options.light
-    ? tarnOf.create({
-        blocks,
-        landAt: (x, z) => terrain.landAt(x, z),
-        pour: (x, z, poured) => fluid.pour(x, z, poured),
-        steam: (at) => effects.steam(at),
-        land: { ground: (x, z) => blocks.ground(x, z), surface: (x, z) => blocks.get(x, blocks.ground(x, z) - 1, z), tree: (x, z) => terrain.treeAt(x, z) === true },
-        hour: () => day.hour,
-        edges: (laid) => {
-          tarnEdges = laid;
-          dressing?.setEdges([...laid, ...foundEdges]);
-        },
-      })
-    : undefined;
-  if (tarn) blocks.listen((x0, z0, x1, z1) => tarn.edited(x0, z0, x1, z1));
-  /** Whether the stage's town has been grown to the houses it stands with. */
-  let staged = false;
-  // The toy needs the scene's put and fall, which follow; it reaches them through these
-  const toy = options.light
-    ? lightOf.create(root, {
-        blocks,
-        player,
-        wisps,
-        effects,
-        day,
-        terrain,
-        tallest: recipes.tallest,
-        put: (x, y, z, kind) => put(x, y, z, kind),
-        // A star that falls into the tarn swells it rather than blasting a crater
-        fall: (at) => (tarn?.holds(at) ? () => undefined : fall(at)),
-        flare: (towards, light) => day.flare(towards, light),
-        // Lava pours once the water's window holds the crater; a star in the tarn has none
-        pour: (at) => !tarn?.holds(at) && fluid.depthsAt(at[0]!, at[2]!) !== undefined && fluid.pour(at[0]!, at[2]!, { reach: 8, lava: 3, seconds: 14 }),
-        tell: (words) => options.tell?.(words),
-        spawn: tarn ? tarnOf.STAGE.spawn.position : SPAWN.position,
-        site: tarn && tarnOf.STAGE.monument,
-        struck: (at) => {
-          if (!tarn?.struck(at)) fire?.ignite(at);
-        },
-        wet: (x, z) => (fluid.waterAt(x, z) ?? 0) > 0.05 || (tarn?.waterAt(x, z) ?? 0) > 0.05,
-        dust: (at, radius, kind, count) => motes.rumble(at, radius, kind, count),
-      })
-    : undefined;
-  const fire = fireGrid
-    ? fireOf.create(root, fireGrid, {
-        view,
-        wetAt: fluid.wetAt,
-        scorch: (x0, z0, x1, z1) => terrain.scorch(x0, z0, x1, z1),
-        stamp: (shapes) => blocks.stamp(shapes, putOutTaken),
-        groundAt: (x, z) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : terrain.landAt(x, z)),
-        topAt: (x, z) => (blocks.holds(x, z) ? blocks.get(x, blocks.ground(x, z) - 1, z) : undefined),
-        night: () => day.night,
-        tell: (words) => options.tell?.(words),
-      })
-    : undefined;
-  const dressing = toy && options.town && options.characters ? dressingOf.create(root, blocks, options.hamlet?.lamps === false ? undefined : lamps) : undefined;
-  const town = toy && options.town && options.characters
-    ? townOf.create(
-        root,
-        {
-          blocks,
-          terrain,
-          effects,
-          monument: () => toy.monuments[0],
-          put: (x, y, z, kind) => put(x, y, z, kind),
-          fell: (x, y, z) => fell(x, y, z),
-          dusk: () => windowsLit,
-          hour: () => day.hour,
-          keepOut: (x, z) => dressing?.blocks(x, z) ?? false,
-          at: options.hamlet?.at ?? (tarn && (() => (tarn.standing ? tarnOf.STAGE.hearth : undefined))),
-          water: tarn && ((x, z) => tarn.waterAt(x, z)),
-          quarryNear: tarn && tarnOf.STAGE.quarry,
-          crossing: tarn && ((x, z) => tarn.crossing(x, z)),
-          ...(tarn && tarnOf.TOWN),
-        },
-        { characters: options.characters, uses: options.hamlet?.uses, leaveOut: options.hamlet?.leaveOut },
-      )
-    : undefined;
-  // Toy 6: the town offers to found a second, made now and waiting for the hearth its party stakes
-  const daughterDressing = town && options.found && options.characters ? dressingOf.create(root, blocks, lamps) : undefined;
-  const daughter = daughterDressing && options.characters
-    ? townOf.create(
-        root,
-        {
-          blocks,
-          terrain,
-          effects,
-          monument: () => toy!.monuments[0],
-          put: (x, y, z, kind) => put(x, y, z, kind),
-          fell: (x, y, z) => fell(x, y, z),
-          dusk: () => windowsLit,
-          hour: () => day.hour,
-          keepOut: (x, z) => daughterDressing.blocks(x, z),
-          // Laid once the volume holds the hearthstone, so its houses stand on the land's own cells
-          at: (): { x: number; z: number } | undefined => {
-            const site = founding?.site;
-            return site && blocks.holds(site.x, site.z) ? site : undefined;
-          },
-        },
-        { characters: options.characters, seed: 0x5eed2, party: { people: 5, stores: { logs: 24, food: 24, stone: 0 } }, style: () => founding?.style },
-      )
-    : undefined;
-  /** The ground at a column: the volume's, else the finest land, else the coarse height far off. */
-  const groundOf = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? terrain.heightAt(x, z) ?? 0));
-  const founding: ReturnType<typeof settlersOf.create> | undefined = town && daughter
-    ? settlersOf.create(root, {
-        player,
-        land: {
-          ground: groundOf,
-          surface: (x, z) => (blocks.holds(x, z) ? blocks.get(x, blocks.ground(x, z) - 1, z) : terrain.surfaceAt(x, z)?.kind),
-          tree: (x, z) => terrain.treeAt(x, z) === true,
-        },
-        wet: (x, z) => groundOf(x, z) <= SEA || (fluid.waterAt(x, z) ?? 0) > 0.3,
-        stamp: (shapes) => blocks.stamp(shapes, putOutTaken),
-        dress: (mother, daughter) => {
-          foundEdges = mother;
-          dressing?.setEdges([...tarnEdges, ...mother]);
-          if (daughter.length) daughterDressing!.setEdges(daughter);
-        },
-        reaches: (x, z) => toy!.reaches(x, z),
-        lights: () => toy!.nodes.map((node) => node.at),
-        glimmer: (shown) => toy!.glimmer(shown),
-        hearth: (at, reached) => toy!.hearth(at, reached),
-        tell: (words) => options.tell?.(words),
-        mother: town,
-        daughter,
-      })
-    : undefined;
-  // Once both towns stand in the lit network, they trade along the way between them
-  const trade = founding && options.trade !== false
-    ? tradeOf.create({
-        towns: [town!, daughter!],
-        linked: () => founding.laid.lit && town!.laid !== undefined && toy!.reaches(town!.laid.hearth[0], town!.laid.hearth[2]),
-        lights: () => toy!.nodes,
-        tell: (words) => options.tell?.(words),
-      })
-    : undefined;
-  /** Each town with its yards, and how many houses stood when its square was last terraced. */
-  const towns = [
-    ...(town ? [{ town, dressing, terraced: -1 }] : []),
-    ...(daughter ? [{ town: daughter, dressing: daughterDressing, terraced: -1 }] : []),
-  ];
-  /** How brightly the town's windows are lit, from the sun's height: from just before sunset to well after it. */
-  let windowsLit = 0;
-  /**
-   * The towns' houses as the faces last learned them, and where the eye stood. The faces read the
-   * houses near the eye only, the volume's and the finest ring's, so they take the nearest
-   * `DWELLINGS`, picked again as the eye moves on, however many towns stand.
-   */
-  const dwelt: { houses: (readonly unknown[] | undefined)[]; counts: number[]; site: unknown[]; at: number[] } = { houses: [], counts: [], site: [], at: [Infinity, 0] };
-  // The fire reads what the player and the town lay on the land: a path, a dug strip, a house
-  if (fire) blocks.listen((x0, z0, x1, z1) => fire.edited(x0, z0, x1, z1));
+  // The sandbox needs the scene's put, which follows; it reaches it through this
+  const pillars = pillarsOf.create(root, {
+    blocks,
+    player,
+    effects,
+    terrain,
+    put: (x, y, z, kind) => put(x, y, z, kind),
+    spawn: SPAWN.position,
+    wet: (x, z) => (fluid.waterAt(x, z) ?? 0) > 0.05,
+    dust: (at, radius, kind, count) => motes.rumble(at, radius, kind, count),
+  });
   const brushes = brushesOf.create(root, {
     blocks,
     solid,
@@ -683,12 +485,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), ...(toy ? [scene.add(toy.renderer), scene.add(toy.rising), ...toy.ribbons.map((drawing) => scene.add(drawing))] : []), ...towns.flatMap((one) => [...one.town.drawings, ...one.town.unshadowed, ...(one.dressing ? [one.dressing.renderer] : [])]).map((drawing) => scene.add(drawing)), ...(founding ? [scene.add(founding.renderer)] : [])],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), scene.add(pillars.renderer), scene.add(pillars.rising), ...pillars.ribbons.map((drawing) => scene.add(drawing))],
     },
-    // The toy's light is added over the sky, which would cover it where nothing stands behind it
+    // The ride's light is added over the sky, which would cover it where nothing stands behind it
     {
       name: 'sky',
-      drawn: [scene.add(day.background), ...(toy ? toy.overSky.map((drawing) => scene.add(drawing)) : []), ...(aimed ? [scene.add(aimed.drawing)] : [])],
+      drawn: [scene.add(day.background), ...pillars.overSky.map((drawing) => scene.add(drawing)), ...(aimed ? [scene.add(aimed.drawing)] : [])],
     },
   ];
   const main = parts.flatMap((part) => part.drawn);
@@ -720,7 +522,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing)), ...(fire ? fire.drawings.map((drawing) => aloft.add(drawing)) : []), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
+  const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing)), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
   const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
   const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
@@ -728,9 +530,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const rushing = [overlay.add(effects.overlay)];
   const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
-  // The town's fine work stands still, so it casts with the land, redrawn when the blocks change
-  const still = [...[...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster)), ...towns.flatMap((one) => (one.dressing ? [shadow.add(one.dressing.renderer)] : []))];
-  const moving = [shadow.add(bodies.renderer), ...towns.flatMap((one) => one.town.drawings.map((drawing) => shadow.add(drawing))), ...(founding ? [shadow.add(founding.renderer)] : [])];
+  const still = [...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster));
+  const moving = [shadow.add(bodies.renderer)];
 
   // Turning off TAA exposes the active world region to post-processing.
   const postRegion = scaledFlight ? {
@@ -793,19 +594,19 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(fire ? [fire] : []), ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
   const compiled = options.stats ? performance.now() - compiling : 0;
 
-  const spawn = benched ? recipesOf.BENCH_SPAWN : tarn ? tarnOf.STAGE.spawn : SPAWN;
+  const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
   player.position.splice(0, 3, ...spawn.position);
   player.face(spawn.yaw, spawn.pitch);
   let selected: number = Kind.soil;
   /** Whether the water and the hour stand still, and a frame with no time passing for what stands still. */
-  const frozen = { water: false, hour: false, town: false };
-  /** Where the volume is held instead of round the eye, as a shot from afar asks or the tarn's stage while it is laid. */
-  let holding: readonly number[] | undefined = tarn && tarnOf.STAGE.hold;
+  const frozen = { water: false, hour: false };
+  /** Where the volume is held instead of round the eye, as a shot from afar asks. */
+  let holding: readonly number[] | undefined;
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
-  /** How many times faster than their own the hour and the town run. */
+  /** How many times faster than its own the hour runs. */
   let pace = 1;
   const hastened = (frame: Frame): Frame => (pace === 1 ? frame : Object.create(frame, { dt: { value: frame.dt * pace } }));
   let levels = false;
@@ -832,7 +633,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     depths: [0, 0] as [number, number],
     resolved: 1,
     twigs: options.without?.includes('twigs') ? 0 : 1,
-    windows: 0,
   };
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
@@ -876,7 +676,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (kind !== Kind.air) kinds.add(kind);
     }
     blocks.stamp(blastsOf.crater(at, radius, ++blasted), putOutTaken);
-    fire?.clear(at, radius, radius * SNUFFS);
     effects.blast(at, radius, [...kinds]);
     // Hot rock bleeds lava into the hole
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
@@ -927,7 +726,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (burns.length > terrainOf.BLASTS) burns.shift();
       terrain.burn(burns);
     }
-    fire?.clear(centre, BIG.radius, BIG.radius * SNUFFS);
     const away = Math.hypot(eye[0] - centre[0]!, eye[1] - centre[1]!, eye[2] - centre[2]!);
     const white = Math.max(faint, Math.min(1, 1 - (away - BIG.near) / (BIG.near * 5)));
     bursts.push({ at: centre, age: 0, reached: false, white, flash: look.flash });
@@ -1014,23 +812,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
       yield;
     }
-  }
-
-  /**
-   * A star falling on a point: its crater is shaped from now, as a big charge's is while it falls,
-   * and it bursts there when the returned function is called, with only a faint whiteout.
-   */
-  function fall(at: readonly number[]) {
-    const charge: blastsOf.Charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
-    shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
-    return () => {
-      // Under a fire the woods burn as the fire spreads, not in the strike's wide scorch
-      burstBig(charge, STAR_WHITE, { plume: false, burns: !fire, flash: STAR_FLASH });
-      const [x, y, z] = charge.position as [number, number, number];
-      // The dust is the land's round the crater, not the rock it bared
-      const [fx, fz] = [Math.floor(x + BIG.radius * 1.1), Math.floor(z)];
-      motes.strike([x, y, z], BIG.radius, (fluid.waterAt(x, z) ?? SEA - (terrain.landAt(x, z) ?? SEA)) > 0.5, blocks.holds(fx, fz) ? blocks.get(fx, blocks.ground(fx, fz) - 1, fz) : (terrain.surfaceAt(fx, fz)?.kind ?? Kind.soil));
-    };
   }
 
   /** Shapes the craters of big charges still falling, for as long as `budget` milliseconds. */
@@ -1353,66 +1134,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
     mat4.lookAt(eye, ahead, up, looking);
     view.write(looking, projection);
-    toy?.update(frame.dt, eye);
-    if (towns.length) {
-      windowsLit = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
-      showing.windows = windowsLit;
-      let changed = false;
-      towns.forEach((one, k) => {
-        one.town.update(frozen.town ? 0 : frame.dt * pace, eye);
-        const laid = one.town.laid;
-        if (laid && laid.houses.length !== one.terraced) {
-          // On sloping ground the square is levelled, with steps out to each door and the shore
-          one.terraced = laid.houses.length;
-          const ground = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.landAt(x, z) ?? 0));
-          const toward = [...laid.houses.map((house) => [house.door[0], house.door[2]] as const), ...(laid.shore ? [[laid.shore.x, laid.shore.z] as const] : [])];
-          const shapes = terraceOf(laid.hearth as [number, number, number], ground, laid.houses, toward);
-          if (shapes.length) blocks.stamp(shapes);
-        }
-        one.dressing?.update(laid, windowsLit, eye, frozen.town ? 0 : frame.dt * pace);
-        if (laid && (laid.houses !== dwelt.houses[k] || laid.houses.length !== dwelt.counts[k] || laid.site?.house !== dwelt.site[k])) {
-          dwelt.houses[k] = laid.houses;
-          dwelt.counts[k] = laid.houses.length;
-          dwelt.site[k] = laid.site?.house;
-          changed = true;
-        }
-      });
-      if (changed || Math.hypot(eye[0]! - dwelt.at[0]!, eye[2]! - dwelt.at[1]!) > REPICK) {
-        dwelt.at = [eye[0]!, eye[2]!];
-        const houses = towns.flatMap((one) => one.town.laid?.houses ?? []);
-        const away = (house: (typeof houses)[number]) => Math.hypot(house.door[0] - eye[0]!, house.door[2] - eye[2]!);
-        shown.patch({ dwellings: dwellingsOf(houses.length > DWELLINGS ? [...houses].sort((a, b) => away(a) - away(b)) : houses) });
-        if (changed) fire?.homes(houses.map(burnable));
-      }
-      founding?.update(frame.dt * pace, eye);
-      trade?.update(frozen.town ? 0 : frame.dt * pace);
-    }
-    fire?.update(frame.dt);
-    if (tarn) {
-      tarn.update(frame.dt);
-      if (tarn.standing && holding === tarnOf.STAGE.hold) {
-        // The stage stands: the volume follows the eye again, and the player stands on the land it raised
-        holding = undefined;
-        const [x, , z] = player.position;
-        player.position[1] = Math.max(player.position[1]!, blocks.ground(Math.floor(x!), Math.floor(z!)));
-      }
-      if (tarn.changed) town?.watered();
-      // The stage's town stands grown, as the toy finds it
-      if (town?.laid && !staged) {
-        staged = true;
-        town.build(STAGED);
-      }
-    }
-    // A house the fire burnt through is gone from the town, which lodges its people and rebuilds it
-    if (fire) {
-      for (const told of fire.houses) {
-        if (told.burnt < 1) continue;
-        for (const one of towns) {
-          const house = one.town.laid?.houses.find((h) => burnable(h).min.join() === told.min.join());
-          if (house) one.town.burn(house);
-        }
-      }
-    }
+    pillars.update(frame.dt, eye);
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
@@ -1427,7 +1149,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects.trail(eye, gliding ? velocity : calm, player.surge);
     birds.update(frame.dt, eye[0], eye[2]);
     effects.record(frame, player.position, dark);
-    fire?.record(frame);
     motes.record(frame);
     leaves?.record(frame);
     day.update(frozen.hour ? paused(frame) : hastened(frame));
@@ -1475,7 +1196,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
     sea.record(frame, wet, moved, eye);
-    const bodiesNear = towns.some((one) => one.town.near(eye)) || stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
+    const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
     sheet.record(frame, eye, frame.time);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
@@ -1512,26 +1233,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects,
     day,
     wisps,
-    /** The First Light toy, with `?light`. */
-    light: toy,
-    /** The town by the first monument, with `?light&town`. */
-    town,
-    /** The town's finer work and yards, with `?light&town`. */
-    dressing,
-    /** The town a party founds, and the offer that founds it, with `?light&town&found`. */
-    daughter,
-    founding,
-    trade,
-    /** The fire, with `?light&fire`. */
-    fire,
-    /** The tarn toy, with `?light&town&water`. */
-    tarn,
+    /** The sandbox's monument and pillars. */
+    pillars,
     put,
     /** Brush mode's tools, which index.ts drives. */
     brushes,
     /** Whether the water and the hour stand still. */
     frozen: frozen as Readonly<typeof frozen>,
-    /** Holds the volume round a point rather than the eye, as a shot from afar does to keep a town whole; `undefined` follows the eye again. */
+    /** Holds the volume round a point rather than the eye, as a shot from afar does; `undefined` follows the eye again. */
     holdAt(point: readonly number[] | undefined) {
       holding = point && [...point];
     },
@@ -1543,11 +1252,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     freezeHour() {
       return (frozen.hour = !frozen.hour);
     },
-    /** Stops the town's people where they stand, or lets them go on; says whether they stand still. */
-    freezeTown() {
-      return (frozen.town = !frozen.town);
-    },
-    /** How many times faster than their own the hour and the town run, from 1. */
+    /** How many times faster than its own the hour runs, from 1. */
     get pace() {
       return pace;
     },
@@ -1695,7 +1400,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [fire, founding, daughterDressing, daughter, dressing, town, toy, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [pillars, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

@@ -66,7 +66,7 @@ const DUST = { ends: 0.97, life: 2.2, swells: 2.6, drag: 1.3, lift: 0.4 };
  * billows never thin.
  */
 const COVERS = { alpha: 0.97, core: 0.55 };
-/** The farthest puff the sort orders, in cells. */
+/** The farthest puff the sort orders, in cells, which it keys in 2^24 steps, a thousandth of a cell, so near puffs never tie. */
 const FARTHEST = 16000;
 const SMOKE = d.vec3f(0.42, 0.38, 0.34);
 const DUSTY = d.vec3f(0.4, 0.35, 0.29);
@@ -288,7 +288,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     const right = std.select(std.normalize(level), fallback, std.dot(level, level) < 1e-6);
     return Facing({ right, up: std.cross(toEye, right) });
   };
-  const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 16 });
+  const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 24 });
   const bursts = Array.from({ length: PLUMES }, () => ({ origin: d.vec3f(), scale: 1, radius: 0, at: -1e9 }));
   const heights = new Float32Array(RING);
   const ways = new Float32Array(WAYS * STEPS);

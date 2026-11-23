@@ -1,7 +1,7 @@
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { barky, Kind, SEA } from './cells.ts';
-import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, kindOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, treeOf } from './land.ts';
+import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, treeOf } from './land.ts';
 
 /**
  * Trees built from a recipe: wood as axis-aligned runs with a radius in sixteenths of a cell, and
@@ -66,10 +66,7 @@ const SQUARE = 1 << SQUARE_SHIFT;
 const MAX_TREES = 32;
 /** A stamp holds a cell in two bits, sixteen to a word: air, wood, leaf, or a leaf the dents may take. */
 const [WOODEN, LEAFY, DENTED] = [1, 2, 3];
-/** A tree word's bit for a tree a wildfire burnt: bare charcoal, keeping only wood `KEPT` sixteenths thick and over. */
-export const CHARRED = 1 << 16;
-export const KEPT = 6;
-/** Where `treeAt` packs a template's top over its foot into a tree word, over `CHARRED`. */
+/** Where `treeAt` packs a template's top over its foot into a tree word. */
 export const TOP_SHIFT = 17;
 /**
  * The world's oaks: three sizes by `zoned`'s heights, 4 and 5, 6 and 7, and 8 and over, each in
@@ -1044,7 +1041,7 @@ export const libraryOf = (planted: readonly Planted[]) => {
  * a template of their own. The world picks its templates from the library by grove square. Their feet settle on the ground on the GPU, from the
  * land itself; everything else is built here, once.
  */
-export function create(root: TgpuRoot, planted: readonly Planted[] = [], scorched?: (xz: d.v2f) => number) {
+export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
   const { templates, OAKS } = libraryOf(planted);
   const GIANTS = OAKS + OAK_SIZES.length * OAK_SEEDS;
   const PALMS = GIANTS + GIANT_SIZES.length * GIANT_SEEDS;
@@ -1160,14 +1157,6 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], scorche
     }
     fellings.write(felledBytes);
   };
-  /** How far into a wildfire's burn a column lies, 2 where none came: the scene's fire's, or none. */
-  const scorchedAt =
-    scorched ??
-    // oxlint-disable-next-line no-unused-vars -- the fallback ignores the point
-    ((xz: d.v2f) => {
-      'use gpu';
-      return d.f32(2);
-    });
   /** Whether the world tree with its trunk at `trunk` was felled. */
   const felledAt = (trunk: d.v2i) => {
     'use gpu';
@@ -1283,8 +1272,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], scorche
     const template = word & 0xff;
     const code = codeAt(template, unturned(cell - foot, (word >>> 8) & 7));
     if (code === 0) return d.u32(0);
-    // A tree a wildfire took stands as charcoal
-    if (code === WOODEN) return std.select(read.$.templates[template].wood, d.u32(Kind.char), (word & CHARRED) !== 0);
+    if (code === WOODEN) return read.$.templates[template].wood;
     if (code === DENTED) {
       randf.seed3(std.floor(d.vec3f(cell) * 0.5) + 0.37);
       if (randf.sample() < 0.22) return d.u32(0);
@@ -1317,10 +1305,8 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], scorche
       const grown = tree.tall === GIANT_TALL;
       template = d.u32(GIANTS) + (d.u32(pick * 1.99) + std.select(d.u32(0), d.u32(2), grown)) * GIANT_SEEDS + d.u32((((square.x * 5 + square.y * 3) % GIANT_SEEDS) + GIANT_SEEDS) % GIANT_SEEDS);
     }
-    // A tree a wildfire burnt to the ash stands bare, charcoal, its leaves and twigs gone
-    const charred = kindOf(under) === Kind.ash && scorchedAt(d.vec2f(trunk) + 0.5) < 1;
-    const leaves = std.select(std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS), d.u32(0), charred);
-    return template | (turn << 8) | (leaves << 11) | std.select(d.u32(0), d.u32(CHARRED), charred);
+    const leaves = std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS);
+    return template | (turn << 8) | (leaves << 11);
   };
   /** Whether a grove's tree, of the packed column `under`, gives way to a world recipe tree. */
   const replaces = (under: number) => {

@@ -399,11 +399,8 @@ type Records = ReturnType<typeof recordsOver>;
  * Creates the terrain's data: a map of packed columns per clipmap level and a volume of voxels
  * around the eye, filled by kernels from `land` and patched with the player's edits.
  */
-/**
- * Creates the terrain. `scorched` tells how far into a burn of its own a point lies, as
- * `land.burntOf` gives it, under 1 inside, such as a wildfire's; a big blast's nearer burn wins.
- */
-export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, recipes: Recipes = recipesOf.create(root), scorched?: (xz: d.v2f) => number) {
+/** Creates the terrain. */
+export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, recipes: Recipes = recipesOf.create(root)) {
   // The maps hold the water words after the levels' words, then the run lists of edited columns,
   // a handle for each map cell first, 0 where the cell is its column alone, so a stage reading
   // them binds one buffer
@@ -482,13 +479,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     }
   };
   const blasts = root.createUniform(Blasts);
-  const scorchedAt =
-    scorched ??
-    // oxlint-disable-next-line no-unused-vars -- the land calls it with the column all the same
-    ((_: d.v2f) => {
-      'use gpu';
-      return d.f32(2);
-    });
   /** The footprints last burnt into the land. */
   let burnt: readonly Burn[] = [];
 
@@ -505,10 +495,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const apart = std.length(off);
       if (apart / site.z < nearest.x) nearest = d.vec4f(apart / site.z, off / std.max(apart, 1e-3), site.w);
     }
-    // A burn of the scene's own rides as a negative reach, which `burntOf` takes as it is, and
-    // so does ground its water soaked, past 2.5, outside a blast's own reach
-    const burn = scorchedAt(xz);
-    if (burn < nearest.x || (burn > 2.5 && nearest.x >= 1)) nearest = d.vec4f(-burn, 0, 0, 0);
     return nearest;
   };
   const map = maps.as('mutable');
@@ -1347,19 +1333,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
           const [cx, cz] = centres[level]!;
           if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) < half + reach) forced |= 1 << level;
         }
-      }
-    },
-
-    /**
-     * Takes what `scorched` says from `x0, z0` up to `x1, z1` to have changed: the levels that
-     * hold it, and the volume with level 0, fill again at the next frame.
-     */
-    scorch(x0: number, z0: number, x1: number, z1: number) {
-      editor?.regenerated(x0, z0, x1, z1);
-      for (let level = 0; level < LEVELS; level++) {
-        const half = (SPAN / 2) << level;
-        const [cx, cz] = centres[level]!;
-        if (Math.max(Math.abs((x0 + x1) / 2 - cx!) - (x1 - x0) / 2, Math.abs((z0 + z1) / 2 - cz!) - (z1 - z0) / 2) < half) forced |= 1 << level;
       }
     },
 

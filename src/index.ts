@@ -1,13 +1,8 @@
-import { gltf } from '@typegpu/kit';
-import * as fireOf from './fire.ts';
 import * as web from '@typegpu/kit/web';
 import { Kind } from './cells.ts';
-import { facing } from './player.ts';
 import { PATTERNS } from './faces.ts';
-import { PARTS } from './people.ts';
 import { createScene, QUALITY, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
-import * as tarnOf from './tarn.ts';
 import * as uiOf from './ui.ts';
 
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'];
@@ -52,29 +47,14 @@ const blocks = await Promise.all(
 
 const ui = await uiOf.create(blocks);
 ui.select(Kind.soil);
-/** With `?light`: the First Light toy, and its corner: the wisps carried as pips, a note, and the one prompt needed now. */
-const lightToy = query.has('light');
-
-/** With `?light&town`: a hamlet by the first monument, its people Kenney's characters; `&look=depth-a,wear,…` turns on look variants. */
-const town = lightToy && query.has('town');
-const characters = town
-  ? {
-      models: await Promise.all(
-        ['a', 'b', 'c', 'e', 'f', 'i', 'k', 'm', 'n', 'q'].map((name) =>
-          gltf.load(`${import.meta.env.BASE_URL}town/characters/character-${name}.glb`, { parts: PARTS }),
-        ),
-      ),
-    }
-  : undefined;
+/** The corner: what a pillar set at the aim would link to, and the one prompt needed now. */
 const corner = document.createElement('p');
 corner.style.cssText = 'position:fixed;top:10px;right:14px;margin:0;font-size:15px;line-height:1.5;text-align:right;white-space:pre;pointer-events:none;color:#fff;text-shadow:0 1px 3px #000';
-const pips = corner.appendChild(document.createElement('span'));
-pips.style.cssText = 'display:block;letter-spacing:4px;font-size:18px';
 const noted = corner.appendChild(document.createElement('span'));
 noted.style.display = 'block';
 const needed = corner.appendChild(document.createElement('span'));
 needed.style.display = 'block';
-if (lightToy) document.body.append(corner);
+document.body.append(corner);
 /** The hour a day begins, the days begun, the hour last frame and the wisps told of. */
 const DAWN = 6;
 let days = 1;
@@ -88,7 +68,7 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', light: lightToy, town, characters, fire: query.has('fire'), water: town && query.has('water'), found: town && query.has('found'), looks: query.get('look')?.split(',') ?? [], tell: (words: string) => ui.tell(words) },
+  { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', tell: (words: string) => ui.tell(words) },
   {
     canvas,
     optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
@@ -99,7 +79,7 @@ web.host(
       if (load) load.scene = performance.now();
       const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
       session = recorder;
-      if (query.has('debug') || scene.light) Object.assign(window, { loam: stage });
+      Object.assign(window, { loam: stage });
       if (profiling && watching && timing) {
         Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
       }
@@ -108,24 +88,12 @@ web.host(
       const locked = () => document.pointerLockElement === canvas;
 
       const { brushes } = scene;
-      /** The land the view meets within 800 cells, as a star would strike it. */
-      const landAhead = () => {
-        const { player, terrain } = scene;
-        const way = facing(player.yaw, player.pitch);
-        const eye = player.eye;
-        for (let out = 4; out < 800; out += 2) {
-          const [x, y, z] = [eye[0] + way[0] * out, eye[1] + way[1] * out, eye[2] + way[2] * out];
-          const ground = terrain.heightAt(x, z);
-          if (ground !== undefined && y <= ground) return [Math.floor(x) + 0.5, ground, Math.floor(z) + 0.5];
-        }
-        return undefined;
-      };
       const lift = () => {
         if (!brushes.stroking) return;
         recorder.act('lift');
         brushes.lift();
       };
-      // ?speed=N runs the hour and the town N times faster from the start; [ and ] halve and double it
+      // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
       scene.pace = Number(query.get('speed') ?? 1) || 1;
       const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
         KeyF: ['toggleFlying', () => scene.player.toggleFlying()],
@@ -149,6 +117,8 @@ web.host(
         'mousedown',
         (event) => {
           if (!locked()) void canvas.requestPointerLock();
+          // A right click while E is held drops the pillar rather than placing a block
+          else if (event.button === 2 && scene.pillars.cancel()) return;
           else if (brushes.on) {
             if (event.button === 0 || event.button === 2) brushes.press(event.button === 2);
           } else if (event.button === 0) {
@@ -198,43 +168,8 @@ web.host(
             scene.player.keys.add(event.code);
           }
           if (event.repeat) return;
-          const { light } = scene;
-          if (light && !brushes.on) {
-            // The toy's keys: E relays, held X the sight, N the dawn, C the star's core, Y a star
-            if (event.code === 'KeyE') return light.use();
-            if (event.code === 'KeyX') return light.sight(true);
-            if (event.code === 'KeyC') return scene.founding?.haul() || light.haul();
-            // A debug key while the owner picks how a monument stands up: . hands over a star's core
-            if (event.code === 'Period') return light.hand();
-            // Toy 6's key: 9 has the town offer its gable now, rather than once it has grown to it
-            if (scene.founding && event.code === 'Digit9') return ui.tell(scene.founding.offer() ? 'The town offers a gable' : 'No town to offer yet');
-            if (event.code === 'KeyY') {
-              if (!light.star()) ui.tell('No star can fall now');
-              return scene.settle();
-            }
-            if (event.code === 'KeyN') {
-              light.dawn();
-              return scene.settle();
-            }
-            // The fire's keys: K a star onto the land the view meets, I the fire ten times faster
-            const { fire } = scene;
-            if (fire && event.code === 'KeyK') {
-              const at = landAhead();
-              if (!at || !light.star(at)) ui.tell('No star can fall now');
-              return scene.settle();
-            }
-            if (fire && event.code === 'KeyI') {
-              fire.fast = !fire.fast;
-              return ui.tell(fire.fast ? 'Fire ×10' : 'Fire at its own pace');
-            }
-            // The tarn's key: 0 drops a star into the tarn, to swell it
-            const { tarn } = scene;
-            if (tarn && event.code === 'Digit0') {
-              const { lake, water } = tarnOf.STAGE;
-              if (!tarn.standing || !light.star([lake.x, water, lake.z])) ui.tell('No star can fall now');
-              return scene.settle();
-            }
-          }
+          if (!brushes.on && event.code === 'KeyE') return scene.pillars.hold();
+          if (event.code === 'Escape') return scene.pillars.cancel();
           if (event.code === 'BracketLeft' || event.code === 'BracketRight') {
             scene.pace = Math.min(64, scene.pace * (event.code === 'BracketRight' ? 2 : 0.5));
             return ui.tell(scene.pace === 1 ? 'Time at its own pace' : `Time ×${scene.pace}`);
@@ -268,7 +203,7 @@ web.host(
         'keyup',
         (event) => {
           scene.player.keys.delete(event.code);
-          if (event.code === 'KeyX') scene.light?.sight(false);
+          if (event.code === 'KeyE' && locked()) scene.pillars.release();
         },
         listen,
       );
@@ -277,6 +212,7 @@ web.host(
         () => {
           lift();
           scene.player.keys.clear();
+          scene.pillars.cancel();
         },
         listen,
       );
@@ -285,6 +221,8 @@ web.host(
         () => {
           lift();
           scene.player.keys.clear();
+          // Esc leaves the pointer lock without a keydown, which drops a held pillar too
+          scene.pillars.cancel();
           ui.playing(locked());
         },
         listen,
@@ -305,12 +243,11 @@ web.host(
       dawned = hour;
       if (scene.wisps.found > wisps) {
         wisps = scene.wisps.found;
-        ui.tell(scene.light ? 'A wisp' : wisps === 1 ? 'A wisp' : `${wisps} wisps`);
+        ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
       }
-      if (scene.light && frame.index % 10 === 0) {
-        pips.textContent = '•'.repeat(scene.light.wisps);
-        noted.textContent = scene.light.note;
-        needed.textContent = scene.founding?.prompt || scene.light.prompt;
+      if (frame.index % 10 === 0) {
+        noted.textContent = scene.pillars.note;
+        needed.textContent = scene.pillars.prompt;
       }
 
       if (load) {
@@ -325,8 +262,6 @@ web.host(
         for (const tick of brushes.ticks(frame.dt, scene.selected)) {
           session!.act('brush', undefined, tick);
           brushes.apply(tick);
-          // A lane cut or laid in stone breaks the fire's way
-          if (scene.fire && tick.brush !== 'smooth' && (tick.inverse || !fireOf.burns(tick.kind))) scene.fire.clear([tick.target.x, tick.target.y, tick.target.z], tick.radius);
         }
       }
       if (session!.on) {
