@@ -6,7 +6,7 @@ import { getHeapSpaceStatistics } from 'node:v8';
 import { it, onTestFinished } from 'vitest';
 import { QUALITY } from '../src/scene.ts';
 import { towards } from '../src/sky.ts';
-import { outputPath, place, stage, withoutOf } from './shoot.ts';
+import { outputPath, paceDawnPolls, place, stage, withoutOf } from './shoot.ts';
 
 /**
  * Frame cost at 2560×1440 at the recipe bench, held: the three trees from the bench's start at
@@ -59,36 +59,6 @@ function memoryAt(sample: number) {
     largeObjectSpace: used('large_object_space'),
     newSpace: used('new_space'),
   };
-}
-
-function paceDawnPolls() {
-  const immediate = globalThis.setImmediate;
-  let pending: (() => void) | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let polls = 0;
-  function poll() {
-    const callback = pending;
-    pending = undefined;
-    callback?.();
-  }
-  function schedule(callback: (...args: unknown[]) => void, ...args: unknown[]) {
-    // Dawn schedules an unnamed native callback and ignores the returned handle.
-    if (pending || args.length || typeof callback !== 'function' || callback.name ||
-        Function.prototype.toString.call(callback) !== 'function () { [native code] }') {
-      return immediate(callback, ...args);
-    }
-    polls++;
-    pending = callback;
-    if (timer) timer.refresh();
-    else timer = setTimeout(poll, 1);
-  }
-  Object.defineProperty(globalThis, 'setImmediate', { value: schedule });
-  onTestFinished(() => {
-    globalThis.setImmediate = immediate;
-    if (timer) clearTimeout(timer);
-    if (pending) immediate(pending);
-  });
-  return () => polls;
 }
 
 function observeGc() {

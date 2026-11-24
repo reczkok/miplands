@@ -4,7 +4,7 @@ import { HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cell
 import { heightOf } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { DIRECTION_SHIFT, FLAT, HEIGHT_AT, HUNG, REGIONS, ROOF, STARTS } from '../src/faces.ts';
+import { DIRECTION_SHIFT, FLAT, HEIGHT_AT, HUNG, PAGE, PAGES_OF, REGIONS, ROOF, STARTS } from '../src/faces.ts';
 import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
 import { stage } from './shoot.ts';
@@ -169,15 +169,21 @@ it('keeps a tower on the GPU, near and in the far levels, when the player leaves
 async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number) {
   const { root, loam } = shot;
   const region = level + 1;
-  const size = loam.faces.counts[region]! * 16;
-  const staged = root.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-  const encoder = root.device.createCommandEncoder();
-  encoder.copyBufferToBuffer(root.unwrap(loam.faces.list), STARTS[region]! * 16, staged, 0, size);
-  root.device.queue.submit([encoder.finish()]);
-  await staged.mapAsync(GPUMapMode.READ);
-  const words = new Uint32Array(staged.getMappedRange().slice(0));
-  staged.destroy();
-  return Array.from({ length: words.length / 4 }, (_, n) => {
+  const read = async (buffer: GPUBuffer, offset: number, size: number) => {
+    const staged = root.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const encoder = root.device.createCommandEncoder();
+    encoder.copyBufferToBuffer(buffer, offset, staged, 0, size);
+    root.device.queue.submit([encoder.finish()]);
+    await staged.mapAsync(GPUMapMode.READ);
+    const words = new Uint32Array(staged.getMappedRange().slice(0));
+    staged.destroy();
+    return words;
+  };
+  const [first, pages] = [PAGES_OF[region]!, PAGES_OF[region + 1]! - PAGES_OF[region]!];
+  const fills = await read(root.unwrap(loam.faces.pages), (16 + PAGES_OF[REGIONS]! + first) * 4, pages * 4);
+  const words = await read(root.unwrap(loam.faces.list), STARTS[region]! * 16, pages * PAGE * 16);
+  const rows = Array.from(fills).flatMap((fill, page) => Array.from({ length: fill }, (_, k) => page * PAGE + k));
+  return rows.map((n) => {
     const [x, z, shape, shade] = [words[n * 4]! | 0, words[n * 4 + 1]! | 0, words[n * 4 + 2]!, words[n * 4 + 3]!];
     return { x, z, y: shade >>> HEIGHT_AT, direction: (shape >>> DIRECTION_SHIFT) & 7, flags: (shape >>> DIRECTION_SHIFT) & ~7 & 0xff, size: [(shape & 0xfff) + 1, ((shape >>> 12) & 0xfff) + 1] };
   });

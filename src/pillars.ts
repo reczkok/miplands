@@ -23,9 +23,13 @@ const TALL = 70;
 const NEAR = [40, 120] as const;
 /** How far apart two stones may stand and link. */
 const RANGE = 260;
-/** A pillar: 3 by 3 cells of stone `STONE` high with a lamp on top; its light hangs `PILLAR_EYE` over its foot. */
-const STONE = 10;
-const PILLAR_EYE = 12;
+/**
+ * A pillar: a plinth 3 by 3 cells and `BASE` high, a shaft a cell across up to `STONE` and a lamp on
+ * top; its light hangs `PILLAR_EYE` over its foot.
+ */
+const BASE = 2;
+const STONE = 14;
+const PILLAR_EYE = 16;
 /** The most pillars standing at once. */
 const PILLARS = 512;
 /** The monument's light hangs this far over its top. */
@@ -36,14 +40,8 @@ const BENDS = 6;
 const DASHES = 48;
 const GLOWS = 32;
 const BALLS = 64;
-/**
- * The ride along a link: a glider within `radius` cells of it is caught, drawn to `over` cells
- * above it at `pull` of its distance a second, and carried towards `top` cells a second, gaining
- * `speeds` a second and losing `brakes` a second under S. At a stone it takes the link nearest the
- * view within `cone`, else coasts out. A glider let go or coasted out is caught again only after it
- * leaves every link.
- */
-const RIDE = { radius: 10, over: 3, pull: 3, top: 72, speeds: 30, brakes: 45, cone: Math.cos(1.05) };
+/** A link's field: within `radius` cells of it a glider or a flyer is pushed along it, hardest on the line. */
+const FIELD = { radius: 25 };
 /**
  * A ribbon's width near the eye, in cells, and the points a cell spans one cell from the eye in a
  * window about 900 points tall, to turn it into points.
@@ -79,7 +77,7 @@ const WHITE = [1, 0.9, 0.7] as const;
 /** A link's light, and a link just grown. */
 const JOINED = [1.4, 0.85, 0.32] as const;
 const FRESH = [2.6, 2.2, 1.6] as const;
-/** The ride: the light ahead of the glider, its head, and the streaks rushing past. */
+/** A field felt: the link's glow around the body, hot at its middle, and the streaks running along it. */
 const TRAIL = [1.5, 0.9, 0.3] as const;
 const HOT = [3.2, 2.6, 1.6] as const;
 const STREAK = [2, 1.7, 1.15] as const;
@@ -99,7 +97,7 @@ const JOINS = [3.2, 2.2, 0.9] as const;
 const PREVIEW = { least: 5, rim: 0.3, ring: 0.035, segments: 16 } as const;
 /** How dark a link's or a ghost's rim is against its core. */
 const RIM = 0.06;
-/** How far towards the eye the ride's light is drawn, as a share of its distance, so it lies on top of the link. */
+/** How far towards the eye the field's light is drawn, as a share of its distance, so it lies on top of the link. */
 const PULL = 0.003;
 
 /**
@@ -206,7 +204,7 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
   const lights = Array.from({ length: 1 + PILLARS }, () => set.add(ball, { scale: 0 }));
   const balls = Array.from({ length: BALLS }, () => set.add(ball, { scale: 0 }));
   const ribbons = lines.create(root, { capacity: RIBBONS, length: BENDS, units: 'points', blend: 'opaque', shade: banded, label: 'pillar links' });
-  const glows = lines.create(root, { capacity: GLOWS, length: BENDS, units: 'points', blend: 'add', shade: glowing, label: 'pillar ride' });
+  const glows = lines.create(root, { capacity: GLOWS, length: BENDS, units: 'points', blend: 'add', shade: glowing, label: 'pillar field' });
   const dashes = lines.create(root, { capacity: DASHES, length: BENDS, units: 'points', blend: 'opaque', shade: dashing, startCap: lines.caps.butt, endCap: lines.caps.butt, label: 'pillar reach' });
   const outlines = lines.create(root, { capacity: GHOSTS, length: 2, units: 'points', blend: 'opaque', shade: banded, label: 'pillar ghost' });
   const rising = risingOf.create(root, { blocks, dust, ground: (x, z) => Math.round(landOf(x, z)) });
@@ -242,12 +240,9 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
   let aimed: Node | undefined;
   /** Whether E is held to place a pillar, showing its ghost at the aim until let go. */
   let placing = false;
-  /** The ride under way: the link's stones it runs from and towards, its speed, and how long it has been held back. */
-  let ride: { from: Node; to: Node; speed: number; stuck: number; along: number } | undefined;
-  /** Whether the glider let go or coasted out and has not yet left every link, which keeps them from catching it. */
-  let loose = false;
-  /** When the glider was last carried or checked for a link; a glide that starts later starts afresh. */
-  let checked = -Infinity;
+  /** The link whose field the body is in: the way it pushes, 1 towards `b`, how hard, how far along it, and when it was felt. */
+  let field: { a: Node; b: Node; way: number; strength: number; along: number } | undefined;
+  let felt = -Infinity;
   let time = 0;
   /** The monument's stamp, waiting to be laid with the player held on its top. */
   let raising: { top: V3; laid: boolean } | undefined;
@@ -257,10 +252,6 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
   const pillars = () => nodes.filter((node) => node.cells);
   const apart = (a: readonly number[], b: readonly number[]) => Math.hypot(b[0]! - a[0]!, b[1]! - a[1]!, b[2]! - a[2]!);
   const toward = (a: readonly number[], b: readonly number[], t: number): V3 => [a[0]! + (b[0]! - a[0]!) * t, a[1]! + (b[1]! - a[1]!) * t, a[2]! + (b[2]! - a[2]!) * t];
-  const other = (one: Link, node: Node) => (one.a === node ? one.b : one.b === node ? one.a : undefined);
-  const linkOf = (a: Node, b: Node) => links.find((one) => (one.a === a && one.b === b) || (one.a === b && one.b === a));
-  /** A point `RIDE.over` above a stone's light, where its links meet. */
-  const over = (node: Node): V3 => [node.at[0], node.at[1] + RIDE.over, node.at[2]];
   const unit = (v: readonly number[]) => {
     const length = Math.hypot(v[0]!, v[1]!, v[2]!) || 1;
     return v.map((x) => x / length) as V3;
@@ -398,98 +389,26 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
     outlines.shown = n;
   }
 
-  /** The link a glider at `position` falls into, heading the way it moves, or the way it looks when it moves across. */
-  function caught(position: readonly number[], velocity: readonly number[], view: readonly number[]) {
-    let best: { from: Node; to: Node; off: number; along: number } | undefined;
+  /**
+   * The field the body at `position` is in, heading along `course`: writes the way along the link
+   * it heads into `out` and returns how hard it pushes, from 1 on the line to 0 at the field's edge.
+   */
+  function wind(position: readonly number[], course: readonly number[], out: number[]) {
+    field = undefined;
+    felt = time;
     for (const one of links) {
       if (!one.arrived) continue;
-      const [a, b] = [over(one.a), over(one.b)];
-      const u = unit(minus(b, a));
-      const length = apart(a, b);
-      const s = dot(minus(position, a), u);
-      if (s < 0 || s > length) continue;
-      const off = apart(position, toward(a, b, s / length));
-      if (off > RIDE.radius || (best && off > best.off)) continue;
-      const moving = dot(velocity, u);
-      const forward = Math.abs(moving) > 0.25 * Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) ? moving > 0 : dot(view, u) >= 0;
-      best = forward ? { from: one.a, to: one.b, off, along: s } : { from: one.b, to: one.a, off, along: length - s };
+      const u = unit(minus(one.b.at, one.a.at));
+      const along = dot(minus(position, one.a.at), u);
+      if (along < 0 || along > one.length) continue;
+      const strength = 1 - (apart(position, toward(one.a.at, one.b.at, along / one.length)) / FIELD.radius) ** 2;
+      if (strength <= 0 || (field && strength <= field.strength)) continue;
+      field = { a: one.a, b: one.b, way: dot(course, u) >= 0 ? 1 : -1, strength, along };
     }
-    if (loose) {
-      loose = best !== undefined;
-      return undefined;
-    }
-    return best && { from: best.from, to: best.to, speed: Math.max(12, Math.abs(dot(velocity, unit(minus(over(best.to), over(best.from)))))), stuck: 0, along: best.along };
-  }
-
-  /**
-   * Carries a glider one step along the ride, catching it first if it falls into a link: it is
-   * drawn to the line and sped along it, takes the link nearest its view at a stone, and lets go on
-   * a tap of Space, keeping its speed, or when the link goes or the land holds it back.
-   */
-  function carry(position: readonly number[], velocity: number[], view: readonly number[], dt: number, tapped: boolean) {
-    if (time - checked > 0.1) [ride, loose] = [undefined, false];
-    checked = time;
-    if (ride && (tapped || !linkOf(ride.from, ride.to))) {
-      loose = true;
-      ride = undefined;
-      return tapped ? ('released' as const) : undefined;
-    }
-    if (!ride) {
-      ride = caught(position, velocity, view);
-      if (!ride) return undefined;
-    }
-    let [a, b] = [over(ride.from), over(ride.to)];
-    let u = unit(minus(b, a));
-    let length = apart(a, b);
-    let s = dot(minus(position, a), u);
-    // At either end the ride hands the glider to the link nearest its view, or lets it coast out
-    if ((s >= length && ride.speed > 0) || (s <= 0 && ride.speed < 0)) {
-      const node = ride.speed > 0 ? ride.to : ride.from;
-      const behind = ride.speed > 0 ? ride.from : ride.to;
-      let next: { far: Node; score: number } | undefined;
-      for (const one of links) {
-        const far = other(one, node);
-        if (!far || far === behind || !one.arrived) continue;
-        const score = dot(unit(minus(far.at, node.at)), view);
-        if (score >= RIDE.cone && (!next || score > next.score)) next = { far, score };
-      }
-      const heading = ride.speed > 0 ? u : (u.map((v) => -v) as V3);
-      if (!next) {
-        for (let axis = 0; axis < 3; axis++) velocity[axis] = heading[axis]! * Math.abs(ride.speed);
-        loose = true;
-        ride = undefined;
-        return undefined;
-      }
-      // A glider backing up under S keeps backing up: the link runs towards the stone it came along
-      ride = ride.speed > 0 ? { from: node, to: next.far, speed: ride.speed, stuck: 0, along: 0 } : { from: next.far, to: node, speed: ride.speed, stuck: 0, along: 0 };
-      [a, b] = [over(ride.from), over(ride.to)];
-      u = unit(minus(b, a));
-      length = apart(a, b);
-      s = dot(minus(position, a), u);
-    }
-    const braking = player.keys.has('KeyS');
-    // A glider that backed up under S carries on the way it now goes once S is let go
-    if (!braking && ride.speed < 0) {
-      ride = { from: ride.to, to: ride.from, speed: -ride.speed, stuck: 0, along: length - s };
-      [a, b] = [b, a];
-      u = u.map((v) => -v) as V3;
-      s = length - s;
-    }
-    const target = braking ? -0.5 * RIDE.top : RIDE.top;
-    ride.speed += Math.max(-RIDE.brakes * dt, Math.min(RIDE.speeds * dt, target - ride.speed));
-    // Held back by the land: the glider moved much less along the line than it was carried
-    ride.stuck = Math.abs(s - ride.along) < Math.abs(ride.speed) * dt * 0.25 && Math.abs(ride.speed) > 8 ? ride.stuck + dt : 0;
-    ride.along = s;
-    if (ride.stuck > 0.4) {
-      loose = true;
-      ride = undefined;
-      return undefined;
-    }
-    const closest = toward(a, b, Math.max(0, Math.min(length, s)) / length);
-    const off = minus(closest, position);
-    const reach = Math.min(1, 30 / Math.max(1e-3, Math.hypot(...off) * RIDE.pull));
-    for (let axis = 0; axis < 3; axis++) velocity[axis] = u[axis]! * ride.speed + off[axis]! * RIDE.pull * reach;
-    return 'carried' as const;
+    if (!field) return 0;
+    const u = unit(minus(field.b.at, field.a.at));
+    for (let axis = 0; axis < 3; axis++) out[axis] = u[axis]! * field.way;
+    return field.strength;
   }
 
   /** Whether the land stands over the line from `from` to `to`; `skip` cells off each end are the stones' own. */
@@ -563,10 +482,11 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
     const site = siteFor();
     if (!site?.ok) return;
     const { x, y, z } = site;
-    // Its pillar, on a footing of stone down to under the lowest ground round it, and its lamp
+    // Its plinth, on a footing of stone down to under the lowest ground round it, its shaft and its lamp
     const floor = Math.min(...site.grounds) - 1;
     const plan: { at: V3; kind: number }[] = [];
-    for (let up = floor; up < y + STONE; up++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) plan.push({ at: [x + dx, up, z + dz], kind: Kind.stone });
+    for (let up = floor; up < y + BASE; up++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) plan.push({ at: [x + dx, up, z + dz], kind: Kind.stone });
+    for (let up = y + BASE; up < y + STONE; up++) plan.push({ at: [x, up, z], kind: Kind.stone });
     plan.push({ at: [x, y + STONE, z], kind: Kind.lamp });
     const cells: V3[] = [];
     standing = true;
@@ -600,7 +520,7 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
 
   /** Takes a pillar back: its cells and its links go. */
   function take(node: Node) {
-    if (ride && (ride.from === node || ride.to === node)) ride = undefined;
+    if (field && (field.a === node || field.b === node)) field = undefined;
     for (const [x, y, z] of node.cells!) put(x, y, z, Kind.air);
     nodes.splice(nodes.indexOf(node), 1);
     links = links.filter((one) => one.a !== node && one.b !== node);
@@ -656,9 +576,12 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
   function bead(position: readonly number[], eye: readonly number[], glow: number, color: readonly number[], size = 0.008) {
     if (balled < BALLS) set.write(balls[balled++]!, { position: position as V3, scale: Math.max(0.5, apart(position, eye) * size), glow, tint: color as V3 });
   }
-  /** The ghost of a pillar set at `foot`: the outline of its upright. */
+  /** The ghost of a pillar set at `foot`: the outlines of its plinth and its shaft. */
   function ghost([x, y, z]: V3, eye: readonly number[], color: readonly number[]) {
-    const [x0, x1, z0, z1, y1] = [x - 1, x + 2, z - 1, z + 2, y + STONE];
+    outlineBox([x - 1, y, z - 1], [x + 2, y + BASE, z + 2], eye, color);
+    outlineBox([x, y + BASE, z], [x + 1, y + STONE, z + 1], eye, color);
+  }
+  function outlineBox([x0, y, z0]: V3, [x1, y1, z1]: V3, eye: readonly number[], color: readonly number[]) {
     for (const level of [y, y1]) {
       ribbon([x0, level, z0], [x1, level, z0], eye, color, 4, 2, PREVIEW.rim);
       ribbon([x1, level, z0], [x1, level, z1], eye, color, 4, 2, PREVIEW.rim);
@@ -674,10 +597,10 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
     ribbons: [ribbons.drawing, dashes.drawing, outlines.drawing],
     /** What stands up, block by block, until it is laid into the land. */
     rising: rising.renderer,
-    /** The ride's light, added after the sky. */
+    /** The field's light, added after the sky. */
     overSky: [glows.drawing],
 
-    carry,
+    wind,
 
     /** E pressed: takes back the pillar aimed at at once; else holds a pillar's ghost at the aim until `release`. */
     hold() {
@@ -778,19 +701,19 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
         }
       }
 
-      // The ride shows: the link brightens ahead of the glider, streaks fixed along it rush past, and a soft light rides with it
-      if (ride) {
-        const [a, b] = [over(ride.from), over(ride.to)];
-        const length = apart(a, b);
-        const s = Math.max(0, Math.min(length, ride.along));
-        const at = toward(ride.from.at, ride.to.at, s / length);
-        const ahead = ride.speed >= 0 ? Math.min(length, s + 70) : Math.max(0, s - 70);
-        glow(toward(ride.from.at, ride.to.at, ahead / length), at, eye, TRAIL.map((v) => v * 0.4), 4, HOT);
-        for (let mark = Math.ceil((s - 90) / 14) * 14; mark < s + 90; mark += 14) {
+      // A field felt: the link glows around the body, and streaks run along it the way it pushes
+      if (field && time - felt < 0.1) {
+        const { a, b, way, strength, along } = field;
+        const length = apart(a.at, b.at);
+        const at = (s: number) => toward(a.at, b.at, Math.max(0, Math.min(length, s)) / length);
+        const [glowing, hot] = [TRAIL.map((v) => v * 0.4 * strength), HOT.map((v) => v * strength)];
+        glow(at(along + 60), at(along), eye, glowing, 4, hot);
+        glow(at(along - 60), at(along), eye, glowing, 4, hot);
+        const phase = (((time * 60 * way) % 14) + 14) % 14;
+        for (let mark = Math.floor((along - 90) / 14) * 14 + phase; mark < along + 90; mark += 14) {
           if (mark < 0 || mark + 5 > length) continue;
-          glow(toward(ride.from.at, ride.to.at, mark / length), toward(ride.from.at, ride.to.at, (mark + 5) / length), eye, STREAK, 2.5);
+          glow(at(mark), at(mark + 5), eye, STREAK.map((v) => v * strength), 2.5);
         }
-        bead(at, eye, 30 + 20 * Math.sin(time * 7), WARM, 0.005);
       }
 
       // Each stone's light: the monument burns, a pillar glows; the one E would take back shimmers
@@ -798,7 +721,7 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
         node.flare = Math.max(0, node.flare - dt * 1.2);
         const away = apart(node.at, eye);
         const shimmer = node === aimed ? 0.5 + 0.5 * Math.sin(time * 12) : 0;
-        const [bright, radius] = node.cells ? [1.8, Math.max(0.35, away * 0.0025)] : [6, Math.max(1, away * 0.0042)];
+        const [bright, radius] = node.cells ? [2.4, Math.max(0.35, away * 0.005)] : [6, Math.max(1, away * 0.0042)];
         set.write(lights[n]!, {
           position: node.at,
           scale: radius * (1 + 0.6 * node.flare + 0.4 * shimmer),
@@ -814,9 +737,9 @@ export function create(root: TgpuRoot, { blocks, player, effects, terrain, put, 
       dashes.shown = dashed;
     },
 
-    /** Whether a link carries the player now, and how fast. */
-    get riding() {
-      return ride && { from: nodes.indexOf(ride.from), to: nodes.indexOf(ride.to), speed: ride.speed };
+    /** The link whose field the player felt last step, and how hard, if any. */
+    get field() {
+      return field && time - felt < 0.1 ? { a: nodes.indexOf(field.a), b: nodes.indexOf(field.b), strength: field.strength } : undefined;
     },
 
     /** The links, for a look from the console or a test. */

@@ -8,7 +8,7 @@ import { PNG } from 'pngjs';
 import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
 import { PATTERNS } from '../src/faces.ts';
-import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
+import { createScene, FEATURES, SPAWN, type Loam, type Options } from '../src/scene.ts';
 import { hover, type View } from '../src/views.ts';
 
 const OUTPUT = fileURLToPath(new URL('../shots/generated/', import.meta.url));
@@ -178,6 +178,37 @@ export function withoutOf(value: string | undefined): Options['without'] {
 
 const wallClock = performance.now.bind(performance);
 
+/** Polls Dawn's Node event pump on one reusable 1 ms timer, so its callbacks never pile up in old space; returns a count of the polls. */
+export function paceDawnPolls() {
+  const immediate = globalThis.setImmediate;
+  let pending: (() => void) | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let polls = 0;
+  function poll() {
+    const callback = pending;
+    pending = undefined;
+    callback?.();
+  }
+  function schedule(callback: (...args: unknown[]) => void, ...args: unknown[]) {
+    // Dawn schedules an unnamed native callback and ignores the returned handle.
+    if (pending || args.length || typeof callback !== 'function' || callback.name ||
+        Function.prototype.toString.call(callback) !== 'function () { [native code] }') {
+      return immediate(callback, ...args);
+    }
+    polls++;
+    pending = callback;
+    if (timer) timer.refresh();
+    else timer = setTimeout(poll, 1);
+  }
+  Object.defineProperty(globalThis, 'setImmediate', { value: schedule });
+  onTestFinished(() => {
+    globalThis.setImmediate = immediate;
+    if (timer) clearTimeout(timer);
+    if (pending) immediate(pending);
+  });
+  return () => polls;
+}
+
 /** Restart the random sequence and give each read of the budget clock the same increment. */
 function seedStage() {
   const random = Math.random;
@@ -204,7 +235,13 @@ export async function stage(width: number, height: number, options?: Options & {
 }) {
   const { seeded = process.env.SEEDED === '1', frameTiming, ...sceneOptions } = options ?? {};
   if (seeded) seedStage();
-  const root = await gpuRoot();
+  // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; WITHOUT,
+  // `,`-separated, leaves out features the game asks for, to time a fallback
+  const without = process.env.WITHOUT?.split(',') ?? [];
+  const root = await gpuRoot({
+    optionalFeatures: FEATURES.filter((feature) => !without.includes(feature)),
+    ...(process.env.DAWN_FLAGS ? { dawn: process.env.DAWN_FLAGS.split(';') } : {}),
+  });
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });
   const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions });
   const loop = frames.create(root, (frame) => loam.frame(frame));
@@ -266,6 +303,8 @@ export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View)
   loam.day.hour = view.hour;
   const [x, z] = (view.at ?? [SPAWN.position[0], SPAWN.position[2]]).map(Math.floor) as [number, number];
   if (!player.flying) player.toggleFlying();
+  // A path that moved the player leaves its velocity, which would carry the eye off the view
+  player.velocity.fill(0);
   player.position.splice(0, 3, x + 0.5, 100, z + 0.5);
   player.face(view.yaw ?? SPAWN.yaw, view.pitch ?? SPAWN.pitch);
   for (let n = 0; n < 150 && !(blocks.ready && blocks.ground(x, z) > 0); n++) await shot.run(1);

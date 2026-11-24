@@ -1,7 +1,7 @@
 import * as web from '@typegpu/kit/web';
 import { Kind } from './cells.ts';
 import { PATTERNS } from './faces.ts';
-import { createScene, QUALITY, UPSCALE } from './scene.ts';
+import { createScene, FEATURES, QUALITY, UPSCALE } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as uiOf from './ui.ts';
 
@@ -71,7 +71,7 @@ web.host(
   { ...quality, blocks, upscale, stats, treeBench: query.get('bench') === 'trees', tell: (words: string) => ui.tell(words) },
   {
     canvas,
-    optionalFeatures: ['indirect-first-instance', 'timestamp-query'],
+    optionalFeatures: ['indirect-first-instance', 'timestamp-query', ...FEATURES],
     size: profiling ? { width: profiledWidth, height: profiledHeight } : undefined,
 
     attach(stage) {

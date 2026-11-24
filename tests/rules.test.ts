@@ -63,7 +63,7 @@ describe('the wings', () => {
   });
 
   it('never climb higher than the speed can carry, and stall at the top', () => {
-    const player = gliding(field());
+    const player = gliding(field(), 600);
     player.face(0, -1);
     fly(player, 3);
     const speed = speedOf(player);
@@ -140,7 +140,7 @@ describe('the wings', () => {
     fly(still, 1);
     fly(boosted, 1);
     const gained = speedOf(boosted) - speedOf(still);
-    expect(gained).toBeGreaterThan(25);
+    expect(gained).toBeGreaterThan(20);
     // The push dies within a couple of seconds; the air then takes the speed it gave
     fly(still, 6);
     fly(boosted, 6);
@@ -273,12 +273,10 @@ describe('a rule', () => {
 
   it('laid over a rule does what the two shapes do one after the other', () => {
     const kinds = Object.values(Kind);
-    // Char is 31, a rule's LEAVE, so no shape lays it: only a burnt tree's recipe gives it
-    const laid = kinds.filter((kind) => kind !== Kind.char);
     const modes = [Mode.all, Mode.coat, Mode.fill];
     let wrong = 0;
-    for (const first of laid) {
-      for (const then of laid) {
+    for (const first of kinds) {
+      for (const then of kinds) {
         for (const a of modes) {
           for (const b of modes) {
             const rule = compose(ruleOf(first, a), ruleOf(then, b));

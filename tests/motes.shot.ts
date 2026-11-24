@@ -8,14 +8,13 @@ import { outputPath, pixelsOf, savePng, stage } from "./shoot.ts";
 
 /**
  * Films the motes from the player's eye on dawn.node into shots/generated/motes/: landings,
- * a glide's slide and a fall into the lake; a tall waterfall near and from afar; and a star
- * striking land and water. `MOTES=off` silences them for the matching clip before;
- * `PARTS=landing,falls,strike` picks the parts. `COST=1` times each at its worst view instead, at
+ * a glide's slide and a fall into the lake; and a tall waterfall near and from afar. `MOTES=off`
+ * silences them for the matching clip before; `PARTS=landing,falls` picks the parts. `COST=1` times each at its worst view instead, at
  * 2560×1440, to run under a time hold with and without `MOTES=off`.
  */
 const OFF = process.env.MOTES === "off";
 const TAG = OFF ? "before" : "after";
-const PARTS = (process.env.PARTS ?? "landing,falls,strike").split(",");
+const PARTS = (process.env.PARTS ?? "landing,falls").split(",");
 const COST = process.env.COST === "1";
 
 type V3 = [number, number, number];
@@ -28,7 +27,6 @@ if (OFF) {
     slid() {},
     splash() {},
     fall() {},
-    strike() {},
     rumble() {},
     record() {},
     initAsync: async () => [undefined],
@@ -38,7 +36,7 @@ if (OFF) {
 
 /** A stage near spawn and the moves the films and the timings share. */
 async function rig(width: number, height: number, frameTiming?: (began: number, recorded: number, completed: number) => void) {
-  const shot = await stage(width, height, { ...QUALITY.medium, light: true, aim: false, frameTiming });
+  const shot = await stage(width, height, { ...QUALITY.medium, aim: false, frameTiming });
   const { loam } = shot;
   const { player, blocks, terrain, day, fluid } = loam;
   let recording: ReturnType<typeof spawn> | undefined;
@@ -115,40 +113,13 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
     await frames(240);
     return [x + 0.5, floor + 1, z + 1.5];
   };
-  /** The star strikes, `land` or water, seen from about 140 cells off; returns once it lands. */
-  const strike = async (land: boolean) => {
-    const light = loam.light!;
-    let at: [number, number] = [Math.floor(sx) + 120, Math.floor(sz) + 40];
-    if (!land) {
-      await hoverAt([Math.floor(sx) - 30, groundAt(sx - 30, sz) + 20, Math.floor(sz)]);
-      const pond = lake(30);
-      if (!pond) return undefined;
-      at = pond;
-    }
-    const [x, z] = at;
-    const watch: V3 = land ? [x + 90, groundAt(x, z) + 40, z + 110] : [x - 110, groundAt(x, z) + 40, z + 90];
-    await hoverAt(watch);
-    await hoverAt([watch[0], groundAt(watch[0], watch[2]) + 30, watch[2]]);
-    await until(() => blocks.holds(x, z), 200);
-    const ground = land ? groundAt(x, z) : SEA;
-    lookAt([x, ground + 6, z]);
-    await settle();
-    light.star([x + 0.5, ground, z + 0.5]);
-    // The strike by day, so its dust shows
-    day.hour = 16.5;
-    return {
-      at: [x, ground, z] as V3,
-      landed: () => until(() => light.debug().falling?.landed === true, 150),
-    };
-  };
-
   day.hour = 9.5;
   await hoverAt([sx, groundAt(sx, sz) + 30, sz]);
   // The water settles in its window before anything is filmed
   await frames(90);
 
   return {
-    shot, loam, player, blocks, day, frames, until, lookAt, groundAt, hoverAt, drop, tap, settle, lake, turf, cliff, strike,
+    shot, loam, player, blocks, day, frames, until, lookAt, groundAt, hoverAt, drop, tap, settle, lake, turf, cliff,
     record(name: string) {
       recording = spawn("ffmpeg", ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-r", "30", "-i", "-", "-vf", "scale=1280:-2", "-c:v", "libx264", "-crf", "20", "-preset", "slow", "-pix_fmt", "yuv420p", outputPath(`motes/${name}-${TAG}.mp4`)]);
     },
@@ -240,23 +211,6 @@ it.runIf(!COST)("films the motes", { timeout: 1_800_000 }, async () => {
       r.day.hour = 9.5;
     }
 
-    if (PARTS.includes("strike")) {
-      for (const land of [true, false]) {
-        const name = land ? "strike-land" : "strike-water";
-        const struck = await r.strike(land);
-        if (!struck) continue;
-        record(name);
-        await struck.landed();
-        await frames(20);
-        await still(`${name}-burst`);
-        await frames(70);
-        await still(`${name}-settling`);
-        await frames(60);
-        await stop();
-        notes[name] = { at: struck.at };
-        await frames(120);
-      }
-    }
   } finally {
     await stop();
     writeFileSync(outputPath(`motes/notes-${TAG}.json`), JSON.stringify(notes, null, 2));
@@ -268,7 +222,7 @@ it.runIf(COST)("costs the motes", { timeout: 1_800_000 }, async () => {
   // Frames timed at 2560×1440: recorded is the CPU's part, completed adds the GPU's
   let times: [number, number][] | undefined;
   const r = await rig(2560, 1440, (began, recorded, completed) => times?.push([recorded - began, completed - began]));
-  const { player, frames, until, lookAt, groundAt, hoverAt, drop, settle } = r;
+  const { player, frames, lookAt, groundAt, hoverAt, drop, settle } = r;
   const results: Record<string, { frame: number; p90: number; cpu: number; of: number }> = {};
   const sorted = (values: number[]) => [...values].sort((a, b) => a - b);
   const timed = async (run: () => Promise<unknown>) => {
@@ -300,15 +254,6 @@ it.runIf(COST)("costs the motes", { timeout: 1_800_000 }, async () => {
     await settle(240);
     await timed(() => frames(300, 1 / 60));
     report("falls-near");
-    // The strike's six seconds after it lands, on land and on water
-    for (const land of [true, false]) {
-      const struck = await r.strike(land);
-      if (!struck) continue;
-      await struck.landed();
-      await timed(() => frames(360, 1 / 60));
-      report(land ? "strike-land" : "strike-water");
-      await until(() => false, 120);
-    }
   } finally {
     writeFileSync(outputPath(`motes/cost-${TAG}.json`), JSON.stringify(results, null, 2));
     r.shot.destroy();

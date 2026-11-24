@@ -1206,7 +1206,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (moved === 0 && !shifted && !edited) {
         editor?.capture(frame);
         far.capture(frame);
-        return { stale: 0, moved, wet: 0, edited: false };
+        return { stale: 0, moved, wet: 0, edited: false, scrolled: 0 };
       }
 
       if (moved) scroll(frame, moved, whole);
@@ -1265,7 +1265,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       // again, and those the lays that ran laid
       const wet = (moved << 1) | (counts.patches ? ((1 << LEVELS) - 1) << 1 : 0) | (counts.laid << 1);
       // The volume's faces follow its cells alone, never the water laid over the maps
-      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, edited: counts.edits > 0 || counts.landed };
+      // The levels that only scrolled, their maps kept but for the columns that came in or were redone
+      let scrolled = counts.landed || counts.patches || counts.edits ? 0 : moved & ~whole;
+      for (let level = 0; level < LEVELS; level++) {
+        const keep = kept[level]!;
+        if (!(keep.x < keep.z && keep.y < keep.w)) scrolled &= ~(1 << level);
+      }
+      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, edited: counts.edits > 0 || counts.landed, scrolled };
     },
 
     /**

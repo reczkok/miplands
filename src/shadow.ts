@@ -2,7 +2,7 @@ import { cameras, lighting, passes, targets, type Frame, type shading } from '@t
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
-import { CASTS } from './faces.ts';
+import { CASTS, type Faces } from './faces.ts';
 import type { Terrain } from './terrain.ts';
 
 /** Cascades in each aim, the view distance they cover and where they split it. */
@@ -71,7 +71,7 @@ interface Aim {
  * the land changes. Moving bodies cast from a layer of their own drawn each frame. Past the
  * cascades, and from casters too far towards the sun for them, the land's horizon shades.
  */
-export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, day: { readonly length: number }) {
+export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, day: { readonly length: number }, casting: Faces['casting']) {
   /** Hours between aims: a quarter of a second of the day, over which the shade fades from one to the next. */
   const step = (24 * 0.25) / day.length;
   const horizon = horizonOf.create(root, terrain, REACH);
@@ -83,6 +83,29 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     .create(root, map, { depth: passes.depth }, { bias: { constant: 2, slope: 2 }, label: 'sun shadow' })
     .pipe(views.inject());
   const sun = root.createUniform(Sun);
+
+  /** Lists the near rings' casters whose spheres reach into the layer `Chosen` names, before the layer draws. */
+  const Chosen = tgpu.bindGroupLayout({ layer: { uniform: d.u32 } });
+  const chosen = Array.from({ length: MOVING }, (_, layer) => root.createBindGroup(Chosen, { layer: root.createUniform(d.u32, layer) }));
+  const { lanes } = casting;
+  const listCasters = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [lanes], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      let group = d.u32(1);
+      if (id.x < casting.rows) {
+        const sphere = casting.bounds(id.x);
+        const layer = sun.$.layers[Chosen.$.layer];
+        const clip = (layer.clip * d.vec4f(sphere.xyz, 1)).xyz;
+        const half = layer.texel * (SIZE / 2);
+        const across = 1 + sphere.w / half;
+        const deep = sphere.w / (2 * half + REACH);
+        // A side turned from the sun, along which the layer's depth grows, draws nothing into it
+        const away = (layer.clip * d.vec4f(casting.side(id.x), 0)).z > 0;
+        if (sphere.w >= 0 && !away && std.max(std.abs(clip.x), std.abs(clip.y)) <= across && clip.z >= -deep && clip.z <= 1 + deep) group = 0;
+      }
+      casting.list(group, id.x);
+    }),
+  });
 
   /** The light-space point a layer's own clip space turns a lifted point into. */
   const clipOf = (layer: number, point: shading.Point) => {
@@ -189,6 +212,12 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
    */
   const REDRAWN = Array.from({ length: MOVING }, (_, n) => (n % 2) * CASCADES + Math.floor(n / 2));
   let redrawn = REDRAWN.length - 1;
+  /**
+   * The layers, a bit each, of an aim the hour turned to its next step that still hold the step
+   * before, with its square and matrix: they draw one a frame, nearest first, while the new aim
+   * weighs little in the fade, rather than all in one frame every quarter second of the day.
+   */
+  let due = 0;
   /** Where `fit` would place each still layer; a layer waits there for its turn to draw, keeping its old square. */
   const wanted = Array.from({ length: MOVING }, () => ({ x: Number.NaN, y: 0, z: 0, half: 0 }));
   /** The uniform's bytes: each layer's clip space and texel, then the fade and the later set. */
@@ -296,13 +325,25 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       edited: boolean,
     ) {
       const now = Math.floor(hour / step);
+      let turned = 0;
       for (let wanted = now; wanted <= now + 1; wanted++) {
         if (aims[0]!.step === wanted || aims[1]!.step === wanted) continue;
         const set = aims[0]!.step !== now && aims[0]!.step !== now + 1 ? 0 : 1;
         const aim = aims[set]!;
         aim.step = wanted;
         aimAt(aim, towards(wanted * step));
-        for (let k = 0; k < CASCADES; k++) placed[set * CASCADES + k]!.x = Number.NaN;
+        turned |= ((1 << CASCADES) - 1) << (set * CASCADES);
+      }
+      // The hour running on turns one aim, which can draw over the next frames; a jump turns both
+      // and a layer never drawn has nothing to show, so those place at once
+      const spread = turned !== (1 << MOVING) - 1;
+      for (let layer = 0; layer < MOVING; layer++) {
+        if (((turned >> layer) & 1) === 0) continue;
+        if (spread && !Number.isNaN(placed[layer]!.x)) due |= 1 << layer;
+        else {
+          placed[layer]!.x = Number.NaN;
+          due &= ~(1 << layer);
+        }
       }
       const later = aims[0]!.step === now + 1 ? 0 : 1;
       // The land that casts follows the levels and the edits; each layer it outdates draws again in
@@ -322,8 +363,17 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       if (settled && (rebuilt || edited)) redrawn = REDRAWN.length - 1;
 
       const fits = fit(0) && fit(1);
-      // One still layer draws a frame, in turn: one the view moved off, placed anew, or one outdated
-      if (fits && !placed.some((at, layer) => layer < MOVING && at.stale)) {
+      if (fits && due) {
+        // All at once if the new aim is past half its weight, as when the hour runs fast
+        const urgent = hour / step - now > 0.5;
+        for (const layer of REDRAWN) {
+          if (((due >> layer) & 1) === 0) continue;
+          due &= ~(1 << layer);
+          place(layer, aims[Math.floor(layer / CASCADES)]!, wanted[layer]!.x, wanted[layer]!.y, wanted[layer]!.z, wanted[layer]!.half);
+          if (!urgent) break;
+        }
+      } else if (fits && !placed.some((at, layer) => layer < MOVING && at.stale)) {
+        // One still layer draws a frame, in turn: one the view moved off, placed anew, or one outdated
         for (let n = 1; n <= REDRAWN.length; n++) {
           const layer = REDRAWN[(redrawn + n) % REDRAWN.length]!;
           const at = placed[layer]!;
@@ -363,11 +413,17 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         at.eye[0] = from[0]!;
         at.eye[1] = from[1]!;
         at.eye[2] = from[2]!;
+        if (layer < MOVING) {
+          const pass = frame.encoder.beginComputePass();
+          listCasters.with(chosen[layer]!).with(pass).dispatchWorkgroups(Math.ceil(casting.rows / lanes));
+          casting.finish(pass);
+          pass.end();
+        }
         into.record(frame, layer === MOVING ? bodies : still, { layer });
       }
     },
 
-    initAsync: () => Promise.all([into.initAsync(), horizon.initAsync()]),
+    initAsync: () => Promise.all([into.initAsync(), horizon.initAsync(), listCasters.initAsync()]),
 
     destroy() {
       into.destroy();

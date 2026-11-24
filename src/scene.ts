@@ -114,6 +114,11 @@ const SPRAY = { rate: 5, full: 3, near: 90 };
 const POOL_LIGHT = { count: 3, intensity: 260, full: 120, reach: 14, height: 4, every: 0.25 };
 /** A blast into a volcano's hot rock lets lava well up from its floor, in cells a second, for a while. */
 const BLEEDS = { rate: 2.5, seconds: 10 };
+/**
+ * Device features the game asks for where the adapter has them, which shaders test with
+ * `std.extensionEnabled('f16' | 'subgroups')`, each with a fallback for devices without.
+ */
+export const FEATURES = ['shader-f16', 'subgroups'] as const satisfies readonly GPUFeatureName[];
 export const FAR = 40000;
 /** How many times per side TAA resolves the drawn world up when it is not drawn at full size. */
 export const UPSCALE = 1.5;
@@ -290,7 +295,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     updraft,
     surface: skimmed,
     firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
-    carry: (...args) => pillars.carry(...args),
+    wind: (...args) => pillars.wind(...args),
   });
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
@@ -355,7 +360,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
   });
-  const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY });
+  const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY }, faces.casting);
   const sheet = sheetOf.create(root, time);
   // A crown's leaves read the sun once over its trunk, in the sun's shadow and the clouds'
   const crownSun = (cell: d.v3f, top: number) => {
@@ -487,7 +492,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       name: 'bodies',
       drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), scene.add(pillars.renderer), scene.add(pillars.rising), ...pillars.ribbons.map((drawing) => scene.add(drawing))],
     },
-    // The ride's light is added over the sky, which would cover it where nothing stands behind it
+    // The field's light is added over the sky, which would cover it where nothing stands behind it
     {
       name: 'sky',
       drawn: [scene.add(day.background), ...pillars.overSky.map((drawing) => scene.add(drawing)), ...(aimed ? [scene.add(aimed.drawing)] : [])],
@@ -1192,9 +1197,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     const centre = holding ?? eye;
-    const { stale, moved, wet, edited } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    const { stale, moved, wet, edited, scrolled } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
-    faces.record(frame, stale, wet, eye[0], eye[1], eye[2]);
+    faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2]);
     sea.record(frame, wet, moved, eye);
     const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
