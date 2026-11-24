@@ -31,7 +31,7 @@ const WEDGES: readonly { code: string; verb: Verb; icon: string; words: string }
   { code: 'KeyT', verb: 'hour', icon: 'sun', words: 'next hour' },
   { code: 'KeyF', verb: 'fly', icon: 'fly', words: 'fly' },
 ];
-/** The share of the screen's width the stick may start in, from the left. */
+/** The share of the screen's width the stick may start in, from its side. */
 const STICK_SIDE = 0.45;
 /** How far the stick's knob travels, how far a wedge sits from the wheel's middle and how near a pick may be, in pixels. */
 const STICK = 56;
@@ -55,12 +55,16 @@ const MOMENTS: Record<string, readonly Moment[]> = { jump: ['fall'], dig: ['wing
 /**
  * Creates the thumbs' controls over `layer`: a stick that appears under the left thumb, a drag
  * anywhere else to look, a fan of buttons by the right thumb that changes with the moment, and a
- * wheel of the rarer verbs, held and slid to pick one or tapped open.
+ * wheel of the rarer verbs, held and slid to pick one or tapped open. `setStickSide` swaps the
+ * thumbs for the left-handed, the layer's `.lefty` class mirroring the fan.
  */
 export function create(layer: HTMLElement, controls: Controls) {
   const stick = layer.querySelector<HTMLElement>('#stick')!;
   const knob = stick.querySelector('i')!;
   const wheel = layer.querySelector<HTMLElement>('#wheel')!;
+  /** The screen clear of the island and the home bar. */
+  const safe = () => layer.querySelector('#safe')!.getBoundingClientRect();
+  let side: 'left' | 'right' = 'left';
   const named = wheel.querySelector('b')!;
   const buttons = new Map([...layer.querySelectorAll<HTMLElement>('button[data-b]')].map((button) => [button.dataset.b!, button]));
   const abort = new AbortController();
@@ -90,11 +94,16 @@ export function create(layer: HTMLElement, controls: Controls) {
       if (event.target !== layer) return;
       event.preventDefault();
       if (picking) return pickAt(event.clientX, event.clientY, true, wheelAt);
-      if (stickId === undefined && event.clientX < innerWidth * STICK_SIDE) {
+      const clear = safe();
+      const left = side === 'left';
+      if (stickId === undefined && (left ? event.clientX < clear.left + clear.width * STICK_SIDE : event.clientX > clear.right - clear.width * STICK_SIDE)) {
         stickId = event.pointerId;
-        centre.splice(0, 2, event.clientX, event.clientY);
-        stick.style.left = `${event.clientX}px`;
-        stick.style.top = `${event.clientY}px`;
+        // The ring kept clear of the edges, so a thumb by the island still gets the whole stick
+        const x = left ? Math.max(clear.left + STICK, event.clientX) : Math.min(clear.right - STICK, event.clientX);
+        const y = Math.min(Math.max(clear.top + STICK, event.clientY), clear.bottom - STICK);
+        centre.splice(0, 2, x, y);
+        stick.style.left = `${x}px`;
+        stick.style.top = `${y}px`;
         knob.style.translate = '-50% -50%';
         stick.hidden = false;
       } else if (lookId === undefined) {
@@ -206,11 +215,17 @@ export function create(layer: HTMLElement, controls: Controls) {
       event.preventDefault();
       event.stopPropagation();
       if (picking) return close();
-      // Beside the fan, clear of the screen's edges
+      // Beside the fan, clear of the screen's edges, the island and the home bar
       const box = more.getBoundingClientRect();
+      const clear = safe();
       const reach = WHEEL + 36;
       const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
-      wheelAt.splice(0, 2, Math.max(reach, Math.min(innerWidth - reach - 60, x - 150)), Math.max(reach, Math.min(innerHeight - reach, y - 60)));
+      wheelAt.splice(
+        0,
+        2,
+        Math.max(clear.left + reach, Math.min(clear.right - reach - 60, x - 150)),
+        Math.max(clear.top + reach, Math.min(clear.bottom - reach, y - 60)),
+      );
       pressedAt.splice(0, 2, x, y);
       wheel.style.left = `${wheelAt[0]}px`;
       wheel.style.top = `${wheelAt[1]}px`;
@@ -234,6 +249,11 @@ export function create(layer: HTMLElement, controls: Controls) {
   );
 
   return {
+    /** Puts the stick under the left thumb and the fan under the right, or the other way round. */
+    setStickSide(to: 'left' | 'right') {
+      side = to;
+      layer.classList.toggle('lefty', to === 'right');
+    },
     /** Turns the fan's buttons to the moment, and lights the wedges not tried yet. */
     update(now: Moment, untried: readonly Verb[]) {
       if (now !== moment) {

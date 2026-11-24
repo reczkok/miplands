@@ -1,8 +1,12 @@
 import * as web from '@typegpu/kit/web';
 import { Kind } from './cells.ts';
 import * as hintsOf from './hints.ts';
+import * as optionsOf from './options.ts';
+import { patterns } from './cubes.ts';
+import { loading, type Stacked } from './loading.ts';
+import { paced } from './pace.ts';
 import { PATTERNS } from './faces.ts';
-import { createScene, FEATURES, QUALITY, UPSCALE } from './scene.ts';
+import { createScene, FEATURES, QUALITY } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as touchOf from './touch.ts';
 import * as uiOf from './ui.ts';
@@ -12,17 +16,18 @@ const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
+loading.stage('trees');
+/** Whether the page runs from the home screen, which fills the screen without asking. */
+const installed = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
 /**
  * With `?profile`: the GPU debug panel, a 2560 by 1440 picture, or as `?profile=3456x2234` gives,
  * the stage on `window.loam`, and `window.loamTime()`, which times the frame and the main pass's
  * parts in the views `measure.ts` names and resolves with the lines it measured.
  */
 const profiling = query.has('profile');
-/** With `?quality=low`, `medium` or `max`: that graphics preset, drawn at its own size while profiling too. */
+/** With `?quality=low`, `medium`, `high` or `max`: that graphics preset, drawn at its own size while profiling too. */
 const named = query.get('quality');
-const quality = named !== null && Object.hasOwn(QUALITY, named) ? QUALITY[named as keyof typeof QUALITY] : undefined;
-/** How many times smaller per side the world is drawn than shown: full size while profiling without a preset, so timings hold. */
-let upscale: number = quality?.upscale ?? (profiling ? 1 : UPSCALE);
+const preset = named !== null && Object.hasOwn(QUALITY, named) ? (named as keyof typeof QUALITY) : undefined;
 const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
 const stats = profiling || query.has('stats');
 /** With `?resolve=85`, a world drawn smaller resolves to 85% of the screen per side, which the finish scales up. */
@@ -30,12 +35,25 @@ const resolvedPercent = Number(query.get('resolve'));
 const resolved = resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent / 100 : undefined;
 /** With `?world=90`, the world is drawn at 90% of the preset's size per side. */
 const worldPercent = Number(query.get('world'));
-const world = worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : undefined;
 /** With `?budget=6`, the world is drawn smaller, down to half per side, while the picture's GPU time runs over 6 ms. */
 const budgetMs = Number(query.get('budget'));
-const budget = budgetMs > 0 ? budgetMs : undefined;
-/** With `?puffs=flat`, a big charge's plume lights each puff once rather than at every pixel. */
-const flatPuffs = query.get('puffs') === 'flat';
+/** The frames a second the loop may run, `?fps=30|60|max`. */
+const fpsAsked = query.get('fps');
+/**
+ * The settings the address fixes for the visit: its flags, `?puffs=flat` among them, and while
+ * profiling every graphics setting, at full size and every refresh unless asked, so timings hold.
+ */
+const fixed: Partial<Record<optionsOf.Name, unknown>> = {
+  quality: preset ?? (profiling ? 'max' : undefined),
+  fps: fpsAsked === 'max' ? 0 : Number(fpsAsked) > 0 ? Number(fpsAsked) : profiling ? 0 : undefined,
+  world: worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : profiling ? 1 : undefined,
+  budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
+  puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
+};
+const settings = optionsOf.load(fixed);
+let fps = settings.fps;
+/** How many times smaller per side the world is drawn than shown. */
+let upscale: number = QUALITY[settings.quality].upscale;
 readout.hidden = !stats;
 /** When each part of the load ended, in milliseconds since the navigation. */
 const load = stats ? { script: performance.now(), scene: 0, world: 0, mirror: 0 } : undefined;
@@ -60,7 +78,7 @@ const blocks = await Promise.all(
 
 /** The verbs used so far, kept between visits. */
 const SAVED = 'loam.hints';
-const hints = hintsOf.create(
+let hints = hintsOf.create(
   (() => {
     try {
       return JSON.parse(localStorage.getItem(SAVED) ?? '') as hintsOf.Saved;
@@ -81,10 +99,20 @@ const used = (verb: hintsOf.Verb) => {
 const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'spring', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
 /** Choosing a block, which a tapped cube does as keys 1 to 7 do; the scene sets it once attached. */
 let choose = (_kind: number) => {};
-const ui = await uiOf.create(blocks, (kind) => choose(kind));
+/** Goes back into play at a desk, as a click beside the book does. */
+let resume = () => {};
+/** Writes the frames a second the game draws on the settings' pages, once they are made. */
+let rate = (_fps: number) => {};
+/** The frame times since the rate was last written. */
+let timed = { frames: 0, seconds: 0 };
+const patterned = await patterns(`${import.meta.env.BASE_URL}blocks.png`);
+const ui = uiOf.create(patterned, (kind) => choose(kind), () => resume());
 ui.select(Kind.soil);
 /** The hours of the evening, when skipping to the morning is offered. */
 const DUSK = [18, 20.5] as const;
+/** Goes into the world from the loading screen, once attached. */
+let enter: ((stacked: Stacked[], kind: number) => void) | undefined;
+let readied = false;
 /** Whether play is by touch, the thumbs' controls then, and whether the view is in play. */
 let touching = false;
 let thumbs: ReturnType<typeof touchOf.create> | undefined;
@@ -105,9 +133,10 @@ let flown = { speed: 0, until: 0 };
 
 web.host(
   createScene,
-  { ...quality, blocks, upscale, stats, resolved, world, budget, flatPuffs, treeBench: query.get('bench') === 'trees', tell: (words: string) => ui.tell(words) },
+  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
   {
     canvas,
+    schedule: paced(() => fps),
     optionalFeatures: ['indirect-first-instance', 'timestamp-query', ...FEATURES],
     size: profiling ? { width: profiledWidth, height: profiledHeight } : undefined,
 
@@ -204,10 +233,12 @@ web.host(
       );
       document.addEventListener('mouseup', lift, listen);
       canvas.addEventListener('contextmenu', (event) => event.preventDefault(), listen);
+      /** Turns the view by a mouse's movement or a drag, as fast as the settings say, upside down if inverted. */
+      const look = (dx: number, dy: number) => player.turn(dx * settings.look, dy * settings.look * (settings.invert ? -1 : 1));
       document.addEventListener(
         'mousemove',
         (event) => {
-          if (locked()) player.turn(event.movementX, event.movementY);
+          if (locked()) look(event.movementX, event.movementY);
         },
         listen,
       );
@@ -233,6 +264,7 @@ web.host(
           if (event.code === 'KeyH' && !event.repeat) ui.keys();
           if (event.code === 'KeyP' && !event.repeat) ui.bare();
           if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
+          if (event.code === 'Escape' && ui.reading && !locked()) ui.book(false);
           if (!live()) return;
           if (event.code === 'Tab') event.preventDefault();
           if (MOVES.includes(event.code)) {
@@ -262,6 +294,9 @@ web.host(
         () => {
           lift();
           player.keys.clear();
+          // Leaving play at a desk, as Esc does, opens the settings; going back in closes them
+          if (playing && !locked()) ui.book(true, 'graphics');
+          if (locked()) ui.book(false);
           playing = locked();
           ui.playing(playing);
         },
@@ -280,23 +315,82 @@ web.host(
             player.stick.splice(0, 2, right, forward);
             if (right || forward) used('walk');
           },
-          turn: (dx, dy) => player.turn(dx, dy),
+          turn: look,
           hold: (code, down) => (down ? player.keys.add(code) : player.keys.delete(code)),
           use,
           lift,
           run: (code) => press(code),
         });
-        layer.addEventListener(
-          'pointerdown',
-          () => {
-            if (playing) return;
-            playing = true;
-            ui.playing(true);
-            // A phone plays best filling the screen, sideways; either may be refused
-            document.documentElement.requestFullscreen?.().catch(() => {});
-          },
-          { ...listen, capture: true },
-        );
+        layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
+        fit();
+      };
+      /** Sizes the thumbs' buttons and puts the stick on its side, as the settings say. */
+      const fit = () => {
+        layer.style.setProperty('--s', String(settings.buttons));
+        thumbs?.setStickSide(settings.stick);
+      };
+      resume = () => {
+        if (!touching) void canvas.requestPointerLock();
+      };
+      ({ rate } = optionsOf.create(
+        ui.settings,
+        patterned,
+        settings,
+        new Set((Object.keys(fixed) as optionsOf.Name[]).filter((name) => fixed[name] !== undefined)),
+        { world: `${Math.round(settings.world * 100)}%`, budget: settings.budget ? `${settings.budget} ms` : 'Off', fps: settings.fps ? String(settings.fps) : 'Max' },
+        (name) => {
+          if (name === 'quality') {
+            upscale = QUALITY[settings.quality].upscale;
+            return scene.setQuality(QUALITY[settings.quality]);
+          }
+          if (name === 'fps') fps = settings.fps;
+          if (name === 'world') scene.setWorld(settings.world);
+          if (name === 'budget') scene.setBudget(settings.budget || undefined);
+          if (name === 'puffs') return scene.setFlatPuffs(settings.puffs === 'flat');
+          if (name === 'buttons' || name === 'stick') fit();
+        },
+        () => {
+          try {
+            localStorage.removeItem(SAVED);
+          } catch {
+            // The saved hints stay, and come back on the next visit
+          }
+          hints = hintsOf.create(undefined);
+        },
+      ));
+      /** Starts play by touch. */
+      const play = () => {
+        playing = true;
+        ui.playing(true);
+        // A phone plays best filling the screen, which a page put on the home screen already does; either may be refused
+        if (!installed) document.documentElement.requestFullscreen?.().catch(() => {});
+      };
+      loading.stage('land');
+      enter = (stacked, kind) => {
+        choose(kind);
+        land(stacked);
+        if (touching) play();
+        // Going in on its own, a desk waits for its first click to take the pointer
+        else if (navigator.userActivation?.isActive) void canvas.requestPointerLock().catch(() => {});
+      };
+      /** Sets what was stacked on the loading screen's plot down a few steps ahead, on the ground. */
+      const land = (stacked: readonly Stacked[]) => {
+        const [x, , z] = player.position;
+        const yaw = player.yaw;
+        const ahead = [-Math.sin(yaw), -Math.cos(yaw)] as const;
+        // The plot's axes laid along the world's nearest: across to the right, down it towards the eye
+        const right = [Math.cos(yaw), -Math.sin(yaw)];
+        const across = Math.abs(right[0]!) > Math.abs(right[1]!) ? [Math.sign(right[0]!), 0] : [0, Math.sign(right[1]!)];
+        const turned = [-across[1]!, across[0]!];
+        const towards = turned[0]! * ahead[0] + turned[1]! * ahead[1] < 0 ? turned : [-turned[0]!, -turned[1]!];
+        const [cx, cz] = [x! + ahead[0] * 6, z! + ahead[1] * 6];
+        // Each column's ground read before any block lands, as a placed block raises it
+        const placed = stacked.map((block) => {
+          const bx = Math.floor(cx + across[0]! * (block.x - 1.5) + towards[0]! * (block.z - 1.5));
+          const bz = Math.floor(cz + across[1]! * (block.x - 1.5) + towards[1]! * (block.z - 1.5));
+          return [bx, scene.blocks.ground(bx, bz) + block.y, bz, block.kind] as const;
+        });
+        for (const [bx, by, bz, kind] of placed) scene.put(bx, by, bz, kind);
       };
       if (matchMedia('(pointer: coarse)').matches) thumbsOn();
       canvas.addEventListener('pointerdown', (event) => event.pointerType === 'touch' && thumbsOn(), listen);
@@ -311,6 +405,12 @@ web.host(
     },
 
     onFrame({ scene, root }, frame) {
+      // The rate the settings show, over half a second while they are open
+      timed = ui.reading ? { frames: timed.frames + 1, seconds: timed.seconds + frame.dt } : { frames: 0, seconds: 0 };
+      if (timed.seconds >= 0.5) {
+        rate(timed.frames / timed.seconds);
+        timed = { frames: 0, seconds: 0 };
+      }
       // A day begins at dawn; each wisp caught is counted
       const { hour } = scene.day;
       if (hour >= DAWN && dawned < DAWN) ui.tell(`Day ${++days}`);
@@ -343,9 +443,16 @@ web.host(
         const untried = hints.untried(touching);
         ui.hint(prompt, step, untried, hints.finished);
         ui.hour(hour, days);
+        const { towards } = scene.day;
+        ui.light([towards.x, towards.y, towards.z], body.yaw, scene.day.night);
         thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', untried);
       }
 
+      if (!readied && scene.blocks.ready && enter) {
+        readied = true;
+        loading.ready(enter);
+        if (profiling) loading.skip();
+      }
       if (load) {
         if (load.world === 0) {
           load.world = -1;
@@ -395,7 +502,7 @@ web.host(
         `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`}${budgeted === undefined ? '' : `, ${Math.round(budgeted * 100)}% for the budget`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
         `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
-        `${cpu.toFixed(2)} ms CPU${loaded}`;
+        `${cpu.toFixed(2)} ms CPU · kit ${import.meta.env.KIT_VERSION}${loaded}`;
     },
 
     onError(error) {

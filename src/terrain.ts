@@ -1,7 +1,7 @@
-import { cameras, readback, type Frame } from '@typegpu/kit';
+import { cameras, pipelines, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
-import { barky, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
+import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
 import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
@@ -673,8 +673,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const at = first + d.vec2i(k, 0);
       const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
       const top = heightOf(column);
-      tops[k] = top;
-      if (y < top) word |= groundKind(kindOf(column), top - 1 - y) << d.u32(k * 8);
+      tops[k] = std.max(top, BEDROCK);
+      // Under every column, a crater's and the sea's too, the world ends in bedrock
+      if (y < BEDROCK) word |= d.u32(Kind.bedrock) << d.u32(k * 8);
+      else if (y < top) word |= groundKind(kindOf(column), top - 1 - y) << d.u32(k * 8);
     }
     const groves = grovesNear(corner + first);
     for (let n = 0; n < 4; n++) {
@@ -1181,6 +1183,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     where,
     origins,
     voxelAt,
+    uneditedAt,
     shelterAt,
     fieldIn,
     /** Each volume column's ground under any tree, by its place in the volume. */
@@ -1413,8 +1416,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       return column === undefined ? undefined : column & HEIGHT_MASK;
     },
 
-    initAsync: () =>
-      Promise.all([...[fillMaps, fillTiles, shape, shapeTiles, release, fillVolume, scrollVolume, raise, shelter].map((kernel) => kernel.initAsync()), editor?.initAsync()]),
+    // Compiled a few at a time, so a loading screen keeps its frames
+    initAsync: () => pipelines.compile([fillMaps, fillTiles, shape, shapeTiles, release, fillVolume, scrollVolume, raise, shelter, ...(editor ? [editor] : [])]),
 
     destroy() {
       for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, tiles, volume, generated, roofs, grounds, shelters, far]) made.destroy();

@@ -86,6 +86,28 @@ const LOW_EYE = LOW / 2;
 const WALK = 4.5;
 const SWIM = 2;
 /**
+ * Water: the body swims once it stands `CHEST` deep. Near the surface it floats `FLOAT` deep,
+ * bobbing `BOB` up and down every `BOBS` seconds, and with Space held `LIFTED` deep, never out of
+ * the water; its course eases to the wanted one at `SETTLE` a second, `PULL` a second for each cell
+ * it lies off its float, rising at most `UP` cells a second. Under the surface, its head in
+ * the water, it sinks at `SINK`. Pushing into a wall it swims up it, and with its eye out of the
+ * water it hauls itself out at `HAUL` cells a second, enough to climb onto a bank a cell over the
+ * sea, whose water lies under its blocks' tops, and no higher.
+ */
+const CHEST = 0.6;
+const FLOAT = 1.15;
+const LIFTED = 0.8;
+const BOB = 0.05;
+const BOBS = 2.6;
+const SETTLE = 5;
+const PULL = 4;
+const UP = 2.3;
+const SINK = -1.2;
+const HAUL = 7.6;
+/** The deepest the body reads the water, and how finely it finds the surface. */
+const DEEP = 3;
+const SOUNDINGS = 8;
+/**
  * Flight's speed, in cells a second: `FLY` at first; each notch of the wheel multiplies it by
  * `NOTCH` or divides it, from `NOTCHES[0]` to `NOTCHES[1]` notches away, and a held fast key by `FAST`.
  */
@@ -196,8 +218,11 @@ export function create(world: World) {
   let pushX = 0;
   let pushZ = 0;
   let gliding = false;
-  /** Whether the body was in water at its last step. */
+  /** Whether the body was in water at its last step, and whether it pushed into a wall. */
   let swimming = false;
+  let against = false;
+  /** Seconds in the water, which time the bob. */
+  let afloat = 0;
   /** The body's course while it glides or flies, in cells a second. */
   const velocity: [number, number, number] = [0, 0, 0];
   const move: [number, number, number] = [0, 0, 0];
@@ -271,7 +296,9 @@ export function create(world: World) {
       return;
     }
 
-    swimming = world.wet(position[0], position[1] + 0.6, position[2]);
+    const depth = depthOf();
+    const entered = depth > CHEST && !swimming;
+    swimming = depth > CHEST;
     // Space in a fall opens the wings; again, closes them
     const space = keys.has('Space');
     const tapped = space && !spaceWas;
@@ -297,9 +324,26 @@ export function create(world: World) {
     }
 
     const speed = ((swimming ? SWIM : WALK) * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
-    if (grounded && keys.has('Space')) rising = JUMP * (1 + surge * SPRING);
-    if (swimming) rising = keys.has('Space') ? 2.3 : Math.max(-1.2, rising - 3 * dt);
-    else rising -= GRAVITY * dt;
+    const pushing = forward !== 0 || right !== 0;
+    if (grounded && space) rising = JUMP * (1 + surge * SPRING);
+    if (depth > 0 && depth < EYE && against && pushing) {
+      // At a bank, the eye out of the water: the body hauls itself out
+      rising = Math.max(rising, HAUL);
+    } else if (swimming) {
+      afloat += dt;
+      if (entered) rising = Math.max(rising, -JUMP);
+      let towards = depth > HEIGHT + 0.25 ? SINK : PULL * (depth - FLOAT - BOB * Math.sin((afloat * Math.PI * 2) / BOBS));
+      // Forward swims along the view, and against a wall up it
+      const along = forward * Math.sin(pitch) * SWIM;
+      if (Math.abs(along) > 0.3) towards = along;
+      if (space || (against && pushing)) towards = UP;
+      rising += (Math.min(towards, UP) - rising) * (1 - Math.exp(-SETTLE * dt));
+      // Never out of the water: up to `LIFTED` deep, and slowing as it nears it
+      rising = Math.min(rising, PULL * (depth - LIFTED));
+    } else {
+      afloat = 0;
+      rising -= GRAVITY * dt;
+    }
     pushX *= Math.exp(-5 * dt);
     pushZ *= Math.exp(-5 * dt);
 
@@ -307,10 +351,26 @@ export function create(world: World) {
     move[1] = rising * dt;
     move[2] = (pushZ + alongZ * speed) * dt;
     const stopped = travel(move);
+    against = (stopped & 0b101) !== 0;
     if (stopped & 0b010) {
       grounded = rising < 0;
       rising = 0;
     }
+  }
+
+  /** How deep the water stands over the feet, up to `DEEP`: 0 where they are dry. */
+  function depthOf() {
+    const [x, y, z] = position;
+    if (!world.wet(x, y, z)) return 0;
+    if (world.wet(x, y + DEEP, z)) return DEEP;
+    let wet = 0;
+    let dry = DEEP;
+    for (let n = 0; n < SOUNDINGS; n++) {
+      const mid = (wet + dry) / 2;
+      if (world.wet(x, y + mid, z)) wet = mid;
+      else dry = mid;
+    }
+    return (wet + dry) / 2;
   }
 
   /**

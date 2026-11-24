@@ -270,9 +270,9 @@ const fireOf = (heat: number, inner: number) => {
  * Creates the big charges' plumes: `burst` raises one with its ring, `record` places and orders
  * their puffs for the frame, and `drawing` draws them, lit by the day's sun and sky and glowing
  * while hot, in a pass that binds smoke's `behind`, fading where they meet what lies behind them.
- * `flat` lights each puff once, as at its middle, rather than at every pixel.
+ * `flat` draws them lighting each puff once, as at its middle, rather than at every pixel.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera, { flat = false }: { flat?: boolean } = {}) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const state = root.createUniform(Plumes);
   const puffs = root.createBuffer(d.arrayOf(Puff, ALL)).$usage('storage');
   const keys = root.createBuffer(d.arrayOf(d.f32, ALL)).$usage('storage');
@@ -503,8 +503,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, { flat = fals
     return Seen({ color: d.vec4f(corner.sun * alpha, alpha) });
   };
 
-  const drawing = passes.drawing({
-    label: 'plumes',
+  const lit = (flat: boolean) => passes.drawing({
+    label: flat ? 'flat plumes' : 'plumes',
     Vertex: Corner,
     at: flat ? atOnce : at,
     pixelOf: flat ? pixelOnce : pixelOf,
@@ -516,7 +516,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, { flat = fals
   });
 
   return {
-    drawing,
+    drawing: lit(false),
+    flat: lit(true),
     /**
      * Raises a plume of a blast's `scale` and its ring from the burst at `at` of a crater `radius`
      * wide, in place of the oldest. `heightAt` gives the land's height where the ring's dust

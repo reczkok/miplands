@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
 import * as blocksOf from '../src/blocks.ts';
 import { applied, compose, Mode, ruleOf } from '../src/bricks.ts';
-import { Kind, SEA, STOREYS, VOLUME, woody } from '../src/cells.ts';
+import { BEDROCK, Kind, SEA, STOREYS, VOLUME, woody } from '../src/cells.ts';
 import * as playerOf from '../src/player.ts';
 
 /** A field of soil under `floor` with `walls` on it and a sea up to `sea`, open to edits. */
@@ -263,6 +263,27 @@ describe('the blocks', () => {
 
     const words = new Uint32Array(64);
     expect(blocks.voxelEdits([32, 0, -32], words)).toBe(6);
+  });
+
+  it('keep the bedrock under digs, charges and a refill', () => {
+    const layer = VOLUME * VOLUME;
+    const land = () => new Uint8Array(layer * STOREYS).fill(Kind.bedrock, 0, layer * BEDROCK).fill(Kind.soil, layer * BEDROCK, layer * 8);
+    const bare = () => {
+      let count = 0;
+      for (let z = 0; z < VOLUME; z++) for (let x = 0; x < VOLUME; x++) for (let y = -1; y < BEDROCK; y++) if (blocks.get(x, y, z) !== Kind.bedrock) count++;
+      return count;
+    };
+    const blocks = blocksOf.create();
+    blocks.adopt(land(), 0, 0, 0);
+    for (let y = 7; y >= -1; y--) blocks.set(64, y, 64, Kind.air);
+    expect(blocks.ground(64, 64)).toBe(BEDROCK);
+    blocks.stamp([...shaped(blastsOf.crater([40.5, 3, 40.5], 8, 1)), ...shaped(blastsOf.crater([90.5, 3, 90.5], 12, 2, blastsOf.HEAVY))]);
+    blocks.work();
+    expect(blocks.ground(40, 40)).toBe(BEDROCK);
+    expect(bare()).toBe(0);
+    blocks.adopt(land(), 1024, 0, 0);
+    blocks.adopt(land(), 0, 0, 0);
+    expect(bare()).toBe(0);
   });
 });
 

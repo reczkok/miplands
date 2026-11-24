@@ -1,16 +1,18 @@
 import { Kind } from './cells.ts';
+import { cell, credit } from './credit.ts';
+import { draw, KINDS, lightOf, NAMES, type Light } from './cubes.ts';
 import { TRAIL, type Verb } from './hints.ts';
 import { paint } from './icons.ts';
-import { COLORS } from './land.ts';
 
-/** What keys 1 to 7 place, by kind. */
-const NAMES = ['soil', 'stone', 'sand', 'moss', 'lamp', 'wood', 'leaf'];
-const SIDE = 40;
 /** The dots on the hour's arc. */
 const DOTS = 9;
 
 const key = (label: string) => `<b class="key">${label}</b>`;
 const button = (icon: string) => `<b class="key"><i data-i="${icon}"></i></b>`;
+
+/** The book's pages, by their tabs: the ways, then the settings' groups. */
+const PAGES = ['ways', 'graphics', 'controls', 'other'] as const;
+type Page = (typeof PAGES)[number];
 
 /** How each verb is done, at a desk and by thumb, and the picture for it. */
 const WAYS: Record<Verb, { icon: string; desk: string; thumb: string }> = {
@@ -67,26 +69,17 @@ const TOOLS =
   `${key('[')}${key(']')} pace · ${key('J')} still hour · ${key('N')} still water · ${key('U')} full size · ${key('V')} TAA · ${key('L')} levels · ` +
   `${key('O')} record · ${key('P')} hide all · brushes: ${key('X')} next, ${key('Z')} undo, ${key('Shift')}${key('Z')} redo, wheel size, ${key('Shift')} wheel strength`;
 
-/** A linear colour, brightened as the world's daylight shows it, as a CSS colour. */
-function css(kind: number, light: number) {
-  const { x, y, z } = COLORS[kind]!;
-  const encode = (c: number) => {
-    const v = Math.min(1, c * light);
-    return Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055));
-  };
-  return [encode(x), encode(y), encode(z)];
-}
-
 /** Where on the hour's arc a share of the day or night stands, in percent of the box. */
 const arc = (t: number) => [50 - Math.cos(Math.PI * t) * 44, 74 - Math.sin(Math.PI * t) * 58] as const;
 
 /**
  * Creates the game's few words and marks over the picture, each in a one-cell black outline: the
- * blocks as cubes drawn from the faces' own patterns, the hour on an arc, a prompt under the
- * crosshair, the first minute's trail, and the book of everything there is to do. `choose` is
- * called when a cube is tapped.
+ * blocks as pixel cubes lit by the sky, the hour on an arc, a prompt under the
+ * crosshair, the first minute's trail, and the book: everything there is to do, and the settings.
+ * `choose` is called when a cube is tapped, and `closed` when a click or a tap beside the book
+ * closes it.
  */
-export async function create(patterns: readonly ImageBitmap[], choose: (kind: number) => void) {
+export function create(strip: ImageData, choose: (kind: number) => void, closed: () => void) {
   const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
   const bar = $('#hotbar');
   const start = $('#start');
@@ -100,34 +93,18 @@ export async function create(patterns: readonly ImageBitmap[], choose: (kind: nu
   const sky = $('#sky');
   const body = sky.querySelector<HTMLElement>('.body')!;
   const day = sky.querySelector('b')!;
-  const canvas = new OffscreenCanvas(SIDE, SIDE);
-  const context = canvas.getContext('2d', { willReadFrequently: true })!;
-
-  const wood = css(Kind.wood, 3);
-  const cubes = await Promise.all(
-    NAMES.map(async (name, n) => {
-      const kind = n + Kind.soil;
-      context.drawImage(patterns[kind]!, 0, 0, SIDE, SIDE);
-      const image = context.getImageData(0, 0, SIDE, SIDE);
-      const tint = css(kind, kind === Kind.lamp ? 1.4 : 3);
-      for (let at = 0; at < image.data.length; at += 4) {
-        const detail = Math.max(0.35, 1 + ((image.data[at]! / 255) * 2 - 1) * 1.6);
-        const glass = kind === Kind.lamp ? image.data[at + 1]! / 255 : 1;
-        for (let c = 0; c < 3; c++) {
-          image.data[at + c] = (tint[c]! * glass + wood[c]! * (1 - glass)) * detail;
-        }
-      }
-      context.putImageData(image, 0, 0);
-      const cube = document.createElement('div');
-      cube.className = 'cube';
-      cube.title = name;
-      cube.style.setProperty('--tile', `url(${URL.createObjectURL(await canvas.convertToBlob())})`);
-      cube.innerHTML = '<span class="t"></span><span class="f"></span><span class="r"></span>';
-      cube.addEventListener('pointerdown', () => choose(kind));
-      bar.append(cube);
-      return cube;
-    }),
-  );
+  const cubes = KINDS.map((kind, n) => {
+    const cube = document.createElement('canvas');
+    cube.className = 'cube';
+    cube.title = NAMES[n]!;
+    cube.addEventListener('pointerdown', () => choose(kind));
+    bar.append(cube);
+    return cube;
+  });
+  /** The light the cubes were last drawn in, rounded so they redraw only when it changes enough to see. */
+  let lit = '';
+  const relight = (light: Light) => cubes.forEach((cube, n) => draw(cube, strip, KINDS[n]!, light));
+  relight(lightOf([0.4, 0.8, 0.4], 0));
 
   const dots = Array.from({ length: DOTS }, (_, n) => {
     const dot = document.createElement('i');
@@ -140,10 +117,39 @@ export async function create(patterns: readonly ImageBitmap[], choose: (kind: nu
   });
 
   let touch = false;
+  /** The book's pages, the ways and the settings' groups, and the tabs between them, on one board. */
+  // Each part in the outline, not the book, whose shade the outline would darken to black
+  book.innerHTML =
+    '<div class="board"><nav class="ink">' +
+    PAGES.map((page) => `<button type="button" data-page="${page}">${page}</button>`).join('') +
+    '</nav><div class="ways ink"></div><div class="options"></div></div><p class="beside ink desk">click beside the book to play</p>';
+  const ways = book.querySelector<HTMLElement>('.ways')!;
+  const options = book.querySelector<HTMLElement>('.options')!;
+  const tabs = [...book.querySelectorAll<HTMLButtonElement>('nav button')];
+  const turn = (to: Page) => {
+    ways.hidden = to !== 'ways';
+    options.hidden = to === 'ways';
+    book.classList.toggle('settings', to !== 'ways');
+    for (const group of options.querySelectorAll<HTMLElement>('[data-group]')) group.hidden = group.dataset.group !== to;
+    tabs.forEach((tab) => tab.setAttribute('aria-pressed', String(tab.dataset.page === to)));
+    options.dispatchEvent(new Event('turn'));
+  };
+  tabs.forEach((tab) => tab.addEventListener('click', () => turn(tab.dataset.page as Page)));
+  // The settings' cell grows with the screen past the HUD's, and their blocks' texels land on whole pixels
+  const fit = () => {
+    const vmin = Math.min(innerWidth, innerHeight);
+    const unit = Math.max(Math.min(2, Math.max(1, vmin / 720)), vmin / 450);
+    book.style.setProperty('--wide-u', `${unit}px`);
+    book.style.setProperty('--wide-c', `${Math.max(1, Math.round(unit * 1.25 * devicePixelRatio)) / devicePixelRatio}px`);
+  };
+  fit();
+  addEventListener('resize', fit);
+  book.append(credit(() => cell() * 0.6));
+  turn('ways');
   /** The untried verbs the book shows, as last drawn. */
   let drawn = '';
   const drawBook = (untried: readonly Verb[]) => {
-    book.innerHTML =
+    ways.innerHTML =
       BOOK.map(
         ([title, cards]) =>
           `<section><h3>${title}</h3>${cards
@@ -151,19 +157,31 @@ export async function create(patterns: readonly ImageBitmap[], choose: (kind: nu
             .map((card) => `<figure class="${card.verb && untried.includes(card.verb) ? 'untried' : ''}"><i data-i="${card.icon}"></i>${card.words}<span>${touch ? card.thumb : card.desk}</span></figure>`)
             .join('')}</section>`,
       ).join('') + `<footer>${TOOLS}</footer>`;
-    paint(book);
+    paint(ways);
   };
-  const extend = (open: boolean) => {
+  const extend = (open: boolean, page?: Page) => {
+    if (page) turn(page);
     book.hidden = !open;
     tab.setAttribute('aria-expanded', String(open));
   };
-  const toggle = () => extend(book.hidden !== false);
+  const toggle = () => extend(book.hidden !== false, 'ways');
   tab.addEventListener('click', () => {
     toggle();
     // The tab keeps no focus, or Space would press it in play
     tab.blur();
   });
-  book.addEventListener('pointerdown', () => extend(false));
+  const esc = $<HTMLButtonElement>('#esc');
+  esc.addEventListener('click', () => {
+    extend(true, 'graphics');
+    esc.blur();
+  });
+  // A press beside the pages closes the book, or anywhere on the ways
+  book.addEventListener('pointerdown', (event) => {
+    const target = event.target as Element;
+    if (target !== book && (ways.hidden || !ways.contains(target))) return;
+    extend(false);
+    closed();
+  });
 
   let quiet: ReturnType<typeof setTimeout> | undefined;
   let rested: ReturnType<typeof setTimeout> | undefined;
@@ -178,8 +196,8 @@ export async function create(patterns: readonly ImageBitmap[], choose: (kind: nu
   return {
     /** Marks the cube of the kind that placing puts down, and names it for a moment. */
     select(kind: number) {
-      cubes.forEach((cube, n) => cube.classList.toggle('chosen', n + Kind.soil === kind));
-      label.textContent = NAMES[kind - Kind.soil] ?? '';
+      cubes.forEach((cube, n) => cube.classList.toggle('chosen', KINDS[n] === kind));
+      label.textContent = NAMES[KINDS.indexOf(kind as (typeof KINDS)[number])] ?? '';
       label.classList.remove('gone');
       clearTimeout(named);
       named = setTimeout(() => label.classList.add('gone'), 1500);
@@ -199,11 +217,20 @@ export async function create(patterns: readonly ImageBitmap[], choose: (kind: nu
     bare() {
       marks.hidden = !marks.hidden;
     },
-    /** Opens the book, or closes it. */
+    /** Opens the book on the ways, or closes it. */
     keys: toggle,
+    /** The book's settings pages, for `options.create` to fill. */
+    settings: options,
+    /** Opens the book on a page, or closes it. */
+    book: extend,
+    /** Whether the book is open. */
+    get reading() {
+      return !book.hidden;
+    },
     /** Asks for a click or a touch until play starts. */
     playing(on: boolean) {
       start.classList.toggle('gone', on);
+      book.classList.toggle('in-play', on);
     },
     /** Switches the HUD to thumbs: the touch controls' words, the book's ways by thumb. */
     touched() {
@@ -211,6 +238,20 @@ export async function create(patterns: readonly ImageBitmap[], choose: (kind: nu
       document.body.classList.add('touch');
       start.textContent = 'Touch to play';
       drawn = '-';
+    },
+    /**
+     * Lights the cubes as the sky lights the world: `towards` the light, in the world, `yaw` the
+     * view's turn, which sides of a cube face it, and `night` from 0 to 1.
+     */
+    light(towards: readonly number[], yaw: number, night: number) {
+      const [x, y, z] = towards as [number, number, number];
+      // The light as the view sees it: right, up and back towards the eye
+      const seen = [x * Math.cos(yaw) - z * Math.sin(yaw), y, x * Math.sin(yaw) + z * Math.cos(yaw)];
+      const key = [...seen, night * 2].map((v) => Math.round(v * 4)).join();
+      if (key === lit) return;
+      lit = key;
+      relight(lightOf(seen, night));
+      cubes[KINDS.indexOf(Kind.lamp)]!.classList.toggle('glowing', night > 0.5);
     },
     /** Moves the sun or the moon along the arc. */
     hour(now: number, days: number) {

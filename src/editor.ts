@@ -1,8 +1,8 @@
-import { readback } from '@typegpu/kit';
+import { pipelines, readback } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { type Blocks } from './blocks.ts';
 import { applied, type Brick, IDENTITY, LEAVE, placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, type Tile, tileKey } from './bricks.ts';
-import { barky, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
+import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
 import { WET } from './fluid.ts';
 import { columnAt, GROVE, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
@@ -290,7 +290,8 @@ export function create(
         } else {
           const rule = ruleIn(brick, d.vec3u(local.x, d.u32(y) & (SIDE - 1), local.y));
           let was = d.u32(Kind.air);
-          if (y < ground) was = groundKind(surface, ground - 1 - y);
+          if (y < BEDROCK) was = Kind.bedrock;
+          else if (y < ground) was = groundKind(surface, ground - 1 - y);
           else if (((rule ^ (rule >>> 5)) & LEAVE) !== 0) {
             // The trees matter only to a rule that tells them from air
             for (let n = 0; n < 4; n++) {
@@ -1713,7 +1714,7 @@ export function create(
       return { ...stats, used, pooled: waterSlots.size, refused: counters?.[11] ?? 0, lost: counters?.[12] ?? 0 };
     },
 
-    initAsync: () => Promise.all([applyBricks, applyEdits, store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns].map((kernel) => kernel.initAsync())),
+    initAsync: () => pipelines.compile([applyBricks, applyEdits, store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns]),
 
     destroy() {
       for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, mirror, heaped]) made.destroy();

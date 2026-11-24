@@ -1,10 +1,10 @@
 import { expect, it } from 'vitest';
 import type { Tick } from '../src/brushes.ts';
-import { HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
+import { BEDROCK, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
 import { heightOf } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { DIRECTION_SHIFT, FLAT, HEIGHT_AT, HUNG, PAGE, PAGES_OF, REGIONS, ROOF, STARTS } from '../src/faces.ts';
+import { DIRECTION_SHIFT, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, PAGES_OF, REGIONS, ROOF, STARTS } from '../src/faces.ts';
 import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
 import { landed, stage } from './shoot.ts';
@@ -270,6 +270,79 @@ it.each(morphWalls)('lists the morph wall from $name', async ({ depth, faces, sc
   await shot.run(30);
   const between = (await ringFaces(shot, 0)).filter((face) => face.x === x + 2 && face.z === z && face.y === ground - depth && face.direction < 2);
   expect(between.map(({ direction, flags }) => [direction, flags])).toEqual(faces);
+  shot.destroy();
+});
+
+/** The volume's faces when its count was last read back: each one's corner, height, direction and kind. */
+async function volumeFaces(shot: Awaited<ReturnType<typeof landed>>) {
+  const { root, loam } = shot;
+  const count = loam.faces.counts[0]!;
+  const staged = root.device.createBuffer({ size: count * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = root.device.createCommandEncoder();
+  encoder.copyBufferToBuffer(root.unwrap(loam.faces.list), STARTS[0]! * 16, staged, 0, count * 16);
+  root.device.queue.submit([encoder.finish()]);
+  await staged.mapAsync(GPUMapMode.READ);
+  const words = new Uint32Array(staged.getMappedRange().slice(0));
+  staged.destroy();
+  return Array.from({ length: count }, (_, n) => {
+    const [x, z, shape, shade] = [words[n * 4]! | 0, words[n * 4 + 1]! | 0, words[n * 4 + 2]!, words[n * 4 + 3]!];
+    return { x, z, y: shade >>> HEIGHT_AT, direction: (shape >>> DIRECTION_SHIFT) & 7, kind: (shade >>> 11) & 0x1f, ground: (shade & GROUND) !== 0 };
+  });
+}
+
+/** A column by the player whose four neighbours stand as high as it does, and its ground. */
+function flatColumn(blocks: Loam['blocks'], player: Loam['player']) {
+  let x = Math.floor(player.position[0]) + 20;
+  const z = Math.floor(player.position[2]);
+  const ground = (i: number, j: number) => blocks.ground(i, j);
+  while ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([i, j]) => ground(x + i!, z + j!) !== ground(x, z))) x++;
+  return [x, z, ground(x, z)] as const;
+}
+
+it('lists the walls round a leaf set into the ground, which its holes show', async () => {
+  const shot = await landed(320, 180);
+  const { loam } = shot;
+  const [x, z, top] = flatColumn(loam.blocks, loam.player);
+  loam.put(x, top - 1, z, Kind.leaf);
+  await shot.run(30);
+  // Each face of the four cells beside it and the one under it that looks into the leaf's cell
+  const into = (await volumeFaces(shot))
+    .filter(({ direction, y, ...at }) => y === top - 1 && Math.abs(at.x - x) + Math.abs(at.z - z) <= 1 && (direction === 2 ? at.x === x && at.z === z : direction !== 3))
+    .map(({ direction, ...at }) => `${at.x - x},${at.z - z},${direction}`);
+  expect(into.sort()).toEqual(['0,0,0', '0,0,2', '0,0,4', '0,1,5', '1,0,1'].sort());
+  shot.destroy();
+});
+
+it('shades a top as the look of the land only where it is of the kind the land made there', async () => {
+  const shot = await landed(320, 180);
+  const { loam } = shot;
+  const [x, z, top] = flatColumn(loam.blocks, loam.player);
+  const lawn = loam.blocks.get(x, top - 1, z);
+  expect(lawn).toBe(Kind.grass);
+  // Stone and soil on the lawn, grass on it, and a dug top
+  loam.put(x, top, z, Kind.stone);
+  loam.put(x, top, z + 2, Kind.soil);
+  loam.put(x, top, z + 4, Kind.grass);
+  loam.put(x, top - 1, z + 6, Kind.air);
+  await shot.run(30);
+  const tops = (await volumeFaces(shot)).filter((face) => face.x === x && face.direction === 2 && face.z >= z && face.z <= z + 6 && face.z % 2 === z % 2);
+  const shaded = tops.map((face) => `${face.z - z}:${face.kind}:${face.ground}`).sort();
+  expect(shaded).toEqual([`0:${Kind.stone}:false`, `2:${Kind.soil}:false`, `4:${Kind.grass}:true`, `6:${Kind.soil}:false`]);
+  shot.destroy();
+});
+
+it('generates the bedrock at the bottom of the volume and draws a pit dug down to it', async () => {
+  const shot = await landed(320, 180);
+  const { loam } = shot;
+  const { blocks, player, terrain } = loam;
+  const [x, z, top] = flatColumn(blocks, player);
+  expect(terrain.floor).toBe(0);
+  expect(blocks.get(x, 0, z)).toBe(Kind.bedrock);
+  for (let y = top - 1; y >= 0; y--) loam.put(x, y, z, Kind.air);
+  await shot.run(30);
+  expect(blocks.ground(x, z)).toBe(BEDROCK);
+  const floor = (await volumeFaces(shot)).filter((face) => face.x === x && face.z === z && face.direction === 2 && face.y === BEDROCK);
+  expect(floor.map((face) => face.kind)).toEqual([Kind.bedrock]);
   shot.destroy();
 });
 

@@ -153,6 +153,8 @@ export const APART = 0.25;
 const PUSH = 2 ** -14;
 /** How far, in cells, a face's pattern stands out of it up close. */
 const BUMP = 0.05;
+/** Bedrock's three tones, linear, which even out to its colour far off, and the least light it shows them in. */
+const ROCK = { black: d.vec3f(0.01), charcoal: d.vec3f(0.045), pale: d.vec3f(0.22), least: 0.6 } as const;
 /** The bare soil's moss, as a share of its colour, and the straw strewn over it. */
 const MOSS = d.vec3f(0.62, 0.8, 0.5);
 const STRAW = d.vec3f(0.36, 0.3, 0.16);
@@ -236,7 +238,7 @@ export const AXES = tgpu.const(d.arrayOf(d.vec3i, 3), [d.vec3i(1, 0, 0), d.vec3i
 /** Occlusion of a face whose corners are all open. */
 const OPEN = 0xff;
 /** A face's shade has this bit when it is the land's own top, which shades from its cell's look. */
-const GROUND = 1 << 20;
+export const GROUND = 1 << 20;
 /** How much of burnt ground its bare trunks and their shadows darken from afar, where they stand thickest. */
 const TRUNKS = 0.8;
 /**
@@ -556,7 +558,7 @@ export function create(
   const listed = list.as('readonly');
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
-  const { where, voxelAt, shelterAt, fieldIn, recipes } = terrain;
+  const { where, voxelAt, uneditedAt, shelterAt, fieldIn, recipes } = terrain;
   /** The trunk of the world tree whose boxes are being listed, whose leaves turn out from it, or `NO_TRUNK`. */
   const listedTrunk = tgpu.privateVar(d.vec2i, d.vec2i(NO_TRUNK));
   /**
@@ -912,7 +914,12 @@ export function create(
         const axis = axisOf(direction);
         const step = towards(direction);
         const front = p + step;
-        // A face shows through leaves as deep as `INNER` of them in front of it, out to the air
+        const along = sidesOf(direction);
+        const u = AXES.$[along.x];
+        const v = AXES.$[along.y];
+        // A face shows through leaves as deep as `INNER` of them in front of it, out to the air;
+        // the ground's and blocks' faces also where one of those leaves meets the air beside it, as
+        // a leaf set into the ground does, whose holes show the walls round it
         let depth = d.u32(0);
         let hidden = false;
         let through = d.vec3i(front);
@@ -924,12 +931,10 @@ export function create(
             break;
           }
           depth += 1;
+          if (!woody(kind) && !(solidAt(through + u) && solidAt(through - u) && solidAt(through + v) && solidAt(through - v))) break;
           through += step;
         }
         if (hidden) continue;
-        const along = sidesOf(direction);
-        const u = AXES.$[along.x];
-        const v = AXES.$[along.y];
         const lowU = solidAt(front - u);
         const highU = solidAt(front + u);
         const lowV = solidAt(front - v);
@@ -950,8 +955,10 @@ export function create(
             if (d.f32(bottomOf(map.$[block + i])) > air) roofed = ROOF;
           }
         }
+        // A column's top shades as the land's look only where it is of the kind the land made
+        // there: a block placed on the lawn, a dug top or the bedrock keeps its own
+        const ground = direction === 2 && corner.y + p.y + 1 === heightOf(column) && kind === kindOf(column) && kind === kindOf(uneditedAt(corner.xz + p.xz));
         // Leaves shade as the rings' crowns do, so a tree looks the same in either
-        const ground = direction === 2 && corner.y + p.y + 1 === heightOf(column) && kind === kindOf(column);
         const behind = std.select(d.u32(0), d.u32(BEHIND), depth > 0 && !leafy(kind));
         const leaves = crowned | (depth << DEPTH_AT);
         emit(0, least, direction | roofed | behind, d.vec2i(1), kind, std.select(occlusion, leaves, leafy(kind)) | dry | std.select(d.u32(0), d.u32(GROUND), ground));
@@ -2280,7 +2287,7 @@ export function create(
     // Thin wood's pattern runs along it, centred across it, as its corners say
     if (!leafHere(kind) && corner.trunk.y > 0.5) uv = std.select(d.vec2f(uv.x - corner.trunk.x + 0.5, uv.y), d.vec2f(uv.y - corner.trunk.x + 0.5, uv.x), corner.trunk.y > 1.5);
     let layer = d.i32(kind);
-    if (kind === Kind.ash || kind === Kind.glass || kind === Kind.basalt) layer = Kind.stone;
+    if (kind === Kind.ash || kind === Kind.glass || kind === Kind.basalt || kind === Kind.bedrock) layer = Kind.stone;
     if (kind === Kind.clay) layer = Kind.sand;
     if (kind === Kind.grass && axis !== 1) layer = 0;
     if (kind === Kind.wood && axis === 1) layer = SIDES;
@@ -2355,6 +2362,22 @@ export function create(
       // A crown takes its grain from its painted leaves, not the pattern's
       const calm = std.select(d.f32(1), d.f32(0), leafHere(kind));
       color *= std.max(1 + (detail - 1) * (std.select(2.8, 2.2, aligned) * calm), 0.35);
+      // Bedrock is charcoal in chunks of black and pale grey, half a cell, a quarter and an eighth
+      // across, each size of them evening out before it is finer than a pixel on screen
+      if (kind === Kind.bedrock) {
+        const plane = std.dot(std.floor(at - facing * 0.5), std.abs(facing)) + d.f32(axis) * 1000;
+        randf.seed3(d.vec3f(std.floor(uv * 2), plane));
+        const coarse = randf.sample();
+        randf.seed3(d.vec3f(std.floor(uv * 4), plane + 0.25));
+        const middle = randf.sample();
+        randf.seed3(d.vec3f(std.floor(uv * 8), plane + 0.5));
+        const fine = std.mix(middle, middle * 0.6 + randf.sample() * 0.4, kept(0.25, footprint));
+        const rock = std.mix(coarse, coarse * 0.5 + fine * 0.5, kept(0.5, footprint));
+        // Charcoal over three fifths of it, black over a fifth and pale grey under one
+        const tone = std.select(std.select(ROCK.charcoal, ROCK.pale, rock > 0.675), ROCK.black, rock < 0.35);
+        color = std.mix(colorOf(Kind.bedrock), tone, kept(1, footprint));
+        detail = 1 + (rock - 0.5) * 0.06;
+      }
       // Each block of the volume and the finest ring differs a little in tone from the next
       randf.seed3(std.floor(at - facing * 0.5));
       color *= 1 + (randf.sample() - 0.5) * 0.08 * (1 - parent) * std.select(d.f32(0), d.f32(1), level === 0);
@@ -2480,6 +2503,9 @@ export function create(
     } else {
       lit = shading.shade(material, shading.pointAt(at, shaded));
     }
+    // Bedrock stays grey in the sky's blue light, and shows its chunks however little light
+    // reaches it, at the foot of a shaft as at a crater's floor
+    if (kind === Kind.bedrock) lit = std.max(std.mix(lit, d.vec3f(std.dot(lit, d.vec3f(0.2126, 0.7152, 0.0722))), 0.85), material.color * ROCK.least);
     // Wood takes the crown's bounce on its tops as on its sides, or a shaded top keeps only the
     // blue sky, and on its undersides no stronger, so a limb's steps never read as bands
     if (barky(kind)) lit += foliage.groundLight(material.color, d.vec3f(1, std.min(shaded.y, 0), 0)) * (1 + std.min(shaded.y, 0) * 0.5) * seen;

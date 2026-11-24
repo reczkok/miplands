@@ -118,10 +118,9 @@ const wander = (particle: particles.Particle, dt: number, _slot: number) => {
 
 /**
  * Creates the small moving things: chips that fly from a dug block, sparks,
- * and fireflies around the player at night. `flatPuffs` lights each puff of a big charge's plume
- * once rather than at every pixel.
+ * and fireflies around the player at night.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera, { flatPuffs = false }: { flatPuffs?: boolean } = {}) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const sim = clock.fixedStep({ step: 1 / 60 });
   const chips = particles.create(root, view, {
     label: 'chips',
@@ -166,7 +165,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, { flatPuffs =
     shade: iron,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
-  const plumes = plumeOf.create(root, view, { flat: flatPuffs });
+  const plumes = plumeOf.create(root, view);
   // Blasts' dust is drawn far to near, so the clouds of charges set off together never pop in
   // front of one another
   const dusts = smokeOf.sorted(root, view, dust, puff);
@@ -241,10 +240,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, { flatPuffs =
       return clockTime <= heavyUntil;
     },
     /**
-     * Blasts' dust and big charges' plumes, while `smoky` says they are about: drawn after
-     * everything else, in a pass that binds smoke's `behind` to the scene's depth.
+     * Blasts' dust, and big charges' plumes lit at every pixel or each puff once, while `smoky`
+     * says they are about: drawn after everything else, in a pass that binds smoke's `behind` to
+     * the scene's depth.
      */
-    smoke: [dusts.drawing, plumes.drawing] as const,
+    dust: dusts.drawing,
+    plumes: [plumes.drawing, plumes.flat] as const,
     get smoky() {
       return clockTime <= Math.max(heavyUntil, dustUntil);
     },

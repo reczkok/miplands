@@ -3,7 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Loam</title>
+    <meta name="theme-color" content="#10141c" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon-192.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <title></title>
     <style>
       @font-face {
         font-family: Future;
@@ -13,6 +20,7 @@
         /* The HUD's cell: 2 px on a 1440-tall screen, never under 1 px */
         --u: clamp(1px, 100vmin / 720, 2px);
         --glow: #ffe27a;
+        --top: env(safe-area-inset-top, 0px);
         --left: env(safe-area-inset-left, 0px);
         --right: env(safe-area-inset-right, 0px);
         --bottom: env(safe-area-inset-bottom, 0px);
@@ -77,7 +85,7 @@
         height: calc(var(--u) * 9);
       }
       #readout {
-        top: 10px;
+        top: calc(var(--top) + 10px);
         left: calc(var(--left) + 12px);
         font: 12px/1.4 ui-monospace, monospace;
         text-shadow: 0 1px 2px #000a;
@@ -94,12 +102,26 @@
           linear-gradient(#fffc, #fffc) center / 100% calc(var(--u) * 2) no-repeat;
         mix-blend-mode: difference;
       }
+      /* Over the live world until play takes the pointer: in the middle, breathing, and gone at the first click */
       #start {
-        bottom: 30%;
+        top: calc(50% + var(--u) * 28);
         left: 50%;
         translate: -50%;
-        font-size: calc(var(--u) * 18);
+        font-size: calc(var(--u) * 22);
         transition: opacity 0.4s;
+        animation: breathe 1.8s ease-in-out infinite;
+      }
+      @keyframes breathe {
+        50% {
+          opacity: 0.6;
+        }
+      }
+      #start.gone {
+        animation: none;
+      }
+      /* While the book is open it stands alone over the world */
+      body:has(#book:not([hidden])) :is(#start, #hotbar, #label, #cue, #trail, #esc, #touch button) {
+        visibility: hidden;
       }
       #start.gone,
       #cue.gone,
@@ -174,7 +196,7 @@
       }
       /* The hour: the sun or the moon on an arc of dots */
       #sky {
-        top: calc(var(--u) * 12);
+        top: calc(var(--top) + var(--u) * 12);
         right: calc(var(--right) + var(--u) * 14);
         width: calc(var(--u) * 100);
         height: calc(var(--u) * 54);
@@ -231,43 +253,39 @@
         translate: -50%;
         display: flex;
         align-items: flex-end;
-        gap: calc(var(--u) * 10);
+        gap: calc(var(--u) * 6);
         transition: opacity 0.8s;
       }
       #hotbar.idle {
         opacity: 0.8;
       }
+      /* Pixel cubes on whole cells: the chosen one lifted and bobbing, the rest sunk a little */
       .cube {
-        --s: calc(var(--u) * 26);
-        position: relative;
-        width: var(--s);
-        height: var(--s);
-        margin: calc(var(--s) * 0.2);
-        transform-style: preserve-3d;
-        transform: rotateX(-30deg) rotateY(45deg);
-        transition: translate 0.15s;
-      }
-      .cube span {
-        position: absolute;
-        inset: 0;
-        background: var(--tile) center / cover;
+        width: calc(var(--u) * 32);
+        height: calc(var(--u) * 36);
         image-rendering: pixelated;
-        box-shadow: inset 0 0 0 calc(var(--u) * 0.75) #0006;
-      }
-      .cube .t {
-        transform: rotateX(90deg) translateZ(calc(var(--s) / 2));
-      }
-      .cube .f {
-        transform: translateZ(calc(var(--s) / 2));
-        filter: brightness(0.75);
-      }
-      .cube .r {
-        transform: rotateY(90deg) translateZ(calc(var(--s) / 2));
-        filter: brightness(0.55);
+        translate: 0 calc(var(--u) * 2);
+        scale: 0.92;
+        transform-origin: 50% 100%;
+        transition: translate 0.15s, scale 0.15s;
       }
       .cube.chosen {
-        --s: calc(var(--u) * 34);
-        translate: 0 calc(var(--u) * -6);
+        scale: 1.22;
+        translate: 0 calc(var(--u) * -4);
+        animation: lifted 1.2s steps(2, end) infinite;
+      }
+      .cube.glowing {
+        filter: drop-shadow(0 0 calc(var(--u) * 5) #ffb347);
+      }
+      @keyframes lifted {
+        50% {
+          translate: 0 calc(var(--u) * -6);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .cube.chosen {
+          animation: none;
+        }
       }
       #tab {
         all: unset;
@@ -288,6 +306,24 @@
       #tab span {
         color: var(--glow);
       }
+      /* At a desk, where the settings are: Esc, which a click opens too */
+      #esc {
+        all: unset;
+        position: fixed;
+        right: calc(var(--right) + var(--u) * 64);
+        bottom: calc(var(--bottom) + var(--u) * 16);
+        display: flex;
+        align-items: center;
+        gap: calc(var(--u) * 3);
+        font-size: calc(var(--u) * 11);
+        cursor: pointer;
+        pointer-events: auto;
+        opacity: 0.85;
+      }
+      body.touch #esc {
+        display: none;
+      }
+      #esc:focus-visible,
       #tab:focus-visible {
         outline: calc(var(--u) * 2) solid #fff;
         outline-offset: calc(var(--u) * 3);
@@ -299,6 +335,10 @@
         align-content: center;
         justify-content: center;
         gap: calc(var(--u) * 18);
+        /* Centred while it fits, scrolled inside the safe area on a short screen */
+        align-content: safe center;
+        overflow-y: auto;
+        padding: calc(var(--top) + var(--u) * 12) var(--right) calc(var(--bottom) + var(--u) * 16) var(--left);
         background: #000a;
         pointer-events: auto;
       }
@@ -348,6 +388,284 @@
         max-width: calc(var(--u) * 520);
         justify-self: center;
       }
+      /* The book's tabs, and the pages under them */
+      #book .board {
+        display: grid;
+        justify-items: center;
+        gap: calc(var(--u) * 18);
+      }
+      #book nav {
+        display: flex;
+        justify-content: center;
+        gap: calc(var(--u) * 14);
+      }
+      #book nav button,
+      #book .slot,
+      #book .press {
+        all: unset;
+        cursor: pointer;
+      }
+      #book nav button {
+        padding: calc(var(--u) * 3) calc(var(--u) * 7);
+        border-bottom: calc(var(--u) * 2) solid transparent;
+        white-space: nowrap;
+        font-size: calc(var(--u) * 13);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        opacity: 0.7;
+      }
+      #book nav button[aria-pressed='true'] {
+        opacity: 1;
+        color: var(--glow);
+        border-bottom-color: var(--glow);
+      }
+      #book .ways {
+        display: grid;
+        gap: calc(var(--u) * 18);
+      }
+      #book [hidden] {
+        display: none !important;
+      }
+      /*
+       * The settings: one dark board, its top pinned where Graphics centres it, or high enough for
+       * the credit under it, so a tab never moves the tabs; a cell that grows with the screen and
+       * texels on whole pixels
+       */
+      #book.settings {
+        --u: var(--wide-u);
+        --c: var(--wide-c);
+        align-content: start;
+        padding-top: max(calc(var(--top) + var(--u) * 8), min(calc(50vh - var(--u) * 150), calc(100vh - var(--u) * 376)));
+        background: #0005;
+      }
+      #book.settings .board {
+        gap: calc(var(--u) * 12);
+        padding: calc(var(--c) * 8) calc(var(--c) * 10) calc(var(--c) * 7);
+        background: #3d291b;
+        border: calc(var(--c) * 2) solid #6a4628;
+        box-shadow:
+          0 0 0 calc(var(--u) * 1) #000,
+          inset 0 var(--c) 0 #ffffff14,
+          0 calc(var(--c) * 2) 0 calc(var(--u) * 1) #0008;
+      }
+      #book.settings nav {
+        justify-self: stretch;
+        gap: calc(var(--u) * 12);
+      }
+      #book.settings nav button {
+        letter-spacing: 0.05em;
+      }
+      #book .options {
+        display: grid;
+        gap: calc(var(--u) * 12);
+      }
+      /* Each line a label, a strip of blocks on the slots every page shares, and the chosen's name */
+      #book .rows {
+        display: grid;
+        grid-template-columns: auto auto auto;
+        row-gap: calc(var(--c) * 2);
+      }
+      #book .line {
+        display: grid;
+        grid-column: 1 / -1;
+        grid-template-columns: subgrid;
+        align-items: center;
+        column-gap: calc(var(--c) * 14);
+        padding: calc(var(--c) * 3) calc(var(--c) * 6);
+      }
+      body:not(.touch) #book .line.thumb {
+        display: none;
+      }
+      #book .line.current {
+        background: #00000030;
+      }
+      #book .line label,
+      #book .value,
+      #book .slot canvas,
+      #book .press {
+        filter: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
+      }
+      #book .line label {
+        display: flex;
+        align-items: center;
+        gap: calc(var(--u) * 7);
+        min-width: calc(var(--u) * 184);
+        font-size: calc(var(--u) * 12);
+        white-space: nowrap;
+        color: #ece6dc;
+      }
+      #book .line label i {
+        width: calc(var(--u) * 12);
+        height: calc(var(--u) * 12);
+        opacity: 0.55;
+      }
+      #book .value {
+        min-width: calc(var(--u) * 56);
+        font-size: calc(var(--u) * 13);
+        color: var(--glow);
+        white-space: nowrap;
+      }
+      #book .value.applying {
+        opacity: 0.5;
+      }
+      /* The font's percent and times signs, drawn on the pixel grid */
+      #book .sign {
+        display: inline-block;
+        width: 0.66em;
+        height: 0.66em;
+        margin-left: -0.3em;
+      }
+      #book .sign.times {
+        margin-left: 0.08em;
+      }
+      #book .strip {
+        display: grid;
+        grid-template-columns: repeat(var(--slots), calc(var(--c) * 25));
+        justify-items: center;
+        align-items: end;
+      }
+      #book .slot {
+        position: relative;
+        display: grid;
+        line-height: 0;
+      }
+      #book .slot canvas {
+        width: calc(var(--c) * 16);
+        height: auto;
+        image-rendering: pixelated;
+      }
+      #book .slot[aria-checked='true'] .ghost,
+      #book .slot[aria-checked='false'] .lit {
+        display: none;
+      }
+      #book .slot:not([aria-checked='true'], :disabled):hover canvas {
+        translate: 0 calc(var(--c) * -1);
+      }
+      #book .slot:not(:disabled):active canvas {
+        translate: 0 var(--c);
+      }
+      #book .slot[aria-checked='true']::after {
+        content: '';
+        position: absolute;
+        left: calc(50% - var(--c) * 5);
+        bottom: calc(var(--c) * -3);
+        width: calc(var(--c) * 10);
+        height: calc(var(--u) * 2);
+        background: var(--glow);
+      }
+      #book .slot:focus-visible,
+      #book .press:focus-visible,
+      #book nav button:focus-visible {
+        outline: calc(var(--u) * 2) solid var(--glow);
+        outline-offset: calc(var(--u) * 1);
+      }
+      /* Quality's stacks stand on the line its label and value stand on */
+      #book .strip.stacks {
+        padding-top: calc(var(--c) * 4);
+      }
+      #book .line:has(.stacks) {
+        align-items: end;
+      }
+      #book .line:has(.stacks) > label,
+      #book .line:has(.stacks) > .value {
+        margin-bottom: calc(var(--c) * 6);
+      }
+      #book .press {
+        grid-column: 1 / -1;
+        justify-self: start;
+        border: calc(var(--u) * 2) solid #fff;
+        padding: calc(var(--u) * 2) calc(var(--u) * 8);
+        font-size: calc(var(--u) * 11);
+      }
+      #book .fixed > * {
+        opacity: 0.6;
+      }
+      #book .fixed .slot {
+        cursor: default;
+      }
+      /* What the line under the pointer does, and the frames a second, on every page */
+      #book .foot {
+        justify-self: stretch;
+        display: flex;
+        align-items: baseline;
+        gap: calc(var(--u) * 16);
+        padding-inline: calc(var(--c) * 6);
+        color: #d8cfc0;
+      }
+      #book .tell {
+        flex: 1;
+        width: 0;
+        margin: 0;
+        text-wrap: balance;
+        font-size: max(12px, calc(var(--u) * 10));
+        color: #978c7c;
+      }
+      #book .tell b {
+        font-weight: normal;
+        color: #b5aa98;
+      }
+      #book .fps {
+        margin-left: auto;
+        white-space: nowrap;
+        font-size: max(11px, calc(var(--u) * 10));
+        opacity: 0.6;
+      }
+      /* What the game is made with: in a corner of the loading screen, and under the book */
+      .credit {
+        display: block;
+        white-space: nowrap;
+        color: #fff;
+        font-size: calc(var(--u) * 11);
+        text-decoration: none;
+        opacity: 0.75;
+        transition: opacity 0.2s;
+      }
+      .credit:hover,
+      .credit:focus-visible {
+        opacity: 1;
+      }
+      .credit img {
+        margin-left: calc(var(--u) * 5);
+        image-rendering: pixelated;
+      }
+      #loading > .credit {
+        position: absolute;
+        left: auto;
+        translate: none;
+        right: calc(var(--right) + var(--u) * 16);
+        bottom: calc(var(--bottom) + var(--u) * 16);
+      }
+      /* In a tall, narrow window the credit joins the group, under the bar */
+      @media (max-aspect-ratio: 4/5) {
+        #loading > .credit {
+          position: static;
+        }
+      }
+      #book > .credit {
+        justify-self: center;
+      }
+      #book .beside {
+        margin: 0;
+        justify-self: center;
+        font-size: calc(var(--u) * 11);
+        opacity: 0.7;
+      }
+      #book.in-play .beside {
+        visibility: hidden;
+      }
+      /* Short screens: the lines and the board's margins a little tighter, so Graphics fits a 360-tall phone */
+      @media (max-height: 420px) {
+        #book {
+          gap: calc(var(--u) * 10);
+        }
+        #book.settings .board {
+          gap: calc(var(--u) * 9);
+          padding-block: calc(var(--c) * 6) calc(var(--c) * 5);
+        }
+        #book .line {
+          padding-block: calc(var(--c) * 2);
+        }
+      }
       body.touch #book footer,
       body.touch .desk,
       body:not(.touch) .thumb {
@@ -366,9 +684,23 @@
         touch-action: none;
         --sr: max(var(--right), 14px);
         --sb: max(var(--bottom), 12px);
+        /* The buttons' size, as the settings say */
+        --s: 1;
+      }
+      /* Left-handed: the fan by the left thumb, mirrored */
+      #touch.lefty {
+        direction: rtl;
+        --sr: max(var(--left), 14px);
       }
       #touch[hidden] {
         display: none;
+      }
+      /* The part of the screen clear of the island and the home bar, which the stick and the wheel keep to */
+      #safe {
+        position: absolute;
+        inset: var(--top) var(--right) var(--bottom) var(--left);
+        visibility: hidden;
+        pointer-events: none;
       }
       #stick {
         position: absolute;
@@ -398,8 +730,8 @@
         position: absolute;
         display: grid;
         place-items: center;
-        width: 62px;
-        height: 62px;
+        width: calc(62px * var(--s));
+        height: calc(62px * var(--s));
         border: 3px solid #fff;
         background: #0005;
         box-shadow: 0 0 0 2px #000, inset 0 0 0 2px #000;
@@ -407,8 +739,8 @@
         touch-action: none;
       }
       #touch button i[data-i] {
-        width: 30px;
-        height: 30px;
+        width: calc(30px * var(--s));
+        height: calc(30px * var(--s));
       }
       #touch button.held {
         background: #fff4;
@@ -418,30 +750,30 @@
         color: var(--glow);
       }
       #touch [data-b='jump'] {
-        right: calc(var(--sr) + 4px);
-        bottom: calc(var(--sb) + 8px);
-        width: 78px;
-        height: 78px;
+        inset-inline-end: calc(var(--sr) + 4px * var(--s));
+        bottom: calc(var(--sb) + 8px * var(--s));
+        width: calc(78px * var(--s));
+        height: calc(78px * var(--s));
       }
       #touch [data-b='jump'] i[data-i] {
-        width: 38px;
-        height: 38px;
+        width: calc(38px * var(--s));
+        height: calc(38px * var(--s));
       }
       #touch [data-b='dig'] {
-        right: calc(var(--sr) + 98px);
-        bottom: calc(var(--sb) + 8px);
+        inset-inline-end: calc(var(--sr) + 98px * var(--s));
+        bottom: calc(var(--sb) + 8px * var(--s));
       }
       #touch [data-b='place'] {
-        right: calc(var(--sr) + 98px);
-        bottom: calc(var(--sb) + 84px);
+        inset-inline-end: calc(var(--sr) + 98px * var(--s));
+        bottom: calc(var(--sb) + 84px * var(--s));
       }
       #touch [data-b='wheel'] {
-        right: calc(var(--sr) + 12px);
-        bottom: calc(var(--sb) + 102px);
+        inset-inline-end: calc(var(--sr) + 12px * var(--s));
+        bottom: calc(var(--sb) + 102px * var(--s));
       }
       body.touch #tab {
         bottom: auto;
-        top: 76px;
+        top: calc(var(--top) + 76px);
         right: max(var(--right), 14px);
         padding: 8px;
       }
@@ -508,22 +840,154 @@
           display: grid;
         }
       }
+
+      /* The loading screen: a plot to stack blocks on while the world loads */
+      body.loading #hud {
+        visibility: hidden;
+      }
+      /* The stage, the plot, how to stack and the bar, centred as one group in any window */
+      #loading {
+        position: fixed;
+        inset: 0;
+        z-index: 20;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: calc(var(--u) * 18);
+        box-sizing: border-box;
+        padding: calc(var(--top) + var(--u) * 16) var(--right) calc(var(--bottom) + var(--u) * 16) var(--left);
+        background: #10141c;
+        touch-action: none;
+        transition: opacity 0.55s 0.2s;
+      }
+      #loading > * {
+        margin: 0;
+        flex: none;
+      }
+      /* Over the plot's empty top, which passes behind it, letting the pointer through to the plot */
+      #head {
+        position: relative;
+        z-index: 1;
+        pointer-events: none;
+        display: grid;
+        justify-items: center;
+        align-items: center;
+        row-gap: calc(var(--u) * 8);
+      }
+      #stage {
+        grid-area: 1 / 1;
+        font-size: calc(var(--u) * 18);
+        line-height: 1.2;
+        color: var(--glow);
+        white-space: nowrap;
+      }
+      #stages {
+        grid-area: 2 / 1;
+        display: flex;
+        gap: calc(var(--u) * 8);
+      }
+      #stages i {
+        --share: 0;
+        width: calc(var(--u) * 9);
+        height: calc(var(--u) * 9);
+        border: calc(var(--u) * 2) solid #fff;
+        background: linear-gradient(to right, #fff calc(var(--share) * 100%), transparent 0);
+      }
+      #stages i.now {
+        border-color: var(--glow);
+        background: linear-gradient(to right, var(--glow) calc(var(--share) * 100%), transparent 0);
+        animation: pop 0.24s steps(3, end);
+      }
+      #stages i.done {
+        animation: popped 0.24s steps(3, end);
+      }
+      @keyframes pop {
+        from {
+          scale: 1.5;
+        }
+      }
+      @keyframes popped {
+        from {
+          scale: 1.5;
+        }
+      }
+      /* Ready: every stage pops shut at once, just before the plot grows into the world */
+      #loading.ready #stages i {
+        border-color: var(--glow);
+        background: var(--glow);
+        animation: closed 0.27s steps(3, end);
+      }
+      @keyframes closed {
+        from {
+          scale: 1.6;
+        }
+      }
+      #plot {
+        image-rendering: pixelated;
+        opacity: 0;
+        transition: opacity 0.3s;
+      }
+      /* Alive while it waits: the plot bobs a texel */
+      #loading.drawn #plot {
+        opacity: 1;
+        animation: idle 2.4s steps(1, end) infinite;
+      }
+      @keyframes idle {
+        50% {
+          translate: 0 calc(var(--texel) * -1);
+        }
+      }
+      #stack-teach {
+        font-size: calc(var(--u) * 14);
+        white-space: nowrap;
+      }
+      #stack-bar {
+        display: flex;
+        align-items: flex-end;
+        gap: calc(var(--u) * 6);
+      }
+      /* Going in: the plot grows until the world is all there is, the rest gone at once */
+      #loading.gone {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #loading.gone > :not(#plot) {
+        opacity: 0;
+        transition: opacity 0.15s;
+      }
+      #loading.gone #plot {
+        animation: none;
+        scale: 7;
+        transition: scale 0.75s cubic-bezier(0.55, 0, 0.85, 0.35);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #loading.drawn #plot,
+        #start {
+          animation: none;
+        }
+        #loading.gone #plot {
+          scale: none;
+        }
+      }
     </style>
   </head>
-  <body>
-    <canvas aria-label="Loam, a voxel world"></canvas>
+  <body class="loading">
+    <canvas aria-label="Miplands, a world of blocks"></canvas>
     <div id="hud">
       <p id="readout" hidden></p>
       <div id="crosshair" aria-hidden="true"></div>
-      <p id="start" class="ink">Click to play</p>
+      <p id="start" class="ink">Click to look around</p>
       <p id="cue" class="ink gone" aria-live="polite"></p>
       <ol id="trail" class="ink gone"></ol>
       <div id="sky" class="ink" aria-hidden="true"><i class="body" data-i="sun"></i><b>Day 1</b></div>
       <p id="told" class="ink" aria-live="polite"></p>
       <p id="label" class="ink gone"></p>
       <div id="hotbar" class="ink"></div>
+      <button id="esc" class="ink" type="button" aria-controls="book"><b class="key">Esc</b>options</button>
       <button id="tab" class="ink" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span></span></button>
       <div id="touch" hidden>
+        <div id="safe"></div>
         <div id="stick" hidden><i></i></div>
         <button type="button" data-b="jump" aria-label="jump"><i data-i="jump"></i></button>
         <button type="button" data-b="dig" aria-label="dig"><i data-i="dig"></i></button>
@@ -531,9 +995,18 @@
         <button type="button" data-b="wheel" aria-label="more"><i data-i="more"></i></button>
         <div id="wheel" hidden><b></b></div>
       </div>
-      <section id="book" class="ink" hidden aria-label="What you can do"></section>
+      <section id="book" hidden aria-label="What you can do, and the settings"></section>
       <p id="turn" class="ink">Turn the phone sideways</p>
     </div>
-    <script type="module" src="/src/index.ts"></script>
+    <div id="loading">
+      <div id="head">
+        <p id="stage" class="ink" aria-live="polite"></p>
+        <div id="stages" class="ink" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      </div>
+      <canvas id="plot" aria-label="A plot to stack blocks on while the world loads"></canvas>
+      <p id="stack-teach" class="ink"><span class="desk">click to stack, right click to dig</span><span class="thumb">tap to stack, hold to dig</span></p>
+      <div id="stack-bar" class="ink"></div>
+    </div>
+    <script type="module" src="/src/loading.ts"></script>
   </body>
 </html>

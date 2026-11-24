@@ -1037,15 +1037,11 @@ export const libraryOf = (planted: readonly Planted[]) => {
 };
 
 /**
- * Creates the template library and the table of `planted`'s trees. The bench's trees each stand as
- * a template of their own. The world picks its templates from the library by grove square. Their feet settle on the ground on the GPU, from the
- * land itself; everything else is built here, once.
+ * The template library's rows as the table holds them, built a template at a time: it yields the
+ * share built after each, so a page can take a frame between, and returns the rows.
  */
-export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
+export function* rowsOf(planted: readonly Planted[] = []) {
   const { templates, OAKS } = libraryOf(planted);
-  const GIANTS = OAKS + OAK_SIZES.length * OAK_SEEDS;
-  const PALMS = GIANTS + GIANT_SIZES.length * GIANT_SEEDS;
-
   const templateRows: d.Infer<typeof Template>[] = [];
   const runRows: d.Infer<typeof Run>[] = [];
   const clusterRows: d.Infer<typeof Cluster>[] = [];
@@ -1077,7 +1073,56 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = []) {
     for (const run of [...runs, ...baked.flat()]) runRows.push({ low: d.vec3f(...run.low), high: d.vec3f(...run.high), radius: run.radius, tree, kind: run.kind });
     for (const cluster of [...built.clusters, ...far.near, ...far.farthest]) clusterRows.push({ centre: d.vec3f(...cluster.centre), half: d.vec3f(...cluster.half), box: cluster.box ? 1 : 0, kind: cluster.kind });
     for (const word of stamp) stamps.push(word);
+    yield (id + 1) / templates.length;
   }
+  return { templates, OAKS, templateRows, runRows, clusterRows, stamps };
+}
+export type Library = ReturnType<typeof rowsOf> extends Generator<unknown, infer Rows> ? Rows : never;
+
+/** Builds the library's rows at once. */
+const rowsNow = (planted: readonly Planted[]) => {
+  const rows = rowsOf(planted);
+  let step = rows.next();
+  while (!step.done) step = rows.next();
+  return step.value;
+};
+
+/** Lets the page run its waiting tasks, without the 4 ms a nested `setTimeout` waits each time. */
+const gap = () =>
+  new Promise<void>((resume) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => resume();
+    port2.postMessage(0);
+  });
+
+/**
+ * Builds the library's rows, giving the page a frame whenever `budget` milliseconds have gone and
+ * telling `onProgress` the share built.
+ */
+export async function bake(planted: readonly Planted[] = [], onProgress?: (share: number) => void, budget = 8) {
+  const rows = rowsOf(planted);
+  let since = performance.now();
+  for (;;) {
+    const step = rows.next();
+    if (step.done) return step.value;
+    if (performance.now() - since > budget) {
+      onProgress?.(step.value);
+      await gap();
+      since = performance.now();
+    }
+  }
+}
+
+/**
+ * Creates the template library and the table of `planted`'s trees. The bench's trees each stand as
+ * a template of their own. The world picks its templates from the library by grove square. Their feet settle on the ground on the GPU, from the
+ * land itself; everything else is built here, once.
+ */
+export function create(root: TgpuRoot, planted: readonly Planted[] = [], library: Library = rowsNow(planted)) {
+  const { templates, OAKS, templateRows, runRows, clusterRows, stamps } = library;
+  const GIANTS = OAKS + OAK_SIZES.length * OAK_SEEDS;
+  const PALMS = GIANTS + GIANT_SIZES.length * GIANT_SEEDS;
+
   // The bench's runs come first, so the twigs draw those alone
   const benchRuns = OAKS ? templateRows[OAKS - 1]!.runs.x + templateRows[OAKS - 1]!.runs.y : 0;
 

@@ -1,6 +1,6 @@
 import * as bricksOf from './bricks.ts';
 import { answerOf, CELLS, LEAVE, lutOf, Mode, ruleOf, SIDE } from './bricks.ts';
-import { CEILING, Kind, LEVEL, STOREYS, VOLUME, woody } from './cells.ts';
+import { BEDROCK, CEILING, Kind, LEVEL, STOREYS, VOLUME, woody } from './cells.ts';
 
 export { Mode } from './bricks.ts';
 
@@ -110,10 +110,10 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     return found;
   };
   function get(x: number, y: number, z: number): number {
-    if (y < 0) return Kind.stone;
+    if (y < 0) return Kind.bedrock;
     if (y >= CEILING || !voxels || !inside(x - cornerX, z - cornerZ)) return Kind.air;
-    // Over and under the volume the land is solid up to its height
-    if (y < floor || y >= floor + STOREYS) return y < (landAt(x, z) ?? floor) ? Kind.stone : Kind.air;
+    // Over and under the volume the land is solid up to its height, on the bedrock
+    if (y < floor || y >= floor + STOREYS) return y < BEDROCK ? Kind.bedrock : y < (landAt(x, z) ?? floor) ? Kind.stone : Kind.air;
     return voxels[voxelOf(x, y, z)]!;
   }
 
@@ -150,7 +150,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     if (bx * SIDE >= mx + sx || (bx + 1) * SIDE <= mx || bz * SIDE >= mz + sz || (bz + 1) * SIDE <= mz) return;
     const rule = ruleOf(shape.kind, shape.mode);
     const lut = lutOf(rule);
-    const [y0, y1] = [Math.max(my, 0), Math.min(my + sy, CEILING)];
+    const [y0, y1] = [Math.max(my, BEDROCK), Math.min(my + sy, CEILING)];
     const [xs, xe, zs, ze] = [Math.max(mx, bx * SIDE), Math.min(mx + sx, (bx + 1) * SIDE), Math.max(mz, bz * SIDE), Math.min(mz + sz, (bz + 1) * SIDE)];
     for (let by = Math.floor(y0 / SIDE); by * SIDE < y1; by++) {
       let count = 0;
@@ -168,7 +168,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       if (count) yield;
     }
     if (shape.mode !== Mode.open) return;
-    const roof = my + sy;
+    const roof = Math.max(my + sy, BEDROCK);
     const from = new Uint16Array(SIDE * SIDE).fill(bricksOf.CLOSED);
     for (let z = zs; z < ze; z++) {
       for (let x = xs; x < xe; x++) {
@@ -305,7 +305,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     bricks,
 
     set(x: number, y: number, z: number, kind: number) {
-      if (y < 0 || y >= CEILING) return;
+      if (y < BEDROCK || y >= CEILING) return;
       const [bx, by, bz] = [Math.floor(x / SIDE), Math.floor(y / SIDE), Math.floor(z / SIDE)];
       marked[0] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
       bricks.lay(bx, by, bz, marked, 1, ruleOf(kind, Mode.all));

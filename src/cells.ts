@@ -15,6 +15,8 @@ export const DRAFT = 0.15;
 export const LEVEL = SEA - DRAFT;
 /** Columns end below this height, within their 11 bits: the tallest peaks stand some 1,500 cells over the sea. */
 export const CEILING = 2040;
+/** The world's lowest storeys, up to this height, are bedrock: nothing digs, blasts or places into them. */
+export const BEDROCK = 1;
 /** The view's near plane on the ground, the nearest it comes. */
 export const NEAR = 0.15;
 /** The side of the volume of cells kept around the player, in cells. */
@@ -53,6 +55,8 @@ export const Kind = {
   palmBark: 19,
   /** A palm's fronds: a lighter, yellower green than a fir's. */
   frond: 20,
+  /** The dark rock at the bottom of the world, under every column. */
+  bedrock: 21,
 } as const;
 
 /**
