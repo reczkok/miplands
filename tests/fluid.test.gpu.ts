@@ -6,15 +6,7 @@ import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { MARGIN, SPAN } from '../src/terrain.ts';
 import { farFaults, wordsOf } from './far.ts';
-import { stage } from './shoot.ts';
-
-/** A stage whose land around the player has reached the CPU. */
-async function landed() {
-  const shot = await stage(160, 90);
-  for (let n = 0; n < 40 && !shot.loam.blocks.ready; n++) await shot.run(1);
-  await shot.run(2);
-  return shot;
-}
+import { landed } from './shoot.ts';
 
 /** The water and lava of each world column in a box, read from the GPU. */
 async function fluidIn(loam: Loam, x0: number, z0: number, x1: number, z1: number) {
@@ -38,7 +30,7 @@ function dig(loam: Loam, x0: number, z0: number, x1: number, z1: number, floor: 
 const sum = (columns: { water: number }[]) => columns.reduce((total, { water }) => total + water, 0);
 
 it('keeps the water poured into a pit, level, lets none out, wells no lava there and keeps it while the player is away', async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
   const ground = loam.blocks.ground(x, z);
@@ -79,7 +71,7 @@ function shoreAhead(loam: Loam) {
 }
 
 it('keeps a cave dug under the lake dry: the player falls through its air, as on land', async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   const { ahead, dx, dz } = shoreAhead(loam);
   const [x0, , z0] = loam.player.position;
@@ -127,7 +119,7 @@ function roofOverLake(loam: Loam) {
 }
 
 it('keeps water and swimming beneath a roof over a lake, with the same bed near, far and awake', async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   const { x, z, around, under, floors } = roofOverLake(loam);
   await shot.run(120);
@@ -188,7 +180,7 @@ it('keeps water and swimming beneath a roof over a lake, with the same bed near,
 }, 300_000);
 
 it('floods a trench dug from the shore and sets lava poured into it to glass', async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   const { ahead, dx, dz } = shoreAhead(loam);
   const [x, , z] = loam.player.position;
@@ -216,7 +208,7 @@ it('floods a trench dug from the shore and sets lava poured into it to glass', a
 }, 300_000);
 
 it('spreads lava poured on a lawn into a sheet that cools and sets into basalt', async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
   loam.fluid.pour(x, z, { lava: 5, reach: 1, seconds: 1 });
@@ -237,7 +229,7 @@ it('spreads lava poured on a lawn into a sheet that cools and sets into basalt',
 }, 240_000);
 
 it('draws the lake about a crater at its shore from afar as the window holds it, as the window swings', async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   loam.player.toggleFlying();
   const { ahead, dx, dz } = shoreAhead(loam);
@@ -261,7 +253,7 @@ it('draws the lake about a crater at its shore from afar as the window holds it,
 }, 300_000);
 
 it("§6: fills a crater blasted in the lake past the window to the lake's surface", async () => {
-  const shot = await landed();
+  const shot = await landed(160, 90);
   const { loam } = shot;
   loam.player.toggleFlying();
   const [dx, , dz] = facing(loam.player.yaw, 0);

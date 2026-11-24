@@ -6,11 +6,11 @@ import { Kind, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN } from '../src/scene.ts';
 import { AWAKE, MARGIN, RECORD, RESTS, SPAN, WATERS } from '../src/terrain.ts';
-import { stage } from './shoot.ts';
+import { landed } from './shoot.ts';
 
 // The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
 
-type Shot = Awaited<ReturnType<typeof stage>>;
+type Shot = Awaited<ReturnType<typeof landed>>;
 const AHEAD = facing(SPAWN.yaw, 0);
 const along = (distance: number) => [SPAWN.position[0] + AHEAD[0]! * distance, SPAWN.position[2] + AHEAD[2]! * distance] as const;
 /** A generator pond in the lake district, by a cell of it and its surface. */
@@ -19,7 +19,7 @@ const POND = { x: -3077, z: -4981, surface: 42.85 };
 const PLAIN = [4104, -2040] as const;
 
 async function flying() {
-  const shot = await stage(160, 90);
+  const shot = await landed(160, 90);
   shot.loam.player.toggleFlying();
   return shot;
 }
@@ -101,11 +101,12 @@ it('§2 §4: gives back the slots of tiles woken over still water, and claims an
   const shot = await flying();
   const { loam } = shot;
   await standAt(shot, [POND.x - 400, POND.z], 60);
+  const was = loam.fluid.pooled;
   const [px, pz] = [Math.floor(POND.x / 16), Math.floor(POND.z / 16)];
   for (let tz = pz - 5; tz <= pz + 5; tz++) for (let tx = px - 5; tx <= px + 5; tx++) loam.fluid.wake(tx, tz);
   await shot.run(120);
   const woken = loam.fluid.pooled;
-  expect([woken.woken, woken.slept, woken.released, woken.awake], 'tiles woken at rest sleep in two seconds and give every slot back').toEqual([121, 121, 121, 0]);
+  expect([woken.woken - was.woken, woken.slept - was.slept, woken.released - was.released, woken.awake], 'tiles woken at rest sleep in two seconds and give every slot back').toEqual([121, 121, 121, 0]);
   const spot = [...loam.player.position];
   for (const [dx, dz] of [[0, 0], [400, 0], [400, 400], [0, 400], [0, 0]] as const) {
     loam.player.position.splice(0, 3, spot[0]! + dx, spot[1]!, spot[2]! + dz);
@@ -165,6 +166,9 @@ async function trench(wall: boolean) {
   const [bank, start] = [44, 60];
   const [floor, roof] = [Math.floor(POND.surface) - 3, 82];
   await standAt(shot, [P[0] + 400, P[1]], 60);
+  // The jump wakes the tiles the window leaves unsettled: the trench is dug in a quiet world, and only its own tiles count
+  for (let n = 0; n < 1800 && loam.fluid.pooled.awake > 0; n++) await shot.run(1);
+  const quiet = loam.fluid.pooled;
   const tileAt = (n: number) => [Math.floor((P[0] + d[0] * n) / 16), Math.floor((P[1] + d[1] * n) / 16)] as const;
   loam.blocks.stamp([
     row(P, d, start, start + 64, floor, roof, Kind.air, Mode.all),
@@ -190,12 +194,13 @@ async function trench(wall: boolean) {
     return sum;
   });
   shot.destroy();
-  return { asleep: dug.awake === 0 && dug.woken === dug.slept, over };
+  const asleep = dug.awake === 0 && dug.woken - quiet.woken === dug.slept - quiet.slept;
+  return { asleep, sleep: `awake ${quiet.awake} → ${dug.awake}, woken ${dug.woken - quiet.woken}, slept ${dug.slept - quiet.slept}`, over };
 }
 
 it('§3: carries a breach along a trench through sleeping far tiles, and a wall across it stops it', async () => {
   const open = await trench(false);
-  expect(open.asleep, 'the dug trench sleeps').toBe(true);
+  expect(open.asleep, `the dug trench sleeps: ${open.sleep}`).toBe(true);
   expect(Math.min(...open.over), `each trench tile fills: ${open.over.map((w) => w.toFixed(2))}`).toBeGreaterThan(5);
   const walled = await trench(true);
   expect(walled.over[0], 'the tile before the wall fills').toBeGreaterThan(open.over[0]!);

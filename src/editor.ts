@@ -6,7 +6,7 @@ import { barky, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STOREYS, TRE
 import { WET } from './fluid.ts';
 import { columnAt, GROVE, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
-import { groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
+import { groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
 
 /** Words of voxels the cells set in a frame can patch at once. */
 const EDITS = 1 << 17;
@@ -38,6 +38,14 @@ const DERIVE = { x: 0, z: 1, slot: 2, opening: 3, top: 4, fresh: 5, bricks: 6 };
 const DERIVE_WORDS = DERIVE.bricks + STACK * 2;
 /** Places laid over the maps in a frame at most, and the slots of the tiles they read. */
 const LAYS = 1 << 13;
+/**
+ * The first level whose cell covers four tiles: from it, levels lay the edits of a stamp going in
+ * over many frames once, as it ends or after `HELD` frames, rather than again each frame.
+ */
+const COARSE = 5;
+const HELD = 30;
+/** Marks a lay job's level when only its places' water changed: it lays the water alone and leaves the land as the last lay left it. */
+const WATER_ONLY = 1 << 8;
 const LISTED = 1 << 16;
 /** Awake tiles bedded in a frame at most. */
 const BEDS = 128;
@@ -79,6 +87,7 @@ interface Lay {
   level: number;
   x: number;
   z: number;
+  water: boolean;
 }
 
 /**
@@ -343,7 +352,8 @@ export function create(
         if (std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SIDE)))) stills.$[d.u32(at.y * SIDE + at.x)] = made.y;
       }
       const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
-      if (lid < 36) {
+      // Only a brick's rule reads the trees: a tile of no bricks passes every brick whole
+      if (lid < 36 && deriving.$[job + DERIVE.top] !== 0) {
         const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
         const trunk = trunkOf(square * GROVE);
         const slot = groveSlot(square);
@@ -567,7 +577,8 @@ export function create(
     })(({ wid, lid }) => {
       'use gpu';
       const job = laying.$[wid.x];
-      const level = d.u32(job.x);
+      const level = d.u32(job.x) & (WATER_ONLY - 1);
+      const landed = (d.u32(job.x) & WATER_ONLY) === 0;
       const least = job.yz;
       const list = d.u32(job.w);
       const side = d.u32(1) << level;
@@ -582,7 +593,7 @@ export function create(
         const cell = least + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT)) - origin;
         if (column !== 0 && std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN)))) {
           const at = d.u32(cell.y * SPAN + cell.x);
-          if ((column & EDITED) !== 0) map.$[at] = column & 0xffff;
+          if (landed && (column & EDITED) !== 0) map.$[at] = column & 0xffff;
           const bed = bedOf(column, pooled);
           const amount = waterOver(column, bed, poolListed.$[list], lid);
           const surface = bed + amount;
@@ -623,7 +634,7 @@ export function create(
           if (seaAt(surface)) std.atomicAdd(seas.$[c], 1);
           else std.atomicAdd(pooledSum.$[c], d.u32(surface * 16 + 0.5));
         }
-        if ((column & EDITED) === 0) continue;
+        if (!landed || (column & EDITED) === 0) continue;
         const height = column & HEIGHT_MASK;
         const base = (column >>> BASE_SHIFT) & HEIGHT_MASK;
         const order = (z & (side - 1)) * side + (x & (side - 1));
@@ -991,6 +1002,7 @@ export function create(
     })(({ wid, lid }) => {
       'use gpu';
       const job = laying.$[wid.x];
+      if ((d.u32(job.x) & WATER_ONLY) !== 0) return;
       const level = d.u32(job.x);
       const least = job.yz;
       const list = d.u32(job.w);
@@ -1149,6 +1161,7 @@ export function create(
     })(({ wid, lid }) => {
       'use gpu';
       const job = laying.$[wid.x];
+      if ((d.u32(job.x) & WATER_ONLY) !== 0) return;
       const level = d.u32(job.x);
       const across = (d.u32(1) << std.max(d.u32(SIDE_SHIFT), level)) >>> level;
       if (lid >= across * across) return;
@@ -1324,6 +1337,9 @@ export function create(
   const tileOf = (key: number, claim = waterSlots.get(key)) => blocks.bricks.tiles.get(key) ?? claim?.proxy;
   /** The places to lay that waited for the pool or the job lists last frame. */
   let waiting: Lay[] = [];
+  /** The columns edited since the levels from `COARSE` last laid, and the frame the first was. */
+  const unlaid = [Infinity, Infinity, -Infinity, -Infinity];
+  let heldSince = Infinity;
   /** The tiles to derive and places to lay this frame. */
   let pending = { derives: 0, lays: 0, beds: 0 };
 
@@ -1395,10 +1411,11 @@ export function create(
       // The places to lay: those waiting, every tile's over the columns that fill again around the
       // tiles changed, with one more each way for shaping, and those the levels that moved fill again
       const places = new Map<number, Lay>();
-      const add = (level: number, bx: number, bz: number) => {
+      const add = (level: number, bx: number, bz: number, water = false) => {
         const side = Math.max(SIDE, 1 << level);
         const [x, z] = [Math.floor((bx * SIDE) / side) * side, Math.floor((bz * SIDE) / side) * side];
-        places.set(tileKey(x / SIDE, z / SIDE) * LEVELS + level, { level, x, z });
+        const key = tileKey(x / SIDE, z / SIDE) * LEVELS + level;
+        places.set(key, { level, x, z, water: water && (places.get(key)?.water ?? true) });
       };
       for (const place of waiting) places.set(tileKey(place.x / SIDE, place.z / SIDE) * LEVELS + place.level, place);
       const changed = [Infinity, Infinity, -Infinity, -Infinity];
@@ -1409,14 +1426,22 @@ export function create(
         changed.splice(0, 4, Math.min(changed[0]!, bx * SIDE), Math.min(changed[1]!, bz * SIDE), Math.max(changed[2]!, (bx + 1) * SIDE), Math.max(changed[3]!, (bz + 1) * SIDE));
       }
       let changes = 0;
+      if (changed[0]! < changed[2]!) {
+        unlaid.splice(0, 4, Math.min(unlaid[0]!, changed[0]!), Math.min(unlaid[1]!, changed[1]!), Math.max(unlaid[2]!, changed[2]!), Math.max(unlaid[3]!, changed[3]!));
+        heldSince = Math.min(heldSince, frame);
+      }
+      const holding = blocks.working && frame - heldSince < HELD;
+      const coarse = holding ? [Infinity, Infinity, -Infinity, -Infinity] : unlaid.splice(0, 4, Infinity, Infinity, -Infinity, -Infinity);
+      if (!holding) heldSince = Infinity;
       for (let level = 0; level < LEVELS; level++) {
         const [origin, redo] = [origins[level]!, redone[level]!];
         const cellOf = (along: number, from: number, round: (n: number) => number, out: number) =>
           Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
-        redo.x = cellOf(changed[0]!, origin.x, Math.floor, -1);
-        redo.y = cellOf(changed[1]!, origin.y, Math.floor, -1);
-        redo.z = cellOf(changed[2]!, origin.x, Math.ceil, 1);
-        redo.w = cellOf(changed[3]!, origin.y, Math.ceil, 1);
+        const rect = level < COARSE ? changed : coarse;
+        redo.x = cellOf(rect[0]!, origin.x, Math.floor, -1);
+        redo.y = cellOf(rect[1]!, origin.y, Math.floor, -1);
+        redo.z = cellOf(rect[2]!, origin.x, Math.ceil, 1);
+        redo.w = cellOf(rect[3]!, origin.y, Math.ceil, 1);
         if (!(redo.x < redo.z && redo.y < redo.w)) {
           redo.x = redo.y = redo.z = redo.w = 0;
           continue;
@@ -1428,7 +1453,7 @@ export function create(
         tilesWithin(origin.x + (redo.x << level), origin.y + (redo.y << level), origin.x + (redo.z << level), origin.y + (redo.w << level), visit);
       }
       // A tile whose water changed lays again over the land as it is
-      for (const key of watered) for (let level = 0; level < LEVELS; level++) add(level, ...placeOf(key));
+      for (const key of watered) for (let level = 0; level < LEVELS; level++) add(level, ...placeOf(key), true);
       for (let level = 0; level < LEVELS; level++) {
         if (((moved >> level) & 1) === 0) continue;
         const [origin, keep] = [origins[level]!, kept[level]!];
@@ -1494,7 +1519,7 @@ export function create(
           waiting.push(place);
           continue;
         }
-        layWords.set([place.level, place.x, place.z, listing], lays.length * 4);
+        layWords.set([place.level | (place.water ? WATER_ONLY : 0), place.x, place.z, listing], lays.length * 4);
         lays.push(place);
         listing += n * n;
       }
@@ -1570,6 +1595,16 @@ export function create(
       if (counts.edits) edits.write(editWords.buffer.slice(0, editCount * 12), { endOffset: editCount * 12 });
       counts.patches = changes;
       counts.laid = lays.reduce((bits, lay) => bits | (1 << lay.level), 0);
+      // The rows whose words change, and two more each way, which the far water's lists read about a cell
+      const strips = (level: number, from: number, to: number) => {
+        const [first, last] = [Math.max(from - 2, 0) / STRIP, Math.min(to + 2, SPAN) / STRIP].map(Math.floor) as [number, number];
+        for (let strip = first; strip <= Math.min(last, SPAN / STRIP - 1); strip++) counts.strips[level]! |= 1 << strip;
+      };
+      counts.strips.fill(0);
+      for (const lay of lays) strips(lay.level, Math.floor((lay.z - origins[lay.level]!.y) / (1 << lay.level)), Math.ceil((lay.z + SIDE - origins[lay.level]!.y) / (1 << lay.level)));
+      redone.forEach((redo, level) => {
+        if (redo.y < redo.w) strips(level, redo.y, redo.w);
+      });
       watered.clear();
       // Water the generator laid into a tile's slot is the tile's, for the next upload to lay
       for (const key of fills) {

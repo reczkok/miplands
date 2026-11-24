@@ -14,11 +14,6 @@ export interface World {
   surface?(x: number, z: number): number | undefined;
   /** Whether a cell holds what fast flight cannot pass: the land and what was built, not its trees. Default `solid`. */
   firm?(x: number, y: number, z: number): boolean;
-  /**
-   * A field that pushes the body along, asked each step it glides or flies: it writes the way it
-   * pushes a body heading along `course` into `out` and returns how hard, from 0 to 1.
-   */
-  wind?(position: readonly number[], course: readonly number[], out: number[]): number;
 }
 
 export interface Target {
@@ -155,11 +150,6 @@ const TUCKS = 0.15;
 const TUCK_TURN = 1 / 3;
 const TUCK_DRAG = 1 / 3;
 const CARRIES = 3;
-/**
- * A field's push along its link, at its full strength: wings gain `glide` cells a second each
- * second up to `top` along it, and flight's held speed grows by `fly` times.
- */
-const WIND = { glide: 90, top: 170, fly: 1.5 };
 /** The speed wings open with when the body falls slower. */
 const OPENING = 9;
 /**
@@ -194,6 +184,8 @@ export function create(world: World) {
   const eye: [number, number, number] = [0, 0, 0];
   const aimRay = rayScratch();
   const keys = new Set<string>();
+  /** A thumbstick's push, right and forward, each from -1 to 1, added to the keys'. */
+  const stick: [number, number] = [0, 0];
   /** The filled cell in reach along the view, and the side of it that faces the eye. */
   const aim = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
   let yaw = 0;
@@ -211,8 +203,6 @@ export function create(world: World) {
   const move: [number, number, number] = [0, 0, 0];
   const piece: [number, number, number] = [0, 0, 0];
   const course: [number, number, number] = [0, 0, 0];
-  /** The way a field pushes the body. */
-  const gust: [number, number, number] = [0, 0, 0];
   let spaceWas = false;
   /** How fast the view turns, smoothed, for the camera to bank with, and the turn since the last update. */
   let turning = 0;
@@ -268,8 +258,8 @@ export function create(world: World) {
   function step(dt: number) {
     surge *= Math.exp(-dt / FADES);
     if (!gliding) tuck = carried = 0;
-    const forward = held('KeyW') - held('KeyS');
-    const right = held('KeyD') - held('KeyA');
+    const forward = Math.max(-1, Math.min(1, held('KeyW') - held('KeyS') + stick[1]));
+    const right = Math.max(-1, Math.min(1, held('KeyD') - held('KeyA') + stick[0]));
     // W follows the view; D steps to its right
     const alongX = right * Math.cos(yaw) - forward * Math.sin(yaw);
     const alongZ = -right * Math.sin(yaw) - forward * Math.cos(yaw);
@@ -341,9 +331,6 @@ export function create(world: World) {
     wanted[0] = alongX * speed;
     wanted[1] = vertical * speed * (1 + (CLIMB - 1) * climbing);
     wanted[2] = alongZ * speed;
-    // A field speeds held flight along its link
-    const pushed = world.wind && (wanted[0] !== 0 || wanted[1] !== 0 || wanted[2] !== 0) ? world.wind(position, wanted, gust) : 0;
-    for (let axis = 0; axis < 3; axis++) wanted[axis]! += gust[axis]! * speed * WIND.fly * pushed;
     if (Math.hypot(wanted[0] - was0, wanted[1] - was1, wanted[2] - was2) > 1e-6 * speed) {
       pace = Math.max(Math.hypot(wanted[0], wanted[1], wanted[2]), Math.hypot(velocity[0], velocity[1], velocity[2])) / EASE;
     }
@@ -504,7 +491,7 @@ export function create(world: World) {
   }
 
   /**
-   * One step on open wings: gravity and rising air pull the course, a dive and a field speed it,
+   * One step on open wings: gravity and rising air pull the course, a dive speeds it,
    * the wings hold a cruise, turn the course towards the view, and drag slows it. Touching the
    * ground closes them.
    */
@@ -512,15 +499,11 @@ export function create(world: World) {
     velocity[1] -= GRAVITY * dt;
     const want = facing(yaw, pitch, direction);
     let speed = Math.hypot(velocity[0], velocity[1], velocity[2]);
-    let pushed = 0;
     if (speed > 1e-4) {
       for (let axis = 0; axis < 3; axis++) course[axis] = velocity[axis]! / speed;
       const dive = DIVE * Math.max(0, -course[1]);
       const cruise = speed < STALL ? 0 : CRUISE.push * saturate((CRUISE.speed - speed) / 10) * saturate(1 - 100 * Math.max(0, course[1]));
-      pushed = world.wind?.(position, course, gust) ?? 0;
-      const along = velocity[0] * gust[0] + velocity[1] * gust[1] + velocity[2] * gust[2];
-      const tail = WIND.glide * pushed * saturate((WIND.top - along) / 20);
-      for (let axis = 0; axis < 3; axis++) velocity[axis]! += (course[axis]! * (dive + cruise) + gust[axis]! * tail) * dt;
+      for (let axis = 0; axis < 3; axis++) velocity[axis]! += course[axis]! * (dive + cruise) * dt;
     }
     for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * PUSH * surge * dt;
     speed = Math.hypot(velocity[0], velocity[1], velocity[2]);
@@ -541,8 +524,8 @@ export function create(world: World) {
       let drag = DRAG * speed + DRAG_SQUARED * speed * speed;
       // A stoop's tucked wings drag less
       if (carried > 0) drag *= 1 - carried * (1 - TUCK_DRAG);
-      // Past its top speed, a field's own past that, it slows hard
-      drag += Math.max(0, speed - Math.max(TOP[0] + (TOP[1] - TOP[0]) * carried, pushed > 0 ? WIND.top : 0)) * OVER;
+      // Past its top speed it slows hard
+      drag += Math.max(0, speed - (TOP[0] + (TOP[1] - TOP[0]) * carried)) * OVER;
       const slowed = Math.max(0, speed - drag * dt) / speed;
       for (let axis = 0; axis < 3; axis++) velocity[axis]! *= slowed;
     }
@@ -573,6 +556,7 @@ export function create(world: World) {
   return {
     position,
     keys,
+    stick,
     aim,
     get eye(): [number, number, number] {
       return [position[0], position[1] + eyeHeight(), position[2]];

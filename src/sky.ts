@@ -303,8 +303,11 @@ export function create(
   const air = (point: shading.Point) => {
     'use gpu';
     const eye = cameras.current.$.position;
-    const along = airAlong(screenOf(point.position), std.distance(point.position, eye));
     const edge = std.smoothstep(EDGE[0], EDGE[1], std.max(std.abs(point.position.x - eye.x), std.abs(point.position.z - eye.z)));
+    // Each side of the edge's band needs only one of the two airs
+    if (edge >= 1) return shading.Air({ added: airUnder(std.neg(point.view)), through: d.vec3f() });
+    const along = airAlong(screenOf(point.position), std.distance(point.position, eye));
+    if (edge <= 0) return shading.Air(along);
     return shading.Air({ added: std.mix(along.added, airUnder(std.neg(point.view)), edge), through: along.through * (1 - edge) });
   };
 

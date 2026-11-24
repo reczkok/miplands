@@ -3,6 +3,7 @@ import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { COLORS } from './land.ts';
 import * as plumeOf from './plume.ts';
+import * as smokeOf from './smoke.ts';
 
 /** Fireflies born a second at night, each living about `LIFE` seconds. */
 const SWARM = 16;
@@ -71,6 +72,8 @@ const puff = (particle: particles.Particle, local: d.v2f) => {
 
 /** Vapour swells as it rises, to this many times its size by the end of its life. */
 const SWELLS = 3.5;
+/** The seconds a blast's dust hangs. */
+const DUST_LIFE = 4.5;
 
 /** A corner of a camera-facing puff that swells with age. */
 const billow = (particle: particles.Particle, corner: d.v2f) => {
@@ -115,9 +118,10 @@ const wander = (particle: particles.Particle, dt: number, _slot: number) => {
 
 /**
  * Creates the small moving things: chips that fly from a dug block, sparks,
- * and fireflies around the player at night.
+ * and fireflies around the player at night. `flatPuffs` lights each puff of a big charge's plume
+ * once rather than at every pixel.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera, { flatPuffs = false }: { flatPuffs?: boolean } = {}) {
   const sim = clock.fixedStep({ step: 1 / 60 });
   const chips = particles.create(root, view, {
     label: 'chips',
@@ -162,10 +166,14 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     shade: iron,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
-  const plumes = plumeOf.create(root, view);
-  /** The seconds the effects have run, and until when a big charge's are about. */
+  const plumes = plumeOf.create(root, view, { flat: flatPuffs });
+  // Blasts' dust is drawn far to near, so the clouds of charges set off together never pop in
+  // front of one another
+  const dusts = smokeOf.sorted(root, view, dust, puff);
+  /** The seconds the effects have run, until when a big charge's are about, and until when blasts' dust is. */
   let clockTime = 0;
   let heavyUntil = -1;
+  let dustUntil = -1;
   // The rush of air past the eye at speed is an overlay on the finished picture, never hidden
   const winds = particles.create(root, view, {
     label: 'wind',
@@ -177,7 +185,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   });
   const ordinary = [chips, dust, vapours, glints, winds];
   const withShells = [...ordinary, shells];
-  const owned = [plumes, ...withShells];
+  const owned = [plumes, dusts, ...withShells];
   const gustAt: [number, number, number] = [0, 0, 0];
   const gustSpeed: [number, number, number] = [0, 0, 0];
   const gusts = winds.stream(0, {
@@ -225,12 +233,20 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   });
 
   return {
-    /** What the world hides: chips, dust, sparks, motes and fireflies. */
-    drawings: [chips.drawing, dust.drawing, vapours.drawing, glints.drawing],
-    /** A big charge's body, plume and ring of dust, while `heavy` says they are about. */
-    heavyDrawings: [shells.drawing, plumes.cores, plumes.drawing] as const,
+    /** What the world hides: chips, sparks, motes and fireflies. */
+    drawings: [chips.drawing, vapours.drawing, glints.drawing],
+    /** A big charge's body as it falls, while `heavy` says one is about. */
+    shells: shells.drawing,
     get heavy() {
       return clockTime <= heavyUntil;
+    },
+    /**
+     * Blasts' dust and big charges' plumes, while `smoky` says they are about: drawn after
+     * everything else, in a pass that binds smoke's `behind` to the scene's depth.
+     */
+    smoke: [dusts.drawing, plumes.drawing] as const,
+    get smoky() {
+      return clockTime <= Math.max(heavyUntil, dustUntil);
     },
     /** The air rushing past the eye, drawn over the finished picture. */
     overlay: winds.drawing,
@@ -329,7 +345,9 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         const color = COLORS[kind]!;
         chips.burst({ count: 24, position, area: [radius * 0.4, radius * 0.3, radius * 0.4], velocity: [0, 9, 0], scatter: 13, color: [color.x, color.y, color.z, 1], size: 0.2, life: 2.2 });
       }
-      dust.burst({ count: 90, position, area: [radius * 0.7, radius * 0.4, radius * 0.7], velocity: [0, 2.5, 0], scatter: 5, color: [0.55, 0.5, 0.44, 1], size: radius * 0.55, life: 4.5 });
+      // Lifted by its spread, so no puff starts in the ground
+      dustUntil = clockTime + DUST_LIFE * 1.5;
+      dust.burst({ count: 90, position: [position[0], position[1] + radius * 0.4, position[2]], area: [radius * 0.7, radius * 0.4, radius * 0.7], velocity: [0, 2.5, 0], scatter: 5, color: [0.55, 0.5, 0.44, 1], size: radius * 0.55, life: DUST_LIFE });
       glints.burst({ count: 160, position, scatter: 16, color: [6, 2.4, 0.5, 1], size: 0.25, life: 0.9 });
     },
 
@@ -376,6 +394,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         for (const system of systems) system.step(pass);
       }
       for (const system of systems) system.compact(pass, sim.ahead);
+      if (clockTime <= dustUntil) dusts.record(pass);
       pass.end();
       plumes.record(frame);
     },

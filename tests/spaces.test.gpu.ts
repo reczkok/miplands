@@ -1,15 +1,13 @@
 import { expect, it } from 'vitest';
 import { Mode } from '../src/blocks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
-import { stage } from './shoot.ts';
+import { landed } from './shoot.ts';
 
 const mod = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
 
 it('keeps the water a shaft shares with three rooms off it, step by step', async () => {
-  const shot = await stage(160, 90);
+  const shot = await landed(160, 90);
   const { loam } = shot;
-  for (let n = 0; n < 40 && !loam.blocks.ready; n++) await shot.run(1);
-  await shot.run(2);
   const [x, z] = [Math.floor(loam.player.position[0]!) + 6, Math.floor(loam.player.position[2]!) + 12];
   // A block of stone seven across and five deep on the land, its top 22 over its highest ground
   let [low, high] = [Infinity, -Infinity];
@@ -82,10 +80,8 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
 }, 300_000);
 
 it('lists no spaces past what a half of them holds, keeping every space and its water, and refuses edits', async () => {
-  const shot = await stage(160, 90);
+  const shot = await landed(160, 90);
   const { loam } = shot;
-  for (let n = 0; n < 40 && !loam.blocks.ready; n++) await shot.run(1);
-  await shot.run(2);
   const [px, pz] = [Math.floor(loam.player.position[0]!), Math.floor(loam.player.position[2]!)];
   // A basin five across off to the side: a deck with a rim one cell high
   const [bx, bz] = [px - 52, pz - 2];
@@ -156,10 +152,9 @@ it('lists no spaces past what a half of them holds, keeping every space and its 
 }, 300_000);
 
 it('keeps the water standing on a deck as the window leaves it and comes back', async () => {
-  const shot = await stage(160, 90);
+  const shot = await landed(160, 90);
   const { loam } = shot;
   loam.player.toggleFlying();
-  for (let n = 0; n < 40 && !loam.blocks.ready; n++) await shot.run(1);
   await shot.run(2);
   const [px, py, pz] = loam.player.position.map(Math.floor) as [number, number, number];
   // A deck seven across eight over the land beside the eye, with a rim a cell high
@@ -228,13 +223,12 @@ it('keeps the water standing on a deck as the window leaves it and comes back', 
 }, 300_000);
 
 it('keeps a roofed column past the window at its roof, so no space overfills as it comes back', async () => {
-  const shot = await stage(160, 90);
+  const shot = await landed(160, 90);
   const { loam } = shot;
   loam.player.toggleFlying();
   // A high plain, flat at 207–208
   const [ex, ez] = [4080, -2037];
   loam.player.position.splice(0, 3, ex, 240, ez);
-  for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
   await shot.run(30);
   const origin = () => loam.terrain.origins[0]!.x;
   const settled = origin();

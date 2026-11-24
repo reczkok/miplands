@@ -97,8 +97,7 @@ const litBy = (normal: d.v3f, wrap: number) => {
 
 /**
  * Creates the motes the world kicks up: dust and turf under a landing and a takeoff, a splash on
- * water, mist, foam and spray at the foot of falls, and the dust at the foot of a pillar as it
- * rises. They draw with the world's airborne things.
+ * water, mist, foam and spray at the foot of falls. They draw with the world's airborne things.
  */
 export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const sim = clock.fixedStep({ step: 1 / 60 });
@@ -319,22 +318,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const thrown = drops * share.drops;
       const count = Math.floor(thrown) + (Math.random() < thrown % 1 ? 1 : 0);
       if (count) bits.burst({ count, position: [x + ax * 0.4, y + 0.2, z + az * 0.4], area: [0.5, 0.1, 0.5], velocity: [ax * 1.5, 4.5, az * 1.5], scatter: 2 + 1.5 * strength, color: [0.92, 0.96, 1, 1], size: 0.06, life: 0.8, fields: { sheen: 1, shape: Shape.drop } });
-    },
-
-    /**
-     * Earth churned at the foot of something pushing up out of the ground at `at`: `count` soft puffs
-     * of the ground's own dust rolling out low from `radius` cells round, and a little grit.
-     */
-    rumble(at: readonly number[], radius: number, kind: number, count: number) {
-      const color = dustOf(kind);
-      const turn = Math.random() * Math.PI * 2;
-      for (let n = 0; n < count; n++) {
-        const angle = turn + ((n + Math.random() * 0.6) / count) * Math.PI * 2;
-        const [cos, sin, out] = [Math.cos(angle), Math.sin(angle), 1.2 + radius * 0.25];
-        puffs.burst({ count: 1, position: [at[0]! + cos * radius, at[1]! + 0.3, at[2]! + sin * radius], area: [0.4, 0.15, 0.4], velocity: [cos * out, 0.35, sin * out], scatter: 0.5, color: [...color, 0.4], size: 0.35 + radius * 0.08, life: 1.6 + radius * 0.1, variance: 0.4, fields: { swell: 2.6, sheen: 0.3 } });
-      }
-      const own = COLORS[kind] ?? COLORS[Kind.soil]!;
-      bits.burst({ count: Math.round(count * 1.5), position: [at[0]!, at[1]! + 0.2, at[2]!], area: [radius, 0.1, radius], velocity: [0, 3, 0], scatter: 2, color: [own.x, own.y, own.z, 1], size: 0.05, life: 0.7, variance: 0.3, fields: { sheen: 0, shape: Shape.chip } });
     },
 
     /** Steps the motes by the frame's time. */

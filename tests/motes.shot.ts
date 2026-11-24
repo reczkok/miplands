@@ -27,7 +27,6 @@ if (OFF) {
     slid() {},
     splash() {},
     fall() {},
-    rumble() {},
     record() {},
     initAsync: async () => [undefined],
     destroy() {},

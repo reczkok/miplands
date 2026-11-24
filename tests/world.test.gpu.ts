@@ -7,7 +7,7 @@ import { SPAWN, type Loam } from '../src/scene.ts';
 import { DIRECTION_SHIFT, FLAT, HEIGHT_AT, HUNG, PAGE, PAGES_OF, REGIONS, ROOF, STARTS } from '../src/faces.ts';
 import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
-import { stage } from './shoot.ts';
+import { landed, stage } from './shoot.ts';
 import { hover } from '../src/views.ts';
 
 /** The levels' map words, and each listed cell's index with its run list in place of where it lies. */
@@ -19,14 +19,6 @@ async function mapsOf(terrain: Loam['terrain']) {
     if (block !== 0) lists.push(i, ...all.subarray(block, block + 1 + (all[block]! & 0xffff)));
   }
   return { words: all.slice(0, WATERS), lists };
-}
-
-/** A stage whose land around the player has reached the CPU. */
-async function landed(options?: Parameters<typeof stage>[2]) {
-  const shot = await stage(320, 180, options);
-  for (let n = 0; n < 40 && !shot.loam.blocks.ready; n++) await shot.run(1);
-  await shot.run(2);
-  return shot;
 }
 
 /** The middle of a cell of level 5, some kilometres around the player, high on a range's slope: over 300 cells up, falling 60 to 250 across 128, under land 80 higher. */
@@ -55,7 +47,7 @@ function voxelOf(volume: { origin: { x: number; y: number; z: number }; voxels: 
 }
 
 it('draws a day and a night, a walk over a level border and edits without a WebGPU error', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { player } = loam;
   const lit = async () => {
@@ -106,7 +98,7 @@ it('generates the same levels from the same seed', async () => {
 });
 
 it('mirrors on the CPU the land the level map describes', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { blocks, terrain } = shot.loam;
   const map = await terrain.maps.read();
   const origin = terrain.origins[0]!;
@@ -132,7 +124,7 @@ function expectTowerBoundary(volume: Parameters<typeof voxelOf>[0], { x, z, top 
 }
 
 it('keeps a tower on the GPU, near and in the far levels, when the player leaves and returns', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   const x = Math.floor(player.position[0]) + 3;
@@ -190,7 +182,7 @@ async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number
 }
 
 it('lists the walls a cave meets under plain columns in the rings, and its own top and underside', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player } = loam;
   // A column whose four neighbours stand as high as it does
@@ -263,7 +255,7 @@ const morphWalls: {
 ];
 
 it.each(morphWalls)('lists the morph wall from $name', async ({ depth, faces, sculpt }) => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   // Two cells of level 1 side by side on flat land, four columns by two
@@ -282,7 +274,7 @@ it.each(morphWalls)('lists the morph wall from $name', async ({ depth, faces, sc
 });
 
 it('keeps the air under a placed block when the volume climbs away and back', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   const x = Math.floor(player.position[0]) + 3;
@@ -352,7 +344,7 @@ async function settleEdits(shot: Awaited<ReturnType<typeof landed>>, frames: num
 }
 
 it('scrolls the maps over a crater, digs and a pour to what a whole fill and the edits give', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   const [x, , z] = player.position.map(Math.floor) as [number, number, number];
@@ -446,7 +438,7 @@ it('keeps the volume slid by a diagonal flight equal to a full refill', async ()
 }, 60_000);
 
 it('shapes the land beside an edit a walk comes back to as a whole fill does', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   const [px, , z] = player.position.map(Math.floor) as [number, number, number];
@@ -540,7 +532,7 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
 
   // A trail of lumps rising off the ground by the start, and later a second trail far off; the
   // walked world's pool holds fewer tiles than both, so walking between them evicts the other's
-  const walked = await landed({ pooled: 16 });
+  const walked = await landed(320, 180, { pooled: 16 });
   const [x, , z] = walked.loam.player.position.map(Math.floor) as [number, number, number];
   const ground = walked.loam.blocks.ground(x + 40, z);
   const trail = (x: number, z: number, ground: number) => Array.from({ length: 14 }, (_, k) => lump(x + 30 + k * 3, ground + 2 + k * 3, z + k * 2, 4));
@@ -553,7 +545,7 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
 
   /** The cells of each level whose run list, or listed word, differs from a fresh stage's laid whole with the same strokes where the eye now is. */
   const compared = async () => {
-    const fresh = await landed();
+    const fresh = await landed(320, 180);
     fresh.loam.player.toggleFlying();
     for (const ticks of strokes) {
       const [tx, , tz] = [ticks[0]!.target.x, 0, ticks[0]!.target.z];
@@ -617,7 +609,7 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
 
 // Sparks over the lake fly in front of the sea, which once covered them as if they were under it
 it('shows sparks over the water', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { player } = loam;
   loam.day.hour = 12;
@@ -648,7 +640,7 @@ it('shows sparks over the water', async () => {
 // A crater is one stamp the GPU puts into its volume as the CPU does into its own, and the far
 // levels sink under it where it blasted most of a cell, while no wider cell rises over its rim
 it('blasts the same crater on the GPU as on the CPU, near and in the far levels', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   const [x, z] = [Math.floor(player.position[0]) + 4, Math.floor(player.position[2]) + 18];
@@ -688,7 +680,7 @@ it('blasts the same crater on the GPU as on the CPU, near and in the far levels'
 });
 
 it('keeps a tower and a crater on a tall slope, laid once, as the volume climbs past them and back', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks, player, terrain } = loam;
   const [x, z] = await tallSlope(terrain);
@@ -766,7 +758,7 @@ it('keeps a tower and a crater on a tall slope, laid once, as the volume climbs 
 });
 
 it('lays the brush on the stretch it aims at: the floor under a deck or the deck, from above or below', async () => {
-  const shot = await landed();
+  const shot = await landed(320, 180);
   const { loam } = shot;
   const { blocks } = loam;
   const settle = async () => {

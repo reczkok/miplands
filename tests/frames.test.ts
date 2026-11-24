@@ -47,9 +47,8 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   };
 
   // A mesh pool compiles its own kernel as each shape goes in, while loading: the stilts' box and
-  // ring, the wisps' core and ring, the birds' box, the pillars' ball and the rising stones' box;
-  // and noise's 2D gradients fill their cache
-  expect(log.blocking).toBe(8);
+  // ring, the wisps' core and ring and the birds' box; and noise's 2D gradients fill their cache
+  expect(log.blocking).toBe(6);
   warmRings(scene, edit);
   // The first night makes one bind group more
   loam.day.hour = 23;
@@ -65,7 +64,7 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   loam.day.skip();
   expect(run(30)).toBeGreaterThan(steady);
   expect(log.counts()).toEqual(before);
-  expect(log.blocking).toBe(8);
+  expect(log.blocking).toBe(6);
 });
 
 it('creates nothing and waits on nothing while it flies fast over new land', async () => {
@@ -121,12 +120,12 @@ it('changes Medium’s flight viewport without creating GPU objects', async () =
   player.velocity[0] = 350;
   run(9);
   expect(region.width).toBeLessThan(43);
-  expect(region.width).toBeGreaterThan(32);
+  expect(region.width).toBeGreaterThan(33);
   run(15);
-  expect(drawn()).toEqual([32, 18]);
+  expect(drawn()).toEqual([33, 18]);
   player.velocity[0] = 310;
   run(24);
-  expect(drawn()).toEqual([32, 18]);
+  expect(drawn()).toEqual([33, 18]);
   player.velocity[0] = 280;
   run(24);
   expect(drawn()).toEqual([43, 24]);

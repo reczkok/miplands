@@ -1,0 +1,122 @@
+import { bindings, cameras, particles, passes, pipelines, sorter } from '@typegpu/kit';
+import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
+
+/**
+ * The depth of what smoke is drawn over. Smoke draws in a pass of its own with no depth target,
+ * reading this instead: a puff fades out as what lies behind it nears and is gone behind it, so no
+ * card cuts a line where it meets the land or the sea.
+ */
+export const behind = bindings.layout({ depth: { texture: d.textureDepth2d() } });
+
+/**
+ * How far in front of what lies behind it a puff `size` wide fades out: 0.4 of its size, but no
+ * more than 4 cells, so a big puff fades where it meets the land rather than thinning in front of
+ * everything near it.
+ */
+export const reachOf = (size: number) => {
+  'use gpu';
+  return std.clamp(size * 0.4, 1e-3, 4);
+};
+
+/** How much of a puff `distance` along the view shows at the pixel `at`, fading out over `reach` before what lies behind it. */
+export const softAt = (at: d.v2f, distance: number, reach: number) => {
+  'use gpu';
+  const held = std.textureLoad(behind.$.depth, d.vec2i(at), 0);
+  return std.saturate((cameras.distanceOf(cameras.current.$, held) - distance) / reach);
+};
+
+/** The farthest puff the sort orders, in cells, keyed in 2^24 steps. */
+const FARTHEST = 16000;
+const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1, 1)]);
+/** Off the screen, where a slot with no puff puts its corners. */
+const NOWHERE = d.vec4f(0, 0, 2, 1);
+const Corner = d.struct({ position: d.vec4f, local: d.vec2f, distance: d.f32, reach: d.f32, slot: d.u32 });
+const Seen = d.struct({ color: d.vec4f });
+
+/**
+ * Draws the puffs of a particle system far to near, soft against what lies behind them. The kit's
+ * particles draw in the order their slots fill, so the dust of bursts that overlap would pop in
+ * front of one another as the eye moves; `record` sorts every slot by its distance each frame.
+ * `shade` colours a puff premultiplied, as the system's own shade does.
+ */
+export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: particles.Particles, shade: (particle: particles.Particle, local: d.v2f) => d.v4f) {
+  const capacity = system.capacity;
+  const keys = root.createBuffer(d.arrayOf(d.f32, capacity)).$usage('storage');
+  const order = root.createBuffer(d.arrayOf(d.u32, capacity)).$usage('storage');
+  const keyed = keys.as('mutable');
+  const ordering = order.as('mutable');
+  const ordered = order.as('readonly');
+  const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 24 });
+  /** The slot's puff where the drawing places it this frame. */
+  const puffAt = (slot: number) => {
+    'use gpu';
+    const puff = particles.Particle(system.particle(slot));
+    puff.position = system.drawnAt(slot);
+    return puff;
+  };
+  const key = root
+    .pipe(view.inject())
+    .pipe(system.inject())
+    .createComputePipeline({
+      compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+        'use gpu';
+        if (id.x >= capacity) return;
+        ordering.$[id.x] = id.x;
+        // An empty slot keys nearest, so it sorts last
+        keyed.$[id.x] = std.select(d.f32(0), std.distance(system.drawnAt(id.x), cameras.current.$.position), system.alive(id.x));
+      }),
+    });
+
+  return {
+    drawing: passes.drawing({
+      label: 'sorted puffs',
+      Vertex: Corner,
+      at: (vertexIndex: number, instanceIndex: number) => {
+        'use gpu';
+        const slot = ordered.$[instanceIndex];
+        const corner = CORNERS.$[vertexIndex];
+        if (!system.alive(slot)) {
+          return Corner({ position: NOWHERE, local: corner, distance: 0, reach: 1, slot });
+        }
+        const puff = puffAt(slot);
+        const world = particles.facing(puff, corner);
+        const camera = cameras.current.$;
+        return Corner({
+          position: camera.viewProjection * d.vec4f(world, 1),
+          local: corner,
+          distance: std.dot(world - camera.position, cameras.forwardOf(camera)),
+          reach: reachOf(puff.size),
+          slot,
+        });
+      },
+      pixelOf: (corner: d.Infer<typeof Corner>) => {
+        'use gpu';
+        const soft = softAt(corner.position.xy, corner.distance, corner.reach);
+        if (soft <= 0) {
+          std.discard();
+        }
+        return Seen({ color: shade(puffAt(corner.slot), corner.local) * soft });
+      },
+      color: passes.shaded,
+      flat: ['reach', 'slot'],
+      blend: pipelines.blend.over,
+      primitive: { topology: 'triangle-strip' },
+      inject: () => system.inject(),
+      draw: (pass) => pass.draw(4, capacity),
+    }),
+
+    /** Orders the puffs far to near for this frame's drawing, after the system's steps. */
+    record(pass: TgpuComputePass) {
+      key.with(pass).dispatchWorkgroups(Math.ceil(capacity / 64));
+      sort.sort(pass);
+    },
+
+    initAsync: () => Promise.all([key.initAsync(), sort.initAsync()]),
+
+    destroy() {
+      keys.destroy();
+      order.destroy();
+      sort.destroy();
+    },
+  };
+}

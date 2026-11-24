@@ -2,184 +2,511 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Loam</title>
     <style>
       @font-face {
         font-family: Future;
         src: url('/future-narrow.ttf');
       }
+      :root {
+        /* The HUD's cell: 2 px on a 1440-tall screen, never under 1 px */
+        --u: clamp(1px, 100vmin / 720, 2px);
+        --glow: #ffe27a;
+        --left: env(safe-area-inset-left, 0px);
+        --right: env(safe-area-inset-right, 0px);
+        --bottom: env(safe-area-inset-bottom, 0px);
+      }
       body {
         margin: 0;
         overflow: hidden;
         background: #10141c;
-        color: #f4efe4;
-        font: 12px/1.6 Future, ui-sans-serif, sans-serif;
-        text-shadow: 0 1px 2px #0008;
+        color: #fff;
+        font: calc(var(--u) * 13) / 1.4 Future, ui-sans-serif, sans-serif;
         user-select: none;
+        -webkit-user-select: none;
+        -webkit-touch-callout: none;
+      }
+      body.touch {
+        touch-action: none;
+        overscroll-behavior: none;
       }
       canvas {
         display: block;
         width: 100vw;
         height: 100vh;
       }
-      #readout {
+      #hud > * {
         position: fixed;
-        top: 10px;
-        left: 12px;
         margin: 0;
-        font: 12px/1.4 ui-monospace, monospace;
-        opacity: 0.75;
         pointer-events: none;
+      }
+      /* A one-cell black outline round text and icons alike, so they read on sky, sand and water */
+      .ink {
+        color: #fff;
+        filter: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
+      }
+      i[data-i] {
+        display: inline-block;
+        line-height: 0;
+        width: calc(var(--u) * 12);
+        height: calc(var(--u) * 12);
+        vertical-align: middle;
+      }
+      i[data-i] svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+      .key {
+        display: inline-grid;
+        place-items: center;
+        min-width: calc(var(--u) * 15);
+        height: calc(var(--u) * 15);
+        padding: 0 calc(var(--u) * 3);
+        margin: 0 calc(var(--u) * 2);
+        border: calc(var(--u) * 2) solid currentColor;
+        font-size: calc(var(--u) * 10);
+        font-weight: normal;
+        line-height: 1;
+        white-space: nowrap;
+        vertical-align: middle;
+      }
+      .key i[data-i] {
+        width: calc(var(--u) * 9);
+        height: calc(var(--u) * 9);
+      }
+      #readout {
+        top: 10px;
+        left: calc(var(--left) + 12px);
+        font: 12px/1.4 ui-monospace, monospace;
+        text-shadow: 0 1px 2px #000a;
+        opacity: 0.75;
       }
       #crosshair {
-        position: fixed;
         top: 50%;
         left: 50%;
-        width: 14px;
-        height: 14px;
+        width: calc(var(--u) * 14);
+        height: calc(var(--u) * 14);
         translate: -50% -50%;
         background:
-          linear-gradient(#fffc, #fffc) center / 2px 100% no-repeat,
-          linear-gradient(#fffc, #fffc) center / 100% 2px no-repeat;
+          linear-gradient(#fffc, #fffc) center / calc(var(--u) * 2) 100% no-repeat,
+          linear-gradient(#fffc, #fffc) center / 100% calc(var(--u) * 2) no-repeat;
         mix-blend-mode: difference;
-        pointer-events: none;
-      }
-      #hotbar {
-        position: fixed;
-        bottom: 18px;
-        left: 50%;
-        translate: -50%;
-        display: flex;
-        gap: 6px;
-        padding: 6px;
-        border-radius: 8px;
-        background: #0b0e1466;
-        backdrop-filter: blur(6px);
-        pointer-events: none;
-        transition: opacity 0.8s;
-      }
-      #hotbar.idle {
-        opacity: 0.45;
-      }
-      #hotbar figure {
-        position: relative;
-        width: 40px;
-        height: 40px;
-        margin: 0;
-        border-radius: 4px;
-        background-size: cover;
-        box-shadow: inset 0 0 0 1px #0006;
-        opacity: 0.7;
-        transition: opacity 0.15s, translate 0.15s;
-      }
-      #hotbar figure.chosen {
-        opacity: 1;
-        translate: 0 -4px;
-        box-shadow: inset 0 0 0 1px #0006, 0 0 0 2px #f4efe4;
-      }
-      :root {
-        interpolate-size: allow-keywords;
       }
       #start {
-        position: fixed;
-        bottom: 84px;
+        bottom: 30%;
         left: 50%;
         translate: -50%;
-        margin: 0;
-        font-size: 18px;
-        opacity: 0.85;
+        font-size: calc(var(--u) * 18);
         transition: opacity 0.4s;
-        pointer-events: none;
       }
-      #start.gone {
+      #start.gone,
+      #cue.gone,
+      #trail.gone,
+      #label.gone {
         opacity: 0;
       }
-      #keys {
-        position: fixed;
-        right: 18px;
-        bottom: 18px;
-        display: flex;
-        flex-direction: column;
-        border-radius: 8px;
-        background: #0b0e1466;
-        backdrop-filter: blur(6px);
-        opacity: 0.45;
-        transition: opacity 0.8s;
-      }
-      #keys.open,
-      #keys:hover {
-        opacity: 1;
-        transition: opacity 0.15s;
-      }
-      /* The sheet grows out of its tab's corner; folded, it is out of the reading order too */
-      #keys .rows {
-        block-size: 0;
-        inline-size: 0;
-        overflow: hidden;
-        visibility: hidden;
-        transition: block-size 0.25s ease-out, inline-size 0.25s ease-out, visibility 0s 0.25s;
-      }
-      #keys.open .rows {
-        block-size: auto;
-        inline-size: auto;
-        visibility: visible;
-        transition: block-size 0.25s ease-out, inline-size 0.25s ease-out, visibility 0s;
-      }
-      #keys dl {
-        display: grid;
-        grid-template-columns: auto auto;
-        gap: 2px 12px;
-        margin: 0;
-        padding: 10px 14px 0;
-        white-space: nowrap;
-      }
-      #keys dt {
-        text-align: right;
-      }
-      #keys dd {
-        margin: 0;
-        opacity: 0.8;
-      }
-      #keys button {
-        all: unset;
-        align-self: flex-end;
-        padding: 8px 14px;
-        cursor: pointer;
-      }
-      #keys button:focus-visible {
-        outline: 2px solid #f4efe4;
-        outline-offset: -4px;
-        border-radius: 8px;
-      }
-      #keys b {
-        font-weight: normal;
-        padding: 0 5px;
-        margin-left: 2px;
-        border: 1px solid #f4efe488;
-        border-radius: 3px;
-      }
-      @media (prefers-reduced-motion: reduce) {
-        #keys .rows,
-        #keys.open .rows {
-          transition: none;
-        }
-      }
-      #told {
-        position: fixed;
-        top: 28%;
+      #cue {
+        top: calc(50% + var(--u) * 22);
         left: 50%;
         translate: -50%;
-        margin: 0;
-        font-size: 22px;
+        display: flex;
+        align-items: center;
+        gap: calc(var(--u) * 3);
+        font-size: calc(var(--u) * 15);
+        white-space: nowrap;
+        transition: opacity 0.3s;
+      }
+      #cue > i[data-i] {
+        width: calc(var(--u) * 14);
+        height: calc(var(--u) * 14);
+        margin-right: calc(var(--u) * 3);
+        color: var(--glow);
+      }
+      #trail {
+        left: calc(var(--left) + var(--u) * 16);
+        top: 50%;
+        translate: 0 -50%;
+        display: grid;
+        gap: calc(var(--u) * 8);
+        padding: 0;
+        list-style: none;
+        font-size: calc(var(--u) * 15);
+        transition: opacity 0.5s;
+      }
+      #trail li {
+        display: flex;
+        align-items: center;
+        gap: calc(var(--u) * 8);
+        white-space: nowrap;
+      }
+      #trail li::before {
+        content: '';
+        flex: none;
+        width: calc(var(--u) * 9);
+        height: calc(var(--u) * 9);
+        border: calc(var(--u) * 2) solid #fff;
+      }
+      #trail li.done::before {
+        background: #fff;
+      }
+      #trail li.skipped::before {
+        opacity: 0.5;
+      }
+      #trail li.now {
+        font-size: calc(var(--u) * 19);
+        color: var(--glow);
+      }
+      #trail li.now::before {
+        width: calc(var(--u) * 13);
+        height: calc(var(--u) * 13);
+        margin-left: calc(var(--u) * -2);
+        background: var(--glow);
+        border-color: var(--glow);
+      }
+      #trail li:not(.now) span {
+        display: none;
+      }
+      #trail li i[data-i] {
+        width: calc(var(--u) * 14);
+        height: calc(var(--u) * 14);
+      }
+      /* The hour: the sun or the moon on an arc of dots */
+      #sky {
+        top: calc(var(--u) * 12);
+        right: calc(var(--right) + var(--u) * 14);
+        width: calc(var(--u) * 100);
+        height: calc(var(--u) * 54);
+        font-size: calc(var(--u) * 14);
+      }
+      #sky .dot {
+        position: absolute;
+        width: calc(var(--u) * 3);
+        height: calc(var(--u) * 3);
+        translate: -50% -50%;
+        background: #fff;
+      }
+      #sky .dot.ahead {
+        opacity: 0.45;
+      }
+      #sky .body {
+        position: absolute;
+        width: calc(var(--u) * 18);
+        height: calc(var(--u) * 18);
+        translate: -50% -50%;
+        color: var(--glow);
+      }
+      #sky b {
+        position: absolute;
+        bottom: 0;
+        left: 50%;
+        translate: -50%;
+        font-weight: normal;
+        white-space: nowrap;
+      }
+      #told {
+        top: 26%;
+        left: 50%;
+        translate: -50%;
+        font-size: calc(var(--u) * 24);
         letter-spacing: 0.06em;
         opacity: 0;
         transition: opacity 1.2s;
-        pointer-events: none;
       }
       #told.shown {
-        opacity: 0.9;
+        opacity: 1;
         transition: opacity 0.3s;
+      }
+      #label {
+        bottom: calc(var(--bottom) + var(--u) * 70);
+        left: 50%;
+        translate: -50%;
+        transition: opacity 0.6s;
+      }
+      /* Blocks as cubes */
+      #hotbar {
+        bottom: calc(var(--bottom) + var(--u) * 16);
+        left: 50%;
+        translate: -50%;
+        display: flex;
+        align-items: flex-end;
+        gap: calc(var(--u) * 10);
+        transition: opacity 0.8s;
+      }
+      #hotbar.idle {
+        opacity: 0.8;
+      }
+      .cube {
+        --s: calc(var(--u) * 26);
+        position: relative;
+        width: var(--s);
+        height: var(--s);
+        margin: calc(var(--s) * 0.2);
+        transform-style: preserve-3d;
+        transform: rotateX(-30deg) rotateY(45deg);
+        transition: translate 0.15s;
+      }
+      .cube span {
+        position: absolute;
+        inset: 0;
+        background: var(--tile) center / cover;
+        image-rendering: pixelated;
+        box-shadow: inset 0 0 0 calc(var(--u) * 0.75) #0006;
+      }
+      .cube .t {
+        transform: rotateX(90deg) translateZ(calc(var(--s) / 2));
+      }
+      .cube .f {
+        transform: translateZ(calc(var(--s) / 2));
+        filter: brightness(0.75);
+      }
+      .cube .r {
+        transform: rotateY(90deg) translateZ(calc(var(--s) / 2));
+        filter: brightness(0.55);
+      }
+      .cube.chosen {
+        --s: calc(var(--u) * 34);
+        translate: 0 calc(var(--u) * -6);
+      }
+      #tab {
+        all: unset;
+        position: fixed;
+        right: calc(var(--right) + var(--u) * 16);
+        bottom: calc(var(--bottom) + var(--u) * 16);
+        display: flex;
+        align-items: center;
+        gap: calc(var(--u) * 3);
+        font-size: calc(var(--u) * 13);
+        cursor: pointer;
+        pointer-events: auto;
+      }
+      #tab i[data-i] {
+        width: calc(var(--u) * 14);
+        height: calc(var(--u) * 14);
+      }
+      #tab span {
+        color: var(--glow);
+      }
+      #tab:focus-visible {
+        outline: calc(var(--u) * 2) solid #fff;
+        outline-offset: calc(var(--u) * 3);
+      }
+      /* The book: pictures first, the way to do each under it */
+      #book {
+        inset: 0;
+        display: grid;
+        align-content: center;
+        justify-content: center;
+        gap: calc(var(--u) * 18);
+        background: #000a;
+        pointer-events: auto;
+      }
+      #book[hidden] {
+        display: none;
+      }
+      #book section {
+        display: flex;
+        gap: calc(var(--u) * 6);
+        align-items: flex-start;
+      }
+      #book h3 {
+        width: calc(var(--u) * 70);
+        margin: calc(var(--u) * 10) 0 0;
+        font-weight: normal;
+        font-size: calc(var(--u) * 12);
+        color: var(--glow);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      #book figure {
+        width: calc(var(--u) * 76);
+        margin: 0;
+        display: grid;
+        justify-items: center;
+        gap: calc(var(--u) * 5);
+        font-size: calc(var(--u) * 12);
+        text-align: center;
+      }
+      #book figure > i[data-i] {
+        width: calc(var(--u) * 30);
+        height: calc(var(--u) * 30);
+      }
+      #book figure.untried > i[data-i] {
+        color: var(--glow);
+        animation: bob 0.8s steps(2) infinite;
+      }
+      @keyframes bob {
+        50% {
+          translate: 0 calc(var(--u) * -3);
+        }
+      }
+      #book footer {
+        font-size: calc(var(--u) * 11);
+        opacity: 0.85;
+        text-align: center;
+        max-width: calc(var(--u) * 520);
+        justify-self: center;
+      }
+      body.touch #book footer,
+      body.touch .desk,
+      body:not(.touch) .thumb {
+        display: none;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #book figure.untried > i[data-i] {
+          animation: none;
+        }
+      }
+
+      /* Touch: a stick under the left thumb, a fan of buttons under the right, a wheel of the rest */
+      #touch {
+        inset: 0;
+        pointer-events: auto;
+        touch-action: none;
+        --sr: max(var(--right), 14px);
+        --sb: max(var(--bottom), 12px);
+      }
+      #touch[hidden] {
+        display: none;
+      }
+      #stick {
+        position: absolute;
+        width: 112px;
+        height: 112px;
+        translate: -50% -50%;
+        border: 3px dashed #fff8;
+        border-radius: 50%;
+        pointer-events: none;
+      }
+      #stick[hidden] {
+        display: none;
+      }
+      #stick i {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 40px;
+        height: 40px;
+        translate: -50% -50%;
+        border: 3px solid #fff;
+        background: #0005;
+        box-shadow: 0 0 0 2px #000;
+      }
+      #touch button {
+        all: unset;
+        position: absolute;
+        display: grid;
+        place-items: center;
+        width: 62px;
+        height: 62px;
+        border: 3px solid #fff;
+        background: #0005;
+        box-shadow: 0 0 0 2px #000, inset 0 0 0 2px #000;
+        color: #fff;
+        touch-action: none;
+      }
+      #touch button i[data-i] {
+        width: 30px;
+        height: 30px;
+      }
+      #touch button.held {
+        background: #fff4;
+      }
+      #touch button.moment {
+        border-color: var(--glow);
+        color: var(--glow);
+      }
+      #touch [data-b='jump'] {
+        right: calc(var(--sr) + 4px);
+        bottom: calc(var(--sb) + 8px);
+        width: 78px;
+        height: 78px;
+      }
+      #touch [data-b='jump'] i[data-i] {
+        width: 38px;
+        height: 38px;
+      }
+      #touch [data-b='dig'] {
+        right: calc(var(--sr) + 98px);
+        bottom: calc(var(--sb) + 8px);
+      }
+      #touch [data-b='place'] {
+        right: calc(var(--sr) + 98px);
+        bottom: calc(var(--sb) + 84px);
+      }
+      #touch [data-b='wheel'] {
+        right: calc(var(--sr) + 12px);
+        bottom: calc(var(--sb) + 102px);
+      }
+      body.touch #tab {
+        bottom: auto;
+        top: 76px;
+        right: max(var(--right), 14px);
+        padding: 8px;
+      }
+      body.touch #tab i[data-i] {
+        width: 22px;
+        height: 22px;
+      }
+      #wheel {
+        position: absolute;
+        width: 256px;
+        height: 256px;
+        translate: -50% -50%;
+        border-radius: 50%;
+        background: #000b;
+        box-shadow: 0 0 0 3px #fff, 0 0 0 5px #000;
+        pointer-events: none;
+      }
+      #wheel[hidden] {
+        display: none;
+      }
+      #wheel .wedge {
+        position: absolute;
+        width: 44px;
+        height: 44px;
+        translate: -50% -50%;
+        display: grid;
+        place-items: center;
+      }
+      #wheel .wedge i[data-i] {
+        width: 26px;
+        height: 26px;
+      }
+      #wheel .wedge.untried {
+        box-shadow: inset 0 0 0 2px var(--glow);
+        color: var(--glow);
+      }
+      #wheel .wedge.hot {
+        background: var(--glow);
+        color: #000;
+        box-shadow: 0 0 0 3px #000;
+      }
+      #wheel b {
+        position: absolute;
+        left: 50%;
+        top: -34px;
+        translate: -50%;
+        font-size: 15px;
+        font-weight: normal;
+        color: var(--glow);
+        white-space: nowrap;
+      }
+      body.touch #hotbar {
+        pointer-events: auto;
+      }
+      #turn {
+        inset: 0;
+        display: none;
+        place-items: center;
+        font-size: 20px;
+        background: #000c;
+      }
+      @media (orientation: portrait) {
+        body.touch #turn {
+          display: grid;
+        }
       }
     </style>
   </head>
@@ -188,72 +515,24 @@
     <div id="hud">
       <p id="readout" hidden></p>
       <div id="crosshair" aria-hidden="true"></div>
-      <p id="start">Click to play</p>
-      <aside id="keys" class="open" aria-label="Controls">
-        <div class="rows" id="keys-rows">
-          <dl>
-            <dt><b>W</b><b>A</b><b>S</b><b>D</b></dt>
-            <dd>walk</dd>
-            <dt><b>Space</b></dt>
-            <dd>jump, wings in a fall</dd>
-            <dt><b>Shift</b></dt>
-            <dd>stoop on wings</dd>
-            <dt><b>F</b></dt>
-            <dd>fly</dd>
-          </dl>
-          <dl>
-            <dt>left click</dt>
-            <dd>dig</dd>
-            <dt>right click</dt>
-            <dd>place</dd>
-            <dt><b>1</b>–<b>7</b></dt>
-            <dd>block</dd>
-            <dt><b>E</b></dt>
-            <dd>hold to place a pillar</dd>
-          </dl>
-          <dl>
-            <dt><b>G</b></dt>
-            <dd>throw a charge</dd>
-            <dt><b>B</b></dt>
-            <dd>set a charge</dd>
-            <dt><b>M</b></dt>
-            <dd>throw a big charge</dd>
-            <dt><b>Q</b></dt>
-            <dd>heap</dd>
-            <dt><b>R</b></dt>
-            <dd>spring</dd>
-            <dt><b>T</b></dt>
-            <dd>hour</dd>
-          </dl>
-          <dl>
-            <dt>wheel</dt>
-            <dd>flight speed</dd>
-            <dt><b>Alt</b></dt>
-            <dd>fly faster</dd>
-            <dt><b>U</b></dt>
-            <dd>full size</dd>
-            <dt><b>P</b></dt>
-            <dd>hide all this</dd>
-            <dt><b>O</b></dt>
-            <dd>record a session</dd>
-          </dl>
-          <dl>
-            <dt><b>Tab</b></dt>
-            <dd>brushes: click, hold, wheel, <b>Shift</b> wheel</dd>
-            <dt><b>X</b></dt>
-            <dd>next brush</dd>
-            <dt><b>Z</b></dt>
-            <dd>undo, with <b>Shift</b> redo</dd>
-            <dt><b>N</b></dt>
-            <dd>still water</dd>
-            <dt><b>J</b></dt>
-            <dd>still hour</dd>
-          </dl>
-        </div>
-        <button type="button" aria-expanded="true" aria-controls="keys-rows"><b>H</b> keys</button>
-      </aside>
-      <p id="told" aria-live="polite"></p>
-      <div id="hotbar"></div>
+      <p id="start" class="ink">Click to play</p>
+      <p id="cue" class="ink gone" aria-live="polite"></p>
+      <ol id="trail" class="ink gone"></ol>
+      <div id="sky" class="ink" aria-hidden="true"><i class="body" data-i="sun"></i><b>Day 1</b></div>
+      <p id="told" class="ink" aria-live="polite"></p>
+      <p id="label" class="ink gone"></p>
+      <div id="hotbar" class="ink"></div>
+      <button id="tab" class="ink" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span></span></button>
+      <div id="touch" hidden>
+        <div id="stick" hidden><i></i></div>
+        <button type="button" data-b="jump" aria-label="jump"><i data-i="jump"></i></button>
+        <button type="button" data-b="dig" aria-label="dig"><i data-i="dig"></i></button>
+        <button type="button" data-b="place" aria-label="place"><i data-i="place"></i></button>
+        <button type="button" data-b="wheel" aria-label="more"><i data-i="more"></i></button>
+        <div id="wheel" hidden><b></b></div>
+      </div>
+      <section id="book" class="ink" hidden aria-label="What you can do"></section>
+      <p id="turn" class="ink">Turn the phone sideways</p>
     </div>
     <script type="module" src="/src/index.ts"></script>
   </body>

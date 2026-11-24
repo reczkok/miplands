@@ -2064,8 +2064,27 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const generations = new Uint32Array(AWAKE);
   const awakeOf = new Map<number, number>();
   const farTiles = Array.from({ length: AWAKE }, () => ({ tile: d.vec2i(), slot: SHUT, fresh: 0, sides: d.vec4u(ASLEEP), slots: d.vec4u(SHUT), edited: 0 }));
-  const farUpload = { tiles: farTiles };
-  const ringUpload = { codes: Array.from({ length: AROUND * AROUND }, () => d.vec3u(ASLEEP, SHUT, 0)), edited: d.vec2u() };
+  /** The awake tiles' and the ring's words, and those the GPU holds, so that only what changed is sent. */
+  const farWords = new Uint32Array(far.buffer.arrayBuffer);
+  const ringWords = new Uint32Array(ringed.buffer.arrayBuffer);
+  const farSent = farWords.slice();
+  const ringSent = ringWords.slice();
+  const wordOf = (pick: (awake: d.Infer<typeof Awake>) => unknown) => d.memoryLayoutOf(Awake, pick).offset / 4;
+  const [TILE_AT, SLOT_AT, FRESH_AT] = [wordOf((a) => a.tile), wordOf((a) => a.slot), wordOf((a) => a.fresh)];
+  const [SIDES_AT, SLOTS_AT, EDITED_AT] = [wordOf((a) => a.sides), wordOf((a) => a.slots), wordOf((a) => a.edited)];
+  const AWAKE_WORDS = d.sizeOf(Awake) / 4;
+  const RING_EDITED = d.memoryLayoutOf(Ring, (ring) => ring.edited).offset / 4;
+  const CODE_WORDS = RING_EDITED / (AROUND * AROUND);
+  /** Sends the words of `buffer` that differ from those the GPU holds, from the first to the last. */
+  const sendChanged = (buffer: { write(data: ArrayBuffer, options: { startOffset: number; endOffset: number }): void }, words: Uint32Array, sent: Uint32Array) => {
+    let first = 0;
+    while (first < words.length && words[first] === sent[first]) first++;
+    if (first === words.length) return;
+    let last = words.length - 1;
+    while (words[last] === sent[last]) last--;
+    sent.set(words.subarray(first, last + 1), first);
+    buffer.write(words.buffer as ArrayBuffer, { startOffset: first * 4, endOffset: (last + 1) * 4 });
+  };
   const past = { code: ASLEEP, slot: SHUT };
   /** Whether the awake tiles changed since the GPU last took them, the indices it steps and the window's moves. */
   let farChanged = false;
@@ -2626,20 +2645,28 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             if (terrain.touched(bx + dx, bz + dz)) tile.edited |= 1 << side;
           }
         }
-        far.write(farUpload);
+        farTiles.forEach((tile, index) => {
+          const at = index * AWAKE_WORDS;
+          farWords[at + TILE_AT] = tile.tile.x;
+          farWords[at + TILE_AT + 1] = tile.tile.y;
+          farWords[at + SLOT_AT] = tile.slot;
+          farWords[at + FRESH_AT] = tile.fresh;
+          farWords.set(tile.sides, at + SIDES_AT);
+          farWords.set(tile.slots, at + SLOTS_AT);
+          farWords[at + EDITED_AT] = tile.edited;
+        });
+        sendChanged(far.buffer, farWords, farSent);
         for (let n = 0; n < AROUND * AROUND; n++) {
           const bx = nowX + (n % AROUND) - 1;
           const bz = nowZ + Math.floor(n / AROUND) - 1;
           readPast(bx, bz);
-          const code = ringUpload.codes[n]!;
-          code.x = past.code === WINDOW ? ASLEEP : past.code;
-          code.y = past.slot;
-          code.z = terrain.touched(bx, bz) ? 1 : 0;
+          ringWords[n * CODE_WORDS] = past.code === WINDOW ? ASLEEP : past.code;
+          ringWords[n * CODE_WORDS + 1] = past.slot;
+          ringWords[n * CODE_WORDS + 2] = terrain.touched(bx, bz) ? 1 : 0;
         }
-        const { edited } = ringUpload;
-        edited.x = edited.y = 0;
-        for (let n = 0; n < TILES * TILES; n++) if (terrain.touched(nowX + (n % TILES), nowZ + Math.floor(n / TILES))) edited[n >>> 5] = (edited[n >>> 5]! | (1 << (n & 31))) >>> 0;
-        ringed.write(ringUpload);
+        ringWords[RING_EDITED] = ringWords[RING_EDITED + 1] = 0;
+        for (let n = 0; n < TILES * TILES; n++) if (terrain.touched(nowX + (n % TILES), nowZ + Math.floor(n / TILES))) ringWords[RING_EDITED + (n >>> 5)]! |= 1 << (n & 31);
+        sendChanged(ringed.buffer, ringWords, ringSent);
         stats.awake = awakeOf.size;
         stats.stepping = stepping;
         farChanged = false;

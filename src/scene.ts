@@ -2,12 +2,14 @@ import {
   bindings,
   bloom,
   cameras,
+  dynamicResolution,
   exposure,
   finish,
   images,
   lighting,
   passes,
   pipelines,
+  profiler,
   taa,
   table,
   targets,
@@ -26,6 +28,7 @@ import * as brushesOf from './brushes.ts';
 import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
 import * as motesOf from './motes.ts';
+import * as smokeOf from './smoke.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
@@ -45,7 +48,6 @@ import * as skyOf from './sky.ts';
 import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
 import * as wispsOf from './wisps.ts';
-import * as pillarsOf from './pillars.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
 
@@ -235,10 +237,25 @@ export interface Options {
   readonly upscale?: number;
   /** Reduces the drawn region during fast powered flight. Used by Medium. */
   readonly fastFlightScale?: boolean;
+  /**
+   * The share of the surface, per side, that TAA resolves a world drawn smaller up to; the finish
+   * scales the rest of the way. Default 1.
+   */
+  readonly resolved?: number;
+  /** The share of each side of what the preset draws that the world is drawn at. Default 1. */
+  readonly world?: number;
+  /**
+   * Keeps the picture's GPU time, from the first depth pass to the overlay, under this many
+   * milliseconds by drawing the world smaller, down to half per side, where the device times
+   * passes. Default none.
+   */
+  readonly budget?: number;
   /** How many edited tiles the editor's pool holds at once, for tests. Default the editor's. */
   readonly pooled?: number;
   /** Plants the recipe bench and starts the player there. */
   readonly treeBench?: boolean;
+  /** Lights each puff of a big charge's plume once, as at its middle, rather than at every pixel. Default off. */
+  readonly flatPuffs?: boolean;
   /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
   readonly aim?: boolean;
   /**
@@ -295,10 +312,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     updraft,
     surface: skimmed,
     firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
-    wind: (...args) => pillars.wind(...args),
   });
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
+  const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
   const recipes = recipesOf.create(root, benched ? recipesOf.BENCH : []);
   const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
   const shown = root.createUniform(facesOf.Shown);
@@ -316,11 +333,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
    * large surface never smaller than TAA resolves up from.
    */
   const drawn = () => Math.max(1 / Math.max(UPSCALE, upscale), Math.min(1 / upscale, Math.sqrt(PIXELS / (surface.width * surface.height))));
+  // A budget times the picture and draws the world smaller while it runs over
+  const timing = options.budget ? profiler.create(root, { capacity: 2 }) : undefined;
+  const pictureBegins = timing?.timer('picture begins');
+  const pictureEnds = timing?.timer('picture ends');
+  const budgeted = timing && dynamicResolution.create(timing.frame, { budget: options.budget! });
+  const drawnShare = () => flightScale * (budgeted?.scale ?? 1);
   /** Flight shrinks the source region. The resolve and its history stay at the preset's size. */
-  const resolve = targets.scaled(surface, () => Math.min(1, drawn() * UPSCALE));
+  const resolved = options.resolved ?? 1;
+  const world = options.world ?? 1;
+  const resolve = targets.scaled(surface, () => Math.min(1, drawn() * UPSCALE) * (drawn() < 1 ? resolved : 1));
+  // At the drawn size, so passes load and store no tiles outside the picture; flight draws less of it
   const screen = targets.create(
     root,
-    surface,
+    targets.scaled(surface, () => drawn() * world),
     {
       hdr: { format: 'rgba16float', sampled: true },
       depth: { format: 'depth32float', sampled: true },
@@ -334,7 +360,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       boxes: { format: 'depth32float' },
       ...(options.coverage ? { probeMin: { format: 'rgba16float', sampled: true }, probeSum: { format: 'rgba16float', sampled: true } } : {}),
     },
-    { resolution: () => drawn() * flightScale },
+    { resolution: drawnShare },
   );
   function recordScreen<W extends passes.Writes>(
     frame: Frame,
@@ -342,7 +368,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     drawings: passes.Drawn | readonly passes.Drawn[],
     options?: passes.BeginOptions<W>,
   ) {
-    if (flightScale === 1) {
+    if (drawnShare() === 1) {
       description.record(frame, drawings, options);
       return;
     }
@@ -384,7 +410,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const air = airOf.create(terrain, () => 1 - day.night);
   const grass = grassOf.create(terrain, time, shown);
   const pebbles = pebblesOf.create(terrain);
-  const effects = effectsOf.create(root, view);
+  const effects = effectsOf.create(root, view, { flatPuffs: options.flatPuffs });
   const motes = motesOf.create(root, view);
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
   const restAt = (column: d.v2i) => {
@@ -402,17 +428,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain);
-  // The sandbox needs the scene's put, which follows; it reaches it through this
-  const pillars = pillarsOf.create(root, {
-    blocks,
-    player,
-    effects,
-    terrain,
-    put: (x, y, z, kind) => put(x, y, z, kind),
-    spawn: SPAWN.position,
-    wet: (x, z) => (fluid.waterAt(x, z) ?? 0) > 0.05,
-    dust: (at, radius, kind, count) => motes.rumble(at, radius, kind, count),
-  });
   const brushes = brushesOf.create(root, {
     blocks,
     solid,
@@ -481,6 +496,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .pipe(gradients.inject())
     .pipe(day.sky.inject())
     .beneath(light.inject());
+  // Smoke over everything drawn, which it reads the depth of rather than testing against it, so
+  // it fades out softly where it meets the land
+  const smokeBehind = smokeOf.behind.bind({ depth: screen.textures.depth }, { unshared: 'Smoke reads the scene\'s depth: give it to the pass that draws smoke as `shared`.' });
+  const smoke = passes
+    .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: { behind: smokeBehind } })
+    .pipe(view.inject())
+    .pipe(gradients.inject())
+    .pipe(day.sky.inject())
+    .beneath(light.inject());
   // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
   // outline too
   const parts = [
@@ -490,12 +514,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), scene.add(pillars.renderer), scene.add(pillars.rising), ...pillars.ribbons.map((drawing) => scene.add(drawing))],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)],
     },
-    // The field's light is added over the sky, which would cover it where nothing stands behind it
     {
       name: 'sky',
-      drawn: [scene.add(day.background), ...pillars.overSky.map((drawing) => scene.add(drawing)), ...(aimed ? [scene.add(aimed.drawing)] : [])],
+      drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : [])],
     },
   ];
   const main = parts.flatMap((part) => part.drawn);
@@ -528,8 +551,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
   const airborne = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing)), ...(leaves ? [aloft.add(leaves.drawing)] : [])];
-  const [shellsDrawing, coresDrawing, plumesDrawing] = effects.heavyDrawings;
-  const heavyAirborne = [...airborne, aloft.add(shellsDrawing), aloft.add(coresDrawing), aloft.add(plumesDrawing)];
+  const heavyAirborne = [...airborne, aloft.add(effects.shells)];
+  const smoked = [smoke.add(effects.smoke[0]), smoke.add(effects.smoke[1])];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
   const overlay = passes.create(root, surface).pipe(view.inject());
   const rushing = [overlay.add(effects.overlay)];
@@ -599,10 +622,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, aa, glow, adapted, final, overlay]);
+  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay]);
   const compiled = options.stats ? performance.now() - compiling : 0;
 
-  const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
   player.position.splice(0, 3, ...spawn.position);
   player.face(spawn.yaw, spawn.pitch);
   let selected: number = Kind.soil;
@@ -1105,10 +1127,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         flightScale = 1 - (1 - FAST_DRAW) * Math.round(flightRamp * FAST_STEPS) / FAST_STEPS;
       }
     }
+    budgeted?.update(frame);
     if (screen.fit()) {
       sea.part.replace(land());
       sea.beds.replace({ depth: screen.textures.depth, land: screen.textures.hdr, nearest: screen.textures.nearest });
       faces.nearest.replace({ nearest: screen.textures.nearest });
+      smokeBehind.replace({ depth: screen.textures.depth });
     }
     // A blast shakes the view, hard at first and dying fast, and a big one's ring
     shake *= Math.exp(-SHAKE.dies * frame.dt);
@@ -1139,7 +1163,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
     mat4.lookAt(eye, ahead, up, looking);
     view.write(looking, projection);
-    pillars.update(frame.dt, eye);
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
@@ -1197,16 +1220,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     const centre = holding ?? eye;
-    const { stale, moved, wet, edited, scrolled } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    const { stale, moved, wet, strips, edited, scrolled } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2]);
-    sea.record(frame, wet, moved, eye);
+    sea.record(frame, wet, moved, eye, strips);
     const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
     sheet.record(frame, eye, frame.time);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
     day.record(frame);
-    recordScreen(frame, nearest, nearestOf);
+    recordScreen(frame, nearest, nearestOf, pictureBegins && { timestampWrites: pictureBegins.writes() });
     recordScreen(frame, fades, fading);
     recordScreen(frame, scene, mainDrawn, cleared.hdr);
     fadeProbe?.record(frame);
@@ -1215,11 +1238,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     recordScreen(frame, over, water);
     recordScreen(frame, level, surfaced, kept);
     recordScreen(frame, aloft, effects.heavy ? heavyAirborne : airborne, kept);
+    if (effects.smoky) recordScreen(frame, smoke, smoked, kept);
     aa.record(frame);
     glow.record(frame);
     adapted.record(frame);
     final.record(frame, surface.view(frame));
-    overlay.record(frame, brushes.on ? ringed : rushing, kept);
+    overlay.record(frame, brushes.on ? ringed : rushing, pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
+    timing?.capture(frame);
   }
 
   return {
@@ -1238,8 +1263,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects,
     day,
     wisps,
-    /** The sandbox's monument and pillars. */
-    pillars,
     put,
     /** Brush mode's tools, which index.ts drives. */
     brushes,
@@ -1368,7 +1391,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
-    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached }),
+    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached, budgeted: budgeted?.scale }),
 
     /** The names of the main pass's parts, in drawing order. */
     parts: parts.map((part) => part.name),
@@ -1405,7 +1428,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [pillars, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

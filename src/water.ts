@@ -3,7 +3,7 @@ import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuBuffer, type TgpuRoot, type TgpuUniform, type UniformFlag } from 'typegpu';
 import type { Weather } from './sheet.ts';
 import { heightOf, seaOf, surfaceOf, wetOf } from './land.ts';
-import { HANDLES, LEVELS, levelReach, MARGIN, octaveOf, SPAN, WATERS, WETS, type Terrain } from './terrain.ts';
+import { HANDLES, LEVELS, levelReach, MARGIN, octaveOf, SPAN, STRIP, WATERS, WETS, type Terrain } from './terrain.ts';
 import { topOf } from './runs.ts';
 import { LEVEL, NEAR, STOREYS, VOLUME } from './cells.ts';
 import { beds, boxCorners, DEEP, FROTH, lineOf, SHALLOW, Wave, WET, waterline, waveOf, type Fluid } from './fluid.ts';
@@ -105,6 +105,19 @@ const RUNS_FROM = CHUNKED * CHUNKED_VERTICES;
 const SHELVES_FROM = RUNS_FROM + LEVELS * TOPS * FACES * 6;
 /** A chunk of a level's map that holds boxed cells, by its first cell, with a bit for each of its cells that is boxed. */
 const Chunk = d.struct({ cell: d.vec2i, boxed: d.arrayOf(d.u32, (CHUNK * CHUNK) / 32) });
+/**
+ * A strip of a level's map, the rows whose changes the terrain reports together and a chunk's,
+ * keeps its runs apart, in room for twice its share of the level's, so a change lists again only
+ * the strips it reaches.
+ */
+const STRIPS = SPAN / STRIP;
+/** Chunks along a level's map, and the words of a chunk's bits. */
+const CHUNKS_ALONG = SPAN / CHUNK;
+const CHUNK_WORDS = (CHUNK * CHUNK) / 32;
+const STRIP_TOPS = (2 * TOPS) / STRIPS;
+const STRIP_SHELVES = (2 * SHELF_TOPS) / STRIPS;
+/** Where the strips' shelves start after the run levels' tops. */
+const STRIP_SHELVES_FROM = (LEVELS - CHUNKED) * STRIPS * STRIP_TOPS;
 /**
  * A corner of a box, from the eye, with its level, its normal, how deep the water stands under it
  * as the window's corners say it, or -1 where the land's depth says it, and, on a side, the way it faces.
@@ -220,6 +233,20 @@ export function create(
   const chunked = chunks.as('readonly');
   const chunking = chunks.as('mutable');
   const stale = root.createUniform(d.u32);
+  /** The strips each listing level lists again, `STRIPS` bits a level, two levels a word. */
+  const strips = root.createUniform(d.vec4u);
+  /** Each strip's runs, its shelves' and its chunks', kept between listings, and how many runs and shelves it holds. */
+  const stripRuns = root.createBuffer(d.arrayOf(Run, STRIP_SHELVES_FROM + LEVELS * STRIPS * STRIP_SHELVES)).$usage('storage');
+  const stripChunks = root.createBuffer(d.arrayOf(Chunk, CHUNKED * CHUNKS)).$usage('storage');
+  const stripCounts = root.createBuffer(d.arrayOf(d.atomic(d.u32), 2 * LEVELS * STRIPS)).$usage('storage');
+  const stripped = stripRuns.as('mutable');
+  const stripping = stripChunks.as('mutable');
+  const stripCount = stripCounts.as('mutable');
+  /** Whether a level lists its strip again. */
+  const listsStrip = (level: number, strip: number) => {
+    'use gpu';
+    return ((strips.$[level >>> 1] >>> ((level & 1) * STRIPS + strip)) & 1) !== 0;
+  };
   /** How many times the window has stepped, and how many it had when each level was last listed. */
   let stepped = 0;
   const listedAt = Array.from({ length: LEVELS }, () => -1);
@@ -867,6 +894,8 @@ export function create(
       'use gpu';
       const level = id.z + CHUNKED;
       if (((stale.$ >>> (level + 1)) & 1) === 0) return;
+      const strip = std.intdiv(id.y, STRIP);
+      if (!listsStrip(level, strip)) return;
       const spacing = d.i32(1) << level;
       const end = (id.x + 1) * RUN;
       let x = id.x * RUN;
@@ -885,14 +914,15 @@ export function create(
           }
           const corners = d.vec4f(first.x, first.y + slope.y * d.f32(length - 1), first.z, first.w + slope.w * d.f32(length - 1));
           const bed = lowestOver(d.i32(level), cell, d.vec2i(d.i32(x + length) - 1, d.i32(id.y)));
-          const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, FACES * 6), FACES * 6);
-          if (slot >= TOPS) {
-            std.atomicSub(counts.$[level].vertexCount, FACES * 6);
+          const at = level * STRIPS + strip;
+          const slot = std.atomicAdd(stripCount.$[at], 1);
+          if (slot >= STRIP_TOPS) {
+            std.atomicSub(stripCount.$[at], 1);
             std.atomicAdd(counts.$[level].lost, 1);
             return;
           }
           const corner = where.$.levels[level].xy + d.vec2i(d.i32(x), d.i32(id.y)) * spacing;
-          listing.$[level * TOPS + slot] = Run({ x: corner.x, z: corner.y, length, bed, corners });
+          stripped.$[(at - CHUNKED * STRIPS) * STRIP_TOPS + slot] = Run({ x: corner.x, z: corner.y, length, bed, corners });
         }
         x += length;
       }
@@ -931,6 +961,8 @@ export function create(
       'use gpu';
       const level = id.z;
       if (((stale.$ >>> (level + 1)) & 1) === 0) return;
+      const strip = std.intdiv(id.y, STRIP);
+      if (!listsStrip(level, strip)) return;
       const spacing = d.i32(1) << level;
       const start = id.x * RUN;
       const end = start + RUN;
@@ -948,40 +980,83 @@ export function create(
             wet = d.vec2f(next);
             length++;
           }
-          const slot = std.intdiv(std.atomicAdd(counts.$[LEVELS + level].vertexCount, FACES * 6), FACES * 6);
-          if (slot >= SHELF_TOPS) {
-            std.atomicSub(counts.$[LEVELS + level].vertexCount, FACES * 6);
+          const at = (LEVELS + level) * STRIPS + strip;
+          const slot = std.atomicAdd(stripCount.$[at], 1);
+          if (slot >= STRIP_SHELVES) {
+            std.atomicSub(stripCount.$[at], 1);
             std.atomicAdd(counts.$[LEVELS + level].lost, 1);
             return;
           }
           const corner = where.$.levels[level].xy + cell * spacing;
-          listing.$[LEVELS * TOPS + level * SHELF_TOPS + slot] = Run({ x: corner.x, z: corner.y, length, bed: first.x, corners: d.vec4f(first.y) });
+          stripped.$[STRIP_SHELVES_FROM + (level * STRIPS + strip) * STRIP_SHELVES + slot] = Run({ x: corner.x, z: corner.y, length, bed: first.x, corners: d.vec4f(first.y) });
         }
       }
     }),
   });
 
   /**
-   * Lists, on the chunked levels whose bit `stale` has past the volume's, the chunks that hold a
-   * boxed cell, with a bit for each such cell.
+   * Lists, on the chunked levels whose bit `stale` has past the volume's, each chunk of the strips
+   * they list again into its own place, with a bit for each of its cells that is boxed.
    */
   const listChunks = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       const level = id.z;
       if (((stale.$ >>> (level + 1)) & 1) === 0) return;
+      if (!listsStrip(level, id.y)) return;
       const first = d.vec2i(d.i32(id.x * CHUNK), d.i32(id.y * CHUNK));
       const cells = d.arrayOf(d.u32, (CHUNK * CHUNK) / 32)();
-      let any = false;
       for (let n = d.u32(0); n < CHUNK * CHUNK; n++) {
-        if (boxed(level, first + d.vec2i(d.i32(n % CHUNK), d.i32(std.intdiv(n, CHUNK))))) {
-          cells[n >>> 5] = cells[n >>> 5] | (d.u32(1) << (n & 31));
-          any = true;
-        }
+        if (boxed(level, first + d.vec2i(d.i32(n % CHUNK), d.i32(std.intdiv(n, CHUNK))))) cells[n >>> 5] = cells[n >>> 5] | (d.u32(1) << (n & 31));
       }
-      if (!any) return;
-      const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, CHUNK_VERTICES), CHUNK_VERTICES);
-      chunking.$[level * CHUNKS + slot] = Chunk({ cell: first, boxed: cells });
+      stripping.$[level * CHUNKS + id.y * CHUNKS_ALONG + id.x] = Chunk({ cell: first, boxed: cells });
+    }),
+  });
+
+  /** Empties the strips a listing level lists again, before they list. */
+  const clearStrips = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [2 * LEVELS * STRIPS], in: { lid: d.builtin.localInvocationIndex } })(({ lid }) => {
+      'use gpu';
+      const level = std.intdiv(lid, STRIPS) % LEVELS;
+      if (((stale.$ >>> (level + 1)) & 1) !== 0 && listsStrip(level, lid % STRIPS)) std.atomicStore(stripCount.$[lid], 0);
+    }),
+  });
+
+  /**
+   * Gathers a listing level's strips, a workgroup to a strip of a draw, into the lists its draws
+   * read, each strip's runs after the strips before it, and its chunks that hold boxed cells.
+   */
+  const gather = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { group: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ group, lid }) => {
+      'use gpu';
+      const strip = group.x;
+      const draw = group.y;
+      const level = draw % LEVELS;
+      if (((stale.$ >>> (level + 1)) & 1) === 0) return;
+      if (draw < CHUNKED) {
+        if (lid >= CHUNKS_ALONG) return;
+        const chunk = stripping.$[level * CHUNKS + strip * CHUNKS_ALONG + lid];
+        let any = false;
+        for (let n = 0; n < CHUNK_WORDS; n++) if (chunk.boxed[n] !== 0) any = true;
+        if (!any) return;
+        const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, CHUNK_VERTICES), CHUNK_VERTICES);
+        chunking.$[level * CHUNKS + slot] = Chunk(chunk);
+        return;
+      }
+      const shelves = draw >= LEVELS;
+      const room = std.select(d.u32(STRIP_TOPS), d.u32(STRIP_SHELVES), shelves);
+      const first = draw * STRIPS;
+      let before = d.u32(0);
+      for (let n = d.u32(0); n < strip; n++) before += std.min(std.atomicLoad(stripCount.$[first + n]), room);
+      const count = std.min(std.atomicLoad(stripCount.$[first + strip]), room);
+      const from = std.select((first + strip - CHUNKED * STRIPS) * STRIP_TOPS, STRIP_SHELVES_FROM + (first + strip - LEVELS * STRIPS) * STRIP_SHELVES, shelves);
+      const listed = std.select(d.u32(TOPS), d.u32(SHELF_TOPS), shelves);
+      const to = std.select(level * TOPS, LEVELS * TOPS + level * SHELF_TOPS, shelves);
+      for (let n = lid; n < count && before + n < listed; n += 64) listing.$[to + before + n] = Run(stripped.$[from + n]);
+      if (lid !== 0) return;
+      const kept = std.min(count, listed - std.min(before, listed));
+      std.atomicAdd(counts.$[draw].vertexCount, kept * FACES * 6);
+      if (kept < count) std.atomicAdd(counts.$[draw].lost, count - kept);
     }),
   });
 
@@ -1204,10 +1279,12 @@ export function create(
      * `record` gives them, and on those whose band may reach the window, seen from `eye`, when the
      * window stepped (`moved`'s level-0 bit) since they were listed: a cell wholly in the window is
      * never boxed, so the cells it hands back are boxed in that frame. A coarser level lists again
-     * once the eye rises far enough for its band to reach the window.
+     * once the eye rises far enough for its band to reach the window. A level that did not follow
+     * the eye and reaches no new window lists again only the strips its bit in `changed` names.
      */
-    record(frame: Frame, wet: number, moved: number, eye: ArrayLike<number>) {
+    record(frame: Frame, wet: number, moved: number, eye: ArrayLike<number>, changed: ArrayLike<number>) {
       if (moved & 1) stepped++;
+      let reached = 0;
       const [x, z] = [terrain.origins[0]!.x + MARGIN, terrain.origins[0]!.y + MARGIN];
       const across = Math.max(Math.abs(eye[0]! - x), Math.abs(eye[0]! - x - VOLUME), Math.abs(eye[2]! - z), Math.abs(eye[2]! - z - VOLUME));
       // The window's water lies over its floor, which the terrain holds under the land
@@ -1215,7 +1292,10 @@ export function create(
       for (let level = 0; level < LEVELS; level++) {
         // The farthest cell beside the window, as `bandOf` reads it, and the coarser level it may fade to
         const reach = Math.hypot(across + (2 << level), height);
-        if (level <= Math.floor(Math.log2(Math.max(reach, 1) / FADE)) + 1 && listedAt[level] !== stepped) wet |= 1 << (level + 1);
+        if (level <= Math.floor(Math.log2(Math.max(reach, 1) / FADE)) + 1 && listedAt[level] !== stepped) {
+          wet |= 1 << (level + 1);
+          reached |= 1 << level;
+        }
         if ((wet >> (level + 1)) & 1) listedAt[level] = stepped;
       }
       if (wet >> 1 === 0) return;
@@ -1223,10 +1303,19 @@ export function create(
       for (let level = 0; level < LEVELS; level++) {
         if ((wet >> (level + 1)) & 1) draws.patch({ [level]: { vertexCount: 0 }, [LEVELS + level]: { vertexCount: 0 } });
       }
+      // A level that followed the eye or may reach the window lists again whole
+      const listed = new Uint32Array(4);
+      for (let level = 0; level < LEVELS; level++) {
+        const whole = ((moved | reached) >> level) & 1 ? (1 << STRIPS) - 1 : changed[level]!;
+        listed[level >> 1]! |= whole << ((level & 1) * STRIPS);
+      }
+      strips.write(d.vec4u(listed[0]!, listed[1]!, listed[2]!, listed[3]!));
       const pass = frame.encoder.beginComputePass();
+      clearStrips.with(pass).dispatchWorkgroups(1);
       if (wet & ((1 << (CHUNKED + 1)) - 2)) listChunks.with(pass).dispatchWorkgroups(SPAN / CHUNK / 8, SPAN / CHUNK / 8, CHUNKED);
       if (wet >> (CHUNKED + 1)) listTops.with(pass).dispatchWorkgroups(SPAN / RUN / 8, SPAN / 8, LEVELS - CHUNKED);
       listShelves.with(pass).dispatchWorkgroups(SPAN / RUN / 8, SPAN / 8, LEVELS);
+      gather.with(pass).dispatchWorkgroups(STRIPS, 2 * LEVELS);
       pass.end();
     },
 
@@ -1235,10 +1324,10 @@ export function create(
     /** What the cell at an index of the levels' maps holds, its ground the stretch its water lies on. */
     heldIn,
 
-    initAsync: () => Promise.all([listTops.initAsync(), listChunks.initAsync(), listShelves.initAsync()]).then(() => undefined),
+    initAsync: () => Promise.all([listTops, listChunks, listShelves, clearStrips, gather].map((kernel) => kernel.initAsync())).then(() => undefined),
 
     destroy() {
-      for (const made of [runs, chunks, draws]) made.destroy();
+      for (const made of [runs, chunks, draws, stripRuns, stripChunks, stripCounts]) made.destroy();
     },
     drawing: passes.drawing({
       ...passes.fullScreen,

@@ -128,51 +128,58 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   const grownAt = (kind: number, x: number, y: number, z: number) => woody(kind) && answerOf(bricks.ruleAt(x, y, z), kind) === LEAVE;
 
   /**
-   * Lays a shape's rule into the bricks and the volume a brick a step, so the two never differ
-   * between steps; an open shape then opens the columns it marks at its top, a tile a step.
+   * Lays shapes' rules into the bricks and the volume a brick a step, so the two never differ
+   * between steps, a tile at a time from the middle out: each shape in order over the tile's
+   * bricks, an open shape then opening the columns it marks at its top. A tile so changes over a
+   * frame or two, not once for every layer of bricks.
    */
-  function* laying(shape: Shape) {
-    const rule = ruleOf(shape.kind, shape.mode);
-    const lut = lutOf(rule);
+  function* laying(shapes: readonly Shape[]) {
+    const [x0, z0] = [0, 2].map((axis) => Math.min(...shapes.map(({ min }) => Math.floor(min[axis]! / SIDE)))) as [number, number];
+    const [x1, z1] = [0, 2].map((axis) => Math.max(...shapes.map(({ min, size }) => Math.ceil((min[axis]! + size[axis]!) / SIDE)))) as [number, number];
+    const tiles: [number, number][] = [];
+    for (let bz = z0; bz < z1; bz++) for (let bx = x0; bx < x1; bx++) tiles.push([bx, bz]);
+    const [cx, cz] = [(x0 + x1 - 1) / 2, (z0 + z1 - 1) / 2];
+    tiles.sort(([ax, az], [bx, bz]) => Math.hypot(ax - cx, az - cz) - Math.hypot(bx - cx, bz - cz));
+    for (const [bx, bz] of tiles) for (const shape of shapes) yield* layingTile(shape, bx, bz);
+  }
+
+  /** Lays a shape's rule into one tile's bricks, from the lowest, then opens the columns an open shape marks there. */
+  function* layingTile(shape: Shape, bx: number, bz: number) {
     const [sx, sy, sz] = shape.size;
     const [mx, my, mz] = shape.min;
+    if (bx * SIDE >= mx + sx || (bx + 1) * SIDE <= mx || bz * SIDE >= mz + sz || (bz + 1) * SIDE <= mz) return;
+    const rule = ruleOf(shape.kind, shape.mode);
+    const lut = lutOf(rule);
     const [y0, y1] = [Math.max(my, 0), Math.min(my + sy, CEILING)];
+    const [xs, xe, zs, ze] = [Math.max(mx, bx * SIDE), Math.min(mx + sx, (bx + 1) * SIDE), Math.max(mz, bz * SIDE), Math.min(mz + sz, (bz + 1) * SIDE)];
     for (let by = Math.floor(y0 / SIDE); by * SIDE < y1; by++) {
-      for (let bz = Math.floor(mz / SIDE); bz * SIDE < mz + sz; bz++) {
-        for (let bx = Math.floor(mx / SIDE); bx * SIDE < mx + sx; bx++) {
-          let count = 0;
-          for (let y = Math.max(y0, by * SIDE); y < Math.min(y1, (by + 1) * SIDE); y++) {
-            for (let z = Math.max(mz, bz * SIDE); z < Math.min(mz + sz, (bz + 1) * SIDE); z++) {
-              for (let x = Math.max(mx, bx * SIDE); x < Math.min(mx + sx, (bx + 1) * SIDE); x++) {
-                if (!marks(shape, x - mx, y - my, z - mz)) continue;
-                marked[count++] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
-                if (voxels && within(x, y, z)) voxels[voxelOf(x, y, z)] = lut[voxels[voxelOf(x, y, z)]!]!;
-              }
-            }
+      let count = 0;
+      for (let y = Math.max(y0, by * SIDE); y < Math.min(y1, (by + 1) * SIDE); y++) {
+        for (let z = zs; z < ze; z++) {
+          for (let x = xs; x < xe; x++) {
+            if (!marks(shape, x - mx, y - my, z - mz)) continue;
+            marked[count++] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
+            if (voxels && within(x, y, z)) voxels[voxelOf(x, y, z)] = lut[voxels[voxelOf(x, y, z)]!]!;
           }
-          bricks.lay(bx, by, bz, marked, count, rule);
-          forget(bx * SIDE, bz * SIDE, (bx + 1) * SIDE, (bz + 1) * SIDE);
-          if (count) yield;
         }
       }
+      bricks.lay(bx, by, bz, marked, count, rule);
+      forget(bx * SIDE, bz * SIDE, (bx + 1) * SIDE, (bz + 1) * SIDE);
+      if (count) yield;
     }
     if (shape.mode !== Mode.open) return;
     const roof = my + sy;
-    for (let bz = Math.floor(mz / SIDE); bz * SIDE < mz + sz; bz++) {
-      for (let bx = Math.floor(mx / SIDE); bx * SIDE < mx + sx; bx++) {
-        const from = new Uint16Array(SIDE * SIDE).fill(bricksOf.CLOSED);
-        for (let z = Math.max(mz, bz * SIDE); z < Math.min(mz + sz, (bz + 1) * SIDE); z++) {
-          for (let x = Math.max(mx, bx * SIDE); x < Math.min(mx + sx, (bx + 1) * SIDE); x++) {
-            if (!marks(shape, x - mx, sy - 1, z - mz)) continue;
-            from[x - bx * SIDE + SIDE * (z - bz * SIDE)] = roof;
-            if (voxels && inside(x - cornerX, z - cornerZ)) for (let y = Math.max(roof, floor); y < floor + STOREYS; y++) voxels[voxelOf(x, y, z)] = Kind.air;
-          }
-        }
-        bricks.open(bx, bz, from);
-        forget(bx * SIDE, bz * SIDE, (bx + 1) * SIDE, (bz + 1) * SIDE);
-        yield;
+    const from = new Uint16Array(SIDE * SIDE).fill(bricksOf.CLOSED);
+    for (let z = zs; z < ze; z++) {
+      for (let x = xs; x < xe; x++) {
+        if (!marks(shape, x - mx, sy - 1, z - mz)) continue;
+        from[x - bx * SIDE + SIDE * (z - bz * SIDE)] = roof;
+        if (voxels && inside(x - cornerX, z - cornerZ)) for (let y = Math.max(roof, floor); y < floor + STOREYS; y++) voxels[voxelOf(x, y, z)] = Kind.air;
       }
     }
+    bricks.open(bx, bz, from);
+    forget(bx * SIDE, bz * SIDE, (bx + 1) * SIDE, (bz + 1) * SIDE);
+    yield;
   }
 
   /** Lays the bricks' rules, and before them the columns' openings, over the volume's cells in `box`. */
@@ -226,7 +233,9 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
         const cell = voxels[at + VOLUME * VOLUME * (y - floor)]!;
         if (cell !== Kind.air && !grownAt(cell, x, y, z)) found = y + 1;
       }
-      tops[at] = settled(x, z, found);
+      // A top past the volume's floor or roof is the maps', which read a change back frames after it
+      if (found < 0 || found === floor + STOREYS) return settled(x, z, found);
+      tops[at] = found;
     }
     return tops[at]!;
   }
@@ -333,7 +342,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       jobs.push(
         (function* () {
           const shapes = 'next' in shaping ? yield* shaping : shaping;
-          for (const shape of shapes) yield* laying(shape);
+          yield* laying(shapes);
           for (const { min, size } of shapes) {
             for (let z = Math.floor(min[2] / CHUNK) * CHUNK; z < min[2] + size[2]; z += CHUNK) {
               for (let x = Math.floor(min[0] / CHUNK) * CHUNK; x < min[0] + size[0]; x += CHUNK) {

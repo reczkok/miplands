@@ -3,6 +3,7 @@ import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { WIND } from './air.ts';
 import * as billowsOf from './billows.ts';
+import { reachOf, softAt } from './smoke.ts';
 
 /**
  * The mushroom a big charge raises, in units of its blast's `scale`, and the ring of dust its
@@ -237,6 +238,9 @@ const Plumes = d.struct({ now: d.f32, bursts: d.arrayOf(Burst, PLUMES) });
 const Corner = d.struct({
   position: d.vec4f,
   local: d.vec2f,
+  /** How far the card lies along the view, and over how much of that it fades before what lies behind it. */
+  distance: d.f32,
+  reach: d.f32,
   /** The puff's sunlight, in the shadow the land and its own cap cast, and its sky light. */
   sun: d.vec3f,
   sky: d.vec3f,
@@ -252,16 +256,23 @@ const Corner = d.struct({
 });
 const Seen = d.struct({ color: d.vec4f });
 const Facing = d.struct({ right: d.vec3f, up: d.vec3f });
-/** A corner of an opaque puff's core, laid into depth before the puffs are drawn. */
-const Core = d.struct({ position: d.vec4f, local: d.vec2f });
 const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1, 1)]);
+
+/** Rolling fire's light at a `heat` from 0 to 1: white hot, cooling through orange to red, with a dull glow lingering `inner` in the plume. */
+const fireOf = (heat: number, inner: number) => {
+  'use gpu';
+  const red = std.mix(d.vec3f(0.75, 0.12, 0.02), d.vec3f(1, 0.45, 0.08), std.smoothstep(0.05, 0.3, heat));
+  const fire = std.mix(std.mix(red, d.vec3f(1, 0.75, 0.35), std.smoothstep(0.3, 0.6, heat)), d.vec3f(1, 0.95, 0.88), std.smoothstep(0.6, 0.9, heat));
+  return fire * (heat * heat * 90 + heat * 3 * (1 + 2 * inner));
+};
 
 /**
  * Creates the big charges' plumes: `burst` raises one with its ring, `record` places and orders
  * their puffs for the frame, and `drawing` draws them, lit by the day's sun and sky and glowing
- * while hot.
+ * while hot, in a pass that binds smoke's `behind`, fading where they meet what lies behind them.
+ * `flat` lights each puff once, as at its middle, rather than at every pixel.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera, { flat = false }: { flat?: boolean } = {}) {
   const state = root.createUniform(Plumes);
   const puffs = root.createBuffer(d.arrayOf(Puff, ALL)).$usage('storage');
   const keys = root.createBuffer(d.arrayOf(d.f32, ALL)).$usage('storage');
@@ -404,7 +415,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     const camera = cameras.current.$;
     const corner = CORNERS.$[vertexIndex];
     if (puff.size <= 0 || puff.alpha <= 0) {
-      return Corner({ position: NOWHERE, local: corner, sun: d.vec3f(), sky: d.vec3f(), normal: d.vec3f(), right: d.vec3f(), up: d.vec3f(), heat: 0, inner: 0, alpha: 0, seed: 0 });
+      return Corner({ position: NOWHERE, local: corner, distance: 0, reach: 1, sun: d.vec3f(), sky: d.vec3f(), normal: d.vec3f(), right: d.vec3f(), up: d.vec3f(), heat: 0, inner: 0, alpha: 0, seed: 0 });
     }
     const facing = facingFrom(camera.position, puff.position, camera.right);
     const world = puff.position + (facing.right * corner.x + facing.up * corner.y) * puff.size;
@@ -415,6 +426,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     return Corner({
       position: camera.viewProjection * d.vec4f(world, 1),
       local: corner,
+      distance: std.dot(world - camera.position, cameras.forwardOf(camera)),
+      reach: reachOf(puff.size),
       sun: puff.albedo * air.sunColor * (air.sunIntensity * share * capped),
       sky: puff.albedo * environment.irradiance(puff.normal) * puff.open,
       normal: puff.normal,
@@ -429,6 +442,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
   const pixelOf = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
+    const soft = softAt(corner.position.xy, corner.distance, corner.reach);
+    if (soft <= 0) {
+      std.discard();
+    }
     const across = std.length(corner.local);
     const lumps = billows.lumps(corner.local, corner.seed, 1 - corner.alpha, d.f32(1));
     const density = lumps.density;
@@ -451,65 +468,54 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     const plumeFacing = std.saturate(std.dot(corner.normal, facingEye));
     const core = plumeFacing * plumeFacing * std.mix(0.6, 1, facing) * (1 - 0.6 * std.saturate(-normal.y)) * (0.75 + 0.5 * lump);
     const heat = std.saturate(corner.heat * (0.5 + 4.5 * core));
-    const red = std.mix(d.vec3f(0.75, 0.12, 0.02), d.vec3f(1, 0.45, 0.08), std.smoothstep(0.05, 0.3, heat));
-    const fire = std.mix(std.mix(red, d.vec3f(1, 0.75, 0.35), std.smoothstep(0.3, 0.6, heat)), d.vec3f(1, 0.95, 0.88), std.smoothstep(0.6, 0.9, heat));
-    const glow = fire * (heat * heat * 90 + heat * 3 * (1 + 2 * corner.inner));
-    const lit = corner.sun * sunward + corner.sky * hollow + glow;
-    const alpha = density * corner.alpha;
+    const lit = corner.sun * sunward + corner.sky * hollow + fireOf(heat, corner.inner);
+    const alpha = density * corner.alpha * soft;
     return Seen({ color: d.vec4f(lit * alpha, alpha) });
   };
 
   /**
-   * The cores of the mushrooms' opaque puffs into depth, a little behind each puff's middle: the
-   * puffs drawn after them that lie behind a core fail the depth test there before they are
-   * shaded, so under the cap, where many cores overlap, few layers are shaded and blended.
+   * A puff lit once, with the light its middle pixel would get under billows at their mean, carried
+   * in `sun`, for `flat`.
    */
-  const cores = passes.drawing({
-    label: 'plume cores',
-    Vertex: Core,
-    at: (vertexIndex: number, instanceIndex: number) => {
-      'use gpu';
-      const puff = drawnPuffs.$[std.intdiv(instanceIndex, PUFFS) * EACH + (instanceIndex % PUFFS)];
-      const corner = CORNERS.$[vertexIndex];
-      if (puff.size <= 0 || puff.alpha < COVERS.alpha) {
-        return Core({ position: NOWHERE, local: corner });
-      }
-      const camera = cameras.current.$;
-      const away = std.normalize(puff.position - camera.position);
-      const facing = facingFrom(camera.position, puff.position, camera.right);
-      const world = puff.position + away * (puff.size * 0.05) + (facing.right * corner.x + facing.up * corner.y) * (puff.size * COVERS.core);
-      return Core({ position: camera.viewProjection * d.vec4f(world, 1), local: corner });
-    },
-    cutout: (core: d.Infer<typeof Core>) => {
-      'use gpu';
-      return std.dot(core.local, core.local) > 1;
-    },
-    // A pass with a colour target asks for a colour, which the mask keeps from it
-    pixelOf: () => {
-      'use gpu';
-      return Seen({ color: d.vec4f() });
-    },
-    color: passes.shaded,
-    writeMask: 0,
-    primitive: { topology: 'triangle-strip' },
-    draw: (pass) => pass.draw(4, PUFFS * PLUMES),
-  });
+  const atOnce = (vertexIndex: number, instanceIndex: number) => {
+    'use gpu';
+    const corner = at(vertexIndex, instanceIndex);
+    const facingEye = std.cross(corner.right, corner.up);
+    const normal = std.normalize(corner.normal + facingEye * 0.8);
+    const sunward = std.saturate((std.dot(normal, shading.towardsSun()) + 0.2) / 1.2);
+    const plumeFacing = std.saturate(std.dot(corner.normal, facingEye));
+    const heat = std.saturate(corner.heat * (0.5 + 4.5 * plumeFacing * plumeFacing * (1 - 0.6 * std.saturate(-normal.y))));
+    const lit = corner.sun * sunward + corner.sky * 0.925 + fireOf(heat, corner.inner);
+    return Corner({ position: corner.position, local: corner.local, distance: corner.distance, reach: corner.reach, sun: lit, sky: d.vec3f(), normal: corner.normal, right: corner.right, up: corner.up, heat: corner.heat, inner: corner.inner, alpha: corner.alpha, seed: corner.seed });
+  };
+  /** A puff lit once: only its density is worked out at each pixel. */
+  const pixelOnce = (corner: d.Infer<typeof Corner>) => {
+    'use gpu';
+    const soft = softAt(corner.position.xy, corner.distance, corner.reach);
+    if (soft <= 0) {
+      std.discard();
+    }
+    const density = billows.lumps(corner.local, corner.seed, 1 - corner.alpha, d.f32(1)).density;
+    if (density <= 0.002) {
+      std.discard();
+    }
+    const alpha = density * corner.alpha * soft;
+    return Seen({ color: d.vec4f(corner.sun * alpha, alpha) });
+  };
 
   const drawing = passes.drawing({
     label: 'plumes',
     Vertex: Corner,
-    at,
-    pixelOf,
+    at: flat ? atOnce : at,
+    pixelOf: flat ? pixelOnce : pixelOf,
     color: passes.shaded,
-    flat: ['sun', 'sky', 'normal', 'right', 'up', 'heat', 'inner', 'alpha', 'seed'],
+    flat: ['reach', 'sun', 'sky', 'normal', 'right', 'up', 'heat', 'inner', 'alpha', 'seed'],
     blend: pipelines.blend.over,
-    depthStencil: { depthWriteEnabled: false },
     primitive: { topology: 'triangle-strip' },
     draw: (pass) => pass.draw(4, ALL),
   });
 
   return {
-    cores,
     drawing,
     /**
      * Raises a plume of a blast's `scale` and its ring from the burst at `at` of a crater `radius`

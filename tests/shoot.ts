@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
+import { VOLUME } from '../src/cells.ts';
 import { PATTERNS } from '../src/faces.ts';
 import { createScene, FEATURES, SPAWN, type Loam, type Options } from '../src/scene.ts';
+import { SPAN } from '../src/terrain.ts';
 import { hover, type View } from '../src/views.ts';
 
 const OUTPUT = fileURLToPath(new URL('../shots/generated/', import.meta.url));
@@ -236,14 +238,26 @@ export async function stage(width: number, height: number, options?: Options & {
   const { seeded = process.env.SEEDED === '1', frameTiming, ...sceneOptions } = options ?? {};
   if (seeded) seedStage();
   // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; WITHOUT,
-  // `,`-separated, leaves out features the game asks for, to time a fallback
+  // `,`-separated, leaves out features the game asks for, to time a fallback; BUDGET, in
+  // milliseconds, is the page's `?budget=`, which times passes
   const without = process.env.WITHOUT?.split(',') ?? [];
   const root = await gpuRoot({
-    optionalFeatures: FEATURES.filter((feature) => !without.includes(feature)),
+    optionalFeatures: [
+      ...FEATURES.filter((feature) => !without.includes(feature)),
+      ...(process.env.BUDGET ? (['timestamp-query'] as const) : []),
+    ],
     ...(process.env.DAWN_FLAGS ? { dawn: process.env.DAWN_FLAGS.split(';') } : {}),
   });
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });
-  const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions });
+  // UPSCALE draws the world that many times smaller per side than the preset says, to time a size;
+  // RESOLVE and WORLD, in percent, are the page's `?resolve=` and `?world=`
+  const sized = {
+    ...(process.env.UPSCALE ? { upscale: Number(process.env.UPSCALE) } : {}),
+    ...(process.env.RESOLVE ? { resolved: Number(process.env.RESOLVE) / 100 } : {}),
+    ...(process.env.WORLD ? { world: Number(process.env.WORLD) / 100 } : {}),
+    ...(process.env.BUDGET ? { budget: Number(process.env.BUDGET) } : {}),
+  };
+  const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions, ...sized });
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let seconds = 0;
 
@@ -294,6 +308,21 @@ export async function stage(width: number, height: number, options?: Options & {
       root.destroy();
     },
   };
+}
+
+/** A stage whose land around the player has reached the CPU, with the player on the land where it starts and the water asleep. */
+export async function landed(width: number, height: number, options?: Parameters<typeof stage>[2]) {
+  const shot = await stage(width, height, options);
+  const { blocks, terrain } = shot.loam;
+  // The volume holds the middle of level 0's map, which follows the player
+  const held = () => {
+    const [x, z] = [terrain.origins[0]!.x + (SPAN - VOLUME) / 2, terrain.origins[0]!.y + (SPAN - VOLUME) / 2];
+    return blocks.ready && blocks.holds(x, z) && blocks.holds(x + VOLUME - 1, z + VOLUME - 1);
+  };
+  for (let n = 0; n < 40 && !held(); n++) await shot.run(1);
+  for (let n = 0; n < 300 && shot.loam.fluid.pooled.awake > 0; n++) await shot.run(1);
+  await shot.run(2);
+  return shot;
 }
 
 /** Stands the player where `view` says, runs its `before` and lets the picture settle. */

@@ -476,9 +476,10 @@ const Seen = d.struct({ color: d.vec4f });
 const Box = d.struct({ low: d.vec3f, extent: d.vec3f, cell: d.f32 });
 /**
  * The groups of the rings' faces in view: those clear of the fades, and those in them, each
- * again `RICHER` on for the faces near stretches or a lake.
+ * again `RICHER` on for the faces near stretches or a lake, and `LEAVES` on for the leaves away
+ * from them.
  */
-const [CLEAR, FADES, RICHER] = [0, 1, 2];
+const [CLEAR, FADES, RICHER, LEAVES] = [0, 1, 2, 4];
 /**
  * Whether a drawing of faces reads the columns' stretches and the lakes around its corners. A
  * vertex shader that holds those lookups runs slower everywhere, even where they find nothing, so
@@ -486,6 +487,12 @@ const [CLEAR, FADES, RICHER] = [0, 1, 2];
  * compiles the lookups to what they find there.
  */
 const RICH = tgpu.slot(true);
+/**
+ * Whether a drawing of the rings' faces away from stretches and lakes draws only leaves, or none,
+ * as `LEAVES` groups them, so neither pipeline carries the other's shading.
+ */
+const SPLIT = tgpu.slot(false);
+const LEAFY = tgpu.slot(false);
 /** Fills a drawing of faces that never stands near stretches or lakes. */
 const plainly = () => (cfg: Configurable) => cfg.with(RICH, false);
 /** Cells a side of the tiles the rings' faces are classed by, and how many tiles a side a level's map holds. */
@@ -1839,7 +1846,7 @@ export function create(
    */
   const inView = liveLists.create(root, {
     capacity: LISTED - STARTS[1]!,
-    groups: 4,
+    groups: 6,
     label: 'rings in view',
   });
   const lanes = inView.workgroupSize;
@@ -1914,7 +1921,10 @@ export function create(
       // A run is a page of the tile's faces
       const index = STARTS_AT.$[region] + clustersRead.$[chunk.x].pages[chunk.y >>> 6] * PAGE + lane;
       let group = d.u32(groups);
-      if (row < clustersRead.$[chunk.x].count && listedInView(index, region)) group = fadingOf(index);
+      if (row < clustersRead.$[chunk.x].count && listedInView(index, region)) {
+        group = fadingOf(index);
+        if (group < RICHER && leafy((listed.$[index].shade >>> KIND_AT) & 0x1f)) group += LEAVES;
+      }
       inView.list(group, index - STARTS[1]!);
     }),
   });
@@ -1993,7 +2003,7 @@ export function create(
   /** The group of the rings' faces in view a drawing of `group` draws, as `RICH` fills it. */
   const classOf = (group: number) => {
     'use gpu';
-    return d.u32(group) + std.select(d.u32(0), d.u32(RICHER), RICH.$);
+    return d.u32(group) + std.select(d.u32(0), d.u32(RICHER), RICH.$) + std.select(d.u32(0), d.u32(LEAVES), LEAFY.$);
   };
   const clearAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
@@ -2205,6 +2215,12 @@ export function create(
     const uv = planeOf(at, axisOf(directionOf(corner.shape)));
     return holeAt(corner, uv, closingAt(at, std.distance(at, eye.uniform.$.position) / shown.$.focal));
   };
+  /** Whether a face of `kind` is leaves, as the drawing's group says where it splits them. */
+  const leafHere = (kind: number) => {
+    'use gpu';
+    if (SPLIT.$) return LEAFY.$;
+    return leafy(kind);
+  };
   const pixelOf = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
     const direction = directionOf(corner.shape);
@@ -2233,7 +2249,7 @@ export function create(
     // in shade draws its contour lines, shimmering as they come and go
     let kind = (corner.shade >>> KIND_AT) & 0x1f;
     const riser = d.f32(upOf(corner.shape));
-    if (riser > 0 && !leafy(kind)) smoothing = std.max(smoothing, std.saturate(RISER - riser / footprint));
+    if (riser > 0 && !leafHere(kind)) smoothing = std.max(smoothing, std.saturate(RISER - riser / footprint));
     // A stretch's underside faces down whatever the land over it does
     if (direction === 3 && flagged(corner.shape, kind, FLAT)) smoothing = 0;
     // The cell's look, edgeless as it smooths, turning to the coarser level's before this one fades
@@ -2262,7 +2278,7 @@ export function create(
     // trunk's ends have patterns of their own
     let uv = planeOf(at, axis);
     // Thin wood's pattern runs along it, centred across it, as its corners say
-    if (!leafy(kind) && corner.trunk.y > 0.5) uv = std.select(d.vec2f(uv.x - corner.trunk.x + 0.5, uv.y), d.vec2f(uv.y - corner.trunk.x + 0.5, uv.x), corner.trunk.y > 1.5);
+    if (!leafHere(kind) && corner.trunk.y > 0.5) uv = std.select(d.vec2f(uv.x - corner.trunk.x + 0.5, uv.y), d.vec2f(uv.y - corner.trunk.x + 0.5, uv.x), corner.trunk.y > 1.5);
     let layer = d.i32(kind);
     if (kind === Kind.ash || kind === Kind.glass || kind === Kind.basalt) layer = Kind.stone;
     if (kind === Kind.clay) layer = Kind.sand;
@@ -2337,7 +2353,7 @@ export function create(
         color *= std.mix(std.select(d.f32(0.975), 0.925, clay), band, kept(6, footprint * 3));
       }
       // A crown takes its grain from its painted leaves, not the pattern's
-      const calm = std.select(d.f32(1), d.f32(0), leafy(kind));
+      const calm = std.select(d.f32(1), d.f32(0), leafHere(kind));
       color *= std.max(1 + (detail - 1) * (std.select(2.8, 2.2, aligned) * calm), 0.35);
       // Each block of the volume and the finest ring differs a little in tone from the next
       randf.seed3(std.floor(at - facing * 0.5));
@@ -2354,7 +2370,7 @@ export function create(
     // between, and broader masses past them, each fading before it is finer than a pixel
     let bent = d.vec3f();
     // A crown near the eye shades by its place in the crown, as its faces say
-    const crowned = leafy(kind) && region <= 4;
+    const crowned = leafHere(kind) && region <= 4;
     let height = d.f32(1);
     let thin = d.f32(0);
     // A broadleaf's leaf block is lit as its leaves
@@ -2363,7 +2379,7 @@ export function create(
     let leafWay = d.vec3f(0, 1, 0);
     let leafTop = d.f32(0);
     let leafCell = d.vec3f();
-    if (leafy(kind)) {
+    if (leafHere(kind)) {
       if (crowned) {
         // The leaf tile, its pixels sharp where its holes are cut and its tones blended past, where
         // its closed holes show the crown's depth, deeper still on a face deeper in the crown
@@ -2447,7 +2463,7 @@ export function create(
     const material = materials.matte(color * (0.78 + 0.22 * creased));
     // Up close the pattern stands out of the face a little, fading before its grain is finer than
     // a pixel; the roughness widens where the normal changes faster than a pixel can show
-    const relief = (detail - 1) * BUMP * bumping * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || leafy(kind)) + farRelief;
+    const relief = (detail - 1) * BUMP * bumping * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || leafHere(kind)) + farRelief;
     const shaded = std.normalize(bumped(dx, dy, normal, relief) - bent);
     const changing = (std.dot(std.dpdx(shaded), std.dpdx(shaded)) + std.dot(std.dpdy(shaded), std.dpdy(shaded))) * resolved * resolved;
     const rough = std.mix(roughnessOf(kind), 0.9, smoothing);
@@ -2771,30 +2787,35 @@ export function create(
   };
 
   /**
-   * A drawing of the rings' faces in view of `group`, as two pipelines from its one definition:
-   * one draws the faces away from stretches and lakes with `RICH` false, the other the rest.
+   * A drawing of the rings' faces in view of `group`, as three pipelines from its one definition:
+   * two draw the faces away from stretches and lakes with `RICH` false, their leaves apart from
+   * the rest, and the third the faces near them.
    */
   const classed = <P>(drawing: Omit<passes.Drawing<typeof Corner, P>, 'draw' | 'inject'>, group: number): passes.Compound<P, d.Infer<typeof Corner>> => ({
     build(into) {
-      const [plain, rich] = [false, true].map((full) =>
+      const drawn = (
+        [
+          [false, true, false],
+          [false, true, true],
+          [true, false, false],
+        ] as const
+      ).map(([full, split, leaves]) =>
         into.add({
           ...drawing,
-          inject: () => (cfg: Configurable) => cfg.with(RICH, full),
+          inject: () => (cfg: Configurable) => cfg.with(RICH, full).with(SPLIT, split).with(LEAFY, leaves),
           indices: chunkIndices,
-          draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(viewDraws, (group + (full ? RICHER : 0)) * 20),
+          draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(viewDraws, (group + (full ? RICHER : 0) + (leaves ? LEAVES : 0)) * 20),
         } as passes.Drawing<typeof Corner, P>),
-      ) as [passes.Drawn, passes.Drawn];
+      );
       return {
         draw(pass) {
-          plain.draw(pass);
-          rich.draw(pass);
+          for (const one of drawn) one.draw(pass);
         },
         initAsync: async () => {
-          await Promise.all([plain.initAsync(), rich.initAsync()]);
+          await Promise.all(drawn.map((one) => one.initAsync()));
         },
         destroy() {
-          plain.destroy();
-          rich.destroy();
+          for (const one of drawn) one.destroy();
         },
       };
     },

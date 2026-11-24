@@ -42,6 +42,8 @@ export const AWAKE = 512;
 export const LEVELS = 8;
 /** Cells along a level's side. */
 export const SPAN = 256;
+/** Rows of a level's map whose changed words `record` reports together, a bit each. */
+export const STRIP = 16;
 /** Where the maps buffer holds each map cell's water word, as `land.waterWord` packs it, after the levels' words. */
 export const WATERS = LEVELS * SPAN * SPAN;
 /**
@@ -179,6 +181,8 @@ interface Edits {
   landed: boolean;
   /** A bit for each level whose water words the lays that ran this frame laid again, deferred ones included. */
   laid: number;
+  /** Of each level, a bit for each `STRIP` rows of its map whose words the edits filled or the lays laid again. */
+  strips: Uint32Array;
 }
 /**
  * Changes the land after the terrain fills it, called by the terrain's `record` where each step
@@ -911,7 +915,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   };
 
   const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
-  const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0 };
+  /** No strips of any level changed. */
+  const unchanged = new Uint32Array(LEVELS);
+  const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS) };
 
   // Every level's columns, for the CPU to know the lay of the land out to the farthest
   const columnCopies = Array.from({ length: 3 }, () => new Uint32Array(WATERS));
@@ -933,9 +939,12 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   let untiled = 0;
   /** Each level's corner when its tile tops were worked out. */
   const tiledAt = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
-  /** The levels filled again or patched in place since the last read was asked for, and since the last one came, a bit each: their every tile works out again. */
+  /** The levels filled again since the last read was asked for, and since the last one came, a bit each: their every tile works out again. */
   let refilledAsked = 0;
   let refilled = 0;
+  /** The columns edits patched in each level's map, in world columns, since the last read was asked for and since the last one came: their tiles work out again. */
+  const patchedAsked = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
+  const patched = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
   /** Each level's corner when its columns were read, and when they were asked for. */
   const farCorners = Array.from({ length: LEVELS }, () => [0, 0]);
   const farAsked = Array.from({ length: LEVELS }, () => [0, 0]);
@@ -968,7 +977,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     const dz = (back - origin[1]!) / tile;
     const kept = Math.abs(dx) < TILES && Math.abs(dz) < TILES && ((refilled >> level) & 1) === 0;
     refilled &= ~(1 << level);
-    if (kept && dx === 0 && dz === 0) return;
+    const edges = patched[level]!;
+    const [px0, pz0] = [Math.floor((edges[0]! - left) / tile), Math.floor((edges[1]! - back) / tile)];
+    const [px1, pz1] = [Math.floor((edges[2]! - 1 - left) / tile), Math.floor((edges[3]! - 1 - back) / tile)];
+    edges.splice(0, 4, Infinity, Infinity, -Infinity, -Infinity);
+    if (kept && dx === 0 && dz === 0 && px0 > px1) return;
     const tops = tileTops[level]!;
     if (kept) oldTops.set(tops);
     origin[0] = left;
@@ -977,7 +990,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       for (let tx = 0; tx < TILES; tx++) {
         const ox = tx + dx;
         const oz = tz + dz;
-        if (kept && ox > 0 && oz > 0 && ox < TILES - 1 && oz < TILES - 1) {
+        const fresh = tx >= px0 && tx <= px1 && tz >= pz0 && tz <= pz1;
+        if (kept && !fresh && ox > 0 && oz > 0 && ox < TILES - 1 && oz < TILES - 1) {
           tops[tz * TILES + tx] = oldTops[oz * TILES + ox]!;
           continue;
         }
@@ -1181,8 +1195,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      * the edits over them, those made since the last frame unless the cells were filled again.
      * Returns `stale`, a bit for the volume and one for each level's ring whose faces are now
      * stale, `moved`, a bit for each level that followed the eye, and `wet`, a bit for each level
-     * whose water words changed, as rings are numbered, and `edited`, whether edits or a shape
-     * that landed changed the land itself.
+     * whose water words changed, as rings are numbered, `strips`, of each level that did not move,
+     * the strips of its map those words changed in, and `edited`, whether edits or a shape that
+     * landed changed the land itself.
      */
     record(frame: Frame, x: number, y: number, z: number) {
       editor?.take();
@@ -1196,6 +1211,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         untiled = (1 << LEVELS) - 1;
         refilled |= refilledAsked;
         refilledAsked = 0;
+        patchedAsked.forEach((asked, level) => {
+          const edges = patched[level]!;
+          edges.splice(0, 4, Math.min(edges[0]!, asked[0]!), Math.min(edges[1]!, asked[1]!), Math.max(edges[2]!, asked[2]!), Math.max(edges[3]!, asked[3]!));
+          asked.splice(0, 4, Infinity, Infinity, -Infinity, -Infinity);
+        });
       }
       const whole = forced;
       const moved = follow(x, z) | whole;
@@ -1206,7 +1226,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (moved === 0 && !shifted && !edited) {
         editor?.capture(frame);
         far.capture(frame);
-        return { stale: 0, moved, wet: 0, edited: false, scrolled: 0 };
+        return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, scrolled: 0 };
       }
 
       if (moved) scroll(frame, moved, whole);
@@ -1250,10 +1270,14 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       // The CPU's copy follows the maps as they move and as edits are laid over them
       if (moved || counts.patches) {
         for (let level = 0; level < LEVELS; level++) {
-          farAsked[level]![0] = origins[level]!.x;
-          farAsked[level]![1] = origins[level]!.y;
+          const [origin, redo, asked] = [origins[level]!, redone[level]!, patchedAsked[level]!];
+          farAsked[level]![0] = origin.x;
+          farAsked[level]![1] = origin.y;
+          if (!counts.patches || redo.x >= redo.z || redo.y >= redo.w) continue;
+          const [x0, z0, x1, z1] = [origin.x + (redo.x << level), origin.y + (redo.y << level), origin.x + (redo.z << level), origin.y + (redo.w << level)];
+          asked.splice(0, 4, Math.min(asked[0]!, x0), Math.min(asked[1]!, z0), Math.max(asked[2]!, x1), Math.max(asked[3]!, z1));
         }
-        refilledAsked |= whole | (counts.patches ? (1 << LEVELS) - 1 : 0);
+        refilledAsked |= whole;
         far.request();
       }
       far.capture(frame);
@@ -1271,7 +1295,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const keep = kept[level]!;
         if (!(keep.x < keep.z && keep.y < keep.w)) scrolled &= ~(1 << level);
       }
-      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, edited: counts.edits > 0 || counts.landed, scrolled };
+      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, scrolled };
     },
 
     /**
