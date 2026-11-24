@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
     <meta name="theme-color" content="#10141c" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -35,9 +35,17 @@
         -webkit-user-select: none;
         -webkit-touch-callout: none;
       }
-      body.touch {
+      /* No double-tap zoom, pinch or page scroll anywhere: every touch belongs to the game */
+      html,
+      body,
+      body.touch * {
         touch-action: none;
         overscroll-behavior: none;
+      }
+      /* Except the book, which scrolls on a short screen */
+      body.touch #book,
+      body.touch #book * {
+        touch-action: pan-y;
       }
       canvas {
         display: block;
@@ -91,6 +99,73 @@
         text-shadow: 0 1px 2px #000a;
         opacity: 0.75;
       }
+      /* Flight's pace, where the readout starts: a step for each, those up to it lit, the chosen standing tall */
+      #pace {
+        --step: calc(var(--u) * 7);
+        top: max(var(--top), calc(var(--u) * 8));
+        left: max(var(--left), calc(var(--u) * 10));
+        display: flex;
+        align-items: center;
+        gap: calc(var(--u) * 5);
+        padding: calc(var(--u) * 4);
+      }
+      #pace[hidden] {
+        display: none;
+      }
+      body.touch #pace {
+        /* A thumb's reach: wider steps, and a hit area well past them */
+        --step: 11px;
+        padding: 12px 14px 18px 10px;
+        pointer-events: auto;
+      }
+      #pace .key {
+        margin: 0;
+      }
+      #pace .track {
+        display: flex;
+        align-items: flex-end;
+        gap: calc(var(--step) / 3.5);
+        height: calc(var(--step) * 1.75);
+      }
+      #pace .track i {
+        width: var(--step);
+        height: var(--step);
+        box-sizing: border-box;
+        border: calc(var(--u) * 2) solid #fff;
+        opacity: 0.55;
+      }
+      #pace .track i.lit {
+        background: #fff;
+        opacity: 1;
+      }
+      #pace .track i.on {
+        height: calc(var(--step) * 1.75);
+        border-color: var(--glow);
+        background: var(--glow);
+      }
+      #pace .value {
+        min-width: calc(var(--u) * 36);
+        font-size: calc(var(--u) * 13);
+        color: var(--glow);
+        white-space: nowrap;
+      }
+      body.touch #pace .value {
+        font-size: 15px;
+      }
+      /* The font's percent and times signs, drawn on the pixel grid */
+      .sign {
+        display: inline-block;
+        width: 0.66em;
+        height: 0.66em;
+        margin-left: -0.3em;
+      }
+      .sign.times {
+        margin-left: 0.08em;
+      }
+      /* The readout stands under flight's pace */
+      body:has(#pace:not([hidden])) #readout {
+        top: calc(max(var(--top), calc(var(--u) * 8)) + var(--u) * 34);
+      }
       #crosshair {
         top: 50%;
         left: 50%;
@@ -120,7 +195,7 @@
         animation: none;
       }
       /* While the book is open it stands alone over the world */
-      body:has(#book:not([hidden])) :is(#start, #hotbar, #label, #cue, #trail, #esc, #touch button) {
+      body:has(#book:not([hidden])) :is(#start, #hotbar, #label, #cue, #trail, #esc, #pace, #touch button) {
         visibility: hidden;
       }
       #start.gone,
@@ -507,16 +582,6 @@
       }
       #book .value.applying {
         opacity: 0.5;
-      }
-      /* The font's percent and times signs, drawn on the pixel grid */
-      #book .sign {
-        display: inline-block;
-        width: 0.66em;
-        height: 0.66em;
-        margin-left: -0.3em;
-      }
-      #book .sign.times {
-        margin-left: 0.08em;
       }
       #book .strip {
         display: grid;
@@ -995,6 +1060,7 @@
         <button type="button" data-b="wheel" aria-label="more"><i data-i="more"></i></button>
         <div id="wheel" hidden><b></b></div>
       </div>
+      <div id="pace" class="ink" hidden aria-label="flight speed"><b class="key desk">-</b><span class="track"></span><b class="key desk">=</b><span class="value"></span></div>
       <section id="book" hidden aria-label="What you can do, and the settings"></section>
       <p id="turn" class="ink">Turn the phone sideways</p>
     </div>

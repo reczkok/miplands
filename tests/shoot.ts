@@ -233,9 +233,11 @@ function seedStage() {
 
 export async function stage(width: number, height: number, options?: Options & {
   seeded?: boolean;
+  /** Runs frames at once, before what compiles behind them has. */
+  early?: boolean;
   frameTiming?(began: number, recorded: number, completed: number): void;
 }) {
-  const { seeded = process.env.SEEDED === '1', frameTiming, ...sceneOptions } = options ?? {};
+  const { seeded = process.env.SEEDED === '1', frameTiming, early = false, ...sceneOptions } = options ?? {};
   if (seeded) seedStage();
   // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; WITHOUT,
   // `,`-separated, leaves out features the game asks for, to time a fallback; BUDGET, in
@@ -258,6 +260,8 @@ export async function stage(width: number, height: number, options?: Options & {
     ...(process.env.BUDGET ? { budget: Number(process.env.BUDGET) } : {}),
   };
   const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions, ...sized });
+  // What compiles behind the first frames, compiled before them here, so a shot's frames are the game's once it has
+  if (!early) await loam.later;
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let seconds = 0;
 

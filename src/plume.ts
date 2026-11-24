@@ -304,6 +304,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const heights = new Float32Array(RING);
   const ways = new Float32Array(WAYS * STEPS);
   let now = 0;
+  /** Whether the kernels have compiled: until then a burst's puffs are neither placed nor drawn. */
+  let compiled = false;
   let next = 0;
   const shown = () => bursts.some((burst) => now - burst.at <= lastsOf(burst.scale));
 
@@ -544,7 +546,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     /** Places and orders the puffs for the frame, `dt` on from the last. */
     record(frame: Frame) {
       now += frame.dt;
-      if (!shown()) return;
+      if (!compiled || !shown()) return;
       state.write({ now, bursts });
       const pass = frame.encoder.beginComputePass();
       billows.bake(pass);
@@ -554,7 +556,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       pass.end();
     },
 
-    initAsync: () => Promise.all([sort.initAsync(), place.initAsync(), hide.initAsync(), billows.initAsync()]),
+    initAsync: () =>
+      Promise.all([sort.initAsync(), place.initAsync(), hide.initAsync(), billows.initAsync()]).then(() => {
+        compiled = true;
+      }),
 
     destroy() {
       puffs.destroy();

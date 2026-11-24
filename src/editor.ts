@@ -67,6 +67,8 @@ const AROUND = SIDE + 2;
 
 /** Bytes of a word of voxels to keep, and the kinds to put in the others. */
 const Edit = d.struct({ word: d.u32, keep: d.u32, kinds: d.u32 });
+/** A generated cell and its neighbours: its column and still water, and their columns by x then z. */
+const Around = d.struct({ made: d.vec2u, beside: d.vec4u });
 /**
  * The volume's bricks, x fastest, then z, then up: the rule of a brick of one rule with a width of
  * 0, else its first word in the cache and its width; and each column of bricks' opening's first
@@ -222,6 +224,25 @@ export function create(
     const made = columnAt(cell, 1, blastedAt(d.vec2f(cell) + 0.5));
     return d.vec2u(made.column, made.still);
   };
+  /**
+   * A cell's generated column and still water, and its neighbours' generated columns by x then z,
+   * from one call of the generator: phone compilers inline each call of it.
+   */
+  const generatedAround = (cell: d.v2i) => {
+    'use gpu';
+    let made = d.vec2u();
+    let beside = d.vec4u();
+    for (let n = 0; n < 5; n++) {
+      const side = d.i32(n & 1) * 2 - 1;
+      const found = generated(cell + d.vec2i(std.select(0, side, n < 2), std.select(0, side, n === 2 || n === 3)));
+      if (n === 0) beside.x = found.x;
+      else if (n === 1) beside.y = found.x;
+      else if (n === 2) beside.z = found.x;
+      else if (n === 3) beside.w = found.x;
+      else made = d.vec2u(found);
+    }
+    return Around({ made, beside });
+  };
   /** A column at a cell as level 0's map shapes it, from its generated column and its neighbours' by x then z. */
   const shapedFrom = (column: number, beside: d.v4u, cell: d.v2i) => {
     'use gpu';
@@ -359,9 +380,9 @@ export function create(
         const trunk = trunkOf(square * GROVE);
         const slot = groveSlot(square);
         trunks.$[slot] = d.vec2i(trunk);
-        const beside = d.vec4u(generated(trunk - d.vec2i(1, 0)).x, generated(trunk + d.vec2i(1, 0)).x, generated(trunk - d.vec2i(0, 1)).x, generated(trunk + d.vec2i(0, 1)).x);
+        const around = generatedAround(trunk);
         // A grove's tree that gives way to a recipe's grows nothing
-        let under = shapedFrom(generated(trunk).x, beside, trunk);
+        let under = shapedFrom(around.made.x, around.beside, trunk);
         if (recipes.clears(trunk)) under = under & ((d.u32(1) << TREE_SHIFT) - 1);
         unders.$[slot] = under;
       }
@@ -379,19 +400,34 @@ export function create(
       let open = d.i32(CEILING);
       if (opening !== SHUT) open = d.i32(openFrom(opening, local.x + SIDE * local.y));
       const slot = deriving.$[job + DERIVE.slot] * COLUMNS + lid;
-      const counted = walk(job, local, cell, ground, surface, open, near, d.u32(0), d.u32(0));
-      const count = d.u32(counted.x);
+      // The column is walked twice from one call, as phone compilers inline each call: first to
+      // count its runs, then, once the workgroup knows they all found room, to write them
+      let counted = d.vec4i();
+      let block = d.u32(0);
+      for (let pass = 0; pass < 2; pass++) {
+        const writing = pass === 1;
+        const kept = writing && std.atomicLoad(refused.$) === 0;
+        if (kept) {
+          store.give(derived.$[LISTS + slot]);
+          derived.$[LISTS + slot] = block;
+        }
+        if (!writing || (kept && block !== 0)) {
+          const walked = walk(job, local, cell, ground, surface, open, near, block, d.u32(counted.x));
+          if (!writing) {
+            counted = d.vec4i(walked);
+            if (walked.x > 1 || walked.w > 0) {
+              block = store.take(d.u32(walked.x));
+              if (block === 0) std.atomicStore(refused.$, 1);
+            }
+          }
+        }
+        std.workgroupBarrier();
+      }
       const top = counted.y;
       const kind = d.u32(counted.z);
       // A column that is its ground alone, as generated and shaped, is unchanged; one that is a single
       // stretch from the bottom keeps no list, its word saying all of it
-      const changed = !(count === 1 && counted.w === 0 && top === ground && kind === surface);
-      let block = d.u32(0);
-      if (count > 1 || counted.w > 0) {
-        block = store.take(count);
-        if (block === 0) std.atomicStore(refused.$, 1);
-      }
-      std.workgroupBarrier();
+      const changed = !(counted.x === 1 && counted.w === 0 && top === ground && kind === surface);
       // A tile whose runs do not all find room keeps what its slot held, or in a slot just given to
       // it, which holds another tile's, takes its land as generated
       if (std.atomicLoad(refused.$) !== 0) {
@@ -403,9 +439,6 @@ export function create(
         }
         return;
       }
-      store.give(derived.$[LISTS + slot]);
-      derived.$[LISTS + slot] = block;
-      if (block !== 0) walk(job, local, cell, ground, surface, open, near, block, count);
       derived.$[slot] = std.select(d.u32(0), d.u32(EDITED), changed) | (pond << POND_SHIFT) | (d.u32(ground) << BASE_SHIFT) | (kind << KIND_SHIFT) | d.u32(top);
     }),
   });
@@ -869,9 +902,9 @@ export function create(
       if (side === 2) past = d.vec2i(k, SIDE);
       if (side === 3) past = d.vec2i(k, -1);
       const cell = job.tile * SIDE + past;
-      const made = generated(cell);
-      const beside = d.vec4u(generated(cell - d.vec2i(1, 0)).x, generated(cell + d.vec2i(1, 0)).x, generated(cell - d.vec2i(0, 1)).x, generated(cell + d.vec2i(0, 1)).x);
-      let height = d.f32(heightOf(shapedFrom(made.x, beside, cell)));
+      const around = generatedAround(cell);
+      const made = around.made;
+      let height = d.f32(heightOf(shapedFrom(made.x, around.beside, cell)));
       // An edited tile past the side is judged by its derived bed, awake or asleep
       const near = job.neighbours[side];
       if (near !== SHUT) {
@@ -1263,6 +1296,13 @@ export function create(
   }
 
   /** Writes the table of the volume with its least brick at `bx, by, bz`, copying in what it lacks; false if the cache is full. */
+  /** Starts a new life of the cache, which every brick and job enters anew. */
+  function renew() {
+    life++;
+    used = 0;
+    free.clear();
+    stats.lives++;
+  }
   function tabulate(bx: number, by: number, bz: number) {
     for (let column = 0; column < ACROSS * ACROSS; column++) {
       const tile = blocks.bricks.tile(bx + (column % ACROSS), bz + Math.floor(column / ACROSS));
@@ -1343,6 +1383,10 @@ export function create(
   let heldSince = Infinity;
   /** The tiles to derive and places to lay this frame. */
   let pending = { derives: 0, lays: 0, beds: 0 };
+  /** Whether the kernels that derive, bed and lay have compiled, which `later` does after the first frames. */
+  let compiled = false;
+  /** Whether uploads before then left bricks' changes for the first upload after. */
+  let postponed = false;
 
   const tileAt: [number, number] = [0, 0];
   /** The tiles kept from `x0, z0` up to `x1, z1` in columns, by key. */
@@ -1400,7 +1444,7 @@ export function create(
       }
     },
 
-    changed: () => blocks.changed() || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0,
+    changed: () => blocks.changed() || (compiled && (postponed || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0)),
 
     upload(origins, kept, redone, floor, moved, shifted, counts) {
       frame++;
@@ -1419,6 +1463,52 @@ export function create(
         places.set(key, { level, x, z, water: water && (places.get(key)?.water ?? true) });
       };
       for (const place of waiting) places.set(tileKey(place.x / SIDE, place.z / SIDE) * LEVELS + place.level, place);
+      /** Each level that moved fills its map anew, but for the columns it keeps. */
+      const addMoved = () => {
+        for (let level = 0; level < LEVELS; level++) {
+          if (((moved >> level) & 1) === 0) continue;
+          const [origin, keep] = [origins[level]!, kept[level]!];
+          const [x0, z0] = [origin.x, origin.y];
+          const [x1, z1] = [x0 + (SPAN << level), z0 + (SPAN << level)];
+          const visit = (_key: number, bx: number, bz: number) => add(level, bx, bz);
+          if (keep.x >= keep.z) {
+            tilesWithin(x0, z0, x1, z1, visit);
+            continue;
+          }
+          // The strips around the columns it keeps
+          const [k0, k1] = [x0 + (keep.x << level), x0 + (keep.z << level)];
+          const [l0, l1] = [z0 + (keep.y << level), z0 + (keep.w << level)];
+          tilesWithin(x0, z0, x1, l0, visit);
+          tilesWithin(x0, l1, x1, z1, visit);
+          tilesWithin(x0, l0, k0, l1, visit);
+          tilesWithin(k1, l0, x1, l1, visit);
+        }
+      };
+      const takeEdits = () => {
+        const editCount = blocks.voxelEdits(corner, editWords);
+        counts.edits = counts.refill ? 0 : editCount;
+        if (counts.edits) edits.write(editWords.buffer.slice(0, editCount * 12), { endOffset: editCount * 12 });
+      };
+      // Until the kernels that lay compile, edits go into the volume, and the tiles they change,
+      // those to bed and the places the moves fill wait for them
+      if (!compiled) {
+        // A refill takes the bricks again, in a new life of the cache when this one is full
+        const bricks = corner.map((along) => along / SIDE) as [number, number, number];
+        if (counts.refill && !tabulate(...bricks)) {
+          renew();
+          tabulate(...bricks);
+        }
+        addMoved();
+        waiting = [...places.values()];
+        for (const redo of redone) redo.x = redo.y = redo.z = redo.w = 0;
+        pending = { derives: 0, lays: 0, beds: 0 };
+        takeEdits();
+        counts.patches = counts.laid = 0;
+        counts.strips.fill(0);
+        postponed = true;
+        return;
+      }
+      postponed = false;
       const changed = [Infinity, Infinity, -Infinity, -Infinity];
       edited = blocks.bricks.changes();
       for (const key of edited) {
@@ -1455,24 +1545,7 @@ export function create(
       }
       // A tile whose water changed lays again over the land as it is
       for (const key of watered) for (let level = 0; level < LEVELS; level++) add(level, ...placeOf(key), true);
-      for (let level = 0; level < LEVELS; level++) {
-        if (((moved >> level) & 1) === 0) continue;
-        const [origin, keep] = [origins[level]!, kept[level]!];
-        const [x0, z0] = [origin.x, origin.y];
-        const [x1, z1] = [x0 + (SPAN << level), z0 + (SPAN << level)];
-        const visit = (_key: number, bx: number, bz: number) => add(level, bx, bz);
-        if (keep.x >= keep.z) {
-          tilesWithin(x0, z0, x1, z1, visit);
-          continue;
-        }
-        // The strips around the columns it keeps
-        const [k0, k1] = [x0 + (keep.x << level), x0 + (keep.z << level)];
-        const [l0, l1] = [z0 + (keep.y << level), z0 + (keep.w << level)];
-        tilesWithin(x0, z0, x1, l0, visit);
-        tilesWithin(x0, l1, x1, z1, visit);
-        tilesWithin(x0, l0, k0, l1, visit);
-        tilesWithin(k1, l0, x1, l1, visit);
-      }
+      addMoved();
 
       // An edited tile whose water is still the generator's takes it into its slot from the land
       // before the edit, in the bed pass ahead of the lays that lay the edit; one whose slot holds
@@ -1553,10 +1626,7 @@ export function create(
         return derives.every(([key, tile, slot], n) => enterDerive(n, key, tile, slot));
       };
       if (!enterAll()) {
-        life++;
-        used = 0;
-        free.clear();
-        stats.lives++;
+        renew();
         // Past what one life holds the jobs wait for the next frame's
         if (!enterAll()) {
           for (const [, tile] of derives) slots.get(tile)!.edits = -1;
@@ -1591,9 +1661,7 @@ export function create(
       stats.derived += derives.length;
       stats.laid += lays.length;
 
-      const editCount = blocks.voxelEdits(corner, editWords);
-      counts.edits = counts.refill ? 0 : editCount;
-      if (counts.edits) edits.write(editWords.buffer.slice(0, editCount * 12), { endOffset: editCount * 12 });
+      takeEdits();
       counts.patches = changes;
       counts.laid = lays.reduce((bits, lay) => bits | (1 << lay.level), 0);
       // The rows whose words change, and two more each way, which the far water's lists read about a cell
@@ -1714,7 +1782,12 @@ export function create(
       return { ...stats, used, pooled: waterSlots.size, refused: counters?.[11] ?? 0, lost: counters?.[12] ?? 0 };
     },
 
-    initAsync: () => pipelines.compile([applyBricks, applyEdits, store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns]),
+    initAsync: () => pipelines.compile([applyBricks, applyEdits]),
+
+    async later(also) {
+      await pipelines.compile([store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns, ...also]);
+      compiled = true;
+    },
 
     destroy() {
       for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, mirror, heaped]) made.destroy();

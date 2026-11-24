@@ -108,22 +108,15 @@ const HAUL = 7.6;
 const DEEP = 3;
 const SOUNDINGS = 8;
 /**
- * Flight's speed, in cells a second: `FLY` at first; each notch of the wheel multiplies it by
- * `NOTCH` or divides it, from `NOTCHES[0]` to `NOTCHES[1]` notches away, and a held fast key by `FAST`.
+ * Flight's speed, in cells a second: `FLY` at pace 0, doubled with each pace up and halved with each
+ * down, from `PACES[0]` to `PACES[1]`, and multiplied by `FAST` while a fast key is held.
  */
 const FLY = 58;
-const NOTCH = 1.25;
-const NOTCHES = [-13, 19] as const;
+export const PACES = [-3, 5] as const;
 const FAST = 5;
 const FASTER = ['AltLeft', 'AltRight'];
 /** The seconds flight takes to reach the speed it is held to, or to stop. */
 const EASE = 0.1;
-/**
- * The wheel's deltaY: input after a frame without it steps the speed at once, as a mouse wheel's
- * notches come; input that goes on frame after frame, a trackpad's scroll or fling or a pinch,
- * steps once more every `RUN`.
- */
-const RUN = 300;
 /**
  * Flight faster than `SKIMS[0]` keeps over the land, fully `CLEAR` cells over it from `SKIMS[1]`:
  * it reads the land between the middles of columns `COLUMN` wide, looks `AHEAD` seconds along its
@@ -196,6 +189,12 @@ export function facing(yaw: number, pitch: number, out: [number, number, number]
   return out;
 }
 
+/** The pace a share of a slider's width picks, 0 at its slowest end and 1 at its fastest, each pace an equal step. */
+export const paceAt = (share: number) => PACES[0] + Math.min(PACES[1] - PACES[0], Math.max(0, Math.floor(share * (PACES[1] - PACES[0] + 1))));
+
+/** A pace's speed against `FLY`, as words: 1/8×, 1×, 32×. */
+export const paceWords = (pace: number) => (pace < 0 ? `1/${2 ** -pace}×` : `${2 ** pace}×`);
+
 /**
  * Creates the player: a body that walks, jumps, swims and flies through `world`, and the cell it
  * aims at. Its position is the point between its feet.
@@ -242,15 +241,8 @@ export function create(world: World) {
   let carried = 0;
   /** How long flight has climbed or dived without a pause, as a share of `RAMP`. */
   let climbing = 0;
-  /** Notches flight's speed is stepped from `FLY`. */
-  let notches = 0;
-  /**
-   * The wheel's deltaY since the last frame; the way it turned last frame, 1 slower and -1 faster,
-   * or 0 if it did not; and its deltaY since the last step.
-   */
-  let scrolled = 0;
-  let wheeling = 0;
-  let wheeled = 0;
+  /** Flight's pace, the doublings of its speed from `FLY`. */
+  let paced = 0;
   /** The course flight is held to, and how fast its course turns to it, in cells a second each second. */
   const wanted: [number, number, number] = [0, 0, 0];
   let pace = 0;
@@ -262,7 +254,7 @@ export function create(world: World) {
   /** What the body cannot pass: fast flight passes through trees. */
   let walls = world.solid;
   /** The speed flight is held to, in cells a second. */
-  const flightSpeed = () => FLY * NOTCH ** notches * (FASTER.some(pressed) ? FAST : 1);
+  const flightSpeed = () => FLY * 2 ** paced * (FASTER.some(pressed) ? FAST : 1);
   /** How fully flight at a speed keeps over the land, from 0 to 1. */
   const skimming = (speed: number) => Math.min(1, Math.max(0, (speed - SKIMS[0]) / (SKIMS[1] - SKIMS[0])));
 
@@ -467,24 +459,6 @@ export function create(world: World) {
     return top + CLEAR * skims;
   }
 
-  /** Steps flight's speed by the wheel's turn since the last frame. */
-  function wheel() {
-    const way = Math.sign(scrolled);
-    if (way !== 0 && way === wheeling) {
-      wheeled += Math.abs(scrolled);
-      scrolled = 0;
-      if (wheeled < RUN) return;
-      wheeled %= RUN;
-    } else {
-      // A new turn of the wheel, or a turn back, steps at once
-      wheeling = way;
-      wheeled = 0;
-      scrolled = 0;
-      if (way === 0) return;
-    }
-    notches = Math.min(Math.max(notches - way, NOTCHES[0]), NOTCHES[1]);
-  }
-
   const eyeHeight = () => (tall === HEIGHT ? EYE : LOW_EYE) + rise;
 
   /**
@@ -638,9 +612,12 @@ export function create(world: World) {
     get speed() {
       return flightSpeed();
     },
-    /** Steps flight's speed by a wheel's or a pinch's deltaY at the next update: down slower, up faster. */
-    scroll(deltaY: number) {
-      scrolled += deltaY;
+    /** Flight's pace, from `PACES[0]` to `PACES[1]`: its speed doubles with each pace up. */
+    get pace() {
+      return paced;
+    },
+    setPace(pace: number) {
+      paced = Math.min(Math.max(Math.round(pace), PACES[0]), PACES[1]);
     },
     /** Whether the wings are open. */
     get gliding() {
@@ -723,7 +700,6 @@ export function create(world: World) {
       position[2] - RADIUS < z + 1,
 
     update(dt: number) {
-      wheel();
       floor = flying ? floorOf(flightSpeed()) : Number.NEGATIVE_INFINITY;
       for (let left = Math.min(dt, 0.1); left > 1e-6; left -= STEP) {
         settle();

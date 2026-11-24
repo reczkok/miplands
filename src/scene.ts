@@ -225,6 +225,11 @@ const grade = (color: d.v3f, _uv: d.v2f, night: number) => {
 export interface Options {
   /** Tells the player something, as a line on the screen. Default nothing. */
   readonly tell?: (words: string) => void;
+  /**
+   * What the pipelines the first frames never use wait for before they compile, such as the world
+   * loaded, so they leave the load to itself. Default nothing.
+   */
+  readonly after?: Promise<unknown>;
   readonly stats?: boolean;
   /** Smooths edges over time. Default true. */
   readonly smooth?: boolean;
@@ -527,7 +532,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), scene.add(faces.twigs), scene.add(faces.woodTwigs)] },
+    // The recipes' own thin wood stands only on their bench
+    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
       drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)],
@@ -567,24 +573,22 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
   const floating = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
-  const shells = aloft.add(effects.shells);
+  /** A big charge's body, added once the first frames' pipelines have compiled. */
+  let shells: passes.Drawn | undefined;
   let fallen = leaves && aloft.add(leaves.drawing);
   const sort = () => {
     const shown = leafy && fallen ? [...floating, fallen] : floating;
-    return [shown, [...shown, shells]] as const;
+    return [shown, shells ? [...shown, shells] : shown] as const;
   };
   let [airborne, heavyAirborne] = sort();
   /** The plumes' drawing, lit at every pixel or each puff once, the other made when first asked for. */
   let flatPuffs = options.flatPuffs === true;
   const plumes: [passes.Drawn | undefined, passes.Drawn | undefined] = [undefined, undefined];
-  plumes[Number(flatPuffs)] = smoke.add(effects.plumes[Number(flatPuffs)]);
-  const smoked = [smoke.add(effects.dust), plumes[Number(flatPuffs)]!];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it
   const overlay = passes.create(root, surface).pipe(view.inject());
   const rushing = [overlay.add(effects.overlay)];
-  const ringed = [...rushing, overlay.add(brushes.drawing)];
   const kept = { clear: false } as const;
-  const still = [...faces.casters, faces.twigCaster, faces.woodTwigCaster].map((caster) => shadow.add(caster));
+  const still = [...faces.casters, ...(benched ? [faces.twigCaster] : []), faces.woodTwigCaster].map((caster) => shadow.add(caster));
   const moving = [shadow.add(bodies.renderer)];
 
   // Turning off TAA exposes the active world region to post-processing.
@@ -652,6 +656,34 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     onProgress: (share) => options.progress?.('shaders', share),
   });
   const compiled = options.stats ? performance.now() - compiling : 0;
+
+  // What the first frames never draw or dispatch compiles behind them, the editor's laying first:
+  // until each has, edits and moves wait for it, and blasts and the brushes' ring go without
+  plumes[Number(flatPuffs)] = smoke.add(effects.plumes[Number(flatPuffs)]);
+  const smoked = [smoke.add(effects.dust), plumes[Number(flatPuffs)]!];
+  shells = aloft.add(effects.shells);
+  [airborne, heavyAirborne] = sort();
+  const ring = overlay.add(brushes.drawing);
+  const ringed = [...rushing, ring];
+  let ringReady = false;
+  /** A compile behind the frames that failed, which the next frame throws. */
+  let failedLater: unknown;
+  const later = Promise.resolve(options.after)
+    .then(() =>
+      Promise.all([
+        terrain.later(),
+        effects.later([shells, ...smoked]),
+        ring.initAsync().then(() => {
+          ringReady = true;
+        }),
+      ]),
+    )
+    .then(
+    () => undefined,
+    (error: unknown) => {
+      failedLater = error;
+    },
+  );
 
   player.position.splice(0, 3, ...spawn.position);
   player.face(spawn.yaw, spawn.pitch);
@@ -1089,6 +1121,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   function recordFrame(frame: Frame) {
+    if (failedLater !== undefined) throw failedLater;
     // Flight needs only the terrain's read-back land, not the blocks
     if (!blocks.ready && player.flying) player.update(frame.dt);
     if (blocks.ready) {
@@ -1271,7 +1304,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     glow.record(frame);
     adapted.record(frame);
     final.record(frame, surface.view(frame));
-    overlay.record(frame, brushes.on ? ringed : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
+    overlay.record(frame, brushes.on && ringReady ? ringed : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
     if (budget) timing?.capture(frame);
   }
 
@@ -1468,6 +1501,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
+    /** Resolves once what compiles behind the first frames has: edits lay, blasts smoke and the brushes' ring shows. */
+    later,
     stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached, budgeted: budget ? budgeted?.scale : undefined }),
 
     /** The names of the main pass's parts, in drawing order. */

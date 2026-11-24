@@ -1315,52 +1315,58 @@ export function create(
           }
         }
         std.workgroupBarrier();
-        ringCell(id);
-        std.workgroupBarrier();
         const region = level + 1;
-        if (lane === 0) {
-          // The tile takes whole pages off its region's free ones, as many as are left
-          const total = std.atomicLoad(stagedCount.$);
-          const wanted = std.min(std.intdiv(total + PAGE - 1, PAGE), TILE_PAGES);
-          const top = std.atomicSub(pages.$.free[region], d.i32(wanted));
-          const got = d.u32(std.clamp(top, 0, d.i32(wanted)));
-          const fits = std.min(total, got * PAGE);
-          if (fits > 0) std.atomicAdd(counts.$[region].vertexCount, fits * 6);
-          if (total > fits) std.atomicAdd(counts.$[region].lost, total - fits);
-          stagedTotal.$ = total;
-          spanFits.$ = fits;
-          const at = listed + level * 2 * RING_TILES + slotOf(level, d.vec2i(tile.xy));
-          const base = PAGES_FROM.$[region];
-          for (let k = d.u32(0); k < got; k++) {
-            const page = pages.$.stack[base + d.u32(top) - 1 - k];
-            tilePages.$[k] = page;
-            pages.$.fills[base + page] = std.min(fits - k * PAGE, PAGE);
-            clustersOut.$[at].pages[k] = page;
+        // The cells list into the stage, and list again, placed, if the stage overflowed: from one
+        // call, as phone compilers inline each call
+        for (let pass = 0; pass < 2; pass++) {
+          if (pass === 1) {
+            lanesBefore.$[lane] = mine.$;
+            std.workgroupBarrier();
+            if (lane === 0) {
+              let sum = d.u32(0);
+              for (let i = 0; i < 64; i++) {
+                const n = lanesBefore.$[i];
+                lanesBefore.$[i] = sum;
+                sum += n;
+              }
+            }
+            std.workgroupBarrier();
+            placing.$ = 1;
+            placedAt.$ = lanesBefore.$[lane];
           }
-          clustersOut.$[at].low = d.vec3i(std.atomicLoad(stagedLow.$[0]), std.atomicLoad(stagedLow.$[1]), std.atomicLoad(stagedLow.$[2]));
-          clustersOut.$[at].high = d.vec3i(std.atomicLoad(stagedHigh.$[0]), std.atomicLoad(stagedHigh.$[1]), std.atomicLoad(stagedHigh.$[2]));
-          clustersOut.$[at].paged = got;
-          clustersOut.$[at].count = fits;
-          clustersOut.$[at].sides = std.atomicLoad(stagedSides.$);
-        }
-        const total = std.workgroupUniformLoad(stagedTotal.$);
-        if (total <= STAGE) {
-          for (let i = lane; i < spanFits.$; i += 64) faces.$[STARTS_AT.$[region] + tilePages.$[i >>> 6] * PAGE + (i & (PAGE - 1))] = Face(staged.$[i]);
-        } else {
-          lanesBefore.$[lane] = mine.$;
+          ringCell(id);
+          if (pass === 1) break;
           std.workgroupBarrier();
           if (lane === 0) {
-            let sum = d.u32(0);
-            for (let i = 0; i < 64; i++) {
-              const n = lanesBefore.$[i];
-              lanesBefore.$[i] = sum;
-              sum += n;
+            // The tile takes whole pages off its region's free ones, as many as are left
+            const total = std.atomicLoad(stagedCount.$);
+            const wanted = std.min(std.intdiv(total + PAGE - 1, PAGE), TILE_PAGES);
+            const top = std.atomicSub(pages.$.free[region], d.i32(wanted));
+            const got = d.u32(std.clamp(top, 0, d.i32(wanted)));
+            const fits = std.min(total, got * PAGE);
+            if (fits > 0) std.atomicAdd(counts.$[region].vertexCount, fits * 6);
+            if (total > fits) std.atomicAdd(counts.$[region].lost, total - fits);
+            stagedTotal.$ = total;
+            spanFits.$ = fits;
+            const at = listed + level * 2 * RING_TILES + slotOf(level, d.vec2i(tile.xy));
+            const base = PAGES_FROM.$[region];
+            for (let k = d.u32(0); k < got; k++) {
+              const page = pages.$.stack[base + d.u32(top) - 1 - k];
+              tilePages.$[k] = page;
+              pages.$.fills[base + page] = std.min(fits - k * PAGE, PAGE);
+              clustersOut.$[at].pages[k] = page;
             }
+            clustersOut.$[at].low = d.vec3i(std.atomicLoad(stagedLow.$[0]), std.atomicLoad(stagedLow.$[1]), std.atomicLoad(stagedLow.$[2]));
+            clustersOut.$[at].high = d.vec3i(std.atomicLoad(stagedHigh.$[0]), std.atomicLoad(stagedHigh.$[1]), std.atomicLoad(stagedHigh.$[2]));
+            clustersOut.$[at].paged = got;
+            clustersOut.$[at].count = fits;
+            clustersOut.$[at].sides = std.atomicLoad(stagedSides.$);
           }
-          std.workgroupBarrier();
-          placing.$ = 1;
-          placedAt.$ = lanesBefore.$[lane];
-          ringCell(id);
+          const total = std.workgroupUniformLoad(stagedTotal.$);
+          if (total <= STAGE) {
+            for (let i = lane; i < spanFits.$; i += 64) faces.$[STARTS_AT.$[region] + tilePages.$[i >>> 6] * PAGE + (i & (PAGE - 1))] = Face(staged.$[i]);
+            break;
+          }
         }
       }),
     });

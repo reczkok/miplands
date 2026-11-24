@@ -876,8 +876,14 @@ export function create(
     const sides = AROUND.$[std.intdiv(vertexIndex, 6)];
     const eye = cameras.current.$.position.xz;
     const window = d.vec2f(fluid.cornerOf());
-    const edges = d.arrayOf(d.vec2f, 4)([eye - REACH, window, window + VOLUME, eye + REACH]);
-    const xz = d.vec2f(edges[sides[corner.x]].x, edges[sides[2 + corner.y]].y);
+    // The edges by selects: an array value indexed at runtime is what took Chrome's GPU process
+    // down on Adreno 7xx in snowfall
+    const x = sides[corner.x];
+    const z = sides[2 + corner.y];
+    const xz = d.vec2f(
+      std.select(std.select(eye.x - REACH, window.x, x === 1), std.select(window.x + VOLUME, eye.x + REACH, x === 3), x >= 2),
+      std.select(std.select(eye.y - REACH, window.y, z === 1), std.select(window.y + VOLUME, eye.y + REACH, z === 3), z >= 2),
+    );
     const world = d.vec3f(xz.x, LEVEL, xz.y);
     return Surface({ position: cameras.current.$.viewProjection * d.vec4f(world, 1), world });
   };

@@ -136,7 +136,8 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
    */
   const litFrom = (set: number, point: shading.Point, beyond: number) => {
     'use gpu';
-    for (const k of tgpu.unroll([0, 1, 2])) {
+    // A loop, not unrolled: every lit shader holds this, and a driver compiles each copy of it
+    for (let k = 0; k < CASCADES; k++) {
       const layer = set * CASCADES + k;
       const clip = clipOf(layer, point);
       if (holds(clip)) {
@@ -162,8 +163,14 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     const outside = std.saturate((std.max(off.x, off.y) - RECEIVE) / FADING + 1);
     let held = land.x;
     if (outside < 1) {
+      // The earlier aim's light, fading into the later's, from one call
       const later = d.i32(sun.$.later);
-      held = std.mix(std.mix(litFrom(1 - later, point, land.x), litFrom(later, point, land.x), sun.$.fade), land.x, outside);
+      let aimed = d.f32(0);
+      for (let n = 0; n < 2; n++) {
+        const share = std.select(sun.$.fade, 1 - sun.$.fade, n === 0);
+        if (share > 0) aimed += share * litFrom(std.select(later, 1 - later, n === 0), point, land.x);
+      }
+      held = std.mix(aimed, land.x, outside);
     }
     let bodies = d.f32(1);
     if (sun.$.bodies !== 0) {
@@ -184,7 +191,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     const off = std.abs(position.xz - cameras.current.$.position.xz);
     if (std.max(off.x, off.y) > RECEIVE) return land;
     const set = d.i32(sun.$.later) * CASCADES;
-    for (const k of tgpu.unroll([0, 1, 2])) {
+    for (let k = 0; k < CASCADES; k++) {
       const clip = (sun.$.layers[set + k].clip * d.vec4f(position, 1)).xyz;
       if (holds(clip)) {
         return std.min(land, std.textureSampleCompareLevel(depth.$, comparison.$, clip.xy * d.vec2f(0.5, -0.5) + 0.5, set + k, clip.z));

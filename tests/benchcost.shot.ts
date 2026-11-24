@@ -136,13 +136,11 @@ it('records frame and queue-completion wall time', async () => {
     if (!shot.loam.frozen.hour) shot.loam.freezeHour();
     const { player } = shot.loam;
     if ('fly' in view) {
-      // Three notches up from 45 with the fast key held: about 440 cells a second
+      // One pace up with the fast key held: ten times flight's speed
       player.keys.add('KeyW');
       player.keys.add('AltLeft');
-      for (let n = 0; n < 3; n++) {
-        player.scroll(-120);
-        await shot.run(6);
-      }
+      player.setPace(1);
+      await shot.run(18);
     }
     await shot.run(120);
     const [cpu, completion]: number[][] = [[], []];
@@ -204,7 +202,7 @@ it('records frame and queue-completion wall time', async () => {
     }
     if ('fly' in view) {
       player.keys.clear();
-      for (let n = 0; n < 3; n++) player.scroll(120);
+      player.setPace(0);
       await shot.run(6);
     }
   }

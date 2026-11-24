@@ -1,4 +1,4 @@
-import { cameras, clock, environment, particles, shading, type Frame } from '@typegpu/kit';
+import { cameras, clock, environment, particles, pipelines, shading, type Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { COLORS } from './land.ts';
@@ -171,6 +171,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const dusts = smokeOf.sorted(root, view, dust, puff);
   /** The seconds the effects have run, until when a big charge's are about, and until when blasts' dust is. */
   let clockTime = 0;
+  /** Whether what blasts and big charges add has compiled, which `later` does after the first frames. */
+  let compiled = false;
   let heavyUntil = -1;
   let dustUntil = -1;
   // The rush of air past the eye at speed is an overlay on the finished picture, never hidden
@@ -237,7 +239,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     /** A big charge's body as it falls, while `heavy` says one is about. */
     shells: shells.drawing,
     get heavy() {
-      return clockTime <= heavyUntil;
+      return compiled && clockTime <= heavyUntil;
     },
     /**
      * Blasts' dust, and big charges' plumes lit at every pixel or each puff once, while `smoky`
@@ -247,7 +249,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     dust: dusts.drawing,
     plumes: [plumes.drawing, plumes.flat] as const,
     get smoky() {
-      return clockTime <= Math.max(heavyUntil, dustUntil);
+      return compiled && clockTime <= Math.max(heavyUntil, dustUntil);
     },
     /** The air rushing past the eye, drawn over the finished picture. */
     overlay: winds.drawing,
@@ -389,18 +391,27 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       flies.rate = night ? SWARM : 0;
       clockTime += frame.dt;
       const pass = frame.encoder.beginComputePass();
-      const systems = clockTime <= heavyUntil ? withShells : ordinary;
+      const systems = compiled && clockTime <= heavyUntil ? withShells : ordinary;
       for (const system of systems) system.spawn(pass);
       for (let steps = sim.advance(frame.dt); steps > 0; steps--) {
         for (const system of systems) system.step(pass);
       }
       for (const system of systems) system.compact(pass, sim.ahead);
-      if (clockTime <= dustUntil) dusts.record(pass);
+      if (compiled && clockTime <= dustUntil) dusts.record(pass);
       pass.end();
       plumes.record(frame);
     },
 
-    initAsync: () => Promise.all(owned.map((system) => system.initAsync())),
+    /** Compiles what the first frames show: the particles but for big charges' and the sorted dust. */
+    initAsync: () => Promise.all(ordinary.map((system) => system.initAsync())),
+    /**
+     * Compiles big charges' bodies and plumes and the blasts' sorted dust, with `also`, which draws
+     * them: until it has, they are left out.
+     */
+    later: (also: readonly pipelines.Warmable[]) =>
+      pipelines.compile([plumes, dusts, shells, ...also]).then(() => {
+        compiled = true;
+      }),
 
     destroy() {
       for (const system of owned) system.destroy();

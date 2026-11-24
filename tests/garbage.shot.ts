@@ -52,10 +52,8 @@ for (const view of views) {
     } else if (view.name === 'fast') {
       player.position[1] = 330;
       player.keys.add('KeyW').add('AltLeft');
-      for (let n = 0; n < 3; n++) {
-        player.scroll(-120);
-        await shot.run(6);
-      }
+      player.setPace(1);
+      await shot.run(18);
     }
     await shot.run(120);
     const start = [...player.position];

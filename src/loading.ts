@@ -44,6 +44,8 @@ const stage = screen.querySelector<HTMLElement>('#stage')!;
 const marks = [...screen.querySelectorAll<HTMLElement>('#stages i')];
 const bar = screen.querySelector<HTMLElement>('#stack-bar')!;
 document.body.classList.toggle('touch', touch);
+// Safari zooms on a double tap or a pinch whatever touch-action says, unless its gestures are refused
+for (const kind of ['gesturestart', 'dblclick']) document.addEventListener(kind, (event) => event.preventDefault(), { passive: false });
 // What the game is made with, in a corner while the world loads
 screen.append(credit(() => cell() * 0.6));
 

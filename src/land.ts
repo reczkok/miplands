@@ -529,12 +529,28 @@ const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
   'use gpu';
   const q = at + RANGES.shift;
   const character = characterOf(q);
-  const range = shapeOf(q, low.z, character, spacing);
+  // The range at the point, then its rise at the finest spacing there and a fall's step east and
+  // north, from one call: phone compilers inline each call of the shape, so four calls compiled
+  // four copies of it into every shader that generates land
+  let range = Range();
+  let base = d.f32(0);
+  let east = d.f32(0);
+  let north = d.f32(0);
+  for (let n = 0; n < 4; n++) {
+    if (n === 1 && spacing === 1) {
+      base = range.rise;
+      continue;
+    }
+    const at = std.select(q + d.vec2f(std.select(d.f32(0), d.f32(FALL), n === 2), std.select(d.f32(0), d.f32(FALL), n === 3)), q, n < 2);
+    const shaped = shapeOf(at, low.z, character, std.select(d.f32(1), spacing, n === 0));
+    if (n === 0) {
+      range = Range(shaped);
+      if (range.foot < 1e-3) break;
+    } else if (n === 1) base = shaped.rise;
+    else if (n === 2) east = shaped.rise;
+    else north = shaped.rise;
+  }
   if (range.foot < 1e-3) return range;
-  let base = range.rise;
-  if (spacing !== 1) base = shapeOf(q, low.z, character, 1).rise;
-  const east = shapeOf(q + d.vec2f(FALL, 0), low.z, character, 1).rise;
-  const north = shapeOf(q + d.vec2f(0, FALL), low.z, character, 1).rise;
   let slope = d.vec2f(east - base, north - base) / FALL;
   // Gullies cut slopes, not flats: valley floors, table tops and the lowland stay calm
   const reach =
@@ -584,13 +600,16 @@ const aridOf = (q: d.v2f, inland: number, foot: number, country: d.v4f) => {
 };
 
 /**
- * The raised pond of a cell `TARN_CELL` wide, if one lies there: its centre, radius and surface,
- * the surface 0 where none does. Ponds lie above the sea in the lowland, off the mountains and
- * plateaus, or high on a range's valley floor, away from volcanoes, at the land's height at their
- * centre.
+ * The raised pond of the cell `TARN_CELL` wide over `p`, where `p` lies within its bank and it
+ * stands: its centre, radius and surface, the surface 0 where none does. Ponds lie above the sea
+ * in the lowland, off the mountains and plateaus, or high on a range's valley floor, away from
+ * volcanoes, at the land's height at their centre, and stand where the broad land about their
+ * shore lies at most `FALLS` under their surface all around. The land at the centre and round the
+ * shore comes from one call of the range: phone compilers inline each call of it.
  */
-const tarnOf = (cell: d.v2f) => {
+const tarnAt = (p: d.v2f) => {
   'use gpu';
+  const cell = std.floor(p / TARN_CELL);
   randf.seed3(d.vec3f(cell, 91.3));
   const centre = (cell + 0.3 + d.vec2f(randf.sample(), randf.sample()) * 0.4) * TARN_CELL;
   // Most ponds are small and a few wide, and they gather in districts with little water between
@@ -600,28 +619,27 @@ const tarnOf = (cell: d.v2f) => {
   const country = countryOf(q);
   const district = std.max(std.smoothstep(0, 0.3, perlin2d.sample(centre / DISTRICTS + 8.1)) * 0.3 * (1 - country.y), country.z);
   if (randf.sample() > TARNS * district) return d.vec4f(centre, radius, 0);
-  const low = lowlandOf(q, country);
-  const range = rangeOf(q, low, d.f32(1));
-  const arid = aridOf(q, low.y, range.foot, country);
-  const surface = std.floor(low.x + range.rise) + 1;
-  const lowland = range.foot < 0.02 && arid.y < 0.02;
-  const high = range.floor > 0.999 && range.rise > 300;
-  const fits = (lowland || high) && surface >= SEA + 3 && volcanoNear(centre - SEED) > 1.3;
-  return d.vec4f(centre, radius, std.select(d.f32(0), surface, fits));
-};
-
-/** Whether a raised pond stands: the broad land about its shore lies at most `FALLS` under its surface all around. */
-const holds = (tarn: d.v4f) => {
-  'use gpu';
-  const centre = warped(tarn.xy);
-  for (let n = 0; n < SHORE; n++) {
-    const angle = (d.f32(n) / SHORE) * Math.PI * 2;
-    const q = centre + d.vec2f(std.cos(angle), std.sin(angle)) * tarn.z;
-    const country = countryOf(q);
-    const low = lowlandOf(q, country);
-    if (low.x + rangeOf(q, low, d.f32(1)).rise < tarn.w - FALLS) return false;
+  const off = std.distance(p, centre) / radius;
+  let surface = d.f32(0);
+  for (let n = 0; n <= SHORE; n++) {
+    // The centre first, then the shore all around
+    const angle = (d.f32(n - 1) / SHORE) * Math.PI * 2;
+    const at = std.select(q + d.vec2f(std.cos(angle), std.sin(angle)) * radius, q, n === 0);
+    let there = std.copy(country);
+    if (n > 0) there = countryOf(at);
+    const low = lowlandOf(at, there);
+    const range = rangeOf(at, low, d.f32(1));
+    if (n === 0) {
+      const arid = aridOf(at, low.y, range.foot, there);
+      surface = std.floor(low.x + range.rise) + 1;
+      const lowland = range.foot < 0.02 && arid.y < 0.02;
+      const high = range.floor > 0.999 && range.rise > 300;
+      const fits = (lowland || high) && surface >= SEA + 3 && volcanoNear(centre - SEED) > 1.3;
+      // Off its bank a pond shapes nothing, so its shore is never measured
+      if (!fits || off >= BANK) return d.vec4f(centre, radius, 0);
+    } else if (low.x + range.rise < surface - FALLS) return d.vec4f(centre, radius, 0);
   }
-  return true;
+  return d.vec4f(centre, radius, surface);
 };
 
 /**
@@ -813,16 +831,14 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   // A raised pond, shaped last so nothing raises its bed: a bowl under its surface, and a bank a
   // cell over it all around, as far as a column beside the water, that slopes back to the land,
   // so each column of water stands beside water at its surface or land over it
-  const tarn = tarnOf(std.floor(p / TARN_CELL));
+  const tarn = tarnAt(p);
   let pond = d.f32(0);
   if (tarn.w > 0) {
     const off = std.distance(p, tarn.xy) / tarn.z;
-    if (off < BANK && holds(tarn)) {
-      height = std.max(height, std.mix(tarn.w + 1, height, std.smoothstep(std.max(1.05, 1 + 1 / tarn.z), BANK, off)));
-      if (off < 1) {
-        height = std.min(height, tarn.w - 0.5 - 4 * (1 - off * off) + perlin2d.sample(q / 9) * 0.6);
-        pond = tarn.w - std.floor(height);
-      }
+    height = std.max(height, std.mix(tarn.w + 1, height, std.smoothstep(std.max(1.05, 1 + 1 / tarn.z), BANK, off)));
+    if (off < 1) {
+      height = std.min(height, tarn.w - 0.5 - 4 * (1 - off * off) + perlin2d.sample(q / 9) * 0.6);
+      pond = tarn.w - std.floor(height);
     }
   }
 
@@ -1237,21 +1253,37 @@ const heatOf = (burnt: number, color: d.v3f) => {
 export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing, blast) => {
   'use gpu';
   const centre = d.vec2f(cell) + d.f32(spacing) * 0.5;
-  const ground = groundAt(centre, d.f32(spacing));
-  const burnt = burntOf(blast, centre, ground.height, d.f32(spacing));
+  // The ground at the cell, and where a coarser cell holds a grove's trunk the ground under the
+  // trunk, from one call of the ground: phone compilers inline each call
+  let ground = Ground();
+  let under = Ground();
+  let burnt = d.f32(0);
+  let grove = Grove();
+  let offset = d.vec2u();
+  for (let n = 0; n < 2; n++) {
+    const found = groundAt(std.select(centre, d.vec2f(grove.trunk) + 0.5, n === 1), std.select(d.f32(spacing), d.f32(1), n === 1));
+    if (n === 1) {
+      under = Ground(found);
+      break;
+    }
+    ground = Ground(found);
+    under = Ground(found);
+    burnt = burntOf(blast, centre, ground.height, d.f32(spacing));
+    grove = groveOf(std.bitShiftRight(cell + std.intdiv(spacing, 2), 3));
+    offset = d.vec2u(grove.trunk - cell);
+    // A grove's cell holds a trunk anywhere in it in steps of two, so two bits still hold it
+    if (spacing === GROVE) offset = d.vec2u(std.bitShiftRight(grove.trunk - cell - 1, d.vec2u(1)));
+    if (spacing === 1 || spacing > GROVE || ground.pond !== 0 || !std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) break;
+  }
   // How hot it burnt, from 1 at the charred ground out to 0 past the fringe; in the fringe how
   // many trees stand, and how many of those burnt bare, the rest turned
   const scorch = std.smoothstep(1, BURNT.charred, burnt);
   const fringe = burnt >= BURNT.charred && burnt < 1;
   const standing = std.select(d.f32(1), 1 - 0.5 * scorch, fringe);
   const barren = std.select(d.f32(0), std.mix(0.65, 0.95, scorch), fringe);
-  const grove = groveOf(std.bitShiftRight(cell + std.intdiv(spacing, 2), 3));
   let height = d.u32(ground.height);
   let kind = ground.kind;
   let tree = d.u32(0);
-  let offset = d.vec2u(grove.trunk - cell);
-  // A grove's cell holds a trunk anywhere in it in steps of two, so two bits still hold it
-  if (spacing === GROVE) offset = d.vec2u(std.bitShiftRight(grove.trunk - cell - 1, d.vec2u(1)));
   // A pond lies over its bed, where no tree stands, and the sea over land under its surface
   const still = std.select(std.select(d.u32(0), d.u32(SEA), ground.height < SEA), d.u32(ground.height) + d.u32(ground.pond), ground.pond > 0);
   if (spacing > GROVE) {
@@ -1263,9 +1295,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
       kind = std.select(std.select(tree.leaf, d.u32(Kind.frond), world === PALM_TALL), d.u32(Kind.rust), fringe);
     }
   } else if (ground.pond === 0 && std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
-    // At spacing 1 the admitted offset is zero, so the cell is the trunk's column
-    let under = std.copy(ground);
-    if (spacing !== 1) under = groundAt(d.vec2f(grove.trunk) + 0.5, 1);
+    // At spacing 1 the admitted offset is zero, so the cell is the trunk's column, and `under` its ground
     const growing = densityOf(under.forest, d.vec2f(grove.trunk)) * standing;
     const world = worldTreeOf(grove.trunk, grove.roll, under);
     const grows = (under.kind === Kind.grass || under.kind === Kind.basalt) && grove.roll < growing;

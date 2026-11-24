@@ -10,8 +10,6 @@ export type Verb = 'walk' | 'dig' | 'place' | 'wings' | 'dive' | 'fly' | 'speed'
 
 /** The first minute's path, in order. */
 export const TRAIL: readonly Verb[] = ['dig', 'place', 'wings', 'dive', 'charge'];
-/** The verbs a phone has no control for. */
-const DESK_ONLY: readonly Verb[] = ['speed'];
 /** Uses that retire a verb's prompt. */
 const RETIRED = 2;
 /** Seconds the trail shows a step before it moves on, leaving the step untried. */
@@ -31,8 +29,6 @@ export interface Moment {
   flying: boolean;
   /** Evening, before the night. */
   dusk: boolean;
-  /** Played by touch, which has no control for some verbs. */
-  touch: boolean;
 }
 
 /** The prompt a moment calls for, most pressing first. */
@@ -76,7 +72,7 @@ export function create(saved: Saved = { uses: {}, skipped: [] }) {
     /** Whether a verb was ever used. */
     tried: (verb: Verb) => count(verb) > 0,
     /** The verbs a player on this platform has not tried yet. */
-    untried: (touch: boolean) => VERBS.filter((verb) => count(verb) === 0 && !(touch && DESK_ONLY.includes(verb))),
+    untried: () => VERBS.filter((verb) => count(verb) === 0),
     /** Whether every step of the trail was taken or passed. */
     get finished() {
       return step() === undefined;
@@ -89,7 +85,7 @@ export function create(saved: Saved = { uses: {}, skipped: [] }) {
     /** Picks what shows this frame: a prompt, else the trail's current step, else nothing. */
     update(dt: number, moment: Moment) {
       if (!moment.playing) return { prompt: undefined, step: undefined };
-      const wanted = MOMENTS.find(([verb, now]) => count(verb) < RETIRED && !(moment.touch && DESK_ONLY.includes(verb)) && now(moment))?.[0];
+      const wanted = MOMENTS.find(([verb, now]) => count(verb) < RETIRED && now(moment))?.[0];
       if (wanted) {
         prompt = wanted;
         quiet = 0;

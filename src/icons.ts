@@ -334,3 +334,11 @@ export function icon(name: string) {
 export function paint(root: ParentNode) {
   for (const element of root.querySelectorAll<HTMLElement>('i[data-i]')) element.innerHTML = icon(element.dataset.i!);
 }
+
+/** The value's words, the font's percent and times signs, which read as an X and a small x, drawn on the pixel grid. */
+export function signed(words: string) {
+  const sign = (path: string, name = 'sign') => `<svg class="${name}" viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><path d="${path}" fill="currentColor"/></svg>`;
+  return words
+    .replace('%', sign('M0 0h2v2h-2zM5 0h2v1h-2zM4 1h2v1h-2zM3 2h2v1h-2zM2 3h2v1h-2zM1 4h2v1h-2zM0 5h2v1h-2zM0 6h1v1h-1zM5 5h2v2h-2z'))
+    .replace('×', sign('M0 1h2v1h-2zM5 1h2v1h-2zM1 2h2v1h-2zM4 2h2v1h-2zM2 3h3v1h-3zM1 4h2v1h-2zM4 4h2v1h-2zM0 5h2v1h-2zM5 5h2v1h-2z', 'sign times'));
+}

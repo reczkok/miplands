@@ -2,7 +2,8 @@ import { Kind } from './cells.ts';
 import { cell, credit } from './credit.ts';
 import { draw, KINDS, lightOf, NAMES, type Light } from './cubes.ts';
 import { TRAIL, type Verb } from './hints.ts';
-import { paint } from './icons.ts';
+import { paint, signed } from './icons.ts';
+import { PACES, paceAt, paceWords } from './player.ts';
 
 /** The dots on the hour's arc. */
 const DOTS = 9;
@@ -22,7 +23,7 @@ const WAYS: Record<Verb, { icon: string; desk: string; thumb: string }> = {
   wings: { icon: 'wings', desk: `${key('Space')} open wings`, thumb: `${button('wings')} open wings` },
   dive: { icon: 'dive', desk: `hold ${key('Shift')} dive`, thumb: `hold ${button('dive')} dive` },
   fly: { icon: 'fly', desk: `${key('F')} fly`, thumb: `${button('more')} fly` },
-  speed: { icon: 'fly', desk: `${key('wheel')} flight speed, hold ${key('Alt')} faster`, thumb: '' },
+  speed: { icon: 'fly', desk: `${key('-')}${key('=')} flight speed, hold ${key('Alt')} faster`, thumb: 'slide flight speed, top left' },
   heap: { icon: 'heap', desk: `${key('Q')} heap`, thumb: `${button('more')} heap` },
   brushes: { icon: 'brush', desk: `${key('Tab')} brushes`, thumb: `${button('more')} brushes` },
   charge: { icon: 'charge', desk: `${key('G')} throw a charge`, thumb: `${button('more')} throw a charge` },
@@ -48,12 +49,12 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
     { verb: 'wings', icon: 'wings', words: 'wings, in a fall', desk: key('Space'), thumb: button('jump') },
     { verb: 'dive', icon: 'dive', words: 'dive, on wings', desk: `hold ${key('Shift')}`, thumb: `hold ${button('dive')}` },
     { verb: 'fly', icon: 'fly', words: 'fly', desk: key('F'), thumb: button('more') },
-    { verb: 'speed', icon: 'fly', words: 'flight speed', desk: `${key('wheel')} ${key('Alt')}`, thumb: '' },
+    { verb: 'speed', icon: 'fly', words: 'flight speed', desk: `${key('-')}${key('=')} ${key('Alt')}`, thumb: 'slide, top left' },
   ]],
   ['Build', [
     { verb: 'dig', icon: 'dig', words: 'dig', desk: key('click'), thumb: button('dig') },
     { verb: 'place', icon: 'place', words: 'place', desk: key('right click'), thumb: button('place') },
-    { icon: 'place', words: 'block', desk: `${key('1')}–${key('7')}`, thumb: 'tap a cube' },
+    { icon: 'place', words: 'block', desk: `${key('1')}–${key('7')} ${key('wheel')}`, thumb: 'tap a cube' },
     { verb: 'heap', icon: 'heap', words: 'heap', desk: key('Q'), thumb: button('more') },
     { verb: 'brushes', icon: 'brush', words: 'brushes', desk: key('Tab'), thumb: button('more') },
   ]],
@@ -75,11 +76,11 @@ const arc = (t: number) => [50 - Math.cos(Math.PI * t) * 44, 74 - Math.sin(Math.
 /**
  * Creates the game's few words and marks over the picture, each in a one-cell black outline: the
  * blocks as pixel cubes lit by the sky, the hour on an arc, a prompt under the
- * crosshair, the first minute's trail, and the book: everything there is to do, and the settings.
- * `choose` is called when a cube is tapped, and `closed` when a click or a tap beside the book
- * closes it.
+ * crosshair, the first minute's trail, flight's pace, and the book: everything there is to do, and
+ * the settings. `choose` is called when a cube is tapped, `closed` when a click or a tap beside the
+ * book closes it, and `pace` when a thumb slides flight's pace.
  */
-export function create(strip: ImageData, choose: (kind: number) => void, closed: () => void) {
+export function create(strip: ImageData, choose: (kind: number) => void, closed: () => void, pace: (pace: number) => void) {
   const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
   const bar = $('#hotbar');
   const start = $('#start');
@@ -91,6 +92,7 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
   const cue = $('#cue');
   const trail = $('#trail');
   const sky = $('#sky');
+  const paces = $('#pace');
   const body = sky.querySelector<HTMLElement>('.body')!;
   const day = sky.querySelector('b')!;
   const cubes = KINDS.map((kind, n) => {
@@ -115,6 +117,25 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
     sky.prepend(dot);
     return dot;
   });
+
+  // Flight's pace: a step for each, those up to it lit, slid by a thumb along them
+  const track = paces.querySelector<HTMLElement>('.track')!;
+  track.innerHTML = '<i></i>'.repeat(PACES[1] - PACES[0] + 1);
+  const steps = [...track.children] as HTMLElement[];
+  const paceValue = paces.querySelector<HTMLElement>('.value')!;
+  /** The pace as last shown, or undefined while it is hidden. */
+  let shownPace: number | undefined;
+  const slide = (event: PointerEvent) => {
+    const box = track.getBoundingClientRect();
+    pace(paceAt((event.clientX - box.left) / box.width));
+  };
+  paces.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    paces.setPointerCapture(event.pointerId);
+    slide(event);
+  });
+  paces.addEventListener('pointermove', (event) => paces.hasPointerCapture(event.pointerId) && slide(event));
 
   let touch = false;
   /** The book's pages, the ways and the settings' groups, and the tabs between them, on one board. */
@@ -153,7 +174,6 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
       BOOK.map(
         ([title, cards]) =>
           `<section><h3>${title}</h3>${cards
-            .filter((card) => !touch || card.thumb !== '')
             .map((card) => `<figure class="${card.verb && untried.includes(card.verb) ? 'untried' : ''}"><i data-i="${card.icon}"></i>${card.words}<span>${touch ? card.thumb : card.desk}</span></figure>`)
             .join('')}</section>`,
       ).join('') + `<footer>${TOOLS}</footer>`;
@@ -226,6 +246,18 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
     /** Whether the book is open. */
     get reading() {
       return !book.hidden;
+    },
+    /** Shows flight's pace, or hides it with `undefined`. */
+    pace(now: number | undefined) {
+      if (now === shownPace) return;
+      shownPace = now;
+      paces.hidden = now === undefined;
+      if (now === undefined) return;
+      steps.forEach((step, n) => {
+        step.classList.toggle('lit', PACES[0] + n <= now);
+        step.classList.toggle('on', PACES[0] + n === now);
+      });
+      paceValue.innerHTML = signed(paceWords(now));
     },
     /** Asks for a click or a touch until play starts. */
     playing(on: boolean) {

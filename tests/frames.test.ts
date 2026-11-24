@@ -11,6 +11,7 @@ async function recordedScene(options?: Options) {
   const { root, log } = recordingRoot();
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
   const loam = await createScene(root, surface, options);
+  await loam.later;
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let frame = 0;
   /** Runs frames, and returns how many dispatches they recorded. */
@@ -137,7 +138,7 @@ it('changes Medium’s flight viewport without creating GPU objects', async () =
   expect(log.submissions).toBe(submitted + 96);
 });
 
-it("relists the rings over the coarser maps when an edit patches level 0's", () => {
+it("relists the rings over the coarser maps when an edit patches level 0's, once the laying has compiled", async () => {
   const { root } = recordingRoot();
   const blocks = blocksOf.create();
   const terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing));
@@ -150,7 +151,11 @@ it("relists the rings over the coarser maps when an edit patches level 0's", () 
   expect(stale[1]).toBe(0);
   blocks.set(2, 50, 3, Kind.stone);
   loop.run(2 / 60);
-  // The volume, and the rings of levels 0 to 3, which slide to the coarser maps
-  expect(stale[2]).toBe(0b11111);
+  // Until the laying compiles, the edit goes into the volume alone
+  expect(stale[2]).toBe(0b1);
+  await terrain.later();
+  loop.run(3 / 60);
+  // Then the rings of levels 0 to 3, which slide to the coarser maps
+  expect(stale[3]! & 0b11110).toBe(0b11110);
   terrain.destroy();
 });

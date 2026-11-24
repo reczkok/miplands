@@ -6,7 +6,7 @@
  */
 import { Kind } from './cells.ts';
 import { draw, lightOf, TALL, WIDE, type Light } from './cubes.ts';
-import { paint } from './icons.ts';
+import { paint, signed } from './icons.ts';
 
 /**
  * Each setting's choices, the words for them, what each does, its icon, and whether it is only for
@@ -46,7 +46,12 @@ const GROUPS: Readonly<Record<string, readonly Name[]>> = {
   controls: ['look', 'invert', 'buttons', 'stick'],
 };
 
-const DEFAULTS: Values = { quality: 'high', fps: 60, world: 1, budget: 0, puffs: 'full', look: 1, invert: false, buttons: 1, stick: 'left' };
+/**
+ * A phone, by its coarse pointer and small screen, which a first visit plays at medium with the
+ * world drawn smaller while a frame takes over 12 ms; saved choices and the address still win.
+ */
+const PHONE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 600;
+const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, buttons: 1, stick: 'left' };
 const SAVED = 'loam.options';
 
 /**
@@ -165,7 +170,7 @@ export function create(
         slot.setAttribute('aria-checked', String(n === chosen()));
         slot.tabIndex = n === Math.max(0, chosen()) ? 0 : -1;
       });
-      value.innerHTML = worded(chosen() >= 0 ? setting.words[chosen()]! : (words[name] ?? String(values[name])));
+      value.innerHTML = signed(chosen() >= 0 ? setting.words[chosen()]! : (words[name] ?? String(values[name])));
       if (current === line) say(line);
     };
     if (fixed.has(name)) {
@@ -228,14 +233,6 @@ export function create(
       foot.querySelector('.fps')!.textContent = `${Math.round(fps)} fps`;
     },
   };
-}
-
-/** The value's words, the font's percent and times signs, which read as an X and a small x, drawn on the pixel grid. */
-function worded(words: string) {
-  const sign = (path: string, name = 'sign') => `<svg class="${name}" viewBox="0 0 7 7" shape-rendering="crispEdges" aria-hidden="true"><path d="${path}" fill="currentColor"/></svg>`;
-  return words
-    .replace('%', sign('M0 0h2v2h-2zM5 0h2v1h-2zM4 1h2v1h-2zM3 2h2v1h-2zM2 3h2v1h-2zM1 4h2v1h-2zM0 5h2v1h-2zM0 6h1v1h-1zM5 5h2v2h-2z'))
-    .replace('×', sign('M0 1h2v1h-2zM5 1h2v1h-2zM1 2h2v1h-2zM4 2h2v1h-2zM2 3h3v1h-3zM1 4h2v1h-2zM4 4h2v1h-2zM0 5h2v1h-2zM5 5h2v1h-2z', 'sign times'));
 }
 
 /** Daylight from the upper right scaled by `tint`, a share for each colour. */

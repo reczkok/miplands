@@ -1,14 +1,16 @@
 import * as web from '@typegpu/kit/web';
 import { Kind } from './cells.ts';
 import * as hintsOf from './hints.ts';
+import * as gpu from './gpu.ts';
 import * as optionsOf from './options.ts';
-import { patterns } from './cubes.ts';
+import { KINDS, patterns } from './cubes.ts';
 import { loading, type Stacked } from './loading.ts';
 import { paced } from './pace.ts';
 import { PATTERNS } from './faces.ts';
 import { createScene, FEATURES, QUALITY } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as touchOf from './touch.ts';
+import * as wheelOf from './wheel.ts';
 import * as uiOf from './ui.ts';
 
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'];
@@ -17,6 +19,11 @@ const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
 loading.stage('trees');
+/** The device, asked for while the patterns load, its loss watched from now. */
+const rooted = gpu.requestRoot(['indirect-first-instance', 'timestamp-query', ...FEATURES]).catch((error: unknown) => {
+  gpu.stop(error);
+  throw error;
+});
 /** Whether the page runs from the home screen, which fills the screen without asking. */
 const installed = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
 /**
@@ -51,6 +58,7 @@ const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
 };
 const settings = optionsOf.load(fixed);
+gpu.tell({ quality: settings.quality, budget: settings.budget, world: settings.world });
 let fps = settings.fps;
 /** How many times smaller per side the world is drawn than shown. */
 let upscale: number = QUALITY[settings.quality].upscale;
@@ -101,12 +109,14 @@ const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM:
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
 let resume = () => {};
+/** Sets flight's pace, which a thumb slides; the scene sets it once attached. */
+let pace = (_pace: number) => {};
 /** Writes the frames a second the game draws on the settings' pages, once they are made. */
 let rate = (_fps: number) => {};
 /** The frame times since the rate was last written. */
 let timed = { frames: 0, seconds: 0 };
 const patterned = await patterns(`${import.meta.env.BASE_URL}blocks.png`);
-const ui = uiOf.create(patterned, (kind) => choose(kind), () => resume());
+const ui = uiOf.create(patterned, (kind) => choose(kind), () => resume(), (to) => pace(to));
 ui.select(Kind.soil);
 /** The hours of the evening, when skipping to the morning is offered. */
 const DUSK = [18, 20.5] as const;
@@ -128,16 +138,16 @@ let wisps = 0;
 /** The session's record, which `O` starts and stops, and what the readout says of it until when. */
 let session: ReturnType<typeof sessionOf.create> | undefined;
 let said = { words: '', until: 0 };
-/** Flight's speed as last shown, which the readout shows for a while after it changes or flight begins. */
-let flown = { speed: 0, until: 0 };
+/** The wheel's turns, which pick the hotbar's blocks. */
+const turns = wheelOf.create();
 
 web.host(
   createScene,
-  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
+  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
   {
     canvas,
     schedule: paced(() => fps),
-    optionalFeatures: ['indirect-first-instance', 'timestamp-query', ...FEATURES],
+    root: await rooted,
     size: profiling ? { width: profiledWidth, height: profiledHeight } : undefined,
 
     attach(stage) {
@@ -181,6 +191,10 @@ web.host(
           ui.tell(brushes.toggle() ? 'Brushes' : 'Brushes off');
         }],
       };
+      pace = (to) => {
+        player.setPace(to);
+        used('speed');
+      };
       choose = (kind) => {
         recorder.act('select', kind);
         scene.select(kind);
@@ -200,6 +214,8 @@ web.host(
       };
       /** What a key does as it goes down, from the keyboard or a thumb. */
       const press = (code: string, shift = false) => {
+        // - and = slow and speed flight
+        if ((code === 'Minus' || code === 'Equal') && player.flying) pace(player.pace + (code === 'Equal' ? 1 : -1));
         if (code === 'BracketLeft' || code === 'BracketRight') {
           scene.pace = Math.min(64, scene.pace * (code === 'BracketRight' ? 2 : 0.5));
           return ui.tell(scene.pace === 1 ? 'Time at its own pace' : `Time ×${scene.pace}`);
@@ -251,10 +267,9 @@ web.host(
             brushes.turn(event.deltaY || event.deltaX, event.shiftKey ? 'strength' : 'radius');
             return;
           }
-          if (!player.flying) return;
+          // Down picks the next block in the hotbar, up the one before, as the number keys do
           event.preventDefault();
-          player.scroll(event.deltaY);
-          used('speed');
+          if (live()) turns.scroll(event.deltaY);
         },
         { ...listen, passive: false },
       );
@@ -405,6 +420,9 @@ web.host(
     },
 
     onFrame({ scene, root }, frame) {
+      const turned = turns.step();
+      if (turned) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], turned));
+      ui.pace(scene.player.flying ? scene.player.pace : undefined);
       // The rate the settings show, over half a second while they are open
       timed = ui.reading ? { frames: timed.frames + 1, seconds: timed.seconds + frame.dt } : { frames: 0, seconds: 0 };
       if (timed.seconds >= 0.5) {
@@ -437,10 +455,9 @@ web.host(
         gliding: body.gliding,
         flying: body.flying,
         dusk: hour >= DUSK[0] && hour < DUSK[1],
-        touch: touching,
       });
       if (frame.index % 3 === 0) {
-        const untried = hints.untried(touching);
+        const untried = hints.untried();
         ui.hint(prompt, step, untried, hints.finished);
         ui.hour(hour, days);
         const { towards } = scene.day;
@@ -450,6 +467,7 @@ web.host(
 
       if (!readied && scene.blocks.ready && enter) {
         readied = true;
+        gpu.loaded();
         loading.ready(enter);
         if (profiling) loading.skip();
       }
@@ -473,9 +491,7 @@ web.host(
       } else session!.now = frame.time;
       if (frame.index % 15 !== 0) return;
       const { player } = scene;
-      const speed = player.flying ? Math.round(player.speed) : 0;
-      if (speed !== flown.speed) flown = { speed, until: performance.now() + 2500 };
-      const flight = speed > 0 && (stats || performance.now() < flown.until) ? `${speed} cells/s · ` : '';
+      const flight = stats && player.flying ? `${Math.round(player.speed)} cells/s · ` : '';
       const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
       const note = performance.now() < said.until ? `${said.words} · ` : '';
       const { frozen } = scene;
@@ -506,6 +522,7 @@ web.host(
     },
 
     onError(error) {
+      gpu.stop(error);
       readout.hidden = false;
       readout.textContent = String(error);
     },

@@ -34,20 +34,15 @@ export async function bench(loam: Loam, debug: GpuDebug, options: { names?: read
       if (view.fly) {
         loam.player.keys.add('KeyW');
         loam.player.keys.add('AltLeft');
-        // Three notches up from 45 with the fast key held: about 440 cells a second
-        for (let n = 0; n < 3; n++) {
-          loam.player.scroll(-120);
-          await wait(100);
-        }
+        // One pace up with the fast key held: ten times flight's speed
+        loam.player.setPace(1);
+        await wait(300);
         await wait(1500);
       }
       const measured = await debug.measure({ seconds, dt: 1 / 60, detail: 'pass' }).catch(() => undefined);
       const speed = loam.player.speed;
       loam.player.keys.clear();
-      if (view.fly) for (let n = 0; n < 3; n++) {
-        loam.player.scroll(120);
-        await wait(100);
-      }
+      if (view.fly) loam.player.setPace(0);
       if (!measured?.gpu) {
         lines.push(`${view.name} r${round}: untimed`);
         continue;

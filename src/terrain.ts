@@ -252,7 +252,13 @@ export interface Editor {
   readonly bedded: readonly (readonly [number, number])[];
   /** The keys of the tiles edited since the upload before this frame's. */
   readonly edited: readonly number[];
+  /** Compiles what puts edits into the volume, which the first frames need. */
   initAsync(): Promise<unknown>;
+  /**
+   * Compiles what derives, beds and lays tiles, with `also`, which reads what they list: until it
+   * has, uploads put edits into the volume and keep what they change, and the levels' moves, waiting.
+   */
+  later(also: readonly pipelines.Warmable[]): Promise<void>;
   destroy(): void;
 }
 
@@ -754,6 +760,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   });
   /** Where the volume's corner and floor stood when it was last generated, x, z and floor. */
   const generatedAt = [Number.NaN, Number.NaN, Number.NaN];
+  /** Whether the kernels that fill only the moved tiles and slide the volume have compiled, which `later` does. */
+  let tiled = false;
 
   const voxels = volume.as('readonly');
   /** The kind of a cell of the volume, from its corner and floor. */
@@ -1238,7 +1246,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
 
       let pass = frame.encoder.beginComputePass();
       if (moved || counts.patches) {
-        const count = whole || counts.patches || counts.edits || counts.landed ? 0 : uploadTiles(moved);
+        const count = !tiled || whole || counts.patches || counts.edits || counts.landed ? 0 : uploadTiles(moved);
         if (count) {
           fillTiles.with(pass).dispatchWorkgroups(count);
           shapeTiles.with(pass).dispatchWorkgroups(count);
@@ -1251,7 +1259,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         // A move that keeps the floor and the land as generated slides the cells it keeps
         const [x, z] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
         const [dx, dz] = [x - generatedAt[0]!, z - generatedAt[1]!];
-        const slid = floor === generatedAt[2] && (whole & 1) === 0 && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME;
+        const slid = tiled && floor === generatedAt[2] && (whole & 1) === 0 && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME;
         if (slid) {
           slide.write(d.vec2i(dx / 4, dz));
           scrollVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
@@ -1417,7 +1425,18 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     },
 
     // Compiled a few at a time, so a loading screen keeps its frames
-    initAsync: () => pipelines.compile([fillMaps, fillTiles, shape, shapeTiles, release, fillVolume, scrollVolume, raise, shelter, ...(editor ? [editor] : [])]),
+    initAsync: () => pipelines.compile([fillMaps, shape, fillVolume, raise, shelter, ...(editor ? [editor] : [])]),
+    /**
+     * Compiles what the first frames do without: the moves that fill only the tiles and slide the
+     * volume, which fill all of them until then, and the editor's laying, with what frees its lists.
+     */
+    later: () =>
+      Promise.all([
+        pipelines.compile([fillTiles, shapeTiles, scrollVolume]).then(() => {
+          tiled = true;
+        }),
+        editor?.later([release]),
+      ]).then(() => undefined),
 
     destroy() {
       for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, tiles, volume, generated, roofs, grounds, shelters, far]) made.destroy();

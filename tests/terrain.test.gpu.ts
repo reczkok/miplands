@@ -29,6 +29,7 @@ async function wordsOf(root: TgpuRoot, buffer: TgpuBuffer<never>) {
 async function filledAlong(root: TgpuRoot, path: readonly (readonly [number, number])[]) {
   const terrain = terrainOf.create(root);
   await terrain.initAsync();
+  await terrain.later();
   const moves: number[] = [];
   const loop = frames.create(root, (frame) => {
     const [x, z] = path[moves.length]!;
@@ -78,6 +79,7 @@ it('lays bricks of every width, of rules past a palette and an opening over the 
   let editor!: ReturnType<typeof editorOf.create>;
   const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { size: 8192 })));
   await terrain.initAsync();
+  await terrain.later();
   const eye = [4096 + 8, 220, -2048 + 8];
   const loop = frames.create(root, (frame) => {
     blocks.work();
@@ -163,6 +165,7 @@ async function edited(eye: number[], pooled?: number) {
     return (editor = editorOf.create(root, blocks, editing, { pooled }));
   });
   await terrain.initAsync();
+  await terrain.later();
   const loop = frames.create(root, (frame) => {
     blocks.work();
     terrain.record(frame, eye[0]!, eye[1]!, eye[2]!);

@@ -157,6 +157,35 @@ it('keeps a tower on the GPU, near and in the far levels, when the player leaves
   shot.destroy();
 });
 
+it('takes a tower and a blast at spawn into the volume before the laying compiles, and lays them once it has', async () => {
+  let open!: () => void;
+  const after = new Promise<void>((resolve) => (open = resolve));
+  const shot = await stage(320, 180, { early: true, after });
+  const { loam } = shot;
+  const { blocks, player, terrain } = loam;
+  for (let n = 0; n < 40 && !blocks.ready; n++) await shot.run(1);
+  const x = Math.floor(player.position[0]) + 3;
+  const z = Math.floor(player.position[2]);
+  const columnAt = async () => {
+    const map = await terrain.maps.read();
+    const origin = terrain.origins[0]!;
+    return map[(z - origin.y) * SPAN + (x - origin.x)]!;
+  };
+  const generated = await columnAt();
+  const tower = buildTower(loam, x, z, 6);
+  loam.blast([x - 5.5, blocks.ground(x - 6, z), z + 0.5], 3);
+  await shot.run(3);
+  expectTowerBoundary(await terrain.volume.read(), tower);
+  expect(await columnAt()).toBe(generated);
+
+  open();
+  await loam.later;
+  await shot.run(3);
+  expect(await columnAt()).toBe(tower.top | (Kind.stone << KIND_SHIFT));
+  expectTowerBoundary(await terrain.volume.read(), tower);
+  shot.destroy();
+});
+
 /** The faces ring level `level` listed when its count was last read back: each one's corner, height, direction, flags and size. */
 async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number) {
   const { root, loam } = shot;

@@ -20,14 +20,12 @@ it('loses no face in any ring over the woods or flying fast over them', async ()
     await shot.run(4);
     found.push(lost(name));
   }
-  // The player's own fast flight, as the perf bench flies it: about 440 cells a second
+  // The player's own fast flight, as the perf bench flies it: ten times flight's speed
   await place(shot, { name: 'fast', hour: 17.3, at: [3670, -2894], lift: 30, yaw: 0.85, pitch: -0.15 });
   loam.player.keys.add('KeyW');
   loam.player.keys.add('AltLeft');
-  for (let n = 0; n < 3; n++) {
-    loam.player.scroll(-120);
-    await shot.run(6);
-  }
+  loam.player.setPace(1);
+  await shot.run(18);
   const most = loam.stats().lost.map(() => 0);
   for (let n = 0; n < 360; n++) {
     await shot.run(1);
