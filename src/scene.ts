@@ -47,6 +47,7 @@ import * as foliage from './foliage.ts';
 import * as skyOf from './sky.ts';
 import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
+import * as causticsOf from './caustics.ts';
 import * as wispsOf from './wisps.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
@@ -60,8 +61,6 @@ const RUSHING = [12, 55] as const;
 const TUCK_NARROWS = 0.16;
 /** How much wider the view kicks out as a caught wisp's surge starts, on wings and on foot. */
 const KICK = [0.34, 0.12] as const;
-/** How much harder the wind streaks past the eye at the start of a caught wisp's surge: a gust, not a rush. */
-const SURGE_GUST = 0.25;
 /** How far the camera banks for each radian a second the view turns on open wings, and at most. */
 const BANK = 0.14;
 const BANKED = 0.4;
@@ -116,11 +115,6 @@ const SPRAY = { rate: 5, full: 3, near: 90 };
 const POOL_LIGHT = { count: 3, intensity: 260, full: 120, reach: 14, height: 4, every: 0.25 };
 /** A blast into a volcano's hot rock lets lava well up from its floor, in cells a second, for a while. */
 const BLEEDS = { rate: 2.5, seconds: 10 };
-/**
- * Device features the game asks for where the adapter has them, which shaders test with
- * `std.extensionEnabled('f16' | 'subgroups')`, each with a fallback for devices without.
- */
-export const FEATURES = ['shader-f16', 'subgroups'] as const satisfies readonly GPUFeatureName[];
 export const FAR = 40000;
 /** How many times per side TAA resolves the drawn world up when it is not drawn at full size. */
 export const UPSCALE = 1.5;
@@ -237,6 +231,8 @@ export interface Options {
   readonly blocks?: readonly images.Picture[];
   /** Records the fades' coverage after the land, into `probeMin` and `probeSum`, for tests. Default off. */
   readonly coverage?: boolean;
+  /** Hangs shafts of sunlight in the water under its surface. Default on. */
+  readonly shafts?: boolean;
   /**
    * How many times smaller per side the world is drawn than the surface: 1, `UPSCALE`, or more,
    * when TAA resolves it `UPSCALE` times larger and the finish scales that up. Default 1.
@@ -477,7 +473,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
   if (options.smooth === false) aa.enable(false);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline, nearest: screen.textures.nearest });
-  const sea = waterOf.create(root, land(), terrain, time, sheet, fluid, shown, faces);
+  const caustics = causticsOf.create(root);
+  const sea = waterOf.create(root, land(), terrain, time, sheet, fluid, shown, faces, caustics, { shafts: options.shafts !== false });
   // What the land, lava, sea and vapour draw reads noise's gradients from, not hashes, repeating
   // every so many cells of noise
   const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
@@ -652,7 +649,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, sea, faces, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
+  await pipelines.compile([terrain, fluid, falls, caustics, sea, faces, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
     onProgress: (share) => options.progress?.('shaders', share),
   });
   const compiled = options.stats ? performance.now() - compiling : 0;
@@ -708,7 +705,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const direction: [number, number, number] = [0, 0, 0];
   const up = [0, 1, 0];
   /** The wind's velocity past the eye, and none. */
-  const gust = [0, 0, 0];
   const calm = [0, 0, 0] as const;
   /** The direction towards the light at an hour, the frame's own from the day's last update. */
   const towardsAt = (hour: number) => (hour === day.hour ? day.towards : skyOf.towards(hour));
@@ -728,6 +724,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number; fades: number; intensity: number; heat?: boolean }[] = [];
   let shake = 0;
   let blasted = 0;
+  /** The last frame the terrain's levels moved, its rings went stale or the volume scrolled, for a record of a lost device. */
+  let streamed = { at: Number.NaN, moved: 0, stale: 0, scrolled: 0 };
   /** Big charges' craters being shaped while they fall, by charge, and whether one is carving. */
   const shaping = new Map<blastsOf.Charge, { steps: Generator<void, blocksOf.Shape[]>; shapes?: blocksOf.Shape[] }>();
   let carving = 0;
@@ -1233,8 +1231,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     showing.depths[1] = (-near * FAR) / (FAR - near);
     shown.patch(showing);
 
-    for (let n = 0; n < 3; n++) gust[n] = velocity[n]! * (1 + SURGE_GUST * player.surge);
-    effects.wind(eye, gliding ? gust : calm, skimmed);
     effects.trail(eye, gliding ? velocity : calm, player.surge);
     birds.update(frame.dt, eye[0], eye[2]);
     effects.record(frame, player.position, dark);
@@ -1282,8 +1278,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     const centre = holding ?? eye;
     const { stale, moved, wet, strips, edited, scrolled } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    if (moved || stale || scrolled) streamed = { at: performance.now(), moved, stale, scrolled };
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2]);
+    caustics.record(frame);
     sea.record(frame, wet, moved, eye, strips);
     const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
@@ -1503,6 +1501,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
     /** Resolves once what compiles behind the first frames has: edits lay, blasts smoke and the brushes' ring shows. */
     later,
+    /** The terrain's last streaming and the work still going on, as short words for a record. */
+    doing: () => ({
+      streaming: `moved ${streamed.moved.toString(2)}, stale ${streamed.stale.toString(2)}, scrolled ${streamed.scrolled} ${((performance.now() - streamed.at) / 1000).toFixed(1)} s ago`,
+      busy: `blasts ${blasted}, carving ${carving}, stamping ${blocks.working ? 'on' : 'off'}, bursts ${bursts.length}, water awake ${fluid.pooled.awake}`,
+    }),
     stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached, budgeted: budget ? budgeted?.scale : undefined }),
 
     /** The names of the main pass's parts, in drawing order. */
@@ -1540,7 +1543,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, caustics, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

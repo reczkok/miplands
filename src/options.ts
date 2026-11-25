@@ -7,6 +7,7 @@
 import { Kind } from './cells.ts';
 import { draw, lightOf, TALL, WIDE, type Light } from './cubes.ts';
 import { paint, signed } from './icons.ts';
+import { PHONE, VIEW_DEFAULT, WATER_DEFAULT } from './reach.ts';
 
 /**
  * Each setting's choices, the words for them, what each does, its icon, and whether it is only for
@@ -20,6 +21,20 @@ const SETTINGS = {
     words: ['Low', 'Medium', 'High', 'Max'],
     tells: ['the world at half size, without twigs or falling leaves', 'the world at two thirds, without twigs or falling leaves', 'the world at two thirds, with twigs and falling leaves', 'the world at full size, every twig and falling leaf'],
     stacks: true,
+  },
+  view: {
+    label: 'View distance',
+    icon: 'far',
+    values: [1, 1.5, 2],
+    words: ['1×', '1.5×', '2×'],
+    tells: ['the land’s detail steps down as near as it comes, the lightest on the GPU', 'the land’s detail steps down half again as far out, from the next load', 'the land’s detail steps down twice as far out, from the next load'],
+  },
+  water: {
+    label: 'Water',
+    icon: 'drop',
+    values: [1, 2, 4],
+    words: ['1×', '2×', '4×'],
+    tells: ['water and lava run at their own pace and rest a short way past you, the lightest on the GPU', 'water and lava run twice as fast, and from the next load a flood runs on twice as far past you', 'water and lava run four times as fast, and from the next load a flood runs on four times as far past you'],
   },
   fps: { label: 'Frame rate', icon: 'clock', values: [30, 60, 0], words: ['30', '60', 'Max'], tells: ['thirty frames a second, a cooler device', 'sixty frames a second', 'as many frames as the screen shows'] },
   world: { label: 'Resolution', icon: 'grid', values: [0.75, 0.9, 1], words: ['75%', '90%', '100%'], tells: ['the world drawn at three quarters, then stretched', 'the world drawn at nine tenths, then stretched', 'the world drawn at the quality’s full size'] },
@@ -42,16 +57,15 @@ export type Values = { -readonly [K in Name]: Settings[K]['values'][number] };
 
 /** The book's pages of settings, by their tabs' names. */
 const GROUPS: Readonly<Record<string, readonly Name[]>> = {
-  graphics: ['quality', 'fps', 'world', 'budget', 'puffs'],
+  graphics: ['quality', 'view', 'water', 'fps', 'world', 'budget', 'puffs'],
   controls: ['look', 'invert', 'buttons', 'stick'],
 };
 
 /**
- * A phone, by its coarse pointer and small screen, which a first visit plays at medium with the
- * world drawn smaller while a frame takes over 12 ms; saved choices and the address still win.
+ * The first visit's settings: on a phone, medium, the nearest View distance, today's water, and
+ * the world drawn smaller while a frame takes over 12 ms; saved choices and the address still win.
  */
-const PHONE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 600;
-const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, buttons: 1, stick: 'left' };
+const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', view: VIEW_DEFAULT, water: WATER_DEFAULT, fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, buttons: 1, stick: 'left' };
 const SAVED = 'loam.options';
 
 /**

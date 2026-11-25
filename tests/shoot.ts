@@ -9,7 +9,7 @@ import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
 import { VOLUME } from '../src/cells.ts';
 import { PATTERNS } from '../src/faces.ts';
-import { createScene, FEATURES, SPAWN, type Loam, type Options } from '../src/scene.ts';
+import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
 import { SPAN } from '../src/terrain.ts';
 import { hover, type View } from '../src/views.ts';
 
@@ -239,15 +239,10 @@ export async function stage(width: number, height: number, options?: Options & {
 }) {
   const { seeded = process.env.SEEDED === '1', frameTiming, early = false, ...sceneOptions } = options ?? {};
   if (seeded) seedStage();
-  // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; WITHOUT,
-  // `,`-separated, leaves out features the game asks for, to time a fallback; BUDGET, in
+  // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; BUDGET, in
   // milliseconds, is the page's `?budget=`, which times passes
-  const without = process.env.WITHOUT?.split(',') ?? [];
   const root = await gpuRoot({
-    optionalFeatures: [
-      ...FEATURES.filter((feature) => !without.includes(feature)),
-      ...(process.env.BUDGET ? (['timestamp-query'] as const) : []),
-    ],
+    optionalFeatures: process.env.BUDGET ? ['timestamp-query'] : [],
     ...(process.env.DAWN_FLAGS ? { dawn: process.env.DAWN_FLAGS.split(';') } : {}),
   });
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });

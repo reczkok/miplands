@@ -3,11 +3,12 @@ import { Kind } from './cells.ts';
 import * as hintsOf from './hints.ts';
 import * as gpu from './gpu.ts';
 import * as optionsOf from './options.ts';
+import { VIEW, VIEWS, WATER, WATER_STEPS } from './reach.ts';
 import { KINDS, patterns } from './cubes.ts';
 import { loading, type Stacked } from './loading.ts';
 import { paced } from './pace.ts';
 import { PATTERNS } from './faces.ts';
-import { createScene, FEATURES, QUALITY } from './scene.ts';
+import { createScene, QUALITY } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as touchOf from './touch.ts';
 import * as wheelOf from './wheel.ts';
@@ -20,7 +21,7 @@ const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
 loading.stage('trees');
 /** The device, asked for while the patterns load, its loss watched from now. */
-const rooted = gpu.requestRoot(['indirect-first-instance', 'timestamp-query', ...FEATURES]).catch((error: unknown) => {
+const rooted = gpu.requestRoot(['indirect-first-instance', 'timestamp-query']).catch((error: unknown) => {
   gpu.stop(error);
   throw error;
 });
@@ -52,13 +53,15 @@ const fpsAsked = query.get('fps');
  */
 const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   quality: preset ?? (profiling ? 'max' : undefined),
+  view: VIEWS.find((view) => view === Number(query.get('view'))) ?? (profiling ? 1 : undefined),
+  water: WATER_STEPS.find((water) => water === Number(query.get('water'))) ?? (profiling ? 1 : undefined),
   fps: fpsAsked === 'max' ? 0 : Number(fpsAsked) > 0 ? Number(fpsAsked) : profiling ? 0 : undefined,
   world: worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : profiling ? 1 : undefined,
   budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
   puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
 };
 const settings = optionsOf.load(fixed);
-gpu.tell({ quality: settings.quality, budget: settings.budget, world: settings.world });
+gpu.tell({ quality: settings.quality, view: VIEW, water: WATER, budget: settings.budget, world: settings.world });
 let fps = settings.fps;
 /** How many times smaller per side the world is drawn than shown. */
 let upscale: number = QUALITY[settings.quality].upscale;
@@ -115,6 +118,8 @@ let pace = (_pace: number) => {};
 let rate = (_fps: number) => {};
 /** The frame times since the rate was last written. */
 let timed = { frames: 0, seconds: 0 };
+/** The last frames' times in milliseconds, for a record of a lost device. */
+const lately: number[] = [];
 const patterned = await patterns(`${import.meta.env.BASE_URL}blocks.png`);
 const ui = uiOf.create(patterned, (kind) => choose(kind), () => resume(), (to) => pace(to));
 ui.select(Kind.soil);
@@ -166,6 +171,16 @@ web.host(
       const live = () => locked() || touching;
 
       const { brushes, player } = scene;
+      gpu.watchGame(() => {
+        const { budgeted } = scene.stats();
+        return {
+          place: player.position.map(Math.round).join(', '),
+          moving: player.flying ? `flying at pace ${player.pace}, ${Math.round(player.speed)} cells/s` : player.gliding ? 'gliding' : player.swimming ? 'swimming' : 'on foot',
+          scale: budgeted === undefined ? undefined : `${Math.round(budgeted * 100)}%`,
+          frames: lately.join(' '),
+          ...scene.doing(),
+        };
+      });
       const lift = () => {
         if (!brushes.stroking) return;
         recorder.act('lift');
@@ -203,9 +218,11 @@ web.host(
       /** Digs, or places with `inverse`, or starts a brush stroke; false for a stroke, which a held press does not repeat. */
       const use = (inverse: boolean) => {
         if (brushes.on) {
+          gpu.did('brush');
           brushes.press(inverse);
           return false;
         }
+        gpu.did(inverse ? 'place' : 'dig');
         recorder.act(inverse ? 'place' : 'dig');
         if (inverse) scene.place();
         else scene.dig();
@@ -224,6 +241,7 @@ web.host(
         if (command) {
           const [act, run] = command;
           recorder.act(act);
+          gpu.did(act);
           run();
         }
         const verb = VERBS[code];
@@ -358,6 +376,7 @@ web.host(
             upscale = QUALITY[settings.quality].upscale;
             return scene.setQuality(QUALITY[settings.quality]);
           }
+          if (name === 'water') scene.fluid.speed = settings.water;
           if (name === 'fps') fps = settings.fps;
           if (name === 'world') scene.setWorld(settings.world);
           if (name === 'budget') scene.setBudget(settings.budget || undefined);
@@ -420,6 +439,8 @@ web.host(
     },
 
     onFrame({ scene, root }, frame) {
+      lately.push(Math.round(frame.dt * 1000));
+      if (lately.length > 12) lately.shift();
       const turned = turns.step();
       if (turned) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], turned));
       ui.pace(scene.player.flying ? scene.player.pace : undefined);

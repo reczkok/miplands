@@ -19,7 +19,9 @@ import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gull
 import { groundKind, HANDLES, hiddenBy, LEVELS, levelReach, LOOKS, MARGIN, overhead, SPAN, STEP, type Terrain, WATERS } from './terrain.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { BRIGHTEST, leafTile, PIXELS } from './leaftile.ts';
+import { VIEW } from './reach.ts';
 import * as recipesOf from './recipes.ts';
+import { off } from './suspects.ts';
 
 /** The volume, then each level's ring. */
 export const REGIONS = LEVELS + 1;
@@ -55,11 +57,15 @@ const TILE_PAGES = 32;
  */
 const CAPACITIES = [9 << 15, 9 << 15, 13 << 15, 25 << 15, 45 << 15, 1 << 18, 1 << 18, 1 << 18, 1 << 18].map(
   // A ring's tile fills whole pages, half its last one left empty on average
-  (count, region) => (region === 0 ? count : count + (SPAN / 8) ** 2 * PAGE),
+  (count, region) => (region === 0 ? count : Math.ceil((count * VIEW * VIEW) / PAGE) * PAGE + (SPAN / 8) ** 2 * PAGE),
 );
 /** Where each region's faces start in the list. */
 export const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).reduce((sum: number, count) => sum + count, 0));
 const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1]!;
+/** The rings' faces in view are listed in this many groups, each with room for every ring's face. */
+const IN_VIEW_GROUPS = 6;
+/** The largest buffer the land binds, its rings' faces in view, which a far View distance takes past WebGPU's default limits. */
+export const LARGEST_BINDING = IN_VIEW_GROUPS * (LISTED - STARTS[1]!) * 4;
 const STARTS_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), STARTS);
 const CAPACITIES_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), [...CAPACITIES]);
 /** Where each region's pages start, from level 0's ring's first, then the rings' pages in all. */
@@ -79,8 +85,8 @@ export const CASTS = ((SPAN / 2) << (CASTING - 2)) - (STEP << (CASTING - 2)) * 0
  * level's cells from the eye for `FADING` more the two trade pixels: whichever way the levels
  * have stepped, both are there across the band.
  */
-export const FADE = 96;
-export const FADING = 18;
+export const FADE = 96 * VIEW;
+export const FADING = 18 * VIEW;
 /**
  * How far land `reach` from the eye has faded out of `level` towards the next coarser, 0 to 1:
  * the two trade pixels between. The land's rings and the water's levels both read it.
@@ -191,6 +197,17 @@ const Cluster = d.struct({ low: d.vec3i, paged: d.u32, high: d.vec3i, count: d.u
 /** How many tiles a side, and in all, each ring's map holds. */
 const RING_SIDE = SPAN / 8;
 const RING_TILES = RING_SIDE * RING_SIDE;
+/** A tile's place along a ring's side, wrapped as a scroll keeps it: by a mask while the side is a power of two. */
+const wrapRing =
+  (RING_SIDE & (RING_SIDE - 1)) === 0
+    ? (along: number) => {
+        'use gpu';
+        return along & (RING_SIDE - 1);
+      }
+    : (along: number) => {
+        'use gpu';
+        return ((along % RING_SIDE) + RING_SIDE) % RING_SIDE;
+      };
 /** How many faces a ring's tile gathers before it lists them, and whether a kernel gathers them. */
 const STAGE = 768;
 const STAGED = tgpu.slot(false);
@@ -315,7 +332,7 @@ const leafTileOf = (at: d.v3f, uv: d.v2f, facing: d.v3f) => {
  * Over this many of its cells before a level starts to fade into the next, its land's look turns
  * to the coarser level's, so the two trade pixels that look alike.
  */
-const PARENT = 24;
+const PARENT = 24 * VIEW;
 
 /** How far a smooth region's land at `reach` from the eye has turned into the coarser level's before it fades, the last region apart. */
 export const turnedIn = (region: number, reach: number) => {
@@ -721,7 +738,8 @@ export function create(
   const countIn = (block: number, top: number) => {
     'use gpu';
     if (block === 0) return std.select(d.u32(0), d.u32(1), top > 0);
-    return map.$[block] & 0xffff;
+    // A column holds a run a storey at most; a broken block's count would loop on
+    return std.min(map.$[block] & 0xffff, STOREYS);
   };
   /** Run `i` of a cell's column, from its block or its top and kind alone. */
   const runIn = (block: number, column: number, i: number) => {
@@ -1133,7 +1151,7 @@ export function create(
     'use gpu';
     const origin = where.$.levels[level].xy;
     const world = d.vec2i(std.intdiv(origin.x, d.i32(8) << level), std.intdiv(origin.y, d.i32(8) << level)) + tile;
-    return d.u32(world.y & (RING_SIDE - 1)) * RING_SIDE + d.u32(world.x & (RING_SIDE - 1));
+    return d.u32(wrapRing(world.y)) * RING_SIDE + d.u32(wrapRing(world.x));
   };
   /**
    * Whether a level's map tile keeps the faces it listed as the level scrolls: its columns, and
@@ -1369,7 +1387,7 @@ export function create(
           }
         }
       }),
-    });
+    }).$name(trees ? 'listTrees' : 'listLand');
   };
   const listLand = ringsOf(false);
   const listTrees = ringsOf(true);
@@ -1402,7 +1420,7 @@ export function create(
         const origin = where.$.levels[level].xy;
         const slot = d.vec2i(d.i32(index % RING_SIDE), d.i32(std.intdiv(index, RING_SIDE) % RING_SIDE));
         const first = d.vec2i(std.intdiv(origin.x, d.i32(8) << level), std.intdiv(origin.y, d.i32(8) << level));
-        const tile = d.vec2i((slot.x - first.x) & (RING_SIDE - 1), (slot.y - first.y) & (RING_SIDE - 1));
+        const tile = d.vec2i(wrapRing(slot.x - first.x), wrapRing(slot.y - first.y));
         if (keepsTile(level, tile)) return;
         const base = PAGES_FROM.$[region];
         for (let k = d.u32(0); k < clustersOut.$[index].paged; k++) {
@@ -1858,8 +1876,9 @@ export function create(
    * corner reads the land around it, and most of each ring lies out of view.
    */
   const inView = liveLists.create(root, {
-    capacity: LISTED - STARTS[1]!,
-    groups: 6,
+    // Every ring face fits a group; `lean` keeps half, as no view sees half of them
+    capacity: (LISTED - STARTS[1]!) / (off.has('lean') ? 2 : 1),
+    groups: IN_VIEW_GROUPS,
     label: 'rings in view',
   });
   const lanes = inView.workgroupSize;
@@ -1958,7 +1977,7 @@ export function create(
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       const group = id.y;
-      const count = inView.count(group);
+      const count = std.min(inView.count(group), inView.capacity);
       const runs = std.intdiv(count + CHUNK - 1, CHUNK);
       if (id.x === 0) viewRuns.$[group * 5 + 1] = runs;
       const row = count + id.x;
@@ -2792,7 +2811,7 @@ export function create(
   const countCasters = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      const count = castersIn.count(0);
+      const count = std.min(castersIn.count(0), castersIn.capacity);
       const runs = std.intdiv(count + CHUNK - 1, CHUNK);
       if (id.x === 0) castRuns.$[1] = runs;
       const row = count + id.x;

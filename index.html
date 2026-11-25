@@ -395,8 +395,17 @@
         pointer-events: auto;
         opacity: 0.85;
       }
+      /* By thumb, a gear under the book's tab */
       body.touch #esc {
-        display: none;
+        bottom: auto;
+        top: calc(var(--top) + 120px);
+        right: max(var(--right), 14px);
+        padding: 8px;
+        opacity: 1;
+      }
+      body.touch #esc i[data-i] {
+        width: 22px;
+        height: 22px;
       }
       #esc:focus-visible,
       #tab:focus-visible {
@@ -890,7 +899,9 @@
         color: var(--glow);
         white-space: nowrap;
       }
-      body.touch #hotbar {
+      /* Above the thumbs' layer, which covers the screen to take the stick and the look */
+      body.touch :is(#hotbar, #tab, #esc) {
+        z-index: 1;
         pointer-events: auto;
       }
       #turn {
@@ -1049,7 +1060,7 @@
       <p id="told" class="ink" aria-live="polite"></p>
       <p id="label" class="ink gone"></p>
       <div id="hotbar" class="ink"></div>
-      <button id="esc" class="ink" type="button" aria-controls="book"><b class="key">Esc</b>options</button>
+      <button id="esc" class="ink" type="button" aria-controls="book" aria-label="options"><b class="key desk">Esc</b><span class="desk">options</span><i class="thumb" data-i="gear"></i></button>
       <button id="tab" class="ink" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span></span></button>
       <div id="touch" hidden>
         <div id="safe"></div>

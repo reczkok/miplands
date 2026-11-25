@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { Mode } from '../src/blocks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
+import { MARGIN } from '../src/terrain.ts';
 import { landed } from './shoot.ts';
 
 const mod = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
@@ -234,7 +235,7 @@ it('keeps a roofed column past the window at its roof, so no space overfills as 
   const settled = origin();
   // A basin seven across on a one-cell roof over a cavern four high, a shaft between them; its
   // fourth column is the first of the tile that leaves the window as it moves back a tile
-  const [x0, z0] = [settled + 64 + VOLUME - 20, ez];
+  const [x0, z0] = [settled + MARGIN + VOLUME - 20, ez];
   let ground = -Infinity;
   for (let i = 0; i < 7; i++) for (let k = 0; k < 7; k++) ground = Math.max(ground, loam.blocks.ground(x0 + i, z0 + k));
   loam.player.position[1] = ground + 30;

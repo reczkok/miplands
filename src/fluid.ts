@@ -6,8 +6,13 @@ import { FALL } from './falls.ts';
 import { placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tileKey } from './bricks.ts';
 import { Kind, LEVEL, SEA, STOREYS, VOLUME, woody } from './cells.ts';
 import { heightOf, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
+import { WATER } from './reach.ts';
 import { AWAKE, MARGIN, RECORD, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
-/** The sim's step, how hard a difference of surfaces drives a flow, and how much of a flow lasts a step. */
+/**
+ * The sim's step, how hard a difference of surfaces drives a flow, and how much of a flow lasts a
+ * step. The steps run `speed` times 60 a second, each still `STEP` long, so the water and lava move
+ * that many times as fast.
+ */
 const STEP = 1 / 60;
 const PULL = 30;
 const KEEPS = 0.985;
@@ -61,7 +66,7 @@ const RING = 4096;
 const TILE = 16;
 /** The side of the square of columns about the player read back every frame, in columns. */
 const PROBED = 8;
-/** Seconds of steps a pour waits for a tile it reaches to be stepped before it is dropped. */
+/** Seconds a pour waits for a tile it reaches to be stepped before it is dropped. */
 const WAITS = 30;
 /** Pours running at once. */
 const POURS = 16;
@@ -120,6 +125,11 @@ const Awake = d.struct({ tile: d.vec2i, slot: d.u32, fresh: d.u32, sides: d.vec4
 /** Of `Awake.edited`: a bit for each side whose tile's land was edited, then one for the tile's own. */
 const EDITED = 16;
 const Far = d.struct({ tiles: d.arrayOf(Awake, AWAKE) });
+/**
+ * Storage buffers the far kernels bind at once: past a uniform's 64 KiB, as at the farthest Water
+ * step, the awake tiles' entries go into storage too, one past the 8 a stage every GPU allows.
+ */
+export const STORAGE_BUFFERS = d.sizeOf(Far) <= 65536 ? 8 : 9;
 /** The window's tiles with one more each way, by their place from its least tile less one. */
 const AROUND = TILES + 2;
 /** What lies past each tile about the window, as `Awake.sides` gives it, and its water's slot where it has one. */
@@ -443,7 +453,7 @@ interface Running {
   hot: boolean;
   top: number;
   left: number;
-  /** Seconds of steps it has been held back for, since it last ran. */
+  /** Seconds it has been held back for, since it last ran. */
   held: number;
   y: number;
   dropped?: () => unknown;
@@ -465,7 +475,12 @@ const pouredStep = (rate: number, top: number, ground: number, water: number) =>
 };
 
 export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32>) {
-  const sim = clock.fixedStep({ step: STEP, maxSteps: 3 });
+  /**
+   * How many times 60 steps a second the water runs, and the clock that runs them, which gives a
+   * slow frame as many seconds of steps as 60 a second would.
+   */
+  let speed: number = WATER;
+  let sim = clock.fixedStep({ step: STEP / speed, maxSteps: 3 * speed });
   const cells = root.createBuffer(Cells).$usage('storage');
   const shelfDraws = root.createBuffer(ShelfDraw).$usage('storage', 'indirect');
   shelfDraws.write({ vertexCount: 6, instanceCount: 0, firstVertex: 0, firstInstance: 0, wanted: 0, listed: 0, toward: 0 });
@@ -515,7 +530,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const activity = activities.as('mutable');
   /** The activity as a packet copied it out, for the CPU to read back. */
   const packets = root.createBuffer(d.arrayOf(d.u32, ACTIVITY));
-  const far = root.createUniform(Far);
+  const far = STORAGE_BUFFERS > 8 ? root.createReadonly(Far) : root.createUniform(Far);
   const ringed = root.createUniform(Ring);
   /** Whether each tile about the window is wholly the generator's sea, by its place in the ring. */
   const ringSeas = root.createBuffer(d.arrayOf(d.u32, AROUND * AROUND)).$usage('storage');
@@ -632,7 +647,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
   const countOf = (shelves: number) => {
     'use gpu';
-    return shelves >>> 17;
+    return std.min(shelves >>> 17, STOREYS);
   };
   /**
    * Space `k` of the column at `slot`, whose ground is `ground`: 0 the ground's, then its others
@@ -1843,6 +1858,26 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     });
   };
 
+  /**
+   * The height of the water's surface over a point in the window, as its quads draw it across the
+   * column's corners; -1e9 outside the window or where the column holds no water.
+   */
+  const surfaceAt = (xz: d.v2f) => {
+    'use gpu';
+    const column = d.vec2i(std.floor(xz));
+    const own = columnAt(column);
+    if (own.x < 0 || own.y <= WET) return d.f32(-1e9);
+    const under = own.x + own.y + own.z + FALL;
+    const low = aroundCorner(column, false, under).top;
+    const across = aroundCorner(column + d.vec2i(1, 0), false, under).top;
+    const along = aroundCorner(column + d.vec2i(0, 1), false, under).top;
+    const high = aroundCorner(column + d.vec2i(1, 1), false, under).top;
+    // The quad's two triangles meet along the diagonal from its +x corner to its +z corner
+    const f = xz - d.vec2f(column);
+    if (f.x + f.y < 1) return low + (across - low) * f.x + (along - low) * f.y;
+    return high + (along - high) * (1 - f.x) + (across - high) * (1 - f.y);
+  };
+
   /** A world column's other spaces in the window: the first's index and how many, none outside it. */
   const shelvesOf = (column: d.v2i) => {
     'use gpu';
@@ -2188,12 +2223,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** The least and the most tile, by x then z, of the columns a pour reaches. */
   const spanOf = ({ at, reach }: Running) =>
     [Math.ceil(at[0] - reach), Math.ceil(at[1] - reach), Math.floor(at[0] + reach), Math.floor(at[1] + reach)].map((column) => Math.floor(column / SIDE));
-  /** Whether water pours on the tile at `bx, bz`. */
-  const sourced = (bx: number, bz: number) =>
-    running.some((pour) => {
-      const [x0, z0, x1, z1] = spanOf(pour);
-      return pour.water !== 0 && bx >= x0! && bx <= x1! && bz >= z0! && bz <= z1!;
-    });
   /** Calls `each` with every tile a pour of water reaches. */
   const sourcedTiles = (pour: Running, each: (bx: number, bz: number) => unknown) => {
     if (pour.water === 0) return;
@@ -2208,6 +2237,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    */
   const keepAwake = (act: Uint32Array, packet: typeof filling) => {
     farChanged = true;
+    // The tiles each pour of water reaches, once a packet rather than once an awake tile
+    const spans = running.filter((pour) => pour.water !== 0).map(spanOf);
+    const sourced = (bx: number, bz: number) => spans.some(([x0, z0, x1, z1]) => bx >= x0! && bx <= x1! && bz >= z0! && bz <= z1!);
     for (let index = 0; index < high; index++) {
       if (!ready[index] || generations[index] !== packet.generations[index]) continue;
       const [bx, bz] = placeOf(awakeKeys[index]!);
@@ -2290,6 +2322,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   return {
     cells,
     columnAt,
+    surfaceAt,
     /** The ceiling over a world column's ground in the window, `SKY` where none stands. */
     ceilingOf: (column: d.v2i) => {
       'use gpu';
@@ -2344,6 +2377,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     placeBeside,
     groundOf,
     sentFrom,
+    /** How many times 60 steps a second the water runs, each `STEP` long, from the next frame. */
+    get speed() {
+      return speed;
+    },
+    set speed(value: number) {
+      if (value === speed) return;
+      speed = value;
+      sim = clock.fixedStep({ step: STEP / speed, maxSteps: 3 * speed });
+    },
+
     /** How many awake tiles' indices the far kernels last ran over. */
     get awakeCount() {
       return high;
@@ -2402,7 +2445,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      * `seconds` of the steps, the water into each column's space at height `y`, or over a floor
      * less than a cell over it, its highest without. With `hot`, lava wells only from hot rock, a volcano's. Lava pours
      * only in the window. Returns whether it runs: past 16 running at once, a pour is refused. A
-     * pour held back for 30 seconds of steps by a tile past the window that is never stepped is
+     * pour held back for 30 seconds by a tile past the window that is never stepped is
      * dropped, and calls `dropped`; one that runs its time calls `ended`. With `top`, the water
      * tops each column's ground space up to that surface and pours none past it; a negative `water`
      * with a `top` draws it down to that surface.
@@ -2681,7 +2724,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             const index = awakeOf.get(tileKey(bx, bz));
             if (!inWindow(bx, bz) && (index === undefined || !ready[index] || farTiles[index]!.slot === SHUT)) stepped = false;
           });
-          pour.held = stepped ? 0 : pour.held + steps * STEP;
+          pour.held = stepped ? 0 : pour.held + steps * sim.step;
           if (stepped && (pour.left -= steps * STEP) >= 0) pouring.push(pour);
         }
         for (let n = running.length - 1; n >= 0; n--) {

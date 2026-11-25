@@ -207,17 +207,22 @@ it('floods a trench dug from the shore and sets lava poured into it to glass', a
   shot.destroy();
 }, 300_000);
 
-it('spreads lava poured on a lawn into a sheet that cools and sets into basalt', async () => {
+/**
+ * Pours lava on a lawn at `speed` times 60 steps a second, checks it spreads into a sheet thinner
+ * than a cell, then that it cools and sets into basalt, each after as many steps at any speed.
+ */
+async function lavaSheet(speed: number) {
   const shot = await landed(160, 90);
   const { loam } = shot;
+  loam.fluid.speed = speed;
   const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
   loam.fluid.pour(x, z, { lava: 5, reach: 1, seconds: 1 });
-  await shot.run(300, 1 / 30);
+  await shot.run(300 / speed, 1 / 30);
   const spread = (await fluidIn(loam, x - 12, z - 12, x + 13, z + 13)).filter(({ lava }) => lava > 0.02);
   expect(spread.length).toBeGreaterThan(20);
   expect(Math.max(...spread.map(({ lava }) => lava))).toBeLessThan(1);
 
-  await shot.run(2700, 1 / 30);
+  await shot.run(2700 / speed, 1 / 30);
   const left = (await fluidIn(loam, x - 12, z - 12, x + 13, z + 13)).reduce((sum, { lava }) => sum + lava, 0);
   let basalt = 0;
   for (let cz = z - 12; cz <= z + 12; cz++) {
@@ -226,7 +231,11 @@ it('spreads lava poured on a lawn into a sheet that cools and sets into basalt',
   expect(left).toBeLessThan(0.5);
   expect(basalt).toBeGreaterThan(20);
   shot.destroy();
-}, 240_000);
+}
+
+it('spreads lava poured on a lawn into a sheet that cools and sets into basalt', () => lavaSheet(1), 240_000);
+
+it('runs the lava four times as fast at Water 4×: the same sheet sets in a quarter of the frames', () => lavaSheet(4), 240_000);
 
 it('draws the lake about a crater at its shore from afar as the window holds it, as the window swings', async () => {
   const shot = await landed(160, 90);

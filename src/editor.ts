@@ -64,6 +64,8 @@ const POND_SHIFT = 27;
 const SEA_NEAR = 0.05;
 /** Columns of the land around a tile that shaping reads. */
 const AROUND = SIDE + 2;
+/** The steps of `derive`'s loop over its region's columns, a thread's every `COLUMNS`th. */
+const REGION_STEPS = Math.ceil((AROUND * AROUND) / COLUMNS);
 
 /** Bytes of a word of voxels to keep, and the kinds to put in the others. */
 const Edit = d.struct({ word: d.u32, keep: d.u32, kinds: d.u32 });
@@ -225,23 +227,25 @@ export function create(
     return d.vec2u(made.column, made.still);
   };
   /**
-   * A cell's generated column and still water, and its neighbours' generated columns by x then z,
-   * from one call of the generator: phone compilers inline each call of it.
+   * The `n`th cell of a cell's neighbourhood: its neighbours by x then z, then the cell itself.
+   * A kernel generates every column it needs, the neighbourhood's among them, from one call of
+   * the generator in a loop: compilers inline each call, and the generator is the most of a kernel.
    */
-  const generatedAround = (cell: d.v2i) => {
+  const besideAt = (cell: d.v2i, n: number) => {
     'use gpu';
-    let made = d.vec2u();
-    let beside = d.vec4u();
-    for (let n = 0; n < 5; n++) {
-      const side = d.i32(n & 1) * 2 - 1;
-      const found = generated(cell + d.vec2i(std.select(0, side, n < 2), std.select(0, side, n === 2 || n === 3)));
-      if (n === 0) beside.x = found.x;
-      else if (n === 1) beside.y = found.x;
-      else if (n === 2) beside.z = found.x;
-      else if (n === 3) beside.w = found.x;
-      else made = d.vec2u(found);
-    }
-    return Around({ made, beside });
+    const side = d.i32(n & 1) * 2 - 1;
+    return cell + d.vec2i(std.select(0, side, n < 2), std.select(0, side, n === 2 || n === 3));
+  };
+  /** `around` with the generated column and still water `found` at its `n`th cell, as `besideAt` places it. */
+  const takenInto = (around: d.Infer<typeof Around>, n: number, found: d.v2u) => {
+    'use gpu';
+    const next = Around(around);
+    if (n === 0) next.beside.x = found.x;
+    else if (n === 1) next.beside.y = found.x;
+    else if (n === 2) next.beside.z = found.x;
+    else if (n === 3) next.beside.w = found.x;
+    else next.made = d.vec2u(found);
+    return next;
   };
   /** A column at a cell as level 0's map shapes it, from its generated column and its neighbours' by x then z. */
   const shapedFrom = (column: number, beside: d.v4u, cell: d.v2i) => {
@@ -367,20 +371,29 @@ export function create(
       'use gpu';
       const job = wid.x * DERIVE_WORDS;
       const corner = d.vec2i(d.i32(deriving.$[job + DERIVE.x]), d.i32(deriving.$[job + DERIVE.z])) * SIDE;
-      for (let i = lid; i < AROUND * AROUND; i += COLUMNS) {
-        const at = d.vec2i(d.i32(i % AROUND) - 1, d.i32(std.intdiv(i, AROUND)) - 1);
-        const made = generated(corner + at);
-        region.$[i] = made.x;
-        if (std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SIDE)))) stills.$[d.u32(at.y * SIDE + at.x)] = made.y;
-      }
       const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
       // Only a brick's rule reads the trees: a tile of no bricks passes every brick whole
-      if (lid < 36 && deriving.$[job + DERIVE.top] !== 0) {
-        const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
-        const trunk = trunkOf(square * GROVE);
+      const grows = lid < 36 && deriving.$[job + DERIVE.top] !== 0;
+      const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
+      const trunk = trunkOf(square * GROVE);
+      // The region's columns, a thread's every `COLUMNS`th, then a grove's trunk and its neighbours
+      let around = Around();
+      for (let step = d.u32(0); step < REGION_STEPS + 5; step++) {
+        const i = lid + step * COLUMNS;
+        const regional = step < REGION_STEPS;
+        if (regional && i >= AROUND * AROUND) continue;
+        if (!regional && !grows) break;
+        const n = d.i32(step) - REGION_STEPS;
+        const at = d.vec2i(d.i32(i % AROUND) - 1, d.i32(std.intdiv(i, AROUND)) - 1);
+        const made = generated(std.select(besideAt(d.vec2i(trunk), n), corner + at, regional));
+        if (regional) {
+          region.$[i] = made.x;
+          if (std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SIDE)))) stills.$[d.u32(at.y * SIDE + at.x)] = made.y;
+        } else around = takenInto(around, n, made);
+      }
+      if (grows) {
         const slot = groveSlot(square);
         trunks.$[slot] = d.vec2i(trunk);
-        const around = generatedAround(trunk);
         // A grove's tree that gives way to a recipe's grows nothing
         let under = shapedFrom(around.made.x, around.beside, trunk);
         if (recipes.clears(trunk)) under = under & ((d.u32(1) << TREE_SHIFT) - 1);
@@ -874,12 +887,34 @@ export function create(
       const slots = job.slots;
       const column = derived.$[slots.x * COLUMNS + lid];
       const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
+      const side = lid >>> SIDE_SHIFT;
+      const k = d.i32(lid & (SIDE - 1));
+      let past = d.vec2i(SIDE, k);
+      if (side === 1) past = d.vec2i(-1, k);
+      if (side === 2) past = d.vec2i(k, SIDE);
+      if (side === 3) past = d.vec2i(k, -1);
+      const cell = job.tile * SIDE + past;
+      // The generated columns it reads, from one call of the generator: its cell's still water, the
+      // cell's in each of the four tiles beside it, and a rim cell's and its neighbours'
+      let still = d.u32(0);
+      let landed = d.u32(0);
+      let around = Around();
+      for (let n = 0; n < 10; n++) {
+        if (n === 0 && job.fill === 0) continue;
+        if (n > 0 && job.index < 0) break;
+        if (n > 4 && lid >= 4 * SIDE) break;
+        const beside = (job.tile + SIDES.$[d.u32(std.clamp(n - 1, 0, 3))]) * SIDE + local;
+        const made = generated(std.select(std.select(besideAt(cell, n - 5), beside, n < 5), job.tile * SIDE + local, n === 0));
+        if (n === 0) still = made.y;
+        else if (n < 5) {
+          if (made.y !== SEA || heightOf(made.x) >= SEA) landed |= d.u32(1) << d.u32(n - 1);
+        } else around = takenInto(around, n - 5, made);
+      }
       if (job.fill !== 0) {
         // The window's rest: the generator's still surface over the shaped land as it was. While the
         // window holds the tile nothing reads this water, neither the far draw, which leaves cells
         // in the window out, nor the wake rule, which reads the window's own columns there; the
         // window's hand-over as the tile leaves writes over it
-        const still = generated(job.tile * SIDE + local).y;
         const rest = std.select(d.f32(0), std.max(stillOf(still) - d.f32((column >>> BASE_SHIFT) & HEIGHT_MASK), 0), still > 0);
         pools.$.depths[slots.y * COLUMNS + lid] = rest;
         pools.$.depths[RESTS + slots.y * COLUMNS + lid] = rest;
@@ -888,21 +923,10 @@ export function create(
       if (job.index < 0) return;
       const index = d.u32(job.index);
       beds.$[index * COLUMNS + lid] = bedOf(column, slots.x * COLUMNS + lid);
-      for (let side = 0; side < 4; side++) {
-        const made = generated((job.tile + SIDES.$[side]) * SIDE + local);
-        if (made.y !== SEA || heightOf(made.x) >= SEA) std.atomicOr(landSides.$, d.u32(1) << d.u32(side));
-      }
+      if (landed !== 0) std.atomicOr(landSides.$, landed);
       std.workgroupBarrier();
       if (lid === 0) seaTiles.$[index] = ~std.atomicLoad(landSides.$) & 15;
       if (lid >= 4 * SIDE) return;
-      const side = lid >>> SIDE_SHIFT;
-      const k = d.i32(lid & (SIDE - 1));
-      let past = d.vec2i(SIDE, k);
-      if (side === 1) past = d.vec2i(-1, k);
-      if (side === 2) past = d.vec2i(k, SIDE);
-      if (side === 3) past = d.vec2i(k, -1);
-      const cell = job.tile * SIDE + past;
-      const around = generatedAround(cell);
       const made = around.made;
       let height = d.f32(heightOf(shapedFrom(made.x, around.beside, cell)));
       // An edited tile past the side is judged by its derived bed, awake or asleep

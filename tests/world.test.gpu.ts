@@ -27,8 +27,10 @@ async function tallSlope(terrain: Loam['terrain']) {
   const maps = await terrain.maps.read();
   const origin = terrain.origins[level]!;
   const heightAt = (i: number, j: number) => maps[(level * SPAN + j) * SPAN + i]! & HEIGHT_MASK;
-  for (let j = 8; j < SPAN - 8; j++) {
-    for (let i = 8; i < SPAN - 8; i++) {
+  // The same stretch of the world at any View distance: the middle 256 columns of the map
+  const off = (SPAN - 256) / 2;
+  for (let j = off + 8; j < off + 248; j++) {
+    for (let i = off + 8; i < off + 248; i++) {
       const drop = Math.max(Math.abs(heightAt(i, j - 2) - heightAt(i, j + 2)), Math.abs(heightAt(i - 2, j) - heightAt(i + 2, j)));
       // Land under the volume stands well over the spot, so its floor climbs past it
       let over = 0;
@@ -93,7 +95,7 @@ it('generates the same levels from the same seed', async () => {
   const [first, second] = maps as [Uint32Array, Uint32Array];
   expect(first).toHaveLength(LEVELS * SPAN * SPAN);
   const heights = Array.from(first.subarray(0, SPAN * SPAN), (column) => column & HEIGHT_MASK);
-  expect(Math.max(...heights) - Math.min(...heights)).toBeGreaterThan(10);
+  expect(heights.reduce((a, b) => Math.max(a, b)) - heights.reduce((a, b) => Math.min(a, b))).toBeGreaterThan(10);
   expect(Buffer.compare(Buffer.from(first.buffer), Buffer.from(second.buffer))).toBe(0);
 });
 
@@ -103,8 +105,9 @@ it('mirrors on the CPU the land the level map describes', async () => {
   const map = await terrain.maps.read();
   const origin = terrain.origins[0]!;
   let differing = 0;
-  for (let z = 64; z < 64 + VOLUME; z++) {
-    for (let x = 64; x < 64 + VOLUME; x++) {
+  const margin = (SPAN - VOLUME) / 2;
+  for (let z = margin; z < margin + VOLUME; z++) {
+    for (let x = margin; x < margin + VOLUME; x++) {
       if (blocks.ground(origin.x + x, origin.y + z) !== heightOf(map[z * SPAN + x]!)) differing++;
     }
   }

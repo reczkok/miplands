@@ -4,6 +4,7 @@ import { SIDE } from './bricks.ts';
 import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
+import { VIEW, WATER } from './reach.ts';
 import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
 import { ALPINE, bareSlopeAt, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
@@ -36,14 +37,14 @@ const Pools = d.struct({
 });
 /** Slots kept free for the water an edit already made goes on to move: past them, edits are refused. */
 export const RESERVED = 512;
-/** Tiles past the window whose water runs at once, at most. */
-export const AWAKE = 512;
+/** Tiles past the window whose water runs at once, at most, more with the Water step the page loaded with. */
+export const AWAKE = 512 * WATER;
 /** Clipmap levels: level `k` holds a column every `2 ** k` cells. */
 export const LEVELS = 8;
-/** Cells along a level's side. */
-export const SPAN = 256;
+/** Cells along a level's side, wider with the reach the page loaded with. */
+export const SPAN = 256 * VIEW;
 /** Rows of a level's map whose changed words `record` reports together, a bit each. */
-export const STRIP = 16;
+export const STRIP = 16 * VIEW;
 /** Where the maps buffer holds each map cell's water word, as `land.waterWord` packs it, after the levels' words. */
 export const WATERS = LEVELS * SPAN * SPAN;
 /**
@@ -72,7 +73,7 @@ const TREETOP = 16;
  * most 12 columns from the eye and its side reaches 128, so what it serves lies well inside it
  * wherever it stands, and a point is read from the same level before and after a level moves.
  */
-const SERVES = 40;
+const SERVES = 40 * VIEW;
 /** Words of four voxels along the volume's x. */
 const ROW = VOLUME / 4;
 /** The shelter field's texels: one to every second column, and to every fourth cell up. */
@@ -519,7 +520,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const between = root.unwrap(scratch);
   const filling = scratch.as('mutable');
   const unshaped = scratch.as('readonly');
-  const tileWords = new Uint32Array(LEVELS * MAP_TILES * MAP_TILES);
+  // Every level's tiles, or as many as a 64 KiB uniform holds: a scroll that needs more fills whole
+  const tileWords = new Uint32Array(Math.min(LEVELS * MAP_TILES * MAP_TILES, 1 << 14));
   const tiles = root.createBuffer(d.arrayOf(d.vec4u, tileWords.length / 4)).$usage('uniform');
   const tileBuffer = root.unwrap(tiles);
   const tileList = tiles.as('uniform');
@@ -1130,6 +1132,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const skips = z >= top && z < bottom && left < right;
         const first = skips ? left : MAP_TILES;
         const second = skips ? right : MAP_TILES;
+        if (count + first + MAP_TILES - second > tileWords.length) return 0;
         for (let x = 0; x < first; x++) tileWords[count++] = at + x;
         for (let x = second; x < MAP_TILES; x++) tileWords[count++] = at + x;
       }

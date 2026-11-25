@@ -3,6 +3,7 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { constants, PerformanceObserver, type PerformanceEntry } from 'node:perf_hooks';
 import { instrument, type GpuCommand } from '@typegpu/kit/debug/recording';
 import { it, onTestFinished } from 'vitest';
+import { VIEW, WATER } from '../src/reach.ts';
 import { QUALITY } from '../src/scene.ts';
 import { towards } from '../src/sky.ts';
 import { outputPath, paceDawnPolls, place, stage } from './shoot.ts';
@@ -49,7 +50,7 @@ const sortedOf = (xs: number[]) => [...xs].sort((a, b) => a - b);
 const at = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * q) - 1)]!;
 const spread = (xs: number[]) => {
   const s = sortedOf(xs);
-  return `${at(s, 0.5).toFixed(2)}/${at(s, 0.95).toFixed(2)}/${at(s, 0.99).toFixed(2)}/${s.at(-1)!.toFixed(2)}`;
+  return `${at(s, 0.5).toFixed(2)}/${at(s, 0.9).toFixed(2)}/${at(s, 0.95).toFixed(2)}/${at(s, 0.99).toFixed(2)}/${s.at(-1)!.toFixed(2)}`;
 };
 const nameOf = (pass: GpuCommand) => pass.label ?? (pass.pipelines.join(' + ') || pass.name);
 /**
@@ -141,7 +142,7 @@ it('records frame cost along flights and held views', async () => {
   const { player } = loam;
   const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' }).trim();
   const ledger = new URL('../shots/benchcost.txt', import.meta.url);
-  const detail: string[] = [`${new Date().toISOString()} ${revision} ${label} ${preset}${timer ? ', every pass timed' : ''}`];
+  const detail: string[] = [`${new Date().toISOString()} ${revision} ${label} ${preset} water ${WATER}× view ${VIEW}×${timer ? ', every pass timed' : ''}`];
   const ground = (x: number, z: number) => loam.terrain.heightAt(x, z) ?? 0;
   const eyeAt = (x: number, eye: number, z: number) => player.position.splice(0, 3, x, eye - player.eyeHeight, z);
 
@@ -178,7 +179,7 @@ it('records frame cost along flights and held views', async () => {
   function report(name: string, samples: Sample[], extra = '') {
     const gpu = samples.flatMap((s) => (s.gpu === undefined ? [] : [s.gpu]));
     const line = `${label} ${preset} ${name}: record ${spread(samples.map((s) => s.record))}, queue ${spread(samples.map((s) => s.queue))}` +
-      `${gpu.length ? `, gpu ${spread(gpu)}` : ''} (median/p95/p99/max ms, ${samples.length} frames, ${minors} minor GCs, ${samples.filter((s) => s.major).length} frames with a major one${extra})\n`;
+      `${gpu.length ? `, gpu ${spread(gpu)}` : ''} (median/p90/p95/p99/max ms, ${samples.length} frames, ${minors} minor GCs, ${samples.filter((s) => s.major).length} frames with a major one${extra})\n`;
     if (process.env.LEDGER === '1') appendFileSync(ledger, line);
     detail.push('', line.trim());
     if (!gpu.length) return;

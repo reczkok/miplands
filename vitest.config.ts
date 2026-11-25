@@ -6,7 +6,7 @@ const gpu = { pool: 'forks', fileParallelism: false } as const;
 
 export default mergeConfig(vite, defineConfig({
   test: {
-    setupFiles: ['@typegpu/kit/testing/warnings'],
+    setupFiles: ['@typegpu/kit/testing/warnings', './tests/view.ts'],
     projects: [
       { extends: true, test: { name: 'unit', include: ['tests/**/*.test.ts'] } },
       { extends: true, test: { name: 'gpu', include: ['tests/**/*.test.gpu.ts'], testTimeout: 20_000, ...gpu } },

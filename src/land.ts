@@ -1079,9 +1079,17 @@ const laneOf = (square: d.v2i) => {
 export const downhillOf = (trunk: d.v2i) => {
   'use gpu';
   const at = d.vec2f(trunk) + 0.5;
-  const heights = d.vec4f(groundAt(at + d.vec2f(3, 0), 1).height, groundAt(at + d.vec2f(0, 3), 1).height, groundAt(at - d.vec2f(3, 0), 1).height, groundAt(at - d.vec2f(0, 3), 1).height);
+  // Four samples from one call of the ground: compilers inline each call
   let way = d.u32(0);
-  for (let k = d.u32(1); k < 4; k++) if (heights[k] < heights[way]) way = k;
+  let lowest = d.f32(0);
+  for (let k = d.u32(0); k < 4; k++) {
+    const along = std.select(d.f32(3), d.f32(-3), k >= 2);
+    const height = groundAt(at + std.select(d.vec2f(along, 0), d.vec2f(0, along), (k & 1) === 1), 1).height;
+    if (k === 0 || height < lowest) {
+      way = k;
+      lowest = height;
+    }
+  }
   return way;
 };
 /**
@@ -1204,33 +1212,41 @@ export const groundColorOf = (kind: number, dry: number, forest: number, height:
  * scorched fringe where crowns thin, most burnt bare, the rest turned.
  */
 const BURNT = { bare: 0.22, charred: 0.45 };
+/**
+ * How far into a blast a point lies, before the lee of the land: its reach, how broken its edge
+ * is, and whether the land 8 cells on from the burst can still move it, which `leeOf` then adds.
+ */
+const Burn = d.struct({ reach: d.f32, broken: d.f32, lee: d.bool });
 /** Heat's colours out from a burst: grey ash, charcoal, scorched earth and browned turf. */
 const ASHEN = d.vec3f(0.18, 0.175, 0.165);
 const CHARCOAL = d.vec3f(0.05, 0.046, 0.042);
 const SCORCHED = d.vec3f(0.085, 0.066, 0.05);
 const BROWNED = d.vec3f(0.085, 0.072, 0.056);
 /**
- * How far into a big blast's footprint a point `height` cells high lies, in its reaches, under 1
- * inside it: from `blast`, the reach at which it lies from the nearest burst, the way from that
- * burst and the blast's seed. Broad lobes, two or three a blast, push its outline out and in; past
- * the bowl streaks running out from the burst break each band's edges by up to a band, and a
- * slope that falls away from the burst, which the heat met edge-on, keeps greener. Filtered to
- * cells `spacing` wide.
+ * How far into a big blast's footprint a point lies, in its reaches, under 1 inside it: from
+ * `blast`, the reach at which it lies from the nearest burst, the way from that burst and the
+ * blast's seed. Broad lobes, two or three a blast, push its outline out and in; past the bowl
+ * streaks running out from the burst break each band's edges by up to a band, and `leeOf` keeps a
+ * slope that falls away from the burst, which the heat met edge-on, greener. Filtered to cells
+ * `spacing` wide.
  */
-const burntOf = (blast: d.v4f, xz: d.v2f, height: number, spacing: number) => {
+const burntOf = (blast: d.v4f, xz: d.v2f, spacing: number) => {
   'use gpu';
   const way = blast.yz;
   const lobed = blast.x / (1 + 0.6 * perlin2d.sample(way * 0.7 + blast.w * 7.31));
-  if (lobed >= 1.5) return lobed;
+  if (lobed >= 1.5) return Burn({ reach: lobed, broken: 0, lee: false });
   const streaks = perlin2d.sample(way * 14 + lobed * 0.6 + 4.1) * 0.6 + perlin2d.sample(way * 37 + lobed * 1.2 + 9.7) * 0.4 * kept(13, spacing);
   const fields = perlin2d.sample((xz + SEED) / 60 + 3.9);
   const broken = std.smoothstep(0, 0.45, lobed);
   const streaked = lobed + 0.04 * fields + broken * 0.6 * streaks;
   // Past where the lee could bring a point back in, nothing it does shows: the land ahead goes unread
-  if (streaked - 0.3 * broken >= 1.15) return streaked;
-  const ahead = groundAt(xz + way * 8, d.f32(spacing)).height;
+  return Burn({ reach: streaked, broken, lee: streaked - 0.3 * broken < 1.15 });
+};
+/** A point's reach into a blast with the lee of the land `height` high there and `ahead` high 8 cells on from the burst, as `burntOf` asked for. */
+const leeOf = (burn: d.Infer<typeof Burn>, height: number, ahead: number) => {
+  'use gpu';
   const lee = std.clamp((height - ahead) / 8, -1, 1);
-  return streaked + broken * 0.3 * lee;
+  return burn.reach + burn.broken * 0.3 * lee;
 };
 
 /** The colour of ground a big blast burnt to `burnt` reaches out, as `burntOf` gives it, over its own `color`: each band fades into the next. */
@@ -1253,27 +1269,33 @@ const heatOf = (burnt: number, color: d.v3f) => {
 export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing, blast) => {
   'use gpu';
   const centre = d.vec2f(cell) + d.f32(spacing) * 0.5;
-  // The ground at the cell, and where a coarser cell holds a grove's trunk the ground under the
-  // trunk, from one call of the ground: phone compilers inline each call
+  // The ground at the cell, the land 8 cells on from a blast's burst where its lee shows, and where
+  // a coarser cell holds a grove's trunk the ground under the trunk, from one call of the ground:
+  // compilers inline each call
   let ground = Ground();
   let under = Ground();
+  let burn = Burn();
   let burnt = d.f32(0);
   let grove = Grove();
   let offset = d.vec2u();
-  for (let n = 0; n < 2; n++) {
-    const found = groundAt(std.select(centre, d.vec2f(grove.trunk) + 0.5, n === 1), std.select(d.f32(spacing), d.f32(1), n === 1));
-    if (n === 1) {
+  let trunked = false;
+  for (let n = 0; n < 3; n++) {
+    if (n === 1 && !burn.lee) continue;
+    if (n === 2 && !trunked) break;
+    const at = std.select(std.select(centre, centre + blast.yz * 8, n === 1), d.vec2f(grove.trunk) + 0.5, n === 2);
+    const found = groundAt(at, std.select(d.f32(spacing), d.f32(1), n === 2));
+    if (n === 0) {
+      ground = Ground(found);
       under = Ground(found);
-      break;
-    }
-    ground = Ground(found);
-    under = Ground(found);
-    burnt = burntOf(blast, centre, ground.height, d.f32(spacing));
-    grove = groveOf(std.bitShiftRight(cell + std.intdiv(spacing, 2), 3));
-    offset = d.vec2u(grove.trunk - cell);
-    // A grove's cell holds a trunk anywhere in it in steps of two, so two bits still hold it
-    if (spacing === GROVE) offset = d.vec2u(std.bitShiftRight(grove.trunk - cell - 1, d.vec2u(1)));
-    if (spacing === 1 || spacing > GROVE || ground.pond !== 0 || !std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) break;
+      burn = burntOf(blast, centre, d.f32(spacing));
+      burnt = burn.reach;
+      grove = groveOf(std.bitShiftRight(cell + std.intdiv(spacing, 2), 3));
+      offset = d.vec2u(grove.trunk - cell);
+      // A grove's cell holds a trunk anywhere in it in steps of two, so two bits still hold it
+      if (spacing === GROVE) offset = d.vec2u(std.bitShiftRight(grove.trunk - cell - 1, d.vec2u(1)));
+      trunked = !(spacing === 1 || spacing > GROVE || ground.pond !== 0 || !std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4))))));
+    } else if (n === 1) burnt = leeOf(burn, ground.height, found.height);
+    else under = Ground(found);
   }
   // How hot it burnt, from 1 at the charred ground out to 0 past the fringe; in the fringe how
   // many trees stand, and how many of those burnt bare, the rest turned

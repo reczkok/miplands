@@ -190,9 +190,10 @@ export function create(
    */
   const thicknessBetween = (from: number, to: number, thins: number) => {
     'use gpu';
-    const low = std.exp(-(from - SEA) / thins);
-    const high = std.exp(-(to - SEA) / thins);
-    const x = (to - from) / thins;
+    // Under the sea's surface the water takes over: the air is no thicker than at the sea
+    const low = std.exp(-(std.max(from, SEA) - SEA) / thins);
+    const high = std.exp(-(std.max(to, SEA) - SEA) / thins);
+    const x = (std.max(to, SEA) - std.max(from, SEA)) / thins;
     return std.select((low - high) / x, low * (1 - x / 2 + (x * x) / 6), std.abs(x) < 1e-3);
   };
 
@@ -206,8 +207,8 @@ export function create(
   /** How thick the air is at a height, per cell: the haze by colour, and the mist. */
   const thickness = (height: number) => {
     'use gpu';
-    const haze = HAZE * std.exp(-(height - SEA) / THINS);
-    const mist = MIST * held.$.mist * std.exp(-(height - SEA) / POOLS);
+    const haze = HAZE * std.exp(-(std.max(height, SEA) - SEA) / THINS);
+    const mist = MIST * held.$.mist * std.exp(-(std.max(height, SEA) - SEA) / POOLS);
     return d.vec4f(haze, mist);
   };
 

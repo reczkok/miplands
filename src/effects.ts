@@ -11,12 +11,6 @@ const LIFE = 7;
 /** Lamps whose warm air shows as rising motes, and the motes each sheds a second. */
 const WARMED = 16;
 const MOTES = 5;
-/** Wind streaks a second, per cell a second of speed past `STREAKING`. */
-const STREAKING = 16;
-const GUSTS = 7;
-/** The box ahead of the eye the streaks start in. */
-const GUSTED = [9, 6, 9] as const;
-
 /**
  * A streak's half width as seen from its distance, in radians: about half a pixel to two of a
  * picture 1,440 tall. Within `NEARING` cells of the eye it fades out, before the near plane cuts it.
@@ -175,7 +169,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   let compiled = false;
   let heavyUntil = -1;
   let dustUntil = -1;
-  // The rush of air past the eye at speed is an overlay on the finished picture, never hidden
+  // The rush of air past the eye as a caught wisp surges is an overlay on the finished picture, never hidden
   const winds = particles.create(root, view, {
     label: 'wind',
     capacity: 512,
@@ -187,16 +181,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const ordinary = [chips, dust, vapours, glints, winds];
   const withShells = [...ordinary, shells];
   const owned = [plumes, dusts, ...withShells];
-  const gustAt: [number, number, number] = [0, 0, 0];
-  const gustSpeed: [number, number, number] = [0, 0, 0];
-  const gusts = winds.stream(0, {
-    position: gustAt,
-    area: GUSTED,
-    velocity: gustSpeed,
-    color: [0.4, 0.43, 0.46, 1],
-    size: 0.05,
-    life: 0.5,
-  });
   // Warm air over lamps: motes that drift up out of each
   const warmth = Array.from({ length: WARMED }, () => {
     const at: [number, number, number] = [0, 0, 0];
@@ -261,22 +245,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         motes.rate = cell ? MOTES : 0;
         if (cell) at.splice(0, 3, cell[0] + 0.5, cell[1] + 1.4, cell[2] + 0.5);
       });
-    },
-
-    /**
-     * Blows streaks of wind past an eye moving at `velocity`, ahead of it along its course, once
-     * it is fast enough to feel the air, all over the land as `landAt` gives its height there: the
-     * streaks draw over the finished picture, so one in the land would show on it.
-     */
-    wind(eye: readonly number[], velocity: readonly number[], landAt: (x: number, z: number) => number | undefined) {
-      const speed = Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!);
-      gusts.rate = Math.max(0, speed - STREAKING) * GUSTS;
-      const ahead = 0.3;
-      for (let axis = 0; axis < 3; axis++) {
-        gustAt[axis] = eye[axis]! + velocity[axis]! * ahead;
-        gustSpeed[axis] = -velocity[axis]! * 0.2;
-      }
-      if (gusts.rate > 0) gustAt[1] = Math.max(gustAt[1], (landAt(gustAt[0], gustAt[2]) ?? -Infinity) + GUSTED[1] / 2);
     },
 
     /**

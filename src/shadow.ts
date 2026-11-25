@@ -3,6 +3,7 @@ import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
 import { CASTS, type Faces } from './faces.ts';
+import { off } from './suspects.ts';
 import type { Terrain } from './terrain.ts';
 
 /** Cascades in each aim, the view distance they cover and where they split it. */
@@ -18,7 +19,7 @@ const SPLITS = [0, 1 / 9, 4 / 9, 1] as const;
 const RECEIVE = 240;
 const FADING = 48;
 const REACH = CASTS - RECEIVE;
-const SIZE = 2048;
+const SIZE = off.has('lean') ? 1024 : 2048;
 /**
  * A cascade's square is this much wider than the part of the view it covers, so it can stand on a
  * coarse grid of whole texels: it moves, and is drawn again, only when the view crosses a line of
@@ -88,22 +89,36 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   const Chosen = tgpu.bindGroupLayout({ layer: { uniform: d.u32 } });
   const chosen = Array.from({ length: MOVING }, (_, layer) => root.createBindGroup(Chosen, { layer: root.createUniform(d.u32, layer) }));
   const { lanes } = casting;
+  /** The casters' workgroups, in rows of at most a dispatch's 65,535 once a far View distance lists more. */
+  const groups = Math.ceil(casting.rows / lanes);
+  const wide = Math.min(groups, 32768);
+  const rowOf =
+    groups <= 65535
+      ? (id: d.v3u) => {
+          'use gpu';
+          return id.x;
+        }
+      : (id: d.v3u) => {
+          'use gpu';
+          return id.y * wide * lanes + id.x;
+        };
   const listCasters = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [lanes], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
+      const row = rowOf(id);
       let group = d.u32(1);
-      if (id.x < casting.rows) {
-        const sphere = casting.bounds(id.x);
+      if (row < casting.rows) {
+        const sphere = casting.bounds(row);
         const layer = sun.$.layers[Chosen.$.layer];
         const clip = (layer.clip * d.vec4f(sphere.xyz, 1)).xyz;
         const half = layer.texel * (SIZE / 2);
         const across = 1 + sphere.w / half;
         const deep = sphere.w / (2 * half + REACH);
         // A side turned from the sun, along which the layer's depth grows, draws nothing into it
-        const away = (layer.clip * d.vec4f(casting.side(id.x), 0)).z > 0;
+        const away = (layer.clip * d.vec4f(casting.side(row), 0)).z > 0;
         if (sphere.w >= 0 && !away && std.max(std.abs(clip.x), std.abs(clip.y)) <= across && clip.z >= -deep && clip.z <= 1 + deep) group = 0;
       }
-      casting.list(group, id.x);
+      casting.list(group, row);
     }),
   });
 
@@ -422,7 +437,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         at.eye[2] = from[2]!;
         if (layer < MOVING) {
           const pass = frame.encoder.beginComputePass();
-          listCasters.with(chosen[layer]!).with(pass).dispatchWorkgroups(Math.ceil(casting.rows / lanes));
+          listCasters.with(chosen[layer]!).with(pass).dispatchWorkgroups(wide, Math.ceil(groups / wide));
           casting.finish(pass);
           pass.end();
         }

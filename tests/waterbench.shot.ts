@@ -4,7 +4,8 @@ import { it, onTestFinished, vi } from 'vitest';
 import { Kind, SEA, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { QUALITY, SPAWN } from '../src/scene.ts';
-import { MARGIN } from '../src/terrain.ts';
+import { VIEW, WATER } from '../src/reach.ts';
+import { AWAKE, MARGIN } from '../src/terrain.ts';
 import { outputPath, place, stage } from './shoot.ts';
 
 // The terrain keeps its editor to itself: the bench keeps the one it makes, to time its upload
@@ -49,6 +50,12 @@ const DRY = process.env.DRY === '1';
  * runs wrong without it; the ledger names what was left out.
  */
 const SKIP = new Set(process.env.SKIP?.split(',') ?? []);
+
+/**
+ * FULL=1 keeps as many tiles past the volume awake as the Water step allows from the event on, the
+ * nearest the eye, to bound what the far water costs at its cap.
+ */
+const FULL = process.env.FULL === '1';
 
 /** Whether passes with no label or module are named for where they begin, at a cost on the CPU. */
 const NAMED = process.env.NAMED === '1';
@@ -377,6 +384,32 @@ const EVENTS: Event[] = [
     },
   },
   {
+    // Sixteen springs, as many as run at once, each 20 cells a second over 13 columns for 60 s of
+    // steps, in a ring about the highest land within 640 cells of the start: the water runs down
+    // every slope past the volume, the most the water's steps and awake tiles meet
+    name: 'hill-flood',
+    async stage(shot) {
+      const [hx, , hz] = SPAWN.position;
+      await goTo(shot, hx, hz, 90);
+      let peak = [hx, hz, -Infinity];
+      for (let z = hz - 640; z <= hz + 640; z += 16) {
+        for (let x = hx - 640; x <= hx + 640; x += 16) {
+          const height = shot.loam.terrain.heightAt(x, z) ?? -Infinity;
+          if (height > peak[2]!) peak = [x, z, height];
+        }
+      }
+      const [px, pz, top] = peak as [number, number, number];
+      await goTo(shot, px, pz, top + 40);
+      const springs = Array.from({ length: 16 }, (_, n) => [px + 24 * Math.cos((n / 16) * Math.PI * 2), pz + 24 * Math.sin((n / 16) * Math.PI * 2)]);
+      await standAt(shot, [px - 50, top + 60, pz - 50], [px + 20, top - 20, pz + 20], 6);
+      if (process.env.DEBUG === '1') appendFileSync(outputPath('waterbench/debug.txt'), `hill-flood: peak ${px} ${pz} ${top}\n`);
+      const act = () => {
+        for (const [x, z] of springs) shot.loam.fluid.pour(x!, z!, { water: 20, reach: 2, seconds: 60 });
+      };
+      return { act, line: { from: [px, pz], out: [Math.SQRT1_2, Math.SQRT1_2], length: 120 } };
+    },
+  },
+  {
     // A basin dug dry under the sea's level behind a wall three cells thick at the shore by the
     // start, the wall blasted
     name: 'flood-basin',
@@ -410,7 +443,7 @@ const EVENTS: Event[] = [
 const quantile = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * q) - 1))]!;
 const spread = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b);
-  return { median: quantile(sorted, 0.5), p95: quantile(sorted, 0.95), p99: quantile(sorted, 0.99), max: sorted.at(-1)! };
+  return { median: quantile(sorted, 0.5), p90: quantile(sorted, 0.9), p95: quantile(sorted, 0.95), p99: quantile(sorted, 0.99), max: sorted.at(-1)! };
 };
 const fixed = (n: number) => n.toFixed(2);
 
@@ -446,7 +479,7 @@ it('records frames through water events', async () => {
   });
   // A capture times nothing and stills slow the frames they follow, so both keep out of the ledger
   const ledger = new URL(CAPTURE || process.env.SHOOT === '1' ? '../shots/generated/waterbench-captures.txt' : '../shots/waterbench.txt', import.meta.url);
-  appendFileSync(ledger, `\n${new Date().toISOString()} ${revision} ${label}: preset ${preset}, 2560x1440, ${BEFORE} frames before, ${SECONDS} s after, fixed 1/60 s step\n`);
+  appendFileSync(ledger, `\n${new Date().toISOString()} ${revision} ${label}: preset ${preset}, 2560x1440, ${BEFORE} frames before, ${SECONDS} s after, 1/60 s frames, water ${WATER}×, view ${VIEW}×\n`);
   const timer = timePasses();
   for (const event of events) {
     const shot = await stage(2560, 1440, { ...quality, seeded: false });
@@ -484,12 +517,20 @@ it('records frames through water events', async () => {
     const debug = (when: string) => process.env.DEBUG === '1' && appendFileSync(outputPath('waterbench/debug.txt'), `${label} ${event.name} ${when}: ${depthsAlong(loam, line)}\n`);
     debug('before');
     const eye = [loam.player.position[0]!, loam.player.eye[1], loam.player.position[2]!];
-    type Sample = { cpu: number; queue: number; gpu: number; parts: Record<string, number>; sections: Record<string, number>; act: number; actParts: Record<string, number>; uploads: number; uploaded: Record<string, [number, number]>; laid: [number, number]; jobs: [number, number]; passes: [string, number][] };
+    type Sample = { cpu: number; queue: number; gpu: number; parts: Record<string, number>; sections: Record<string, number>; act: number; actParts: Record<string, number>; uploads: number; uploaded: Record<string, [number, number]>; laid: [number, number]; jobs: [number, number]; awake: [number, number]; passes: [string, number][] };
     const samples: Sample[] = [];
     // The editor's derive and lay jobs a frame
     const jobsOf = () => (made.editor as { cached: { derived: number; laid: number } }).cached;
     const total = BEFORE + SECONDS * 60;
     const stills = process.env.SHOOT === '1' ? new Set([BEFORE - 1, BEFORE + 30, BEFORE + 120, BEFORE + 300, BEFORE + 600, total - 1]) : new Set<number>();
+    // The tiles about the eye, ring by ring from just past the volume, as many as wake at once
+    const [ex, ez] = [Math.floor(eye[0]! / 16), Math.floor(eye[2]! / 16)];
+    const full: [number, number][] = [];
+    for (let r = VOLUME / 32 + 1; full.length < AWAKE; r++) {
+      for (let tz = ez - r; tz <= ez + r; tz++) {
+        for (let tx = ex - r; tx <= ex + r; tx++) if (Math.max(Math.abs(tx - ex), Math.abs(tz - ez)) === r && full.length < AWAKE) full.push([tx, tz]);
+      }
+    }
     // What staging wrote counts in no frame
     await timer.read();
     for (let n = 0; n < total; n++) {
@@ -503,6 +544,7 @@ it('records frames through water events', async () => {
         acted = performance.now() - began;
         actParts = Object.fromEntries(cpu);
       }
+      if (FULL && n >= BEFORE) for (const [tx, tz] of full) loam.fluid.wake(tx, tz);
       if (CAPTURE && n === BEFORE + CAPTURE.after) await captureHere(`${CAPTURE.file}-${event.name}`);
       if (stills.has(n - 1)) await shot.shoot(`waterbench/${label}-${event.name}-${n - 1 - BEFORE}`);
       pin(shot, eye);
@@ -527,6 +569,7 @@ it('records frames through water events', async () => {
         uploaded: Object.fromEntries([...uploads].map(([name, { bytes, calls }]) => [name, [bytes, calls]])),
         laid: [laid.window.size, laid.past.size],
         jobs: [done.derived - had.derived, done.laid - had.laid],
+        awake: [loam.fluid.pooled.stepping, loam.fluid.pooled.waiting],
         passes: n === BEFORE || n === BEFORE + 1 ? passes : [],
       });
     }
@@ -546,10 +589,10 @@ it('records frames through water events', async () => {
     };
     const features = ['shader-f16', 'subgroups'].filter((feature) => shot.root.device.features.has(feature)).join(', ') || 'none';
     const left = [...SKIP, ...(DRY ? ['lays'] : [])];
-    const lines = [`${label} ${event.name} (eye ${eye.map((v) => v.toFixed(1)).join(' ')}; features ${features}${left.length ? `; left out ${left.join(', ')}` : ''}):`];
+    const lines = [`${label} ${event.name} (eye ${eye.map((v) => v.toFixed(1)).join(' ')}; features ${features}${left.length ? `; left out ${left.join(', ')}` : ''}${FULL ? '; every awake tile held' : ''}):`];
     const row = (name: string, values: number[], calm: number) => {
       const s = spread(values);
-      lines.push(`  ${name.padEnd(12)} before ${fixed(calm)} | after median ${fixed(s.median)} p95 ${fixed(s.p95)} p99 ${fixed(s.p99)} max ${fixed(s.max)}`);
+      lines.push(`  ${name.padEnd(12)} before ${fixed(calm)} | after median ${fixed(s.median)} p90 ${fixed(s.p90)} p95 ${fixed(s.p95)} p99 ${fixed(s.p99)} max ${fixed(s.max)}`);
     };
     row('gpu', after.map(({ gpu }) => gpu), base);
     row('queue wall', after.map(({ queue }) => queue), spread(before.map(({ queue }) => queue)).median);
@@ -573,6 +616,8 @@ it('records frames through water events', async () => {
     lines.push(`  tiles laid again for their water: ${lays(0)} in the window, ${lays(1)} past it, on ${after.filter(({ laid }) => laid[0] + laid[1] > 0).length} frames${DRY ? ' (DRY: none laid)' : ''}`);
     const jobs = (side: 0 | 1) => after.reduce((sum, { jobs }) => sum + jobs[side], 0);
     lines.push(`  editor jobs: ${jobs(0)} tiles derived, ${jobs(1)} places laid`);
+    const awake = (side: 0 | 1, at = after.length - 1) => Math.max(...after.slice(0, at + 1).map(({ awake }) => awake[side]));
+    lines.push(`  awake tiles past the volume: most stepping ${awake(0)} (by 5 s ${awake(0, 300)}, 10 s ${awake(0, 600)}), most waiting ${awake(1)}`);
     appendFileSync(ledger, `${lines.join('\n')}\n`);
     writeFileSync(outputPath(`waterbench/${label}-${event.name}.json`), JSON.stringify({ revision, label, event: event.name, preset, eye, samples }));
     timer.detach();
