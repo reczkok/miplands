@@ -153,7 +153,7 @@ const turns = wheelOf.create();
 
 web.host(
   createScene,
-  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', variety: query.get('variety') ?? undefined, air: Number(query.get('air') ?? skyOf.AIR), moves: { sprint: Number(query.get('sprint')) || undefined, swim: Number(query.get('swim')) || undefined }, bob: settings.bob, after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
+  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', variety: query.get('variety') ?? undefined, air: Number(query.get('air') ?? skyOf.AIR), moves: { sprint: Number(query.get('sprint')) || undefined, swim: Number(query.get('swim')) || undefined }, bob: settings.bob, clouds: query.get('clouds') === '1', after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
   {
     canvas,
     schedule: paced(() => fps),

@@ -17,6 +17,13 @@ const STEP = 1 / 60;
 const PULL = 30;
 const KEEPS = 0.985;
 /**
+ * Water deep across a face runs as deep water does, not as a film: it is drawn as many times as
+ * hard as it is deep, up to this many, and keeps more of its flow, losing a share over the root of
+ * its depth past the first cell. A hole blasted in the sea or a lake draws water in from afar in
+ * seconds, while films, falls and streams a cell deep run as they did.
+ */
+const DEEPEST = 16;
+/**
  * Lava keeps less of its flow than water. Its heat runs from 1 as it wells to `SOLID`, where it
  * sets to rock, and it stiffens as it cools: runny, it flows at a share of water's pull, holds
  * only a gentle slope at rest and leaves a thin film where it ran; nearly set, it barely moves,
@@ -356,6 +363,20 @@ function spaceFlows<Column>(
   return { shareOf, sentOf, fallOf, pouredInto };
 }
 
+/**
+ * The depth of water across a face between two spaces, each its floor, ceiling and top: from the
+ * higher floor to the higher top, under the lower ceiling, a film's 1 up to `DEEPEST`.
+ */
+const deepOf = (here: d.v3f, there: d.v3f) => {
+  'use gpu';
+  return std.clamp(std.min(std.max(here.z, there.z), std.min(here.y, there.y)) - std.max(here.x, there.x), 1, DEEPEST);
+};
+/** The flows of a column's ground space from the last step's, the falls across its sides and their depths. */
+const pulled = (kept: d.v4f, falls: d.v4f, deep: d.v4f, open: d.v4f) => {
+  'use gpu';
+  const keeps = d.vec4f(1) - std.inverseSqrt(std.max(deep - 1, d.vec4f(1))) * (1 - KEEPS);
+  return (kept * keeps + falls * deep * (STEP * PULL)) * open;
+};
 const limitedFlow = (out: d.v4f, water: number) => {
   'use gpu';
   return out * std.min(1, water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6));
@@ -691,7 +712,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const comingOf = (slot: number, ground: number, k: number, side: number, there: number, beside: number, scale: number) => {
     'use gpu';
     const own = windowCount(slot);
-    const top = gapOf(slot, ground, k, true).z;
+    const space = gapOf(slot, ground, k, true);
+    const top = space.z;
     const count = windowCount(there);
     let coming = d.vec2f();
     for (let j = d.u32(0); j <= count; j++) {
@@ -699,7 +721,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const share = shareOf(gap, slot, ground, own, k);
       if (share <= 0) continue;
       const inflow = along(outOf(there, beside, j), side ^ 1) * share * scale;
-      coming += d.vec2f(inflow, inflow * std.max(gap.z - top - CHURNS.drop, 0));
+      // Deep water runs as fast as shallow under more of it: what churns is how fast it falls
+      coming += d.vec2f(inflow, (inflow / deepOf(gap, space)) * std.max(gap.z - top - CHURNS.drop, 0));
     }
     return coming;
   };
@@ -1150,8 +1173,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       let fed = d.vec4f();
       let open = d.vec4f();
       let waits = d.vec4f();
+      let deep = d.vec4f(1);
       let wakes = d.u32(0);
       const top = ground + here.lava + here.water;
+      const mine = d.vec3f(ground + here.lava, here.ceiling, top);
       const own = std.bitShiftRight(thread.zw, d.vec2u(SIDE_SHIFT));
       const ownAt = d.u32(own.y * TILES + own.x);
       const offHere = ((ringed.$.edited[ownAt >>> 5] >>> (ownAt & 31)) & 1) !== 0 || std.abs(here.water - restAt(thread.zw, ground, here.lava)) > WET;
@@ -1170,6 +1195,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             if (weightOf(ground, here.ceiling, top, gap) >= 0) {
               falls += mask * (top - gap.z);
               open += mask;
+              deep += mask * (deepOf(mine, gap) - 1);
             }
           } else if (past.x === WAITING) {
             waits += mask;
@@ -1177,6 +1203,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             fed += mask;
             open += mask;
             falls += mask * (top - std.max(LEVEL, land));
+            deep += mask * (deepOf(mine, d.vec3f(land, here.ceiling, std.max(LEVEL, land))) - 1);
           } else {
             const still = stills.$[mapped(next)];
             let other = std.select(land, std.max(stillOf(still), land), still > 0);
@@ -1203,9 +1230,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         if (meets.y > 0) {
           falls += mask * meets.x;
           open += mask;
+          const lies = beside + cell.$.columns[there].lava;
+          deep += mask * (deepOf(mine, d.vec3f(lies, cell.$.columns[there].ceiling, lies + cell.$.columns[there].water)) - 1);
         }
       }
-      const flows = (here.kept * KEEPS + falls * (STEP * PULL)) * open;
+      const flows = pulled(here.kept, falls, deep, open);
       const waterOut = std.max(flows, d.vec4f());
       for (let side = 0; side < 4; side++) {
         const n = ringAt(thread.xy + SIDES.$[side]);
@@ -1480,6 +1509,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const water = pool.$.depths[me.slot * COLUMNS + lid];
       const floor = bed.$[wid.x * COLUMNS + lid];
       const top = floor + water;
+      const mine = d.vec3f(floor, records.roofIn(own.w), top);
       const seas = seaSides.$[wid.x];
       // The generator's own disagreements are no head: one side or the other must be off its rest
       const offHere = (me.edited & EDITED) !== 0 || std.abs(water - pool.$.depths[RESTS + me.slot * COLUMNS + lid]) > WET;
@@ -1487,6 +1517,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       let fed = d.vec4f();
       let open = d.vec4f();
       let waits = d.vec4f();
+      let deep = d.vec4f(1);
       let marks = d.u32(0);
       for (let side = 0; side < 4; side++) {
         const mask = d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3));
@@ -1499,6 +1530,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           if (meets.y > 0) {
             falls += mask * meets.x;
             open += mask;
+            deep += mask * (deepOf(mine, farGapOf(farColumnOf(past, at), at, d.u32(0), true)) - 1);
           }
         } else if (past === WINDOW) {
           const beside = column + SIDES.$[side];
@@ -1508,6 +1540,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           if (weightOf(floor, records.roofIn(own.w), top, gap) >= 0) {
             falls += mask * (top - gap.z);
             open += mask;
+            deep += mask * (deepOf(mine, d.vec3f(land + there.lava, gap.y, gap.z)) - 1);
           }
         } else if (past === WAITING) {
           waits += mask;
@@ -1517,6 +1550,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             fed += mask;
             open += mask;
             falls += mask * (top - std.max(LEVEL, edge.x));
+            deep += mask * (deepOf(mine, d.vec3f(edge.x, mine.y, std.max(LEVEL, edge.x))) - 1);
           } else {
             let other = edge.y;
             let offThere = ((me.edited >>> d.u32(side)) & 1) !== 0;
@@ -1533,7 +1567,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         }
       }
       // As the window's, the flows build on what moved at the last step, not on what was offered
-      const flows = (flowed.$[MOVED + wid.x * COLUMNS + lid] * KEEPS + falls * (STEP * PULL)) * open;
+      const flows = pulled(flowed.$[MOVED + wid.x * COLUMNS + lid], falls, deep, open);
       const out = std.max(flows, d.vec4f());
       const flux = limitedFlow(out, water) + std.min(flows, d.vec4f()) * fed + flowed.$[wid.x * COLUMNS + lid] * waits;
       flowed.$[wid.x * COLUMNS + lid] = d.vec4f(flux);

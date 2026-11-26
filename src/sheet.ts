@@ -44,6 +44,9 @@ export const Weather = d.struct({
   blast: d.vec4f,
   /** Its shock front: the burst's place on the land, how far out the front has run, and how strongly it shows, 0 while none runs. */
   front: d.vec4f,
+  /** The low banks' land shadow map: the sun it was baked for, and where it lies in a bank's own cells, its corner and size. */
+  bankSun: d.vec4f,
+  bankShadow: d.vec4f,
 });
 
 /** The burst's light: its colour, and how far off it has fallen to half. */

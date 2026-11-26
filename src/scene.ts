@@ -18,7 +18,7 @@ import {
   type Surface,
 } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
-import { d, std, type Configurable, type TgpuRoot } from 'typegpu';
+import tgpu, { d, std, type Configurable, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
 import { setVariety } from './variety.ts';
 import * as blastsOf from './blasts.ts';
@@ -30,7 +30,8 @@ import * as editorOf from './editor.ts';
 import * as effectsOf from './effects.ts';
 import * as motesOf from './motes.ts';
 import * as smokeOf from './smoke.ts';
-import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
+import { heatOf } from './mushroom.ts';
+import { SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
 import * as taa from './taa.ts';
@@ -53,6 +54,8 @@ import * as causticsOf from './caustics.ts';
 import * as wispsOf from './wisps.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
+import * as cloudsOf from './clouds.ts';
+import * as boxesOf from './boxes.ts';
 
 
 export const FOV = 1.05;
@@ -87,8 +90,8 @@ const FLASH = { intensity: 600, fades: 0.5, most: 2 };
 /**
  * The big charge: its crater's radius; its fireball's light and how long it shines, fading as the
  * plume's heat; its blast's scale, which its mushroom stands in; how bright its burst lights all
- * around, as suns, and how fast that fades; how long the picture stays white and fades, and how
- * far off it whitens it whole and at least; how far out it burns the land; how hard its front
+ * around, as suns, and how fast that fades; how long the picture stays white and fades, how white
+ * it turns it at most, never so white that the burst hides, and how far off it does; how far out it burns the land; how hard its front
  * shoves a player within two radii; and the milliseconds a frame its crater takes to shape and carve.
  */
 const BIG = {
@@ -100,8 +103,8 @@ const BIG = {
   glows: 6,
   white: 0.07,
   whitens: 0.4,
+  whitest: 0.2,
   near: 300,
-  faint: 0.25,
   burns: 430,
   shove: 30,
   shaping: 1,
@@ -229,6 +232,8 @@ const grade = (color: d.v3f, _uv: d.v2f, night: number) => {
 };
 
 export interface Options {
+  /** Whether a field of low heaped cloud drifts over the land. Default false. */
+  readonly clouds?: boolean;
   /** Tells the player something, as a line on the screen. Default nothing. */
   readonly tell?: (words: string) => void;
   /**
@@ -443,11 +448,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
   const shadow = shadowOf.create(root, view, terrain, { length: skyOf.DAY }, faces.casting);
   const sheet = sheetOf.create(root, time);
+  const boxes = boxesOf.create(root);
+  const banks = options.clouds ? cloudsOf.create(root, sheet.weather, boxes) : undefined;
+  /** The share of the sun the high sheet and the low cloud let through to a point. */
+  const cloudAt = banks
+    ? (position: d.v3f) => {
+        'use gpu';
+        return sheet.shadowAt(position) * banks.shadowAt(position);
+      }
+    : sheet.shadowAt;
   // A crown's leaves read the sun once over its trunk, in the sun's shadow and the clouds'
   const crownSun = (cell: d.v3f, top: number) => {
     'use gpu';
     const over = foliage.overOf(cell, top);
-    return shadow.sunAt(over) * sheet.shadowAt(over);
+    return shadow.sunAt(over) * cloudAt(over);
   };
   /** How much of the sky a point of the air near the eye sees. */
   const airSky = (position: d.v3f) => {
@@ -459,7 +473,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     lamps,
     view,
     sheet.weather,
-    { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt: sheet.shadowAt, skyAt: airSky },
+    { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt, airCloudAt: sheet.shadowAt, skyAt: airSky },
     options.air,
   );
   const { light } = day;
@@ -471,7 +485,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).pipe(gradients.inject());
   const grass = grassOf.create(root, terrain, drawnBy, time, shown);
   const pebbles = pebblesOf.create(terrain);
-  const effects = effectsOf.create(root, view);
+  const effects = effectsOf.create(root, view, boxes);
   const motes = motesOf.create(root, view);
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
   const restAt = (column: d.v2i) => {
@@ -507,7 +521,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       putOutTaken();
     },
   });
-  const birds = birdsOf.create(root, air);
+  const birds = birdsOf.create(root, air, boxes);
 
   const aa = taa.create(root, {
     source: () => screen.textures.lit,
@@ -615,13 +629,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const floating = [aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
-  /** A big charge's body, added once the first frames' pipelines have compiled. */
+  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
+  /** A big charge's body and its mushroom, added once the first frames' pipelines have compiled. */
   let shells: passes.Drawn | undefined;
+  let mushroom: passes.Drawn | undefined;
   let fallen = leaves && aloft.add(leaves.drawing);
   const sort = () => {
     const shown = leafy && fallen ? [...floating, fallen] : floating;
-    return [shown, shells ? [...shown, shells] : shown] as const;
+    return [shown, shells && mushroom ? [...shown, shells, mushroom] : shown] as const;
   };
   let [airborne, heavyAirborne] = sort();
   /** The plumes' drawing, lit at every pixel or each puff once, the other made when first asked for. */
@@ -687,6 +702,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     region: postRegion,
     glow,
     exposure: adapted,
+    // Inside a cloud its light veils the picture before the tone curve, in the exposure's terms
+    ...(banks ? { tone: tgpu.fn((color: d.v3f) => {
+      'use gpu';
+      return tone.neutral(banks.veil(color));
+    }).pipe(day.sky.inject()).pipe(light.inject()) } : {}),
     grade: (color: d.v3f, uv: d.v2f) => {
       'use gpu';
       return std.mix(grade(color, uv, nightGrade.$), d.vec3f(1, 0.98, 0.94), whiteout.$);
@@ -695,7 +715,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, caustics, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
+  await pipelines.compile([...(banks ? [banks] : []), terrain, fluid, falls, caustics, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
     onProgress: (share) => options.progress?.('shaders', share),
   });
   const compiled = options.stats ? performance.now() - compiling : 0;
@@ -705,6 +725,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   plumes[Number(flatPuffs)] = smoke.add(effects.plumes[Number(flatPuffs)]);
   const smoked = [smoke.add(effects.dust), plumes[Number(flatPuffs)]!];
   shells = aloft.add(effects.shells);
+  mushroom = aloft.add(effects.mushroom.renderer);
   [airborne, heavyAirborne] = sort();
   const ring = overlay.add(brushes.drawing);
   const ringed = [...rushing, ring];
@@ -715,7 +736,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .then(() =>
       Promise.all([
         terrain.later(),
-        effects.later([shells, ...smoked]),
+        effects.later([shells, mushroom, ...smoked]),
         ring.initAsync().then(() => {
           ringReady = true;
         }),
@@ -828,11 +849,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   /**
-   * A big charge bursting at a point: the picture whites out, a fireball grows and rises as a
+   * A big charge bursting at a point: the picture flashes pale, a fireball grows and rises as a
    * mushroom, a ring of dust races out over the land and the crater goes in under it all, shaped
    * on the cell the charge rests in.
    */
-  function burstBig(charge: Readonly<blastsOf.Charge>, faint: number = BIG.faint, look = { plume: true, burns: true, flash: 1 }) {
+  function burstBig(charge: Readonly<blastsOf.Charge>, look = { plume: true, burns: true, flash: 1 }) {
     const cell = charge.position.map(Math.floor);
     const prepared = shaping.get(charge)!;
     shaping.delete(charge);
@@ -861,7 +882,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       terrain.burn(burns);
     }
     const away = Math.hypot(eye[0] - centre[0]!, eye[1] - centre[1]!, eye[2] - centre[2]!);
-    const white = Math.max(faint, Math.min(1, 1 - (away - BIG.near) / (BIG.near * 5)));
+    const white = BIG.whitest * Math.min(1, Math.max(0, 1 - (away - BIG.near) / (BIG.near * 5)));
     bursts.push({ at: centre, age: 0, reached: false, white, flash: look.flash });
     const row = lamps.add({ position: [centre[0]!, centre[1]! + BIG.radius * 0.8, centre[2]!], color: [1, 0.72, 0.45], intensity: BIG.light, range: BIG.radius * 8 });
     flashes.push({ row, left: BIG.glows, fades: BIG.glows, intensity: BIG.light, heat: true });
@@ -1289,7 +1310,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
     effects.trail(eye, gliding ? velocity : calm, player.surge);
     birds.update(frame.dt, eye[0], eye[2]);
-    effects.record(frame, player.position, dark);
+    effects.record(frame, player.position, eye, dark);
     motes.record(frame);
     if (leafy) leaves?.record(frame);
     day.update(frozen.hour ? paused(frame) : hastened(frame));
@@ -1348,6 +1369,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
     sheet.record(frame, eye, frame.time);
+    banks?.record(frame, day.towards, eye);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
     day.record(frame);
     if (mainDrawn.includes(blades[0]!)) grass.record(frame);
@@ -1386,10 +1408,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     day,
     wisps,
     put,
+    /** The low cloud, when it drifts over the land. */
+    banks,
     /** Brush mode's tools, which index.ts drives. */
     brushes,
     /** Whether the water and the hour stand still. */
     frozen: frozen as Readonly<typeof frozen>,
+    /** Sets a big charge off at once on the cell at a point, as one landing there does, as a shot from afar asks. */
+    setOffBig(at: readonly number[]) {
+      const charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
+      shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
+      burstBig(charge);
+    },
     /** Holds the volume round a point rather than the eye, as a shot from afar does; `undefined` follows the eye again. */
     holdAt(point: readonly number[] | undefined) {
       holding = point && [...point];
@@ -1628,7 +1658,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, effects, motes, leaves, lamps, faces, sea, caustics, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [banks, timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, boxes, effects, motes, leaves, lamps, faces, sea, caustics, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

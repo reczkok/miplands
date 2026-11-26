@@ -1823,11 +1823,17 @@ export function create(
     const rides = std.select(!flat, std.select(seated, lifts, up > 0), wall);
     const morph = fadedOf(region, reach);
     if (rides && smoothed > 0 && world.y > 0) {
+      const own = world.y;
       world.y = std.mix(world.y, landAt(level, d.vec2i(std.round(halfOf(level, world.xz))), world.y).x, smoothed);
       // Before the level fades, its land turns into the coarser level's, so the two it dithers
-      // between stand alike
+      // between stand alike. A corner reads the coarser land as the coarser column it lies on
+      // stands, a wall's foot the one in front, so a wall's top and foot meet where the coarser
+      // level's surfaces join, however steep the slope
       const turned = turnedIn(region, reach);
-      if (turned > 0) world.y = std.mix(world.y, surfaceOver(d.i32(region), world.xz, world.y), turned);
+      if (turned > 0) {
+        const on = cellUnder(d.i32(region), middle.xz + std.select(d.vec2f(), out.xz, wall && up === 0));
+        world.y = std.mix(world.y, surfaceOver(d.i32(region), world.xz, topNear(d.i32(region), on, own)), turned);
+      }
     } else if (region > 0 && region < SLIDING && morph > 0 && (wall || (rides && world.y > 0))) {
       // As a level of blocks fades, each top slides to the coarser block's under it, so the two
       // levels the dither trades between stand alike, and a tree rides on its block. A wall stands
@@ -2488,12 +2494,14 @@ export function create(
     const reach = reachFrom(at);
     const parent = std.saturate((reach / cell - FADE + PARENT) / PARENT) * std.select(d.f32(0), d.f32(1), region > 0 && region < REGIONS - 1);
     let smoothing = std.saturate(3 - (cell * (1 + parent)) / footprint) * std.select(handing(handReachFrom(at)), d.f32(1), region > 0);
-    smoothing = std.max(smoothing, smoothedIn(region, reach));
     // A step's riser thinner than a pixel or two shades as the slope it makes, or a gentle slope
     // in shade draws its contour lines, shimmering as they come and go
     let kind = (corner.shade >>> KIND_AT) & 0x1f;
     const riser = d.f32(upOf(corner.shape));
     if (riser > 0 && !leafHere(kind)) smoothing = std.max(smoothing, std.saturate(RISER - riser / footprint));
+    const sized = smoothing;
+    const smoothed = smoothedIn(region, reach);
+    smoothing = std.max(smoothing, smoothed);
     // A stretch's underside faces down whatever the land over it does
     if (direction === 3 && flagged(corner.shape, kind, FLAT)) smoothing = 0;
     // The cell's look, edgeless as it smooths, turning to the coarser level's before this one fades
@@ -2501,7 +2509,11 @@ export function create(
     if (parent > 0) look = mixLooks(look, lookSmoothed(level + 1, at.xz, smoothing), parent);
     const canopyChange = std.fwidth(look.canopy) * resolved;
     const facing = d.vec3f(towards(direction));
-    const normal = std.normalize(std.mix(facing, look.normal, smoothing));
+    // A top turning into the smooth land tilts as its corners climb onto it, so it shades as the
+    // slope it makes only as far as it lies on it, never lit flat ahead of its own shape
+    const tilting = direction === 2 && smoothed > sized;
+    const tilted = std.normalize(d.vec3f(look.normal.x * smoothed, look.normal.y, look.normal.z * smoothed));
+    const normal = std.normalize(std.select(std.mix(facing, look.normal, smoothing), std.mix(tilted, look.normal, sized), tilting));
     // A ring's side shows what a column holds under its top: soil, then stone
     if (kind < Kind.lamp || kind === Kind.snow || floored(kind)) {
       const below = belowOf(corner);

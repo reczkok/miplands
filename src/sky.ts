@@ -214,12 +214,15 @@ export function create(
     readonly warmthAt: (point: d.v3f) => d.v3f;
     /** The share of the sun the clouds overhead let through to a point. */
     readonly cloudAt: (position: d.v3f) => number;
+    /** The same for a point of the air the volume fills. Default `cloudAt`. */
+    readonly airCloudAt?: (position: d.v3f) => number;
     /** How much of the sky a point of the air near the eye sees, 1 further out. */
     readonly skyAt: (position: d.v3f) => number;
   },
   look = AIR,
 ) {
   const { sunlit, sunAt: reaches, warmthAt, cloudAt, skyAt } = shade;
+  const airCloudAt = shade.airCloudAt ?? cloudAt;
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
 
@@ -520,7 +523,7 @@ export function create(
           const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
           const point = ray.origin + ray.direction * std.mix(from, to, std.fract(randf.sample() + step));
           const thick = thickness(point.y);
-          const seen = reaches(point) * cloudAt(point);
+          const seen = reaches(point) * airCloudAt(point);
           // The fog's share of the air scatters the sun more strongly than the haze's
           let boost = d.f32(1);
           if (FOGGED) boost = std.mix(1, FOG_GLOW, (fogNow() * std.exp(-(std.max(point.y, SEA) - SEA) / FOG_THINS)) / std.max(thick.y, 1e-12));

@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { it, onTestFinished, vi } from 'vitest';
+import * as blastsOf from '../src/blasts.ts';
 import { Kind, SEA, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { QUALITY, SPAWN } from '../src/scene.ts';
@@ -407,6 +408,23 @@ const EVENTS: Event[] = [
         for (const [x, z] of springs) shot.loam.fluid.pour(x!, z!, { water: 20, reach: 2, seconds: 60 });
       };
       return { act, line: { from: [px, pz], out: [Math.SQRT1_2, Math.SQRT1_2], length: 120 } };
+    },
+  },
+  {
+    // A big charge set on the sea's bed 8 cells out from the shore by the start
+    name: 'sea-charge',
+    async stage(shot) {
+      const [hx, , hz] = SPAWN.position;
+      const ahead = facing(SPAWN.yaw, 0);
+      const out = [ahead[0]!, ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!));
+      await goTo(shot, hx, hz, 70);
+      const groundAt = (along: number) => shot.loam.blocks.ground(Math.floor(hx + out[0]! * along), Math.floor(hz + out[1]! * along));
+      let shore = 0;
+      while (shore < 200 && groundAt(shore) >= SEA) shore++;
+      const at = [hx + out[0]! * (shore + 8), hz + out[1]! * (shore + 8)];
+      const y = landOf(shot.loam, at[0]!, at[1]!);
+      await standAt(shot, [at[0]! - out[0]! * 24 - out[1]! * 6, SEA + 12, at[1]! - out[1]! * 24 + out[0]! * 6], [at[0]! + out[0]! * 60, SEA, at[1]! + out[1]! * 60]);
+      return { act: () => shot.loam.blocks.stamp(blastsOf.crater([Math.floor(at[0]!) + 0.5, y, Math.floor(at[1]!) + 0.5], 48, 1, blastsOf.HEAVY)), line: { from: at, out, length: 60 } };
     },
   },
   {

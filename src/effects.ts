@@ -1,7 +1,9 @@
 import { cameras, clock, environment, particles, pipelines, shading, type Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
+import type { Boxes } from './boxes.ts';
 import { COLORS } from './land.ts';
+import * as mushroomOf from './mushroom.ts';
 import * as plumeOf from './plume.ts';
 import * as smokeOf from './smoke.ts';
 
@@ -114,7 +116,7 @@ const wander = (particle: particles.Particle, dt: number, _slot: number) => {
  * Creates the small moving things: chips that fly from a dug block, sparks,
  * and fireflies around the player at night.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes) {
   const sim = clock.fixedStep({ step: 1 / 60 });
   const chips = particles.create(root, view, {
     label: 'chips',
@@ -160,6 +162,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
   const plumes = plumeOf.create(root, view);
+  const mushroom = mushroomOf.create(root, boxes);
   // Blasts' dust is drawn far to near, so the clouds of charges set off together never pop in
   // front of one another
   const dusts = smokeOf.sorted(root, view, dust, puff);
@@ -180,7 +183,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   });
   const ordinary = [chips, dust, vapours, glints, winds];
   const withShells = [...ordinary, shells];
-  const owned = [plumes, dusts, ...withShells];
+  const owned = [plumes, mushroom, dusts, ...withShells];
   // Warm air over lamps: motes that drift up out of each
   const warmth = Array.from({ length: WARMED }, () => {
     const at: [number, number, number] = [0, 0, 0];
@@ -232,6 +235,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
      */
     dust: dusts.drawing,
     plumes: [plumes.drawing, plumes.flat] as const,
+    /** A big charge's mushroom, heaped from cloud's cubes, drawn with the clouds. */
+    mushroom,
     get smoky() {
       return compiled && clockTime <= Math.max(heavyUntil, dustUntil);
     },
@@ -349,12 +354,16 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
      * ring of dust, as wide as its crater's `radius`, over land whose height `heightAt` gives.
      */
     plume(at: readonly number[], scale: number, radius: number, heightAt: (x: number, z: number) => number | undefined) {
-      heavyUntil = Math.max(heavyUntil, clockTime + plumeOf.lastsOf(scale) + 1);
+      heavyUntil = Math.max(heavyUntil, clockTime + Math.max(mushroomOf.lastsOf(scale), plumeOf.lastsOf()) + 1);
       plumes.burst(at, scale, radius, heightAt);
+      mushroom.burst(at, scale);
     },
 
-    /** Steps the particles by the frame's time, with fireflies around a point while it is night. */
-    record(frame: Frame, at: readonly number[], night: boolean) {
+    /**
+     * Steps the particles by the frame's time, with fireflies around a point while it is night,
+     * and heaps a big charge's mushroom as seen from `eye`.
+     */
+    record(frame: Frame, at: readonly number[], eye: readonly number[], night: boolean) {
       around.splice(0, 3, at[0]!, at[1]! + 1.8, at[2]!);
       flies.rate = night ? SWARM : 0;
       clockTime += frame.dt;
@@ -368,6 +377,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       if (compiled && clockTime <= dustUntil) dusts.record(pass);
       pass.end();
       plumes.record(frame);
+      mushroom.record(frame, eye);
     },
 
     /** Compiles what the first frames show: the particles but for big charges' and the sorted dust. */
@@ -377,7 +387,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
      * them: until it has, they are left out.
      */
     later: (also: readonly pipelines.Warmable[]) =>
-      pipelines.compile([plumes, dusts, shells, ...also]).then(() => {
+      pipelines.compile([plumes, mushroom, dusts, shells, ...also]).then(() => {
         compiled = true;
       }),
 

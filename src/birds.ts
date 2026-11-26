@@ -1,8 +1,8 @@
-import { instances, materials, meshPool } from '@typegpu/kit';
-import { meshes } from '@typegpu/kit/geometry';
+import { instances, materials } from '@typegpu/kit';
 import { d, type TgpuRoot } from 'typegpu';
 import { quat, vec3 } from 'wgpu-matrix';
 import type { Air, Thermal } from './air.ts';
+import type { Boxes } from './boxes.ts';
 
 /** Birds riding each of the nearest `COLUMNS` warm columns, `FLOCK` to a column. */
 const COLUMNS = 4;
@@ -32,10 +32,7 @@ const SIDES = [1, -1] as const;
  * Creates the birds: a few circling in each warm column near the eye, holding their wings in a
  * shallow V and flapping now and then. They show the player where the air rises.
  */
-export function create(root: TgpuRoot, air: Air) {
-  const shape = meshes.box();
-  const pool = meshPool.create(root, meshPool.roomFor([shape]));
-  const box = pool.add(shape);
+export function create(root: TgpuRoot, air: Air, { pool, box }: Boxes) {
   const set = instances.create(root, pool, { kind: Bird, capacity: COUNT * 3 });
   const fields = set.fields;
   const birds = Array.from({ length: COUNT }, (_, i) => ({
@@ -110,7 +107,6 @@ export function create(root: TgpuRoot, air: Air) {
 
     destroy() {
       set.destroy();
-      pool.destroy();
     },
   };
 }
