@@ -57,7 +57,26 @@ export const Kind = {
   frond: 20,
   /** The dark rock at the bottom of the world, under every column. */
   bedrock: 21,
+  /** A wood's floor: dark earth under fallen leaves and needles. */
+  podzol: 22,
+  /** A carpet of moss in damp shade. */
+  moss: 23,
+  /** Coarse dirt strewn with stones, on open slopes. */
+  coarse: 24,
+  /** Loose grey stones, on steeper slopes. */
+  gravel: 25,
 } as const;
+
+/** Whether a kind is ground that grows turf or trees: grass, and the floors and dirt that vary it. */
+export const turfy = (kind: number) => {
+  'use gpu';
+  return kind === Kind.grass || (kind >= Kind.podzol && kind <= Kind.coarse);
+};
+/** Whether a kind is one of the soft grounds `variety.ground` lays: litter, moss, coarse dirt and gravel. */
+export const floored = (kind: number) => {
+  'use gpu';
+  return kind >= Kind.podzol && kind <= Kind.gravel;
+};
 
 /**
  * A column packs its top's height in 11 bits, its surface kind in 5, its grass's dryness in 3 and

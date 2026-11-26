@@ -36,7 +36,7 @@ const standAt = async (shot: Awaited<ReturnType<typeof landed>>, x: number, z: n
 it('grows every bench tree on the ground at its foot', async () => {
   const shot = await landed(320, 180, { treeBench: true });
   shot.loam.player.toggleFlying();
-  const bark = { oak: Kind.oakBark, giant: Kind.giantBark, palm: Kind.palmBark } as const;
+  const bark = { oak: Kind.oakBark, giant: Kind.giantBark, palm: Kind.palmBark, spire: Kind.oakBark } as const;
   const bare: number[] = [];
   for (const [id, tree] of BENCH.entries()) {
     await standAt(shot, ...tree.at);

@@ -1,7 +1,7 @@
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { barky, Kind, SEA } from './cells.ts';
-import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, treeOf } from './land.ts';
+import { columnAt, downhillOf, GIANT_TALL, GROVE, heightOf, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, SPIRE_TALL, treeOf } from './land.ts';
 
 /**
  * Trees built from a recipe: wood as axis-aligned runs with a radius in sixteenths of a cell, and
@@ -80,6 +80,9 @@ const GIANT_SEEDS = 12;
 /** The world's palms: four leans, each in `PALM_SEEDS` templates, all leaning along +x before their turn. */
 const PALM_LEANS = [0.2, 0.5, 0.8, 1] as const;
 const PALM_SEEDS = 8;
+/** `variety.trees`' spires: two sizes, each in `SPIRE_SEEDS` templates. */
+const SPIRE_SIZES = [0.8, 1.05] as const;
+const SPIRE_SEEDS = 12;
 /** Wood this thick and over fills whole cells. */
 export const FULL = 8;
 /**
@@ -113,7 +116,7 @@ const LEAFLETS = [0.55, 0.8] as const;
 /** How far, in cells, one sample of a slanting curve of thin wood steps across and up, at most. */
 const ROD_TREAD = 0.15;
 
-type Species = 'oak' | 'giant' | 'palm';
+type Species = 'oak' | 'giant' | 'palm' | 'spire';
 /** A tree to grow: its species, its seed and its trunk's column; its size, 1 when grown; and a palm's lean, from 0 to 1. */
 interface Planted {
   readonly species: Species;
@@ -649,6 +652,35 @@ const palm = (seed: number, way: number, lean: number) => {
   return built;
 };
 
+/**
+ * A spire of `size` 1 when grown: a tall narrow tree for `variety.trees`, a trunk a cell wide
+ * standing straight up through a column of rounded masses that narrow and shorten towards a
+ * pointed top, each on a short twig out from the trunk and turning round it a little, so the
+ * crown reads as one tall column, not stacked plates; the lowest leaves a third of the way up.
+ */
+const spire = (seed: number, size: number) => {
+  const random = streamOf(seed);
+  const { built, box, limb, blob, trunk } = builderOf(Kind.oakBark);
+  const tall = Math.round((16 + random() * 5) * size);
+  trunk(() => box([0, -SINK, 0], [1, tall + 1, 1], FULL));
+  const bottom = Math.round(tall * (0.28 + random() * 0.08));
+  // Masses a cell and a bit apart and twice as tall, so they run together with no waist between
+  const masses = Math.max(8, Math.round((tall - bottom) / 1.2));
+  const turn = random() * Math.PI * 2;
+  for (let n = 0; n < masses; n++) {
+    const t = n / (masses - 1);
+    const y = bottom + 1.5 + (tall - bottom - 1.5) * t;
+    const wide = Math.max(1, (2.4 - 1.4 * t) * Math.max(size, 0.85) * (0.8 + random() * 0.4));
+    const out = (1 - t) * (0.3 + random() * 0.6);
+    const centre = add([0.5, y, 0.5], along(turn + n * 2.4, out, 0));
+    // A twig out of the trunk's cell under the mass, into its middle
+    if (out > 0.5) limb([[0.5, y - 1, 0.5], centre], 4, 3);
+    blob(centre, [wide, 2 + random() * 0.4 - 0.6 * t, wide * (0.8 + random() * 0.4)], Kind.leaf);
+  }
+  blob([0.5, tall + 1.3, 0.5], [0.9, 1.4, 0.9], Kind.leaf);
+  return built;
+};
+
 /** The bench's stands north of the spawn: a jungle patch of giants over smaller trees on the meadow, a wood edge of oaks inland of the shore, palms along the sand. */
 export const BENCH: readonly Planted[] = [
   { species: 'oak', seed: 0x0a4, at: [3690, -2814] },
@@ -679,6 +711,7 @@ const grow = (tree: Planted): Built => {
   // The oaks' low boughs reach out over the beach, north-east of them
   if (tree.species === 'oak') return oak(tree.seed, tree.size ?? 1, -Math.PI / 4);
   if (tree.species === 'giant') return giant(tree.seed, tree.size ?? 1);
+  if (tree.species === 'spire') return spire(tree.seed, tree.size ?? 1);
   // Out over the sea, which lies north-east of the bench's shore
   return palm(tree.seed, -Math.PI / 4, tree.lean ?? 0.6);
 };
@@ -1033,6 +1066,9 @@ export const libraryOf = (planted: readonly Planted[]) => {
   for (const [bucket, lean] of PALM_LEANS.entries()) {
     for (let n = 0; n < PALM_SEEDS; n++) templates.push(templateOf(palm(0x3c5 + bucket * 0x17 + n * 0x2b9, 0, lean)));
   }
+  for (const [bucket, size] of SPIRE_SIZES.entries()) {
+    for (let n = 0; n < SPIRE_SEEDS; n++) templates.push(templateOf(spire(0x6d3 + bucket * 0x29 + n * 0x1f7, size)));
+  }
   return { templates, OAKS };
 };
 
@@ -1122,6 +1158,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
   const { templates, OAKS, templateRows, runRows, clusterRows, stamps } = library;
   const GIANTS = OAKS + OAK_SIZES.length * OAK_SEEDS;
   const PALMS = GIANTS + GIANT_SIZES.length * GIANT_SEEDS;
+  const SPIRES = PALMS + PALM_LEANS.length * PALM_SEEDS;
 
   // The bench's runs come first, so the twigs draw those alone
   const benchRuns = OAKS ? templateRows[OAKS - 1]!.runs.x + templateRows[OAKS - 1]!.runs.y : 0;
@@ -1349,8 +1386,10 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
     } else if ((tree.leaf === Kind.leaf && tree.tall === GIANT_TALL) || tree.tall === SMALL_GIANT_TALL) {
       const grown = tree.tall === GIANT_TALL;
       template = d.u32(GIANTS) + (d.u32(pick * 1.99) + std.select(d.u32(0), d.u32(2), grown)) * GIANT_SEEDS + d.u32((((square.x * 5 + square.y * 3) % GIANT_SEEDS) + GIANT_SEEDS) % GIANT_SEEDS);
+    } else if (tree.tall === SPIRE_TALL) {
+      template = d.u32(SPIRES) + d.u32(pick * 1.99) * SPIRE_SEEDS + d.u32((((square.x * 5 + square.y * 3) % SPIRE_SEEDS) + SPIRE_SEEDS) % SPIRE_SEEDS);
     }
-    const leaves = std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS);
+    const leaves = std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS && template < SPIRES);
     return template | (turn << 8) | (leaves << 11);
   };
   /** Whether a grove's tree, of the packed column `under`, gives way to a world recipe tree. */

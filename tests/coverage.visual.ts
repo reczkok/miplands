@@ -1,7 +1,14 @@
+import { writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { FOV } from '../src/scene.ts';
-import { depthsOf, halvesOf, stage } from './shoot.ts';
+import { depthsOf, halvesOf, outputPath, savePng, stage } from './shoot.ts';
 
+/**
+ * With `HOLES=<name>`, each sequence's frames with holes are listed in `<name>/holes.txt` and its
+ * worst frame saved with its holes in magenta, for finding where the land goes missing. `ROUTE=low`
+ * or `ROUTE=high` runs that flight alone.
+ */
+const HOLES = process.env.HOLES;
 /** How far across, in cells, land under a downward ray must show. */
 const WITHIN = 11000;
 
@@ -28,9 +35,12 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
   const ground = (x: number, z: number) => loam.terrain.surfaceAt(x, z)?.height ?? 40;
   const seen: Record<string, { holes: number; neither: number[]; both: number[]; treeSky: number }> = {};
 
+  const listed: string[] = [];
+  const worst: Record<string, number> = {};
   /** One frame: land missing under a downward ray, then the two coverage counts. */
   async function check(name: string) {
     await shot.run(1, 0);
+    const holed: number[] = [];
     const tally = (seen[name] ??= { holes: 0, neither: [0, 0], both: [0, 0], treeSky: 0 });
     const depths = await depthsOf(shot.root, depth);
     const [yaw, pitch] = [player.yaw, player.pitch];
@@ -45,7 +55,24 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
         if (depths[y * w + x] !== 0) continue;
         const s = (((x + 0.5) / w) * 2 - 1) * t * (w / h);
         const dy = f[1] + r[1] * s + u[1] * v;
-        if (dy < 0 && (height / -dy) * Math.hypot(f[0] + r[0] * s + u[0] * v, f[2] + r[2] * s + u[2] * v) < WITHIN) tally.holes++;
+        if (dy < 0 && (height / -dy) * Math.hypot(f[0] + r[0] * s + u[0] * v, f[2] + r[2] * s + u[2] * v) < WITHIN) {
+          tally.holes++;
+          holed.push(y * w + x);
+        }
+      }
+    }
+    if (HOLES && holed.length > 0) {
+      const [x, , z] = player.position;
+      listed.push(`${name} ${x!.toFixed(0)},${z!.toFixed(0)} y ${player.eye[1]!.toFixed(0)}: ${holed.length}`);
+      if (holed.length > (worst[name] ?? 0)) {
+        worst[name] = holed.length;
+        const pixels = await shot.pixels();
+        const scale = 960 / w;
+        for (const i of holed) {
+          const [hx, hy] = [Math.floor((i % w) * scale), Math.floor(Math.floor(i / w) * scale)];
+          pixels.set([255, 0, 255, 255], (hy * 960 + hx) * 4);
+        }
+        savePng(`${HOLES}/${name.replace(/ /g, '-')}`, 960, 540, pixels);
       }
     }
     const mins = await halvesOf(shot.root, shot.root.unwrap(textures.probeMin!));
@@ -69,6 +96,7 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
   await shot.run(30, 1 / 30);
 
   for (const [name, lift, pitch] of [['low', 30, -0.2], ['high', 600, -0.45]] as const) {
+    if (process.env.ROUTE && process.env.ROUTE !== name) continue;
     // Out 3,200 cells along x and back at 8 a frame: past every level's step
     for (let n = 0; n <= 800; n++) {
       const x = x0 + 8 * (n <= 400 ? n : 800 - n);
@@ -77,7 +105,7 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
       await check(`flight ${name}`);
     }
   }
-  for (const yaw of [0, Math.PI / 2]) {
+  for (const yaw of process.env.ROUTE ? [] : [0, Math.PI / 2]) {
     const base = ground(x0, z0);
     // Up from 2 cells over the land to 4,000 in five seconds and back down
     for (let n = 0; n <= 600; n++) {
@@ -88,6 +116,7 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
     }
   }
   shot.destroy();
+  if (HOLES) writeFileSync(outputPath(`${HOLES}/holes.txt`), [...Object.entries(seen).map(([name, tally]) => `${name}: holes ${tally.holes}, tree-sky ${tally.treeSky}, neither ${tally.neither.join('/')}, both ${tally.both.join('/')}`), '', ...listed].join('\n'));
   for (const [name, limit] of Object.entries(LIMITS)) {
     const tally = seen[name]!;
     // The within-level cracks are documented in DESIGN.md#testing

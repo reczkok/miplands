@@ -150,6 +150,8 @@ export function create(
   const poolLists = root.createBuffer(d.arrayOf(d.u32, LISTED)).$usage('storage');
   /** Each bed job's tile, awake index and whether it takes the generator's water, then its derived slot and its water's slot. */
   const bedJobs = root.createBuffer(d.arrayOf(BedJob, BEDS)).$usage('storage');
+  /** A bit for each map cell whose word an edit laid this frame, for `lookRuns` to give its look. */
+  const relooks = root.createMutable(d.arrayOf(d.atomic(d.u32), (LEVELS * SPAN * SPAN) / 32));
   const bedding = bedJobs.as('readonly');
   const edit = edits.as('readonly');
   const cached = cache.as('readonly');
@@ -640,7 +642,10 @@ export function create(
         const cell = least + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT)) - origin;
         if (column !== 0 && std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN)))) {
           const at = d.u32(cell.y * SPAN + cell.x);
-          if (landed && (column & EDITED) !== 0) map.$[at] = column & 0xffff;
+          if (landed && (column & EDITED) !== 0) {
+            map.$[at] = column & 0xffff;
+            std.atomicOr(relooks.$[at >>> 5], d.u32(1) << (at & 31));
+          }
           const bed = bedOf(column, pooled);
           const amount = waterOver(column, bed, poolListed.$[list], lid);
           const surface = bed + amount;
@@ -760,7 +765,10 @@ export function create(
       const height = heightOf(column);
       const sinks = mode === SINKS && height < heightOf(map.$[at]);
       const rises = mode === RISES && height > heightOf(map.$[at]);
-      if (mode === WHOLE || sinks || rises) map.$[at] = column;
+      if (mode === WHOLE || sinks || rises) {
+        map.$[at] = column;
+        std.atomicOr(relooks.$[at >>> 5], d.u32(1) << (at & 31));
+      }
     }),
   });
 
@@ -1009,24 +1017,44 @@ export function create(
     }
     return found;
   };
-  /** Writes the look of a map cell laid with runs, as shaping would from its neighbours' heights. */
-  const lookCell = (level: number, cell: d.v2i) => {
+  /** The heights of a map cell's four neighbours, as `lookOf` takes them. */
+  const heightsAround = (level: number, cell: d.v2i) => {
     'use gpu';
-    const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
-    const word = map.$[at];
-    const spacing = d.i32(1) << level;
     const around = d.vec4i();
     for (let n = 0; n < 4; n++) {
       const side = d.vec2i(std.select(d.i32(0), 2 * (n & 1) - 1, n < 2), std.select(2 * (n & 1) - 1, d.i32(0), n < 2));
       const near = std.clamp(cell + side, d.vec2i(), d.vec2i(SPAN - 1));
       around[n] = heightOf(map.$[d.u32((d.i32(level) * SPAN + near.y) * SPAN + near.x)]);
     }
+    return around;
+  };
+  /**
+   * Writes the look of a map cell laid with runs or by an edit, as shaping would from its
+   * neighbours' heights: its colour from its kind, and the canopy it had, or none where `felled`,
+   * as an edit's word holds no trees.
+   */
+  const lookCell = (level: number, cell: d.v2i, felled: boolean) => {
+    'use gpu';
+    const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
+    const word = map.$[at];
+    const spacing = d.i32(1) << level;
     const kind = kindOf(word);
     const xz = d.vec2f(where.$.levels[level].xy + cell * spacing) + d.f32(spacing) * 0.5;
     // A snowfield's look keeps the rock under it, as shaping leaves it
     const bare = groundColorOf(std.select(kind, d.u32(Kind.stone), kind === Kind.snow), d.f32(0), d.f32(0), d.f32(heightOf(word)), xz, d.f32(spacing));
-    const first = packLookColor(bare, std.unpack4x8unorm(looks.$[at].x).w);
-    looks.$[at] = packLook(lookOf(first, kind, heightOf(word), around, d.f32(spacing)));
+    const first = packLookColor(bare, std.select(std.unpack4x8unorm(looks.$[at].x).w, d.f32(0), felled));
+    looks.$[at] = packLook(lookOf(first, kind, heightOf(word), heightsAround(level, cell), d.f32(spacing)));
+  };
+  /** Turns a map cell's look to its neighbours' heights, keeping its colour and canopy. */
+  const tiltCell = (level: number, cell: d.v2i) => {
+    'use gpu';
+    const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
+    const word = map.$[at];
+    looks.$[at].y = packLook(lookOf(looks.$[at].x, kindOf(word), heightOf(word), heightsAround(level, cell), d.f32(d.i32(1) << level))).y;
+  };
+  const relooked = (at: number) => {
+    'use gpu';
+    return ((std.atomicLoad(relooks.$[at >>> 5]) >>> (at & 31)) & 1) !== 0;
   };
   /** The kind most of a cell's votes from word `first` on went to, the lowest of a tie. */
   const mostVoted = (first: number) => {
@@ -1226,7 +1254,37 @@ export function create(
       const corner = d.vec2u(lid % across, std.intdiv(lid, across)) * (d.u32(1) << level);
       const cell = std.bitShiftRight(job.yz + d.vec2i(corner) - where.$.levels[level].xy, d.vec2u(level));
       if (std.any(std.lt(cell, d.vec2i())) || std.any(std.ge(cell, d.vec2i(SPAN)))) return;
-      if (store.runs.$[HANDLES + d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x)] !== 0) lookCell(level, cell);
+      const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
+      const edited = relooked(at);
+      if (store.runs.$[HANDLES + at] !== 0 || edited) lookCell(level, cell, edited);
+      if (!edited) return;
+      // The neighbours' slopes turn to the edited height, the cells no edit laid alone
+      for (let n = 0; n < 4; n++) {
+        const near = cell + d.vec2i(std.select(d.i32(0), 2 * (n & 1) - 1, n < 2), std.select(2 * (n & 1) - 1, d.i32(0), n < 2));
+        if (std.any(std.lt(near, d.vec2i())) || std.any(std.ge(near, d.vec2i(SPAN)))) continue;
+        const there = d.u32((d.i32(level) * SPAN + near.y) * SPAN + near.x);
+        if (store.runs.$[HANDLES + there] === 0 && !relooked(there)) tiltCell(level, near);
+      }
+    }),
+  });
+
+  /** Clears the marks `lay` left over its jobs' cells, once `lookRuns` read them. */
+  const unmark = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [COLUMNS],
+      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ wid, lid }) => {
+      'use gpu';
+      const job = laying.$[wid.x];
+      if ((d.u32(job.x) & WATER_ONLY) !== 0) return;
+      const level = d.u32(job.x);
+      const across = (d.u32(1) << std.max(d.u32(SIDE_SHIFT), level)) >>> level;
+      if (lid >= across * across) return;
+      const corner = d.vec2u(lid % across, std.intdiv(lid, across)) * (d.u32(1) << level);
+      const cell = std.bitShiftRight(job.yz + d.vec2i(corner) - where.$.levels[level].xy, d.vec2u(level));
+      if (std.any(std.lt(cell, d.vec2i())) || std.any(std.ge(cell, d.vec2i(SPAN)))) return;
+      const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
+      std.atomicAnd(relooks.$[at >>> 5], ~(d.u32(1) << (at & 31)));
     }),
   });
 
@@ -1529,6 +1587,7 @@ export function create(
         takeEdits();
         counts.patches = counts.laid = 0;
         counts.strips.fill(0);
+        counts.touched.fill(0);
         postponed = true;
         return;
       }
@@ -1694,6 +1753,21 @@ export function create(
         for (let strip = first; strip <= Math.min(last, SPAN / STRIP - 1); strip++) counts.strips[level]! |= 1 << strip;
       };
       counts.strips.fill(0);
+      // The cells each lay laid, land and water or water alone, for the faces listed over them
+      counts.touched.fill(0);
+      for (const lay of lays) {
+        if (lay.water) continue;
+        const [origin, level] = [origins[lay.level]!, lay.level];
+        const across = Math.max(SIDE >> level, 1);
+        const [cx, cz] = [Math.floor((lay.x - origin.x) / (1 << level)), Math.floor((lay.z - origin.y) / (1 << level))];
+        const at = level * 4;
+        const rect = counts.touched;
+        const empty = rect[at]! >= rect[at + 2]!;
+        rect[at] = empty ? cx : Math.min(rect[at]!, cx);
+        rect[at + 1] = empty ? cz : Math.min(rect[at + 1]!, cz);
+        rect[at + 2] = empty ? cx + across : Math.max(rect[at + 2]!, cx + across);
+        rect[at + 3] = empty ? cz + across : Math.max(rect[at + 3]!, cz + across);
+      }
       for (const lay of lays) strips(lay.level, Math.floor((lay.z - origins[lay.level]!.y) / (1 << lay.level)), Math.ceil((lay.z + SIDE - origins[lay.level]!.y) / (1 << lay.level)));
       redone.forEach((redo, level) => {
         if (redo.y < redo.w) strips(level, redo.y, redo.w);
@@ -1726,6 +1800,7 @@ export function create(
         lay.with(pass).dispatchWorkgroups(pending.lays);
         layRuns.with(pass).dispatchWorkgroups(pending.lays);
         lookRuns.with(pass).dispatchWorkgroups(pending.lays);
+        unmark.with(pass).dispatchWorkgroups(pending.lays);
       }
     },
 
@@ -1809,12 +1884,12 @@ export function create(
     initAsync: () => pipelines.compile([applyBricks, applyEdits]),
 
     async later(also) {
-      await pipelines.compile([store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns, ...also]);
+      await pipelines.compile([store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns, unmark, ...also]);
       compiled = true;
     },
 
     destroy() {
-      for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, mirror, heaped]) made.destroy();
+      for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, relooks.buffer, mirror, heaped]) made.destroy();
     },
   };
 }

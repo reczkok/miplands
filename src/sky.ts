@@ -1,4 +1,4 @@
-import { cameras, clock, environment, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
+import { cameras, clock, environment, history, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type StorageFlag, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
 import { Kind, SEA } from './cells.ts';
@@ -18,7 +18,7 @@ const MOON = 0.08;
  * The moonlit sky's fill at full night, deep blue, on every surface by how much sky it sees, most on
  * what faces up: enough that the land's edges can just be made out at night.
  */
-const NIGHT_FILL = d.vec3f(0.01, 0.021, 0.06);
+const NIGHT_FILL = [0.01, 0.021, 0.06] as const;
 /** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
 const MOON_DISC = 2.5;
 /** Hours between the sunlight's colours found exactly, and the sine of the sun's height under which each frame finds its own. */
@@ -65,12 +65,22 @@ const EDGE = [11800, 14800] as const;
  * share farther than the one before, 6% here, so the sun's shafts under the trees near the eye
  * fall through slices of their own. Past the last slice the same haze goes on analytically.
  * Nearer than the first slice the air takes that slice's light by its share of the distance.
- * Each frame a slice is lit at a place of its own along it and each pixel reads the volume a
- * little nearer or farther, so the steps between slices turn to grain TAA blends away.
+ * Each frame a slice is lit at a place of its own along it, and each pixel reads the volume a
+ * little nearer or farther, so the steps between slices turn to grain.
  */
 const FROXELS = [160, 90, 152] as const;
 const SLICES = [2, 16000] as const;
 const RATIO = Math.log(SLICES[1] / SLICES[0]);
+/**
+ * The share of a froxel's light each frame finds anew, the rest the last frame's at the same
+ * place, so the places it is lit at average out in the volume itself: a froxel spans tens of
+ * pixels, too wide for TAA, whose clamp lets a change that broad through. With the eye moving
+ * `FRESH` cells a frame or more, the volume is all new.
+ */
+const KEPT = 0.9;
+const FRESH = 4;
+/** The golden ratio's fraction, by which the place a froxel is lit at moves on each frame, evenly over its slice. */
+const GOLDEN_STEP = 0.618034;
 /**
  * The haze under a canopy per cell, where the air sees `WOODED[0]` of the sky or less, thinning
  * to none at `WOODED[1]`; its share of the sky's light, which the leaves over it filter.
@@ -87,6 +97,78 @@ const GLOW = 0.12;
 const NARROW = 8;
 /** How much of the air's glow the open sky shows, where the air the volume holds lies before it. */
 const SKY_GLOW = 0.6;
+
+/**
+ * One look of the air: its haze, thickened by `haze` and thinning by e over `thins`, and by
+ * `nightHaze` more at full night; a low fog in the volume per cell at the sea, thinning by e over
+ * `fogThins`, as thick as the dawn's mist and at night `fogNight` of its most; how the sunlit air
+ * scatters the light towards the eye, a narrow glow or, with `phase`, two Henyey–Greenstein lobes,
+ * `share` of the light the forward one's, by `strength`; the haze under a canopy per cell, and how
+ * many times more than the haze's its air and the fog scatter of the sun, for shafts that show
+ * near the eye without whitening the far sky; and the moon's light, its colour, the
+ * sky's fill at night and how much brighter its disc shows than its light.
+ */
+interface Look {
+  readonly haze: number;
+  readonly thins: number;
+  readonly nightHaze: number;
+  readonly fog: number;
+  readonly fogThins: number;
+  readonly fogNight: number;
+  readonly phase?: { readonly forward: number; readonly back: number; readonly share: number; readonly strength: number };
+  readonly woods: number;
+  readonly woodsGlow: number;
+  readonly fogGlow: number;
+  readonly moon: number;
+  readonly moonColor: readonly [number, number, number];
+  readonly nightFill: readonly [number, number, number];
+  readonly moonDisc: number;
+}
+
+/**
+ * The air's looks, `?air=` picking one: today's thin haze and dim moon; shafts, the sunlit air
+ * scattering forward so its shafts show towards the sun and the moon, under a brighter, bluer moon
+ * in thicker night air; and fog, shafts with a low fog lit in the volume, lying in the valleys at
+ * dawn and at night.
+ */
+export const AIRS: readonly Look[] = [
+  { haze: 1, thins: THINS, nightHaze: 0, fog: 0, fogThins: 1, fogNight: 0, moon: MOON, moonColor: [0.5, 0.68, 1], nightFill: NIGHT_FILL, moonDisc: MOON_DISC, woods: WOODS, woodsGlow: 1, fogGlow: 1 },
+  {
+    haze: 1.5,
+    thins: 260,
+    nightHaze: 2,
+    fog: 0,
+    fogThins: 1,
+    fogNight: 0,
+    phase: { forward: 0.85, back: 0.4, share: 0.35, strength: 0.06 },
+    moon: 0.3,
+    moonColor: [0.42, 0.62, 1],
+    nightFill: [0.012, 0.026, 0.075],
+    moonDisc: 0.8,
+    woods: 0.02,
+    woodsGlow: 7,
+    fogGlow: 1,
+  },
+  {
+    haze: 1.8,
+    thins: 240,
+    nightHaze: 2,
+    fog: 0.003,
+    fogThins: 25,
+    fogNight: 0.6,
+    phase: { forward: 0.85, back: 0.4, share: 0.35, strength: 0.06 },
+    moon: 0.3,
+    moonColor: [0.42, 0.62, 1],
+    nightFill: [0.012, 0.026, 0.075],
+    moonDisc: 0.8,
+    woods: 0.02,
+    woodsGlow: 7,
+    fogGlow: 5,
+  },
+];
+
+/** The air's look the page draws unless `?air=` picks another of `AIRS`. */
+export const AIR = 0;
 
 /** The hours `skip` goes through: dawn, noon, golden hour and night. */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
@@ -135,20 +217,59 @@ export function create(
     /** How much of the sky a point of the air near the eye sees, 1 further out. */
     readonly skyAt: (position: d.v3f) => number;
   },
+  look = AIR,
 ) {
   const { sunlit, sunAt: reaches, warmthAt, cloudAt, skyAt } = shade;
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
 
-  const sunForward = (direction: d.v3f) => {
+  const chosen = AIRS[look] ?? AIRS[AIR]!;
+  const HAZED = HAZE.mul(chosen.haze);
+  const HAZE_THINS = chosen.thins;
+  const NIGHT_HAZE = chosen.nightHaze;
+  const FOG = chosen.fog;
+  const FOG_THINS = chosen.fogThins;
+  const FOG_NIGHT = chosen.fogNight;
+  const FOGGED = FOG > 0;
+  const WOODS_HAZE = chosen.woods;
+  const WOODS_GLOW = chosen.woodsGlow;
+  const FOG_GLOW = chosen.fogGlow;
+  const MOONLIT = d.vec3f(...chosen.nightFill);
+  const MOON_SHOWS = chosen.moonDisc;
+  const { forward: FORWARD, back: BACK, share: FORWARD_SHARE, strength: SCATTER } = chosen.phase ?? { forward: 0, back: 0, share: 0, strength: 0 };
+
+  /** A Henyey–Greenstein lobe at a cosine to the light, 1 for light scattered evenly. */
+  const lobe = (cosine: number, g: number) => {
     'use gpu';
-    return std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
+    return (1 - g * g) / std.pow(1 + g * g - 2 * g * cosine, 1.5);
   };
 
-  const glowOf = (forward: number) => {
+  /** The share of the sunlight the sunlit air scatters towards the eye along a direction, over its haze's light. */
+  const scatterOf = chosen.phase
+    ? (direction: d.v3f) => {
+        'use gpu';
+        const cosine = std.dot(direction, shading.towardsSun());
+        return SCATTER * std.mix(lobe(cosine, BACK), lobe(cosine, FORWARD), FORWARD_SHARE);
+      }
+    : (direction: d.v3f) => {
+        'use gpu';
+        return GLOW * std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
+      };
+
+  const glowOf = (scattered: number) => {
     'use gpu';
     const settings = shading.settings();
-    return settings.sunColor * (settings.sunIntensity * GLOW * forward);
+    return settings.sunColor * (settings.sunIntensity * scattered);
+  };
+
+  /** How much thicker than by day the haze lies at night, and the low fog per cell at the sea now. */
+  const nightThick = () => {
+    'use gpu';
+    return 1 + NIGHT_HAZE * held.$.night;
+  };
+  const fogNow = () => {
+    'use gpu';
+    return FOG * std.max(held.$.mist, held.$.night * FOG_NIGHT);
   };
 
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
@@ -202,12 +323,16 @@ export function create(
   const volumeTexture = root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
   const gathered = volumeTexture.createView(d.texture3d(d.f32));
   const gathering = volumeTexture.createView(d.textureStorage3d('rgba16float', 'write-only'));
+  /** The volume as the last frame left it, copied after each fill. */
+  const lastTexture = root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('sampled');
+  const last = lastTexture.createView(d.texture3d(d.f32));
   const clamped = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
 
   /** How thick the air is at a height, per cell: the haze by colour, and the mist. */
   const thickness = (height: number) => {
     'use gpu';
-    const haze = HAZE * std.exp(-(std.max(height, SEA) - SEA) / THINS);
+    let haze = HAZED * (nightThick() * std.exp(-(std.max(height, SEA) - SEA) / HAZE_THINS));
+    if (FOGGED) haze += d.vec3f(fogNow() * std.exp(-(std.max(height, SEA) - SEA) / FOG_THINS));
     const mist = MIST * held.$.mist * std.exp(-(std.max(height, SEA) - SEA) / POOLS);
     return d.vec4f(haze, mist);
   };
@@ -235,10 +360,9 @@ export function create(
   const depthAlong = (height: number, rise: number, distance: number) => {
     'use gpu';
     const to = height + rise * distance;
-    return d.vec4f(
-      HAZE * (distance * thicknessBetween(height, to, d.f32(THINS))),
-      MIST * held.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS)),
-    );
+    let haze = HAZED * (nightThick() * distance * thicknessBetween(height, to, d.f32(HAZE_THINS)));
+    if (FOGGED) haze += d.vec3f(fogNow() * distance * thicknessBetween(height, to, d.f32(FOG_THINS)));
+    return d.vec4f(haze, MIST * held.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS)));
   };
 
   const hazeBeyond = (direction: d.v3f, distance: number) => {
@@ -285,7 +409,7 @@ export function create(
       }
       added +=
         std.exp(std.neg(depth.xyz)) *
-        (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(sunForward(direction)) * lit) *
+        (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(scatterOf(direction)) * lit) *
         (misted * std.saturate(misted / MIST_SEEN - 1));
     }
     if (distance > SLICES[1]) added += hazeBeyond(direction, distance);
@@ -329,7 +453,7 @@ export function create(
     // band of dust off the land as it runs out, lit by the sun and the sky
     const burst = blastLight(held.$.blast, point.position, point.normal);
     const dust = DUSTED * (frontAt(held.$.front, point.position) * (std.max(shading.towardsSun().y, 0) * air.sunIntensity * 0.6 + 0.1));
-    const moonlit = NIGHT_FILL * (held.$.night * material.occlusion * (0.35 + 0.65 * std.max(point.normal.y, 0)));
+    const moonlit = MOONLIT * (held.$.night * material.occlusion * (0.35 + 0.65 * std.max(point.normal.y, 0)));
     return environment.ambient(material, point) + material.color * (bounce + warmth + burst + moonlit) + dust;
   };
 
@@ -352,11 +476,22 @@ export function create(
     }),
   });
 
+  /** Where a point lay on the last frame's screen, and the eye then. */
+  const clipBefore = history.previously((point: d.v3f) => {
+    'use gpu';
+    return cameras.current.$.viewProjection * d.vec4f(point, 1);
+  });
+  const eyeBefore = history.previously(() => {
+    'use gpu';
+    return d.vec3f(cameras.current.$.position);
+  });
+
   /**
    * Fills the air's volume, a column of slices for each place on the screen, from the eye
    * outwards: each slice's haze, lit by the haze's light where the sun is hidden from it
    * by the land or the clouds and more where it reaches, glowing towards the sun, from a place
-   * along the slice that moves each frame, which TAA blends.
+   * along the slice that moves each frame, blended into the last frame's volume where it held
+   * the same place.
    */
   const fillAir = root
     .pipe(eye.inject())
@@ -369,7 +504,7 @@ export function create(
         const uv = (d.vec2f(id.xy) + 0.5) / d.vec2f(FROXELS[0], FROXELS[1]);
         const ray = cameras.rayOf(cameras.current.$, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2));
         const behind = hazeAlong(ray.direction);
-        const forward = sunForward(ray.direction);
+        const forward = scatterOf(ray.direction);
         const glowing = glowOf(forward);
         let added = d.vec3f();
         let through = d.vec3f(1);
@@ -377,27 +512,44 @@ export function create(
         let glow = d.f32(0);
         let from = d.f32(0);
         let wooded = d.f32(1);
-        randf.seed3(d.vec3f(d.vec2f(id.xy), d.f32(held.$.frame % 4096)));
+        const before = eyeBefore();
+        const fresh = std.mix(1 - KEPT, 1, std.saturate(std.distance(ray.origin, before) / FRESH));
+        const step = std.fract(d.f32(held.$.frame % 4096) * GOLDEN_STEP);
+        randf.seed2(d.vec2f(id.xy));
         for (let slice = 0; slice < FROXELS[2]; slice++) {
           const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
-          const point = ray.origin + ray.direction * std.mix(from, to, randf.sample());
+          const point = ray.origin + ray.direction * std.mix(from, to, std.fract(randf.sample() + step));
           const thick = thickness(point.y);
           const seen = reaches(point) * cloudAt(point);
+          // The fog's share of the air scatters the sun more strongly than the haze's
+          let boost = d.f32(1);
+          if (FOGGED) boost = std.mix(1, FOG_GLOW, (fogNow() * std.exp(-(std.max(point.y, SEA) - SEA) / FOG_THINS)) / std.max(thick.y, 1e-12));
           // The haze's light only: the mist's adds per pixel, but it still dims the sun's glow
-          const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * seen;
+          const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * (boost * seen);
           const hazy = std.exp(std.neg(thick.xyz) * (to - from));
           // Under the trees the air holds more: lit by the sky its air sees through the leaves,
           // and by the sun in the shafts the leaves let through
           const open = skyAt(point);
-          const woods = WOODS * (1 - std.smoothstep(WOODED[0], WOODED[1], open));
+          const woods = WOODS_HAZE * (1 - std.smoothstep(WOODED[0], WOODED[1], open));
           const veiled = std.exp(-woods * (to - from));
           const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from)) * veiled;
-          added += hazed * (lightIn * (1 - hazy) + (behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing) * seen) * (1 - veiled));
+          added += hazed * (lightIn * (1 - hazy) + (behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing * WOODS_GLOW) * seen) * (1 - veiled));
           hazed *= hazy * veiled;
           wooded *= veiled;
-          glow += tone.luminance(through * (1 - kept)) * seen * forward * GLOW;
+          glow += tone.luminance(through * (1 - kept)) * seen * forward;
           through *= kept;
-          std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), d.vec4f(added, std.select(wooded, glow, slice === FROXELS[2] - 1)));
+          // The far end of the slice where the last frame's volume held it, the glow's slice
+          // apart from the woods' air before it
+          const end = ray.origin + ray.direction * to;
+          const clip = clipBefore(end);
+          const screen = d.vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+          const index = (std.log(std.max(std.distance(end, before), SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
+          const final = slice === FROXELS[2] - 1;
+          const inside = clip.w > 0 && std.max(std.abs(screen.x - 0.5), std.abs(screen.y - 0.5)) <= 0.5 && index <= FROXELS[2] - 1;
+          const layer = std.select(std.min(index, FROXELS[2] - 2), d.f32(FROXELS[2] - 1), final);
+          const then = std.textureSampleLevel(last.$, clamped.$, d.vec3f(screen, (layer + 0.5) / FROXELS[2]), 0);
+          const now = d.vec4f(added, std.select(wooded, glow, final));
+          std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), std.mix(then, now, std.select(d.f32(1), fresh, inside)));
           from = to;
         }
       }),
@@ -414,7 +566,7 @@ export function create(
     const backdrop = std.select(environment.backdrop(direction), airUnder(direction), direction.y < 0.02);
     const settings = shading.settings();
     const glow = settings.sunColor * (settings.sunIntensity * SKY_GLOW * glowAlong(direction));
-    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_DISC - 1) * held.$.night)) + stars + glow;
+    return backdrop + environment.sunDisc(direction, 30 * (1 + (MOON_SHOWS - 1) * held.$.night)) + stars + glow;
   };
 
   let hour: number = HOURS[2];
@@ -429,7 +581,7 @@ export function create(
    */
   const tints = { step: Number.NaN, from: d.vec3f(), to: d.vec3f(), next: undefined as d.v3f | undefined, tint: d.vec3f() };
   const sunlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(), sunIntensity: SUN };
-  const moonlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(0.5, 0.68, 1), sunIntensity: 0 };
+  const moonlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(...chosen.moonColor), sunIntensity: 0 };
   const weathered = { night: 0, mist: 0, frame: 0 };
   /** The direction towards the light as the last update placed it. */
   let lightTowards = d.vec3f(0, 1, 0);
@@ -497,7 +649,7 @@ export function create(
       } else {
         const moon = moonAt(hour);
         moonlight.sunDirection = moon;
-        moonlight.sunIntensity = MOON * (std.saturate((DUSK - sun.y) * 12) * std.saturate(moon.y * 10));
+        moonlight.sunIntensity = chosen.moon * (std.saturate((DUSK - sun.y) * 12) * std.saturate(moon.y * 10));
         light.settings.patch(moonlight);
         lightTowards = moon;
       }
@@ -521,6 +673,7 @@ export function create(
       const pass = frame.encoder.beginComputePass();
       fillAir.with(pass).dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
       pass.end();
+      root.unwrap(frame.encoder).copyTextureToTexture({ texture: root.unwrap(volumeTexture) }, { texture: root.unwrap(lastTexture) }, [...FROXELS]);
     },
 
     initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync(), lightSheet.initAsync()]),
@@ -529,6 +682,7 @@ export function create(
       light.destroy();
       sky.destroy();
       volumeTexture.destroy();
+      lastTexture.destroy();
     },
   };
 }

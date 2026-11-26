@@ -2,7 +2,7 @@ import { instances, meshPool } from '@typegpu/kit';
 import { meshes } from '@typegpu/kit/geometry';
 import type { TgpuRoot } from 'typegpu';
 import { quat } from 'wgpu-matrix';
-import { FEET, HIP, NEAR, type Stilt, type Stilts } from './stilts.ts';
+import { FEET, HIP, type Stilt, type Stilts } from './stilts.ts';
 
 type V = [number, number, number];
 const UP: V = [0, 1, 0];
@@ -191,15 +191,13 @@ export function create(root: TgpuRoot, stilts: Stilts) {
       ring.size = size;
     },
 
-    /** Poses each stilt that moved and spreads the rings, the eye at `eye`. */
+    /** Poses each stilt and spreads the rings, the eye at `eye`. */
     update(dt: number, eye: readonly number[]) {
       for (let i = 0; i < count; i++) {
         const stilt = stilts.stilts[i]!;
         const shown = stilts.shown(i);
-        if (shown) {
-          const far = Math.hypot(stilt.x - eye[0]!, stilt.z - eye[2]!);
-          if (stilt.waited === 0 || far < NEAR) pose(stilt, i, far);
-        } else if (drawn[i]) for (const id of parts[i]!) scale.set(id, 0, 0, 0);
+        if (shown) pose(stilt, i, Math.hypot(stilt.x - eye[0]!, stilt.z - eye[2]!));
+        else if (drawn[i]) for (const id of parts[i]!) scale.set(id, 0, 0, 0);
         drawn[i] = shown;
       }
       for (const ring of rings) {

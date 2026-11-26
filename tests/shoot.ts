@@ -253,6 +253,10 @@ export async function stage(width: number, height: number, options?: Options & {
     ...(process.env.RESOLVE ? { resolved: Number(process.env.RESOLVE) / 100 } : {}),
     ...(process.env.WORLD ? { world: Number(process.env.WORLD) / 100 } : {}),
     ...(process.env.BUDGET ? { budget: Number(process.env.BUDGET) } : {}),
+    // AIR picks the air's look, as the page's `?air=` does
+    ...(process.env.AIR ? { air: Number(process.env.AIR) } : {}),
+    // VARIETY picks the world's variety experiments, as the page's `?variety=` does
+    ...(process.env.VARIETY ? { variety: process.env.VARIETY } : {}),
   };
   const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions, ...sized });
   // What compiles behind the first frames, compiled before them here, so a shot's frames are the game's once it has

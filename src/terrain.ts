@@ -1,7 +1,9 @@
 import { cameras, pipelines, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
-import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
+import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, turfy, VOLUME, woody } from './cells.ts';
+import { variety } from './variety.ts';
+import { perlin2d } from '@typegpu/noise';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
 import { VIEW, WATER } from './reach.ts';
@@ -184,6 +186,11 @@ interface Edits {
   laid: number;
   /** Of each level, a bit for each `STRIP` rows of its map whose words the edits filled or the lays laid again. */
   strips: Uint32Array;
+  /**
+   * Of each level, four numbers: the cells the lays that ran this frame laid land over, from x
+   * and y to z and w, empty where z ≤ x.
+   */
+  touched: Int32Array;
 }
 /**
  * Changes the land after the terrain fills it, called by the terrain's `record` where each step
@@ -293,6 +300,9 @@ export const groundKind = tgpu.fn([d.u32, d.i32], d.u32)((surface, depth) => {
   return std.select(d.u32(Kind.soil), d.u32(Kind.sand), surface === Kind.sand);
 });
 
+/** `variety.ground`: the slopes, in cells per cell, over which turf wears to coarse dirt and to gravel, ragged by `ragged` either way. */
+const SLOPES = { coarse: 1.7, gravel: 2.6, ragged: 0.8 };
+
 /**
  * A column of a level's map `spacing` wide as shaping leaves it, from its neighbours' heights by x
  * then z and its steepest drop to one that is not a crown: snow over the heights, and rock bared on
@@ -307,10 +317,18 @@ export const shapedColumn = (column: number, around: d.v4i, drop: number, xz: d.
   const sunward = std.clamp(d.f32(around.z - around.w) / d.f32(spacing), -1, 1);
   const line = snowLineAt(xz, sunward);
   let laid = kind;
-  if (kind === Kind.grass || kind === Kind.stone || kind === Kind.snow) {
+  if (turfy(kind) || kind === Kind.gravel || kind === Kind.stone || kind === Kind.snow) {
     laid = std.select(kind, d.u32(Kind.snow), d.f32(top) > line && steep < STEEP * SNOW.holds);
     const scree = d.f32(top) > ALPINE.bare - 140 && steep > STEEP * SNOW.scree;
     if (steep > bareSlopeAt(d.f32(top)) || (scree && laid !== Kind.snow)) laid = Kind.stone;
+  }
+  // Where the ground varies, open turf on a slope wears to coarse dirt, and steeper to gravel, in
+  // patches; a tree on it stands
+  if (variety.ground && kind === Kind.grass && laid === kind) {
+    const patches = perlin2d.sample(xz / 19 + 2.7);
+    if (steep > SLOPES.coarse + SLOPES.ragged * patches) laid = Kind.coarse;
+    if (steep > SLOPES.gravel + SLOPES.ragged * 0.6 * patches) laid = Kind.gravel;
+    if (laid !== kind) return (column & ~(d.u32(KIND_MASK) << KIND_SHIFT)) | (laid << KIND_SHIFT);
   }
   if (laid === kind) return column;
   return (column & (HEIGHT_MASK | (DRY_MASK << DRY_SHIFT))) | (laid << KIND_SHIFT);
@@ -929,7 +947,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
   /** No strips of any level changed. */
   const unchanged = new Uint32Array(LEVELS);
-  const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS) };
+  const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS), touched: new Int32Array(LEVELS * 4) };
+  const untouched = new Int32Array(LEVELS * 4);
 
   // Every level's columns, for the CPU to know the lay of the land out to the farthest
   const columnCopies = Array.from({ length: 3 }, () => new Uint32Array(WATERS));
@@ -1210,8 +1229,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      * Returns `stale`, a bit for the volume and one for each level's ring whose faces are now
      * stale, `moved`, a bit for each level that followed the eye, and `wet`, a bit for each level
      * whose water words changed, as rings are numbered, `strips`, of each level that did not move,
-     * the strips of its map those words changed in, and `edited`, whether edits or a shape that
-     * landed changed the land itself.
+     * the strips of its map those words changed in, `edited`, whether edits or a shape that
+     * landed changed the land itself, and `touched`, the cells of each level the lays laid land
+     * over, as `Edits` has them.
      */
     record(frame: Frame, x: number, y: number, z: number) {
       editor?.take();
@@ -1240,7 +1260,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (moved === 0 && !shifted && !edited) {
         editor?.capture(frame);
         far.capture(frame);
-        return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, scrolled: 0 };
+        return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, scrolled: 0, touched: untouched };
       }
 
       if (moved) scroll(frame, moved, whole);
@@ -1309,7 +1329,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const keep = kept[level]!;
         if (!(keep.x < keep.z && keep.y < keep.w)) scrolled &= ~(1 << level);
       }
-      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, scrolled };
+      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, scrolled, touched: counts.touched };
     },
 
     /**

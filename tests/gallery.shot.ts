@@ -9,6 +9,8 @@ const WIDTH = Number(process.env.WIDTH ?? 2560);
 const HEIGHT = (WIDTH * 9) / 16;
 /** The size of a frame on the contact sheet, and of a crop at 1:1. */
 const FRAME = [760, 428] as const;
+/** The folder under shots/generated the stills go to: `DIR`, or gallery. */
+const DIR = process.env.DIR ?? 'gallery';
 
 /** The corner of the `FRAME` window with the most contrast between neighbouring pixels. */
 function busiest(pixels: Uint8Array) {
@@ -98,7 +100,7 @@ it('captures the gallery', async () => {
     const shot = await stage(WIDTH, HEIGHT, { ...quality, ...view.options, aim: false });
     const capture = async (name: string, framing?: GalleryView['crop']) => {
       const pixels = await shot.pixels();
-      savePng(`gallery/${name}`, WIDTH, HEIGHT, pixels);
+      savePng(`${DIR}/${name}`, WIDTH, HEIGHT, pixels);
       notes.push(`${name}: ${JSON.stringify(shot.loam.stats())} at ${shot.loam.player.position.map(Math.round).join(',')}`);
       frames.push(shrink(pixels));
       if (WIDTH < 1600) return;
@@ -109,7 +111,7 @@ it('captures the gallery', async () => {
           ]
         : busiest(pixels);
       const detail = crop(pixels, cx, cy);
-      savePng(`gallery/${name}-crop`, FRAME[0], FRAME[1], detail);
+      savePng(`${DIR}/${name}-crop`, FRAME[0], FRAME[1], detail);
       frames.push(detail);
     };
     try {
@@ -135,6 +137,6 @@ it('captures the gallery', async () => {
     }
   });
   const some = process.env.ONLY || process.env.SPOTS ? '-some' : '';
-  savePng(`gallery/sheet${some}`, columns * FRAME[0], rows * FRAME[1], sheet);
-  writeFileSync(outputPath(`gallery/views${some}.txt`), notes.join('\n'));
+  savePng(`${DIR}/sheet${some}`, columns * FRAME[0], rows * FRAME[1], sheet);
+  writeFileSync(outputPath(`${DIR}/views${some}.txt`), notes.join('\n'));
 }, 1_800_000);

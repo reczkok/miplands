@@ -12,16 +12,18 @@ import {
 } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type Configurable, type TgpuComputePass, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { barky, DRY_MASK, DRY_SHIFT, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
-import { REACH as BLADES } from './grass.ts';
+import { barky, DRY_MASK, DRY_SHIFT, floored, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { variety } from './variety.ts';
+import { bladesAt, FAR_BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
-import { ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeColorOf, treeOf, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
+import { standColorOf, standsAt, ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeColorOf, treeOf, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
 import { groundKind, HANDLES, hiddenBy, LEVELS, levelReach, LOOKS, MARGIN, overhead, SPAN, STEP, type Terrain, WATERS } from './terrain.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { BRIGHTEST, leafTile, PIXELS } from './leaftile.ts';
 import { VIEW } from './reach.ts';
 import * as recipesOf from './recipes.ts';
 import { off } from './suspects.ts';
+import { ledges, smoothFrom } from './far.ts';
 
 /** The volume, then each level's ring. */
 export const REGIONS = LEVELS + 1;
@@ -31,6 +33,8 @@ const TREE_LEVELS = Math.log2(GROVE) + 1;
  * meet the tops beside it that differ from it by no more than `GENTLE` of the level's cells.
  */
 const SMOOTH = 5;
+/** With `?far=ledges`, a bare rock wall from the width-8 map out shades as the one-block ledges it stands for. */
+const LEDGES = ledges;
 const GENTLE = 1.5;
 /** From level 4 out, where cliffs are narrower than a cell, slopes up to this many cells a cell smooth, so a range's flanks never stand in blocks. */
 const FLANKS = 4;
@@ -87,6 +91,20 @@ export const CASTS = ((SPAN / 2) << (CASTING - 2)) - (STEP << (CASTING - 2)) * 0
  */
 export const FADE = 96 * VIEW;
 export const FADING = 18 * VIEW;
+/**
+ * The first region drawn as one surface. Far land keeps its blocks, each level's sliding to the
+ * coarser level's as they fade, out to the first map that begins at or past `smoothFrom` cells,
+ * never nearer than `SMOOTH`; at `Infinity` out to the last.
+ */
+const SMOOTH_AT = (() => {
+  let region = SMOOTH;
+  while (region < REGIONS && FADE * 2 ** (region - 2) < smoothFrom) region++;
+  return region;
+})();
+/** The first region whose blocks do not slide as they fade: the one that turns into one surface. */
+const SLIDING = SMOOTH_AT - 1;
+/** Whether the far land keeps blocks past `SMOOTH`, where `smooth=0` smooths it. */
+const COARSE = SMOOTH_AT > SMOOTH;
 /**
  * How far land `reach` from the eye has faded out of `level` towards the next coarser, 0 to 1:
  * the two trade pixels between. The land's rings and the water's levels both read it.
@@ -179,7 +197,24 @@ const RELIEF = { roll: 10, patches: 5, grain: 2, ledges: 0.12, tones: 0.12 } as 
  */
 const CANOPY = { crown: 7, grove: 26, stand: 110, ragged: 60, tall: 3, bulge: 1.5, conifers: [SEA + 140, SEA + 420] } as const;
 /** The far land's colour and how far out of its surface it stands, its relief. */
-const FarLand = d.struct({ color: d.vec3f, relief: d.f32 });
+const FarLand = d.struct({ color: d.vec3f, relief: d.f32, bare: d.f32 });
+/**
+ * A rock wall shading as ledges draws each one-block step's lines while a step spans `LINES[1]`
+ * pixels or more, evened out to their mean by `LINES[0]`; a tread's back lies in its riser's
+ * shadow and in a crease `CREASE` cells deep.
+ */
+const LINES = [1.5, 3] as const;
+const CREASE = 0.8;
+/**
+ * Woods on the coarse maps from region `CROWNS.from` out, the width-16 map's, stand as
+ * block crowns half a map cell across over their meadow and the tops of their raised columns:
+ * clumped in groves, each `CROWNS.rise` of its width a step up to `CROWNS.steps` steps, with gaps
+ * to the floor. A pixel marches its ray through them up to `CROWNS.march` crowns, so a crown shows
+ * its wall towards the eye, and each is shaded by the crown towards the sun.
+ */
+const CROWNS = { from: 5, rise: 0.375, steps: 3, march: 8 } as const;
+/** Where a pixel's ray meets the far crowns: its point, over the face, the way it faces, the crown's step and place. */
+const Crown = d.struct({ at: d.vec3f, normal: d.vec3f, step: d.f32, cell: d.vec2f });
 /** A riser shades as the slope it makes as it narrows from this many pixels tall to one. */
 const RISER = 2;
 /** The steepest slope relief turns a normal by, and how near edge-on a face shows none. */
@@ -337,14 +372,15 @@ const PARENT = 24 * VIEW;
 /** How far a smooth region's land at `reach` from the eye has turned into the coarser level's before it fades, the last region apart. */
 export const turnedIn = (region: number, reach: number) => {
   'use gpu';
+  if (region < SLIDING) return d.f32(0);
   const cell = d.f32(d.u32(1) << d.u32(std.max(d.i32(region) - 1, 0)));
   return std.saturate((reach / cell - FADE + PARENT) / PARENT) * std.select(d.f32(0), d.f32(1), region < REGIONS - 1);
 };
 /** How far a region's land at `reach` from the eye has turned from blocks to one surface: the last region of blocks turns over the cells before it fades. */
 export const smoothedIn = (region: number, reach: number) => {
   'use gpu';
-  const turning = turnedIn(region, reach) * std.select(d.f32(0), d.f32(1), region === SMOOTH - 1);
-  return std.select(turning, d.f32(1), region >= SMOOTH);
+  const turning = turnedIn(region, reach) * std.select(d.f32(0), d.f32(1), region === SLIDING);
+  return std.select(turning, d.f32(1), region >= SMOOTH_AT);
 };
 
 /**
@@ -524,7 +560,21 @@ const SPREAD = 2;
  * trunk's ends. Ash and clay borrow stone's and sand's.
  */
 const SIDES = Kind.bark + 1;
-export const PATTERNS = SIDES + 1;
+/**
+ * Then `variety.ground`'s crisp layers, sixteen texels a side as the voxel games' are: a wood's
+ * litter, moss, coarse dirt, gravel and turf, each turning to its kind's second colour where its
+ * blue says, by these over the face's own: ochre leaves, yellow tufts, grey stones, the earth
+ * between stones and dry blades.
+ */
+const CRISP = SIDES + 1;
+export const PATTERNS = CRISP + 5;
+const CRISP_TINTS = tgpu.const(d.arrayOf(d.vec3f, 5), [
+  d.vec3f(1.2, 1.12, 0.55),
+  d.vec3f(1.45, 1.4, 0.85),
+  d.vec3f(1.35, 1.6, 1.9),
+  d.vec3f(0.9, 0.85, 0.75),
+  d.vec3f(1.4, 1.2, 0.85),
+]);
 const PLAIN = Array.from({ length: PATTERNS }, () => ({ width: 1, height: 1, pixels: new Uint8Array([128, 0, 0, 255]) }));
 
 /**
@@ -559,6 +609,13 @@ export function create(
   const marks = root.createBuffer(d.arrayOf(d.u32, LEVELS * TILES * TILES)).$usage('storage');
   const spread = root.createBuffer(d.arrayOf(d.u32, LEVELS * TILES * TILES)).$usage('storage');
   const stale = root.createUniform(d.u32);
+  /**
+   * Of each level, the cells whose faces list again where the lays laid them, from x and y to z
+   * and w, and a bit for each ring that scrolled, whose tiles also list again where it kept none.
+   */
+  const touches = root.createUniform(d.struct({ rects: d.arrayOf(d.vec4i, LEVELS), scrolled: d.u32 }));
+  const touchedRects = Array.from({ length: LEVELS }, () => d.vec4i());
+  const invalidates = { land: true };
   /** The regions drawn, a bit each: a ring the eye stands too high over to see is left out. */
   const drawn = root.createUniform(d.u32, (1 << REGIONS) - 1);
   let drawnNow = (1 << REGIONS) - 1;
@@ -1166,6 +1223,10 @@ export function create(
     const high = tile * 8 + 8 + margin;
     const redone = where.$.redone[level];
     if (redone.x < redone.z && redone.y < redone.w && std.all(std.lt(low, redone.zw)) && std.all(std.gt(high, redone.xy))) return false;
+    const touched = touches.$.rects[level];
+    if (touched.x < touched.z && touched.y < touched.w && std.all(std.lt(low, touched.zw)) && std.all(std.gt(high, touched.xy))) return false;
+    // A ring that did not scroll kept every tile the lays left alone
+    if (((touches.$.scrolled >>> level) & 1) === 0) return true;
     const kept = where.$.kept[level];
     const alongX = (kept.x === 0 && kept.z === SPAN) || (low.x >= kept.x && high.x <= kept.z);
     const alongZ = (kept.y === 0 && kept.w === SPAN) || (low.y >= kept.y && high.y <= kept.w);
@@ -1297,7 +1358,7 @@ export function create(
         // A top with the land in front standing at it or over it hides a side a cell high, which
         // grows as the two part: listed where this top ends higher than the top over it in front,
         // the highest of a column at the coarser level's top nearest it and any other where it is
-        for (let i = d.u32(0); i < count && level < SMOOTH - 2; i++) {
+        for (let i = d.u32(0); i < count && level < SLIDING - 1; i++) {
           const run = runIn(block, column, i);
           const ceiling = topOf(run);
           const over = topOver(level, beside, ceiling - 1);
@@ -1767,7 +1828,7 @@ export function create(
       // between stand alike
       const turned = turnedIn(region, reach);
       if (turned > 0) world.y = std.mix(world.y, surfaceOver(d.i32(region), world.xz, world.y), turned);
-    } else if (region > 0 && region < SMOOTH - 1 && morph > 0 && (wall || (rides && world.y > 0))) {
+    } else if (region > 0 && region < SLIDING && morph > 0 && (wall || (rides && world.y > 0))) {
       // As a level of blocks fades, each top slides to the coarser block's under it, so the two
       // levels the dither trades between stand alike, and a tree rides on its block. A wall stands
       // from its foot's surface to its top's, folded flat on its foot where its top slides under it
@@ -2065,6 +2126,150 @@ export function create(
     return std.normalize(normal - slope * std.select(std.min(1, TILT / std.max(steep, 1e-6)), d.f32(0), edgeOn));
   };
 
+  /** How much of a window `width` wide centred on `y`, past a whole step, the stretch of each step from `from` for `span` covers. */
+  const runTo = (t: number, from: number, span: number) => {
+    'use gpu';
+    return std.floor(t) * span + std.clamp(t - std.floor(t) - from, 0, span);
+  };
+  const coveredOf = (y: number, width: number, from: number, span: number) => {
+    'use gpu';
+    return (runTo(y + width * 0.5, from, span) - runTo(y - width * 0.5, from, span)) / width;
+  };
+  /**
+   * Land at `at` lit as the one-block terraces it stands for, from its surface's
+   * `normal`, the way to the eye and the height a pixel spans, `climb`: treads flat in the top's
+   * `material`, and risers facing downhill in `riser`, their shares projected towards the eye. A
+   * riser facing away from the sun shades the back of the tread under it, and every tread's
+   * back lies in a crease. While a step spans a few pixels its lines are drawn, each part
+   * filtered over the pixel's height, so they even out to their mean without moiré.
+   */
+  const terraced = (material: d.Infer<typeof shading.Material>, riser: d.v3f, at: d.v3f, normal: d.v3f, toEye: d.v3f, climb: number) => {
+    'use gpu';
+    const tilt = std.length(normal.xz);
+    const slope = tilt / std.max(normal.y, 0.05);
+    const downhill = std.select(d.vec2f(1, 0), normal.xz / tilt, tilt > 1e-4);
+    // Per step, a riser one cell tall and a tread 1 / slope deep, as the eye sees them
+    const facing = std.max(std.dot(toEye.xz, downhill), 0) * slope;
+    const risen = facing / std.max(facing + std.max(toEye.y, 0), 1e-5);
+    const tread = 1 - risen;
+    const sun = shading.towardsSun();
+    const behind = std.max(-std.dot(sun.xz, downhill), 0);
+    const shadow = std.select(std.saturate((slope * behind) / std.max(sun.y, 1e-3)) * tread, tread, sun.y <= 0);
+    const crease = std.saturate(CREASE * slope) * tread;
+    let rises = risen;
+    let shaded = shadow;
+    let creased = crease;
+    const width = std.max(climb, 1e-4);
+    const lines = std.saturate((1 / width - LINES[0]) / (LINES[1] - LINES[0]));
+    if (lines > 0) {
+      const y = at.y - std.floor(at.y);
+      rises = std.mix(rises, coveredOf(y, width, d.f32(0), risen), lines);
+      shaded = std.mix(shaded, coveredOf(y, width, 1 - shadow, shadow), lines);
+      creased = std.mix(creased, coveredOf(y, width, 1 - crease, crease), lines);
+    }
+    const air = shading.settings();
+    const radiance = air.sunColor * (air.sunIntensity * shading.sunShare(shading.pointAt(at, normal)));
+    const top = shading.pointAt(at, d.vec3f(0, 1, 0));
+    const side = shading.pointAt(at, d.vec3f(downhill.x, 0, downhill.y));
+    const wall = shading.Material({ color: riser, roughness: material.roughness, emission: d.vec3f(), metallic: 0, occlusion: material.occlusion * 0.45 });
+    const lit =
+      shading.ambient.$(material, top) * (1 - rises - creased * 0.75) +
+      shading.reflect.$(material, top, sun, radiance) * std.max(1 - rises - shaded, 0) +
+      (shading.ambient.$(wall, side) + shading.reflect.$(wall, side, sun, radiance)) * rises;
+    const fogged = shading.fog.$(shading.pointAt(at, normal));
+    return std.min(lit * fogged.through + fogged.added, d.vec3f(65504));
+  };
+
+  /** A far crown's step over the land, 0 in its gaps, by its place `q` among crowns `size` wide, in woods `canopy` covers. */
+  const crownStepOf = (q: d.v2f, size: number, canopy: number) => {
+    'use gpu';
+    const c = (q + 0.5) * size;
+    randf.seed2(c * 0.731 + 0.17);
+    const own = randf.sample();
+    randf.seed2(std.floor((c + size * 1.5) / (size * 4)) + 41.7);
+    const grove = randf.sample();
+    randf.seed2(std.floor(c / (size * 2)) + 13.1);
+    const clump = randf.sample();
+    const cover = std.saturate(canopy * 1.6) + 0.3 * (grove * 2 - 1) + 0.2 * (clump * 2 - 1) + 0.12 * (own * 2 - 1) - 0.38;
+    return std.select(d.f32(0), 1 + std.floor(std.saturate(0.15 + 0.5 * clump + 0.45 * own) * (CROWNS.steps - 0.001)), cover > 0);
+  };
+  /**
+   * The far crown a pixel's ray meets on its way to the face at `at`, from where the ray stands
+   * as high as the tallest crown, or `CROWNS.march` crowns back, crossing one crown at a time.
+   */
+  const crownMet = (at: d.v3f, toEye: d.v3f, size: number, canopy: number) => {
+    'use gpu';
+    const level = std.max(std.length(toEye.xz), 1e-4);
+    const k = toEye.y / level;
+    const way = std.neg(toEye.xz) / level;
+    const dir = std.select(way, d.vec2f(1e-5), std.lt(std.abs(way), d.vec2f(1e-5)));
+    const rise = size * CROWNS.rise;
+    const total = std.min((rise * CROWNS.steps) / std.max(k, 1e-3), size * (CROWNS.march - 0.5));
+    const start = at.xz - dir * total;
+    const g = start / size;
+    let cell = std.floor(g);
+    const step = std.sign(dir);
+    const delta = std.abs(1 / dir);
+    let tMax = (cell + std.max(step, d.vec2f()) - g) / dir;
+    const end = total / size;
+    let t = d.f32(0);
+    let crossed = d.vec2f();
+    let met = Crown({ at: d.vec3f(at.x, 0, at.z), normal: d.vec3f(0, 1, 0), step: 0, cell: std.floor(at.xz / size) });
+    for (let i = 0; i < CROWNS.march; i++) {
+      const out = std.min(std.min(tMax.x, tMax.y), end);
+      const h = crownStepOf(cell, size, canopy);
+      const top = h * rise;
+      const into = (total - t * size) * k;
+      if (h > 0 && i > 0 && into <= top) {
+        const point = start + dir * (t * size);
+        met = Crown({ at: d.vec3f(point.x, into, point.y), normal: d.vec3f(-crossed.x, 0, -crossed.y), step: h, cell: d.vec2f(cell) });
+        break;
+      }
+      if ((total - out * size) * k <= top) {
+        const point = start + dir * std.max(total - top / std.max(k, 1e-3), t * size);
+        met = Crown({ at: d.vec3f(point.x, top, point.y), normal: d.vec3f(0, 1, 0), step: h, cell: d.vec2f(cell) });
+        break;
+      }
+      if (out >= end) break;
+      if (tMax.x < tMax.y) {
+        t = tMax.x;
+        crossed = d.vec2f(step.x, 0);
+        cell = cell + crossed;
+        tMax = tMax + d.vec2f(delta.x, 0);
+      } else {
+        t = tMax.y;
+        crossed = d.vec2f(0, step.y);
+        cell = cell + crossed;
+        tMax = tMax + d.vec2f(0, delta.y);
+      }
+    }
+    return met;
+  };
+  /** How much of the sun the crown next towards it hides from the point `met` meets. */
+  const crownShadowOf = (met: d.Infer<typeof Crown>, size: number, canopy: number) => {
+    'use gpu';
+    const sun = shading.towardsSun();
+    if (sun.y <= 0 || std.dot(met.normal, sun) <= 0) return d.f32(1);
+    const across = std.abs(sun.x) > std.abs(sun.z);
+    const along = std.select(sun.z, sun.x, across);
+    const toward = std.select(d.vec2f(0, std.sign(sun.z)), d.vec2f(std.sign(sun.x), 0), across);
+    const edge = (std.select(met.cell.y, met.cell.x, across) + std.select(d.f32(0), d.f32(1), along > 0)) * size;
+    const gap = std.abs(edge - std.select(met.at.z, met.at.x, across));
+    const over = crownStepOf(met.cell + toward, size, canopy) * size * CROWNS.rise;
+    return std.select(d.f32(0), d.f32(1), over > met.at.y + (sun.y * gap) / std.max(std.abs(along), 1e-3));
+  };
+  /** A far crown's part lit as `normal` faces, in the sun but for `shadow`, fogged at the face's point `at`. */
+  const crownLit = (color: d.v3f, roughness: number, occlusion: number, at: d.v3f, normal: d.v3f, shadow: number) => {
+    'use gpu';
+    const material = shading.Material({ color, roughness, emission: d.vec3f(), metallic: 0, occlusion });
+    const point = shading.pointAt(at, normal);
+    const air = shading.settings();
+    const radiance = air.sunColor * (air.sunIntensity * shading.sunShare(point) * (1 - shadow));
+    const lit = shading.ambient.$(material, point) + shading.reflect.$(material, point, shading.towardsSun(), radiance);
+    const fogged = shading.fog.$(point);
+    return std.min(lit * fogged.through + fogged.added, d.vec3f(65504));
+  };
+
   /** The look of a level's cell. */
   const lookIn = (level: number, cell: d.v2i) => {
     'use gpu';
@@ -2102,8 +2307,10 @@ export function create(
    * before it is finer than a few pixels: `footprint` is the cells a pixel spans, `climb` how far
    * the height changes across one, `away` its reach and `cell` its level's spacing. The gullies
    * finer than the level's cells, which its heights leave out, cut its slopes here instead.
+   * `strata` is how much the strata stand out as ledges: a block's wall that stays a wall already
+   * stands for them.
    */
-  const farLandOf = (look: d.Infer<typeof Look>, kind: number, dry: number, at: d.v3f, footprint: number, climb: number, away: number, cell: number, canopyChange: number) => {
+  const farLandOf = (look: d.Infer<typeof Look>, kind: number, dry: number, at: d.v3f, footprint: number, climb: number, away: number, cell: number, canopyChange: number, strata: number) => {
     'use gpu';
     const normal = look.normal;
     const flat = std.max(normal.y, 0.05);
@@ -2128,7 +2335,7 @@ export function create(
       const tread = stratumOf(at.y, at.xz);
       const banded = kept(STRATA.band, climb * 3) * bare;
       const through = std.fract(tread);
-      ledge = (std.smoothstep(1 - std.max(0.2, (climb * 8) / STRATA.band), 1, through) - through) * STRATA.band * RELIEF.ledges * banded;
+      ledge = (std.smoothstep(1 - std.max(0.2, (climb * 8) / STRATA.band), 1, through) - through) * STRATA.band * RELIEF.ledges * banded * strata;
       randf.seed2(d.vec2f(std.floor(tread), 9.3));
       const tone = (randf.sample() - 0.5) * 2 * RELIEF.tones;
       const stone = colorOf(Kind.stone) * alpineToneOf(at.y, tread, climb * 3) * (1 + tone * banded);
@@ -2162,7 +2369,12 @@ export function create(
       // Stands of conifer and broadleaf, darker and lighter, with conifers taking over up the slopes
       const stands = keptNoise(at.xz / CANOPY.stand + 8.8, kept(CANOPY.stand, blur));
       const broadleaf = std.saturate(patches + 0.5 + 1.2 * stands - 1.3 * std.smoothstep(CANOPY.conifers[0], CANOPY.conifers[1], at.y + roll * 60));
-      const leaves = std.mix(colorOf(Kind.fir), colorOf(Kind.leaf), broadleaf) * (0.85 + 0.4 * stands) * (0.75 + 0.5 * crowns) * (0.65 + 0.75 * groves - 0.35 * std.smoothstep(-0.15, -0.5, groves));
+      let leaves = std.mix(colorOf(Kind.fir), colorOf(Kind.leaf), broadleaf) * (0.85 + 0.4 * stands) * (0.75 + 0.5 * crowns) * (0.65 + 0.75 * groves - 0.35 * std.smoothstep(-0.15, -0.5, groves));
+      // Where trees vary, the far woods take the stands' colours the crowns nearer take
+      if (variety.trees) {
+        const stand = standsAt(at.xz, blur);
+        leaves = standColorOf(leaves, stand, std.max(broadleaf, stand.x));
+      }
       color = std.mix(color, leaves, wooded);
       woods = wooded * (CANOPY.tall + (crowns + 3 * groves) * CANOPY.bulge);
     }
@@ -2189,7 +2401,7 @@ export function create(
     const relief =
       roll * RELIEF.roll + (patches * RELIEF.patches + grain * RELIEF.grain) * steep + ledge + woods +
       (gullies * GULLIES.relief * std.smoothstep(0.03, 0.3, slope)) / (1 + GULLIES.damped * slope * slope);
-    return FarLand({ color, relief });
+    return FarLand({ color, relief, bare });
   };
 
   /**
@@ -2291,16 +2503,16 @@ export function create(
     const facing = d.vec3f(towards(direction));
     const normal = std.normalize(std.mix(facing, look.normal, smoothing));
     // A ring's side shows what a column holds under its top: soil, then stone
-    if (kind < Kind.lamp || kind === Kind.snow) {
+    if (kind < Kind.lamp || kind === Kind.snow || floored(kind)) {
       const below = belowOf(corner);
       if (below > 4) kind = Kind.stone;
-      else if (below > 1 && kind === Kind.grass) kind = Kind.soil;
+      else if (below > 1 && (kind === Kind.grass || floored(kind))) kind = Kind.soil;
     }
 
     // Far off, tops and sides blend into the land they make, and a cliff's tall sides take on
     // the far land's rock, strata and snow; where they take it whole the block's own material is
     // not worked out, nor its pattern once the pattern's bump has faded but for a lamp's glow
-    const earthen = kind < Kind.lamp || kind === Kind.snow || (kind >= Kind.ash && kind <= Kind.basalt);
+    const earthen = kind < Kind.lamp || kind === Kind.snow || (kind >= Kind.ash && kind <= Kind.basalt) || floored(kind);
     const cliff = std.select(d.f32(0), std.saturate(footprint * 2 - 0.5), axis !== 1 && earthen);
     const FAR_SHARE = std.max(smoothing, cliff);
     const bumping = std.saturate(1.5 - footprint * 6);
@@ -2318,6 +2530,11 @@ export function create(
     if (kind === Kind.wood && axis === 1) layer = SIDES;
     if (barky(kind)) layer = std.select(d.i32(Kind.wood), d.i32(Kind.bark), kind === Kind.palmBark);
     if (kind === Kind.frond) layer = Kind.fir;
+    // Where the ground varies, its tops and its dirt's and gravel's sides are crisp texels; litter
+    // and moss show the turf side's fringe over soil
+    const crisp = variety.ground && ((floored(kind) && (axis === 1 || kind >= Kind.coarse)) || (kind === Kind.grass && axis === 1));
+    if (crisp) layer = CRISP + std.select(d.i32(kind) - Kind.podzol, d.i32(4), kind === Kind.grass);
+    else if (floored(kind)) layer = 0;
     // Ground and leaves blend two turned, stretched readings of their pattern, so it never
     // repeats from block to block; turf sides, lamps and bark keep theirs to the cell. The
     // pattern is read with the gradients its place has across the pixel, taken here where every
@@ -2331,7 +2548,12 @@ export function create(
     const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.wood || kind === Kind.bark || barky(kind);
     let pattern = d.vec4f();
     let detail = d.f32(1);
-    if (nearMaterial || bumping > 0 || kind === Kind.lamp) {
+    if (crisp && (nearMaterial || bumping > 0)) {
+      // Each block's face turns, mirrors and shifts its texels its own way, as a leaf block's do
+      const tile = leafTileOf(at, uv, facing);
+      pattern = std.textureSampleGrad(patterns.$, smooth.$, tile.uv, layer, tile.x * across.x + tile.y * across.y, tile.x * down.x + tile.y * down.y);
+      detail = pattern.x * 2;
+    } else if (nearMaterial || bumping > 0 || kind === Kind.lamp) {
       pattern = std.textureSampleGrad(patterns.$, smooth.$, uv, layer, across, down);
       const loose =
         std.textureSampleGrad(patterns.$, smooth.$, uv * 0.43 + 0.31, layer, across * 0.43, down * 0.43).x +
@@ -2355,14 +2577,14 @@ export function create(
           // Close under the blades it shows what it grows from: patches of bare soil and of darker
           // moss, strewn with straw, fading before they are finer than a pixel
           const fine = near * std.saturate(1.5 - footprint * 10);
-          if (fine > 0) {
+          if (fine > 0 && !variety.ground) {
             const patches = perlin2d.sample(at.xz * 1.3);
             const flecks = perlin2d.sample(at.xz * 7.1 + 11.7);
             bare = std.mix(bare, colorOf(Kind.soil) * 0.8, std.saturate(patches * 1.8 - 0.2) * 0.8 * fine);
             bare = std.mix(bare, bare * MOSS, std.saturate(-patches * 1.8 - 0.1) * 0.7 * fine);
             bare = std.mix(bare, STRAW * (0.5 + 0.5 * flecks), std.saturate(flecks * 3 - 1.4) * 0.55 * fine);
           }
-          color = std.mix(bare, lawnOf(color, dry, at.xz, away), std.saturate((away / BLADES - 0.3) / 0.7));
+          color = std.mix(bare, lawnOf(color, dry, at.xz, away), 1 - bladesAt(away) / FAR_BLADES);
         }
         // Where pebbles shrink away, the ground takes on their colour
         const strewn = strewnOf(kind, at.y, look.rock) * std.saturate((away / PEBBLES - 0.6) / 0.4);
@@ -2370,9 +2592,11 @@ export function create(
       } else if (kind === Kind.grass) {
         // A grass cell's sides show the soil under a fringe of its turf
         color = std.mix(colorOf(Kind.soil), turfOf(dry), pattern.y);
+      } else if (kind === Kind.podzol || kind === Kind.moss) {
+        color = std.mix(colorOf(Kind.soil), colorOf(kind), pattern.y);
       }
       // A wood's banks darken with its floor
-      if ((corner.shade & GROUND) === 0 && (kind === Kind.grass || kind === Kind.soil)) {
+      if ((corner.shade & GROUND) === 0 && (kind === Kind.grass || kind === Kind.soil || kind === Kind.podzol || kind === Kind.moss)) {
         color = std.mix(color, FLOOR, std.saturate(look.canopy * 2.5) * 0.7);
       }
       if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
@@ -2386,7 +2610,9 @@ export function create(
       }
       // A crown takes its grain from its painted leaves, not the pattern's
       const calm = std.select(d.f32(1), d.f32(0), leafHere(kind));
-      color *= std.max(1 + (detail - 1) * (std.select(2.8, 2.2, aligned) * calm), 0.35);
+      // Crisp texels carry their own contrast and their second colour, both about their mean
+      if (crisp) color *= 1 + (CRISP_TINTS.$[layer - CRISP] - 1) * (pattern.z * 2 - 1);
+      color *= std.max(1 + (detail - 1) * (std.select(std.select(2.8, 2.2, aligned), d.f32(1), crisp) * calm), 0.35);
       // Bedrock is charcoal in chunks of black and pale grey, half a cell, a quarter and an eighth
       // across, each size of them evening out before it is finer than a pixel on screen
       if (kind === Kind.bedrock) {
@@ -2408,10 +2634,20 @@ export function create(
       color *= 1 + (randf.sample() - 0.5) * 0.08 * (1 - parent) * std.select(d.f32(0), d.f32(1), level === 0);
     }
     let farRelief = d.f32(0);
+    let rocky = d.f32(0);
     if (FAR_SHARE > 0) {
-      const far = farLandOf(look, kind, dry, at, footprint, climb, away, cell * (1 + parent), canopyChange);
+      // Coarse far land's walls stay walls, so their strata draw no ledges of their own
+      const strata = std.select(d.f32(1), smoothing, COARSE && axis !== 1);
+      const far = farLandOf(look, kind, dry, at, footprint, climb, away, cell * (1 + parent), canopyChange, strata);
       color = std.mix(color, far.color, FAR_SHARE);
       farRelief = far.relief * FAR_SHARE;
+      rocky = far.bare * FAR_SHARE;
+    }
+    // Where the ground varies, each ground block of every ring differs in tone from the next, near
+    // or far, until it shrinks under a few pixels
+    if (variety.ground && earthen) {
+      randf.seed3(std.floor((at - facing * 0.5) / cell) + 0.37);
+      color *= 1 + (randf.sample() - 0.5) * 0.3 * kept(cell, footprint) * (1 - parent);
     }
 
     // Foliage: clumps of leaves about a cell across that bulge towards the light with hollows
@@ -2492,7 +2728,7 @@ export function create(
       ) / 3;
     // A sliding block stands where the coarser block stands, so it eases to that block's corner
     // shade, worked out here at the pixel: the coarser level darkens only a cell up its walls
-    const slid = std.select(fadedOf(region, reach), d.f32(0), region >= SMOOTH - 1);
+    const slid = std.select(fadedOf(region, reach), d.f32(0), region >= SLIDING);
     if (slid > 0 && !woody(kind)) {
       open = std.mix(open, coarserShadeAt(level, direction, (at - facing * 0.5).xz, at), slid);
     }
@@ -2527,6 +2763,35 @@ export function create(
       lit = foliage.leafLit(albedo, at, leafWay, foliage.sunOf(at, leafCell, facing, leafTop), place.y);
     } else {
       lit = shading.shade(material, shading.pointAt(at, shaded));
+      // A big block's bare rock wall stands for as many one-block ledges as it is tall, their
+      // treads the depth the block's width gives them, in the land's own top
+      if (LEDGES && axis !== 1 && earthen && region >= SMOOTH - 1 && smoothing < 1 && rocky > 0) {
+        const rise = d.f32(upOf(corner.shape)) / cell;
+        const slope = std.normalize(d.vec3f(facing.x * rise, 1, facing.z * rise));
+        const tread = shading.Material({ color: look.color * (0.78 + 0.22 * creased), roughness: material.roughness, emission: d.vec3f(), metallic: 0, occlusion: material.occlusion });
+        lit = std.mix(lit, terraced(tread, material.color, at, slope, std.normalize(std.neg(corner.near)), climb), (1 - smoothing) * rocky);
+      }
+      // Far woods stand as block crowns over their meadow and their raised columns' tops
+      const column = leafHere(kind);
+      if (COARSE && region >= CROWNS.from && axis === 1 && facing.y > 0 && smoothing < 1 && (column || (kind === Kind.grass && look.canopy > 0.04))) {
+        const size = cell * 0.5;
+        const canopy = std.select(look.canopy, d.f32(1), column);
+        const met = crownMet(at, std.normalize(std.neg(corner.near)), size, canopy);
+        const c = (met.cell + 0.5) * size;
+        randf.seed2(c * 0.731 + 0.17);
+        const own = randf.sample();
+        randf.seed2(std.floor((c + size * 1.5) / (size * 4)) + 41.7);
+        const broad = std.saturate(randf.sample() * 1.6 - 0.3 - 1.3 * std.smoothstep(CANOPY.conifers[0], CANOPY.conifers[1], at.y));
+        const leaves = std.select(std.mix(colorOf(Kind.fir), colorOf(Kind.leaf), broad), treeColorOf(kind, std.floor(at.xz / GROVE)), column) * (0.8 + 0.35 * own) * (0.85 + 0.1 * met.step);
+        const floor = std.select(std.mix(material.color, FLOOR, 0.5 * std.saturate(canopy * 2)), leaves * 0.45, column);
+        const wall = met.normal.y < 0.5;
+        const tone = std.select(std.select(leaves, floor, met.step === 0), leaves * 0.9, wall);
+        const occlusion = std.select(std.select(0.6 + 0.13 * met.step, std.mix(1, 0.45, std.saturate(canopy * 2)), met.step === 0), d.f32(0.55), wall) * material.occlusion;
+        const crowns = crownLit(tone, material.roughness, occlusion, at, met.normal, crownShadowOf(met, size, canopy));
+        // Crowns fade before they are two pixels across, the way the eye sees them least foreshortened
+        const across = std.min(std.length(dx), std.length(dy)) * resolved;
+        lit = std.mix(lit, crowns, std.saturate((size / across) * 0.5 - 1) * (1 - smoothing));
+      }
     }
     // Bedrock stays grey in the sky's blue light, and shows its chunks however little light
     // reaches it, at the foot of a shaft as at a crater's floor
@@ -3151,17 +3416,46 @@ export function create(
       ...worldWood,
     }),
 
+    /** Whether the lays list the faces over the land they laid again, which a probe of stale faces switches off. */
+    invalidates,
+
     /**
      * Lists the faces of the regions `regions` has a bit for, after the terrain's own passes, and
      * every frame the rings' faces in view, leaving out a ring the eye at `x, y, z` stands higher
      * over than where it has faded out, over all its land that could be that near. The tiles near
      * stretches and lakes are marked again where a ring's maps or water words changed, as `wet`
-     * has a bit for each ring whose water changed.
+     * has a bit for each ring whose water changed. A ring lists again the tiles about the cells
+     * `laid` names, the terrain's `touched`.
      */
-    record(frame: Frame, regions: number, scrolled: number, wet: number, x: number, y: number, z: number) {
+    record(frame: Frame, regions: number, scrolled: number, wet: number, x: number, y: number, z: number, laid?: ArrayLike<number>) {
       // A ring that only scrolled lists again only the tiles whose columns its level did not keep
-      const partial = (scrolled << 1) & regions & ~1;
-      if (regions !== 0) stale.write(regions | (partial << 16));
+      const scrolledRings = (scrolled << 1) & regions & ~1;
+      let partial = scrolledRings;
+      // A ring not listed again whole lists again the tiles about the cells the lays laid land
+      // over; a finer ring's hidden sides read its parent's tops
+      const whole = regions & ~partial;
+      let touched = 0;
+      for (let level = LEVELS - 1; level >= 0; level--) {
+        const rect = touchedRects[level]!;
+        rect.x = rect.y = SPAN;
+        rect.z = rect.w = 0;
+        const take = (x0: number, z0: number, x1: number, z1: number) => {
+          if (x0 >= x1 || z0 >= z1) return;
+          [rect.x, rect.y, rect.z, rect.w] = [Math.min(rect.x, x0), Math.min(rect.y, z0), Math.max(rect.z, x1), Math.max(rect.w, z1)];
+        };
+        if (laid && invalidates.land) take(laid[level * 4]!, laid[level * 4 + 1]!, laid[level * 4 + 2]!, laid[level * 4 + 3]!);
+        const parent = touchedRects[level + 1];
+        if (parent && level < SMOOTH - 2 && parent.x < parent.z) take(parent.x * 2 - 2, parent.y * 2 - 2, parent.z * 2 + 2, parent.w * 2 + 2);
+        if (rect.x < rect.z && rect.y < rect.w) touched |= 1 << (level + 1);
+        else rect.x = rect.y = rect.z = rect.w = 0;
+      }
+      touched &= ~whole;
+      regions |= touched;
+      partial |= touched;
+      if (regions !== 0) {
+        stale.write(regions | (partial << 16));
+        touches.write({ rects: touchedRects, scrolled: scrolledRings >> 1 });
+      }
       const land = terrain.landAt(x, z);
       twigged = land === undefined || y - land < VOLUME / 2 + TWIGS_OVER;
       let shown = (1 << REGIONS) - 1;

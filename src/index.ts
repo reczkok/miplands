@@ -9,6 +9,7 @@ import { loading, type Stacked } from './loading.ts';
 import { paced } from './pace.ts';
 import { PATTERNS } from './faces.ts';
 import { createScene, QUALITY } from './scene.ts';
+import * as skyOf from './sky.ts';
 import * as sessionOf from './session.ts';
 import * as touchOf from './touch.ts';
 import * as wheelOf from './wheel.ts';
@@ -148,7 +149,7 @@ const turns = wheelOf.create();
 
 web.host(
   createScene,
-  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
+  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', variety: query.get('variety') ?? undefined, air: Number(query.get('air') ?? skyOf.AIR), after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
   {
     canvas,
     schedule: paced(() => fps),

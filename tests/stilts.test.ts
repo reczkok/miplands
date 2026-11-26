@@ -88,4 +88,33 @@ describe('the stilts', () => {
     expect(runner.state(i)).toBe(Wader.stand);
     expect(stilt.fold).toBeLessThan(0.01);
   });
+
+  it('wade and flee smoothly, their feet always under their hips', () => {
+    const stilts = populated([0, SEA + 2, 0]);
+    const i = stilts.stilts.findIndex((_, n) => stilts.shown(n));
+    const stilt = stilts.stilts[i]!;
+    const out = Math.atan2(stilt.z, stilt.x);
+    const eye = [stilt.x + Math.cos(out) * 10, SEA + 2, stilt.z + Math.sin(out) * 10];
+    const dt = 1 / 60;
+    const worst = { bed: 0, water: 0, accel: 0, foot: -Infinity };
+    let [bed, water, x, z, speed] = [stilt.bed, stilt.water, stilt.x, stilt.z, 0];
+    let fled = false;
+    for (let n = 0; n < 20 * 60; n++) {
+      stilts.update(dt, eye);
+      fled ||= stilts.runner.state(i) === stilts.Wader.flee;
+      const now = Math.hypot(stilt.x - x, stilt.z - z) / dt;
+      worst.bed = Math.max(worst.bed, Math.abs(stilt.bed - bed));
+      worst.water = Math.max(worst.water, Math.abs(stilt.water - water));
+      worst.accel = Math.max(worst.accel, Math.abs(now - speed) / dt);
+      for (const foot of stilt.feet) worst.foot = Math.max(worst.foot, foot.y - stilt.bed);
+      [bed, water, x, z, speed] = [stilt.bed, stilt.water, stilt.x, stilt.z, now];
+    }
+    expect(fled).toBe(true);
+    // The hips ride over the bed: a step never lifts them, a column never jolts them, and a foot clears the water short of them
+    expect(worst.bed).toBeLessThan(0.05);
+    expect(worst.water).toBeLessThan(0.05);
+    expect(worst.foot).toBeLessThan(stiltsOf.HIP - 1);
+    // In cells a second squared, where taking up a pace at once would be a hundred
+    expect(worst.accel).toBeLessThan(8);
+  });
 });

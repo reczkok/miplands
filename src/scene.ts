@@ -10,7 +10,7 @@ import {
   passes,
   pipelines,
   profiler,
-  taa,
+
   table,
   targets,
   tone,
@@ -18,8 +18,9 @@ import {
   type Surface,
 } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
-import { d, std, type TgpuRoot } from 'typegpu';
+import { d, std, type Configurable, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
+import { setVariety } from './variety.ts';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
 import * as bodiesOf from './bodies.ts';
@@ -32,6 +33,7 @@ import * as smokeOf from './smoke.ts';
 import { heatOf, SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
+import * as taa from './taa.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
 import { surfaceOf, wetOf } from './land.ts';
@@ -112,6 +114,12 @@ const SPRING = { rate: 6, reach: 1, seconds: 20 };
 /** Spray off the churn where falls land, as puffs a second from water churned this hard, within this far of the eye. */
 const SPRAY = { rate: 5, full: 3, near: 90 };
 /** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
+/**
+ * Big charges live at once, from the throw until the fireball's light goes out. Each holds a lamp
+ * while it glows: with the 16 lamp blocks, the pools' lights and the small flashes, the lamps'
+ * 24 rows hold.
+ */
+const BIG_MOST = 2;
 const POOL_LIGHT = { count: 3, intensity: 260, full: 120, reach: 14, height: 4, every: 0.25 };
 /** A blast into a volcano's hot rock lets lava well up from its floor, in cells a second, for a while. */
 const BLEEDS = { rate: 2.5, seconds: 10 };
@@ -267,9 +275,15 @@ export interface Options {
    * Omits fine twigs and vines or falling leaves. Carrying wood remains visible.
    */
   readonly without?: readonly ('twigs' | 'leaves')[];
+  /** Which of the air's looks, `sky.AIRS`, the day draws. Default `sky.AIR`. */
+  readonly air?: number;
+  /** The world's variety, as `variety.ts` names it, such as `ground` or `base`. Default all of it. */
+  readonly variety?: string;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
+  // Before any pipeline is built, so each compiles with the switches
+  setVariety(options.variety);
   const view = cameras.custom(root, { reversed: true });
   // Past the volume's floor and top, the land's height comes from the levels' maps
   const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
@@ -420,10 +434,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     view,
     sheet.weather,
     { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt: sheet.shadowAt, skyAt: airSky },
+    options.air,
   );
   const { light } = day;
   const air = airOf.create(terrain, () => 1 - day.night);
-  const grass = grassOf.create(terrain, time, shown);
+  // What the land, lava, sea, vapour and grass read noise's gradients from, not hashes, repeating
+  // every so many cells of noise
+  const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
+  // What the main pass fills, for the grass's kernel to read alike
+  const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).pipe(gradients.inject());
+  const grass = grassOf.create(root, terrain, drawnBy, time, shown);
   const pebbles = pebblesOf.create(terrain);
   const effects = effectsOf.create(root, view);
   const motes = motesOf.create(root, view);
@@ -440,6 +460,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** Falling leaves, made when a preset first asks for them and kept, drawn while `leafy`. */
   let leafy = !options.without?.includes('leaves');
   let leaves = leafy ? leavesOf.create(root, view, faces, terrain, time, restAt) : undefined;
+  /** The leaves a later preset asked for, compiling. */
+  let growing: Promise<void> | undefined;
   const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt }, (x, y, z, size) =>
     bodies.ripple(x, y, z, size),
   );
@@ -475,9 +497,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline, nearest: screen.textures.nearest });
   const caustics = causticsOf.create(root);
   const sea = waterOf.create(root, land(), terrain, time, sheet, fluid, shown, faces, caustics, { shafts: options.shafts !== false });
-  // What the land, lava, sea and vapour draw reads noise's gradients from, not hashes, repeating
-  // every so many cells of noise
-  const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
   // Depth runs reversed, 1 at the near plane and 0 at the far, for its precision out to the ranges
   const depthed = { jitter: aa.jitter, depthClear: 0, depthCompare: 'greater' } as const;
   // The nearest of the land where levels fade, undithered; then the depth of the pixels the fades
@@ -525,12 +544,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .beneath(light.inject());
   // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
   // outline too
+  const blades = grass.drawings.map((drawing) => scene.add(drawing));
   const parts = [
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     { name: 'lava', drawn: [scene.add(fluid.lava)] },
     // The recipes' own thin wood stands only on their bench
-    { name: 'detail', drawn: [scene.add(grass.drawing), scene.add(pebbles.drawing), ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
+    { name: 'detail', drawn: [...blades, scene.add(pebbles.drawing), ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
       drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)],
@@ -649,7 +669,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([terrain, fluid, falls, caustics, sea, faces, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
+  await pipelines.compile([terrain, fluid, falls, caustics, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
     onProgress: (share) => options.progress?.('shaders', share),
   });
   const compiled = options.stats ? performance.now() - compiling : 0;
@@ -695,6 +715,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const hastened = (frame: Frame): Frame => (pace === 1 ? frame : Object.create(frame, { dt: { value: frame.dt * pace } }));
   let levels = false;
   let started = false;
+  /** Whether the next frame lists every ring's faces and the far water again whole, as a probe of stale lists asks. */
+  let relisting = false;
   /** Lamps' lights, by their cell. */
   const lit = new Map<string, table.RowId<typeof lighting.PointLight>>();
   const projection = mat4.create();
@@ -1277,10 +1299,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     const centre = holding ?? eye;
-    const { stale, moved, wet, strips, edited, scrolled } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    let { stale, moved, wet, strips, edited, scrolled, touched } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    if (relisting) {
+      relisting = false;
+      const rings = ((1 << terrainOf.LEVELS) - 1) << 1;
+      [stale, wet, scrolled] = [stale | rings, wet | rings, 0];
+      strips = new Uint32Array(terrainOf.LEVELS).fill(2 ** (terrainOf.SPAN / terrainOf.STRIP) - 1);
+    }
     if (moved || stale || scrolled) streamed = { at: performance.now(), moved, stale, scrolled };
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
-    faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2]);
+    faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2], touched);
     caustics.record(frame);
     sea.record(frame, wet, moved, eye, strips);
     const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
@@ -1288,6 +1316,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     sheet.record(frame, eye, frame.time);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
     day.record(frame);
+    if (mainDrawn.includes(blades[0]!)) grass.record(frame);
     recordScreen(frame, nearest, nearestOf, budget && pictureBegins ? { timestampWrites: pictureBegins.writes() } : undefined);
     recordScreen(frame, fades, fading);
     recordScreen(frame, scene, mainDrawn, cleared.hdr);
@@ -1380,6 +1409,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
      */
     throwBig() {
       if (refused()) return;
+      const live = blasts.burning.filter((charge) => charge.big).length + flashes.filter((flash) => flash.heat).length;
+      if (live >= BIG_MOST) {
+        options.tell?.(`${BIG_MOST} big charges at a time`);
+        return;
+      }
       const charge = blasts.heave(player.eye, playerOf.facing(player.yaw, player.pitch), player.gliding ? player.velocity : calm, BIG.radius);
       shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
     },
@@ -1453,10 +1487,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       flightScale = 1;
       showing.twigs = preset.without?.includes('twigs') ? 0 : 1;
       leafy = !preset.without?.includes('leaves');
+      // The frames record and draw the leaves only once they are kept here, after they compiled
       if (leafy && !leaves) {
-        leaves = leavesOf.create(root, view, faces, terrain, time, restAt);
-        fallen = aloft.add(leaves.drawing);
-        await pipelines.compile([leaves, aloft]);
+        growing ??= (async () => {
+          const made = leavesOf.create(root, view, faces, terrain, time, restAt);
+          const drawn = aloft.add(made.drawing);
+          await pipelines.compile([made, aloft]);
+          [leaves, fallen] = [made, drawn];
+        })();
+        await growing;
       }
       [airborne, heavyAirborne] = sort();
     },
@@ -1490,6 +1529,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     toggleSmooth() {
       aa.enable(!aa.enabled);
       return aa.enabled;
+    },
+
+    /** Lists every ring's faces and the far water again whole at the next frame, from the maps as they are. */
+    relist() {
+      relisting = true;
     },
 
     /** Lets the finer or the coarser level alone fill each band where two levels trade pixels, or both again. */

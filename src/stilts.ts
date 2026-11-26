@@ -16,14 +16,21 @@ const SHALLOW = [0.5, 2.05] as const;
 /** Water it puts up with before it wades off to better: a stranded or swamped stilt moves. */
 const BEARS = [0.25, 2.6] as const;
 const MOST = 96;
-/** Within this far of the eye a stilt steps foot by foot every frame; further off it is moved now and then. */
-export const NEAR = 120;
-const SELDOM = 0.4;
+/** Within this far of the eye a stilt's feet and bill leave rings on the water. */
+const NEAR = 120;
 const GAIT = {
   wade: { speed: 0.55, step: 0.55, turn: 0.8, feet: 1 },
   flee: { speed: 1.7, step: 0.3, turn: 2.4, feet: 2 },
 } as const;
 const STRIDE = 1.5;
+/**
+ * How fast a stilt takes up a new speed, turns for each radian it has left and takes up a new turn,
+ * critically damped, and follows its bed and water, a second.
+ */
+const EASE = { speed: 3, turn: 3, spin: 12, bed: 6, water: 4 } as const;
+/** The most a foot stands above or below its bed, and the least room left under the hips at a step's height. */
+const REACH = 1.5;
+const ROOM = 1.5;
 /** How near the player comes before a stilt freezes, and how far it wades from home and flees. */
 const SHY = 15;
 const ROAM = 16;
@@ -59,9 +66,12 @@ export interface Stilt {
   home: Home | undefined;
   x: number;
   z: number;
-  /** The bed under its middle and the water's surface over it. */
+  /** The bed under its feet, without the lifted one's arc, and the water's surface over it, both eased. */
   bed: number;
   water: number;
+  /** How fast it walks now, in cells a second, and turns, in radians a second. */
+  speed: number;
+  spin: number;
   /** The way it faces, as `atan2(z, x)`, and where it is heading. */
   heading: number;
   to: number[];
@@ -76,8 +86,6 @@ export interface Stilt {
   gaze: number;
   /** Seconds it stands before it moves on, set as it stops. */
   lasts: number;
-  /** Seconds since it was last moved, when it is far. */
-  waited: number;
 }
 
 const wrap = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
@@ -102,6 +110,8 @@ export function create(
     z: 0,
     bed: 0,
     water: 0,
+    speed: 0,
+    spin: 0,
     heading: 0,
     to: [0, 0],
     pace: 'wade' as const,
@@ -112,7 +122,6 @@ export function create(
     look: 0,
     gaze: 0,
     lasts: 4,
-    waited: 0,
   }));
   /** The squares read so far by their key, each with its home in the shallows or none, and the stilts there. */
   const homes = new Map<string, { key: string; x: number; z: number; home: Home | null }>();
@@ -204,7 +213,7 @@ export function create(
   /** Stands a free stilt in the shallows by a home, its feet planted. */
   function settle(i: number, home: Home, x: number, z: number) {
     const stilt = stilts[i]!;
-    Object.assign(stilt, { home, x, z, heading: random() * Math.PI * 2, dip: 0, alarm: 0, fold: night ? 1 : 0, look: 0, waited: 0 });
+    Object.assign(stilt, { home, x, z, heading: random() * Math.PI * 2, speed: 0, spin: 0, dip: 0, alarm: 0, fold: night ? 1 : 0, look: 0 });
     stilt.to = [x, z];
     plant(stilt);
     runner.start(i, night ? Wader.fold : Wader.stand);
@@ -214,6 +223,7 @@ export function create(
   function plant(stilt: Stilt) {
     const c = Math.cos(stilt.heading);
     const s = Math.sin(stilt.heading);
+    let height = 0;
     for (let n = 0; n < FEET.length; n++) {
       const [fx, fz] = FEET[n]!;
       const foot = stilt.feet[n]!;
@@ -221,15 +231,25 @@ export function create(
       foot.z = stilt.z + fx * s + fz * c;
       foot.y = bedAt(foot.x, foot.z);
       foot.t = 1;
+      height += foot.y;
     }
-    surface(stilt);
+    stilt.bed = height / FEET.length;
+    for (const foot of stilt.feet) foot.y = footing(stilt, foot.x, foot.z);
+    surface(stilt, Infinity);
   }
 
-  function surface(stilt: Stilt) {
+  /** Where a foot stands at a column: on the bed there, kept within `REACH` of the stilt's, so a bank or a hole never takes a leg past the hips or out of reach. */
+  const footing = (stilt: Stilt, x: number, z: number) => Math.max(stilt.bed - REACH, Math.min(stilt.bed + REACH, bedAt(x, z)));
+
+  /** Eases the bed towards the ground under the feet, each lifted one where its step has come to, and the water towards its surface at the middle. */
+  function surface(stilt: Stilt, dt: number) {
     let height = 0;
-    for (let n = 0; n < stilt.feet.length; n++) height += stilt.feet[n]!.y;
-    stilt.bed = height / stilt.feet.length;
-    stilt.water = stilt.bed + Math.max(0, depthAt(stilt.x, stilt.z) ?? 0);
+    for (const foot of stilt.feet) height += foot.t >= 1 ? foot.y : foot.from[1]! + (foot.to[1]! - foot.from[1]!) * ease(foot.t);
+    stilt.bed += (height / stilt.feet.length - stilt.bed) * rate(dt, EASE.bed);
+    const depth = depthAt(stilt.x, stilt.z);
+    const land = shore.landAt(stilt.x, stilt.z);
+    const water = depth === undefined || land === undefined || depth <= 0 ? stilt.bed : Math.max(stilt.bed, land + depth);
+    stilt.water += (water - stilt.water) * rate(dt, EASE.water);
   }
 
   /** Keeps a group in each square about the eye that has shallows, and lets go of those past it. */
@@ -289,9 +309,11 @@ export function create(
     stilt.to = at ?? [stilt.x, stilt.z];
     stilt.pace = fleeing ? 'flee' : 'wade';
   }
+  /** Stops a stilt where it comes to rest from the speed it has. */
   function stop(i: number) {
     const stilt = stilts[i]!;
-    stilt.to = [stilt.x, stilt.z];
+    const coasts = stilt.speed / EASE.speed;
+    stilt.to = [stilt.x + Math.cos(stilt.heading) * coasts, stilt.z + Math.sin(stilt.heading) * coasts];
     stilt.lasts = 3 + random() * 6;
   }
   const arrived = (i: number) => Math.hypot(stilts[i]!.to[0]! - stilts[i]!.x, stilts[i]!.to[1]! - stilts[i]!.z) < 0.3;
@@ -310,7 +332,8 @@ export function create(
       stand: {
         enter: stop,
         next: [
-          dark,
+          // At night too when it comes to a stand from fleeing, which hears no nightfall
+          { to: 'fold', when: () => night },
           startled,
           { to: 'wade', after: 0.5, when: (i) => !bears(i) },
           { to: 'wade', after: (i) => stilts[i]!.lasts, chance: 0.45 },
@@ -334,21 +357,22 @@ export function create(
     const dx = stilt.to[0]! - stilt.x;
     const dz = stilt.to[1]! - stilt.z;
     const left = Math.hypot(dx, dz);
-    let moved = 0;
     const gait = GAIT[stilt.pace];
+    // It turns on the spot before it walks, and slows as it nears, taking up each speed in a moment
+    let wanted = 0;
+    let spin = 0;
     if (left > 0.3) {
       const turn = wrap(Math.atan2(dz, dx) - stilt.heading);
-      const most = gait.turn * dt;
-      stilt.heading = wrap(stilt.heading + Math.max(-most, Math.min(most, turn)));
-      // It turns on the spot before it walks, and slows as it nears
-      if (Math.abs(turn) < 0.5) moved = Math.min(left, gait.speed * dt * Math.min(1, left / 1.5 + 0.3));
-      stilt.x += Math.cos(stilt.heading) * moved;
-      stilt.z += Math.sin(stilt.heading) * moved;
+      spin = Math.max(-gait.turn, Math.min(gait.turn, turn * EASE.turn));
+      wanted = gait.speed * Math.max(0, 1 - Math.abs(turn) / 0.5) * Math.min(1, left / 1.5 + 0.3);
     }
-    if (!near) {
-      plant(stilt);
-      return;
-    }
+    stilt.spin += (spin - stilt.spin) * rate(dt, EASE.spin);
+    stilt.heading = wrap(stilt.heading + stilt.spin * dt);
+    stilt.speed += (wanted - stilt.speed) * rate(dt, EASE.speed);
+    // Coming to rest, it coasts on to where `stop` set it
+    const moved = wanted > 0 ? Math.min(left, stilt.speed * dt) : stilt.speed * dt;
+    stilt.x += Math.cos(stilt.heading) * moved;
+    stilt.z += Math.sin(stilt.heading) * moved;
     const c = Math.cos(stilt.heading);
     const s = Math.sin(stilt.heading);
     let lifted = 0;
@@ -373,14 +397,14 @@ export function create(
     if (worst >= 0 && lifted < gait.feet) {
       const foot = stilt.feet[worst]!;
       const [fx, fz] = FEET[worst]!;
-      const lead = moved > 0 ? STRIDE * 0.45 : 0;
+      const lead = STRIDE * 0.45 * Math.min(1, stilt.speed / (gait.speed * 0.3));
       const x = stilt.x + (fx + lead) * c - fz * s;
       const z = stilt.z + (fx + lead) * s + fz * c;
       foot.from[0] = foot.x;
       foot.from[1] = foot.y;
       foot.from[2] = foot.z;
       foot.to[0] = x;
-      foot.to[1] = bedAt(x, z);
+      foot.to[1] = footing(stilt, x, z);
       foot.to[2] = z;
       foot.t = 0;
     }
@@ -388,23 +412,25 @@ export function create(
       const foot = stilt.feet[n]!;
       // A planted foot stays on the bed, raised or dug under it
       if (foot.t >= 1) {
-        foot.y = bedAt(foot.x, foot.z);
+        foot.y += (footing(stilt, foot.x, foot.z) - foot.y) * rate(dt, EASE.bed);
         continue;
       }
       foot.t = Math.min(1, foot.t + dt / gait.step);
       const along = ease(foot.t);
       foot.x = foot.from[0]! + (foot.to[0]! - foot.from[0]!) * along;
       foot.z = foot.from[2]! + (foot.to[2]! - foot.from[2]!) * along;
-      // Lifted clear of the water and set down again
-      const clear = stilt.water - Math.min(foot.from[1]!, foot.to[1]!) + 0.4;
-      foot.y = foot.from[1]! + (foot.to[1]! - foot.from[1]!) * along + Math.sin(foot.t * Math.PI) * clear;
-      if (foot.t >= 1 && stilt.water > foot.y + 0.1) ripple(foot.x, stilt.water, foot.z, stilt.pace === 'flee' ? 1.4 : 1);
+      // Lifted clear of shallow water and set down again, never up to the hips
+      const low = Math.min(foot.from[1]!, foot.to[1]!);
+      const high = Math.max(foot.from[1]!, foot.to[1]!);
+      const clear = Math.max(0, Math.min(stilt.water - low, SHALLOW[1], stilt.bed + HIP - ROOM - high)) + 0.4;
+      foot.y = foot.from[1]! + (foot.to[1]! - foot.from[1]!) * along + Math.sin(along * Math.PI) * clear;
+      if (foot.t >= 1 && near && stilt.water > foot.y + 0.1) ripple(foot.x, stilt.water, foot.z, stilt.pace === 'flee' ? 1.4 : 1);
     }
-    surface(stilt);
+    surface(stilt, dt);
   }
 
   /** Holds a stilt's head and folding as its state and the time in it say. */
-  function hold(i: number, dt: number) {
+  function hold(i: number, dt: number, near: boolean) {
     const stilt = stilts[i]!;
     const state = runner.state(i);
     const since = runner.since(i);
@@ -415,7 +441,7 @@ export function create(
       // Down slowly, a touch on the water and a ring, a long look at it, then up
       const t = since / 3.4;
       dip = t < 0.35 ? ease(t / 0.35) : t < 0.75 ? 1 : 1 - ease((t - 0.75) / 0.25);
-      if (since - dt < 1.2 && since >= 1.2) {
+      if (near && since - dt < 1.2 && since >= 1.2) {
         const reach = 1.55;
         ripple(stilt.x + Math.cos(stilt.heading) * reach, stilt.water, stilt.z + Math.sin(stilt.heading) * reach, 0.8);
       }
@@ -459,16 +485,9 @@ export function create(
       runner.step(dt);
       for (let i = 0; i < MOST; i++) {
         if (!shown(i)) continue;
-        const stilt = stilts[i]!;
-        if (away(i) < NEAR) {
-          walk(i, dt, true);
-          hold(i, dt);
-          stilt.waited = 0;
-        } else if ((stilt.waited += dt) > SELDOM + (i % 7) * 0.02) {
-          walk(i, stilt.waited, false);
-          hold(i, stilt.waited);
-          stilt.waited = 0;
-        }
+        const near = away(i) < NEAR;
+        walk(i, dt, near);
+        hold(i, dt, near);
       }
     },
 

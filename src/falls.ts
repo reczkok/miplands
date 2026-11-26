@@ -1,5 +1,5 @@
 import { cameras, materials, passes, shading, type Frame } from '@typegpu/kit';
-import { perlin2d, perlin3d } from '@typegpu/noise';
+import { perlin2d, perlin3d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRenderPass, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
 import { VOLUME } from './cells.ts';
@@ -13,6 +13,8 @@ const PULL = 25;
 const LEAVES = 1.2;
 /** Streaks this many cells across. */
 const STRAND = 0.14;
+/** Running water's streaks turn about pivots this many cells apart, as `runAt` lays them. */
+const PIVOTS = 8;
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 /**
  * A fall with body leaves its lip this fast, in cells a second, and is this thick, thin water to
@@ -154,12 +156,36 @@ const moundAt = (world: d.v3f, normal: d.v3f, force: number, time: number) => {
 /**
  * Streaks on water running over a slope, `drift` its speed in cells a second, laid along the flow
  * with the falls' strands so the two read as the same water: from 0 to 1.
+ *
+ * The strands turn with the flow about a pivot at most `PIVOTS` × 0.45 cells away, never the
+ * world's origin: turned about a far one, the least turn of the drift from one pixel to the next,
+ * as its half floats round it, moves them many strands across, and running water speckles. Four
+ * lattices of pivots `PIVOTS` apart, offset half that, each lay the strands over a patch about
+ * their pivots, from a phase of their own, and hand over across bands an eighth of it wide.
  */
 export const runAt = (xz: d.v2f, drift: d.v2f, deep: number, time: number) => {
   'use gpu';
   const swift = std.max(std.length(drift), 0.3);
   const way = drift / swift;
-  return streakAt(std.dot(xz, d.vec2f(-way.y, way.x)), std.dot(xz, way) / swift, std.smoothstep(0.1, 1, deep), time);
+  const thick = std.smoothstep(0.1, 1, deep);
+  const cell = xz / PIVOTS;
+  // The first lattice's share along x and z: none at its seams, all across the middle of its patches
+  const first = std.saturate((0.5 - std.abs(std.fract(cell) * 2 - 1)) * 4 + 0.5);
+  let streak = d.f32(0);
+  for (let x = 0; x < 2; x++) {
+    for (let z = 0; z < 2; z++) {
+      const share = std.select(1 - first.x, first.x, x === 0) * std.select(1 - first.y, first.y, z === 0);
+      if (share > 0) {
+        const shift = d.vec2f(d.f32(x), d.f32(z)) * 0.5;
+        const pivot = (std.floor(cell - shift) + 0.5 + shift) * PIVOTS;
+        randf.seed2(pivot);
+        const phase = d.vec2f(randf.sample(), randf.sample()) * 64;
+        const from = xz - pivot;
+        streak += share * streakAt(std.dot(from, d.vec2f(-way.y, way.x)) + phase.x, std.dot(from, way) / swift + phase.y, thick, time);
+      }
+    }
+  }
+  return streak;
 };
 
 const Seen = d.struct({ color: d.vec4f });
