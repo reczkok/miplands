@@ -63,6 +63,10 @@ const RUSHING = [12, 55] as const;
 const TUCK_NARROWS = 0.16;
 /** How much wider the view kicks out as a caught wisp's surge starts, on wings and on foot. */
 const KICK = [0.34, 0.12] as const;
+/** How much wider the view grows in a sprint, in radians. */
+const SPRINT_WIDENS = 0.12;
+/** How fast a fall pours down onto the body, in cells a second for each unit of the churn it raises, at most `POURS.top`, reaching `POURS.reach` columns about it. */
+const POURS = { speed: 1.5, top: 3, reach: 1.5 } as const;
 /** How far the camera banks for each radian a second the view turns on open wings, and at most. */
 const BANK = 0.14;
 const BANKED = 0.4;
@@ -279,6 +283,10 @@ export interface Options {
   readonly air?: number;
   /** The world's variety, as `variety.ts` names it, such as `ground` or `base`. Default all of it. */
   readonly variety?: string;
+  /** How much faster a sprint runs and swims. Default the player's. */
+  readonly moves?: playerOf.Options;
+  /** Bobs the view with the steps on foot and the strokes under the water. Default on. */
+  readonly bob?: boolean;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -308,14 +316,28 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   /**
    * Whether a point is in water: in the window, under the water a column holds and over its ground,
-   * the stretch the water lies on, so a cave under a lake is air and a deck over one is dry; out of
-   * it, in the sea.
+   * the stretch the water lies on, so a cave under a lake is air and a deck over one is dry, or in
+   * the water of one of its other spaces, as a tunnel flooded under the lake; out of it, in the sea.
    */
   const wet = (x: number, y: number, z: number) => {
+    if (fluid.inShelf(x, y, z)) return true;
     const depths = fluid.depthsAt(x, z);
     if (!depths) return blocks.wet(x, y, z);
     const ground = depths.ground ?? blocks.ground(Math.floor(x), Math.floor(z));
     return depths.water > fluidOf.WET && y >= ground && y < ground + depths.lava + depths.water;
+  };
+  /**
+   * How fast the water runs at a column, as the probe about the player last read it, at the
+   * water's speed, and how hard the falls landing about it pour down.
+   */
+  const current = (x: number, z: number): [number, number, number] | undefined => {
+    const drift = fluid.driftAt(x, z);
+    if (!drift) return undefined;
+    let churn = 0;
+    for (const spot of fluid.churning()) {
+      if (Math.abs(spot.x - x) < POURS.reach && Math.abs(spot.z - z) < POURS.reach) churn = Math.max(churn, spot.churn);
+    }
+    return [drift[0] * fluid.speed, -Math.min(POURS.top, churn * POURS.speed), drift[1] * fluid.speed];
   };
   /** The cells, and out of the volume the land up to its height as the levels' maps were last read. */
   const solid = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY));
@@ -325,13 +347,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const mapped = terrain.heightAt(x, z);
     return blocks.holds(cx, cz) ? Math.max(blocks.roof(cx, cz) ?? 0, mapped ?? 0) : mapped;
   };
-  const player = playerOf.create({
-    solid,
-    wet,
-    updraft,
-    surface: skimmed,
-    firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
-  });
+  const player = playerOf.create(
+    {
+      solid,
+      wet,
+      current,
+      updraft,
+      surface: skimmed,
+      firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
+    },
+    options.moves,
+  );
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
   const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
@@ -712,6 +738,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
   /** How many times faster than its own the hour runs. */
   let pace = 1;
+  let bobbing = options.bob ?? true;
   const hastened = (frame: Frame): Frame => (pace === 1 ? frame : Object.create(frame, { dt: { value: frame.dt * pace } }));
   let levels = false;
   let started = false;
@@ -1222,10 +1249,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const t = frame.time;
     const rocked = quake * quake * SHAKE.reach * 2.5;
     for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? player.eyeHeight : 0) + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
+    // The view bobs with the steps and strokes, to its right and up; the aim stays still
+    if (bobbing) {
+      const [aside, up] = player.bob;
+      eye[0] += aside * Math.cos(player.yaw);
+      eye[1] += up;
+      eye[2] -= aside * Math.sin(player.yaw);
+    }
     const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
     const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
     const kick = player.surge * (gliding ? KICK[0] : KICK[1]);
-    fov += (FOV + RUSH * rush + kick - TUCK_NARROWS * player.tuck - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
+    fov += (FOV + RUSH * rush + kick + SPRINT_WIDENS * Number(player.sprinting) - TUCK_NARROWS * player.tuck - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
     const bank = gliding ? Math.max(-BANKED, Math.min(BANKED, -player.turning * BANK)) : 0;
     roll += (bank - roll) * (1 - Math.exp(-4 * frame.dt));
     const [dx, dy, dz] = playerOf.facing(player.yaw, player.pitch, direction);
@@ -1374,6 +1408,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
     set pace(value: number) {
       pace = Math.max(1, value);
+    },
+    /** Whether the view bobs with the steps and strokes. */
+    get bob() {
+      return bobbing;
+    },
+    set bob(value: boolean) {
+      bobbing = value;
     },
     /** Blasts a crater at a point at once, as a charge bursting there does. */
     blast: explode,

@@ -66,6 +66,9 @@ const RING = 4096;
 const TILE = 16;
 /** The side of the square of columns about the player read back every frame, in columns. */
 const PROBED = 8;
+/** The side of the square of columns about the player whose other spaces' water is read back too, and how many of each column's wet ones. */
+const SHELVED = 3;
+const SHELVES = 4;
 /** Seconds a pour waits for a tile it reaches to be stepped before it is dropped. */
 const WAITS = 30;
 /** Pours running at once. */
@@ -500,10 +503,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /**
    * The columns about a column, its corner first, read back every frame, so the CPU knows where
    * the player swims without waiting for the window's: the corner, then each column's water, lava,
-   * heat and the ground its water lies on.
+   * heat and the ground its water lies on, then two columns' drift to each vector, then for the
+   * columns nearest it the floor and the top of the water of its other spaces that hold some, two to
+   * each vector.
    */
   const probeAt = root.createUniform(d.vec2i);
-  const probes = root.createBuffer(d.arrayOf(d.vec4f, PROBED * PROBED + 1)).$usage('storage');
+  const probes = root.createBuffer(d.arrayOf(d.vec4f, (PROBED * PROBED * 3) / 2 + 1 + (SHELVED * SHELVED * SHELVES) / 2)).$usage('storage');
   const probed = probes.as('mutable');
   const grounds = terrain.grounds.as('readonly');
   const map = terrain.maps.as('readonly');
@@ -1092,6 +1097,34 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const at = 1 + id.y * PROBED + id.x;
       if (within(local)) probed.$[at] = d.vec4f(depth.$[slotOf(column)].xyz, groundAt(local));
       else probed.$[at] = d.vec4f(-1, 0, 0, 0);
+      if (id.x < d.u32(PROBED / 2)) {
+        const pair = corner + d.vec2i(d.i32(id.x * 2), d.i32(id.y));
+        const first = std.select(d.vec2f(), held.$.columns[slotOf(pair)].drift, within(pair - cornerOf()));
+        const second = std.select(d.vec2f(), held.$.columns[slotOf(pair + d.vec2i(1, 0))].drift, within(pair + d.vec2i(1, 0) - cornerOf()));
+        probed.$[d.u32(1 + PROBED * PROBED) + id.y * d.u32(PROBED / 2) + id.x] = d.vec4f(first, second);
+      }
+      if (id.x < SHELVED && id.y < SHELVED) {
+        const beside = probeAt.$ + d.vec2i(id.xy) - d.i32((SHELVED - 1) / 2);
+        let low = d.vec4f();
+        let high = d.vec4f();
+        let n = d.u32(0);
+        if (within(beside - cornerOf())) {
+          const shelves = held.$.columns[slotOf(beside)].shelves;
+          for (let k = d.u32(0); k < countOf(shelves) && n < SHELVES; k++) {
+            const space = held.$.spaces[firstOf(shelves) + k];
+            if (space.water <= WET) continue;
+            const wet = d.vec2f(space.floor, space.floor + space.water);
+            if (n === 0) low = d.vec4f(wet, low.zw);
+            else if (n === 1) low = d.vec4f(low.xy, wet);
+            else if (n === 2) high = d.vec4f(wet, high.zw);
+            else high = d.vec4f(high.xy, wet);
+            n++;
+          }
+        }
+        const at = d.u32((PROBED * PROBED * 3) / 2 + 1) + (id.y * SHELVED + id.x) * d.u32(SHELVES / 2);
+        probed.$[at] = d.vec4f(low);
+        probed.$[at + 1] = d.vec4f(high);
+      }
     }),
   });
 
@@ -2546,6 +2579,25 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const at = depthSlot(cx, cz);
       if (at === undefined) return undefined;
       return { water: read![at]!, lava: read![at + 1]!, melt: read![at + 2]! };
+    },
+
+    /** How fast the water runs at a column about the probed one, in cells a second along x and z, or undefined away from it. */
+    driftAt(x: number, z: number): [number, number] | undefined {
+      const probe = probeSlot(Math.floor(x), Math.floor(z));
+      if (probe === undefined) return undefined;
+      const at = 4 + PROBED * PROBED * 4 + (probe / 4 - 1) * 2;
+      return [near![at]!, near![at + 1]!];
+    },
+
+    /** Whether a point lies in the water of one of its column's other spaces, as last read back about the probed column. */
+    inShelf(x: number, y: number, z: number) {
+      if (!near) return false;
+      const px = Math.floor(x) - near[0]! - PROBED / 2 + (SHELVED - 1) / 2;
+      const pz = Math.floor(z) - near[1]! - PROBED / 2 + (SHELVED - 1) / 2;
+      if (px < 0 || pz < 0 || px >= SHELVED || pz >= SHELVED) return false;
+      const at = ((PROBED * PROBED * 3) / 2 + 1) * 4 + (pz * SHELVED + px) * SHELVES * 2;
+      for (let n = 0; n < SHELVES; n++) if (near[at + n * 2]! <= y && y < near[at + n * 2 + 1]!) return true;
+      return false;
     },
 
     /**

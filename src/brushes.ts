@@ -335,6 +335,10 @@ export function create(root: TgpuRoot, land: Land) {
   }
 
   return {
+    /** The chosen brush's name. */
+    get brush() {
+      return BRUSHES[chosen]!.name;
+    },
     get on() {
       return on;
     },

@@ -34,6 +34,34 @@
         user-select: none;
         -webkit-user-select: none;
         -webkit-touch-callout: none;
+        /*
+         * The HUD's one system: every button, wheel slot, chip and the pace a plate the world shows
+         * through, a bevel and a dark rim, its picture beside or over a 13 px word in the ink outline;
+         * one spacing unit, every edge on it and on the safe area
+         */
+        --e: 16px;
+        --g: 8px;
+        --chip: 44px;
+        --et: max(var(--top), var(--e));
+        --er: max(var(--right), var(--e));
+        --eb: max(var(--bottom), var(--e));
+        --el: max(var(--left), var(--e));
+        --plate: rgb(12 16 24 / 0.34);
+        --rim: rgb(0 0 0 / 0.6);
+        --bevel: inset 0 2px 0 rgb(255 255 255 / 0.16), inset 0 -2px 0 rgb(0 0 0 / 0.22);
+        --pressed: inset 0 2px 0 rgb(0 0 0 / 0.3), inset 0 -2px 0 rgb(255 255 255 / 0.12);
+        --ink: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
+        /* A plainly readable face for sentences and names in the book, beside the pixel font's headings */
+        --read: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+        /* While the book is open, the close chip's width, which the book stands clear of by thumb */
+        --close: 112px;
+        --ink-1: drop-shadow(1px 0 0 #000) drop-shadow(-1px 0 0 #000) drop-shadow(0 1px 0 #000) drop-shadow(0 -1px 0 #000);
+      }
+      /* At a desk the unit is the HUD's cell */
+      body:not(.touch) {
+        --e: calc(var(--u) * 16);
+        --g: calc(var(--u) * 8);
+        --chip: calc(var(--u) * 24);
       }
       /* No double-tap zoom, pinch or page scroll anywhere: every touch belongs to the game */
       html,
@@ -93,29 +121,30 @@
         height: calc(var(--u) * 9);
       }
       #readout {
-        top: calc(var(--top) + 10px);
-        left: calc(var(--left) + 12px);
+        top: calc(var(--et) + var(--chip) + var(--g));
+        left: var(--el);
         font: 12px/1.4 ui-monospace, monospace;
         text-shadow: 0 1px 2px #000a;
         opacity: 0.75;
       }
-      /* Flight's pace, where the readout starts: a step for each, those up to it lit, the chosen standing tall */
+      /* Flight's pace, a chip as wide as the corner's under them: a step for each, those up to it lit, the chosen standing tall */
       #pace {
         --step: calc(var(--u) * 7);
-        top: max(var(--top), calc(var(--u) * 8));
-        left: max(var(--left), calc(var(--u) * 10));
+        grid-column: 1 / -1;
+        height: var(--chip);
         display: flex;
         align-items: center;
         gap: calc(var(--u) * 5);
-        padding: calc(var(--u) * 4);
+        padding: 0 calc(var(--u) * 7) 0 calc(var(--u) * 5);
       }
       #pace[hidden] {
         display: none;
       }
       body.touch #pace {
-        /* A thumb's reach: wider steps, and a hit area well past them */
+        /* A thumb's reach: wider steps on a chip's height */
         --step: 11px;
-        padding: 12px 14px 18px 10px;
+        gap: 8px;
+        padding: 0 12px;
         pointer-events: auto;
       }
       #pace .key {
@@ -144,12 +173,15 @@
         background: var(--glow);
       }
       #pace .value {
-        min-width: calc(var(--u) * 36);
+        min-width: calc(var(--u) * 30);
+        margin-left: auto;
+        text-align: right;
         font-size: calc(var(--u) * 13);
         color: var(--glow);
         white-space: nowrap;
       }
       body.touch #pace .value {
+        min-width: 0;
         font-size: 15px;
       }
       /* The font's percent and times signs, drawn on the pixel grid */
@@ -164,7 +196,7 @@
       }
       /* The readout stands under flight's pace */
       body:has(#pace:not([hidden])) #readout {
-        top: calc(max(var(--top), calc(var(--u) * 8)) + var(--u) * 34);
+        top: calc(var(--et) + (var(--chip) + var(--g)) * 2);
       }
       #crosshair {
         top: 50%;
@@ -195,13 +227,15 @@
         animation: none;
       }
       /* While the book is open it stands alone over the world */
-      body:has(#book:not([hidden])) :is(#start, #hotbar, #label, #cue, #trail, #esc, #pace, #touch button) {
+      body:has(#book:not([hidden])) :is(#start, #hotbar, #label, #cue, #trail, #sky, #pace, #touch button) {
         visibility: hidden;
+      }
+      body:has(#book:not([hidden])) #esc {
+        display: none;
       }
       #start.gone,
       #cue.gone,
-      #trail.gone,
-      #label.gone {
+      #trail.gone {
         opacity: 0;
       }
       #cue {
@@ -271,8 +305,8 @@
       }
       /* The hour: the sun or the moon on an arc of dots */
       #sky {
-        top: calc(var(--top) + var(--u) * 12);
-        right: calc(var(--right) + var(--u) * 14);
+        top: var(--et);
+        right: var(--er);
         width: calc(var(--u) * 100);
         height: calc(var(--u) * 54);
         font-size: calc(var(--u) * 14);
@@ -315,11 +349,23 @@
         opacity: 1;
         transition: opacity 0.3s;
       }
+      /* The block or brush in hand, named over the bar while it is in hand */
       #label {
-        bottom: calc(var(--bottom) + var(--u) * 70);
+        bottom: calc(var(--bottom) + var(--u) * 66);
         left: 50%;
         translate: -50%;
-        transition: opacity 0.6s;
+        font-size: max(14px, calc(var(--u) * 13));
+        white-space: nowrap;
+      }
+      /* By thumb the block's name and the hotbar centred in the room the buttons leave, on the bottom edge */
+      body.touch :is(#hotbar, #label) {
+        left: calc((var(--el) + 100vw - var(--er) - var(--cluster) - var(--g)) / 2);
+      }
+      body.touch:has(#touch.lefty) :is(#hotbar, #label) {
+        left: calc((var(--el) + var(--cluster) + var(--g) + 100vw - var(--er)) / 2);
+      }
+      body.touch #label {
+        bottom: calc(var(--eb) + 52px + var(--g));
       }
       /* Blocks as cubes */
       #hotbar {
@@ -362,127 +408,207 @@
           animation: none;
         }
       }
-      #tab {
+      /* By thumb the hotbar is a strip of slots on shared edges, the chosen one lit */
+      body.touch #hotbar {
+        bottom: var(--eb);
+        gap: 0;
+        padding-left: 2px;
+      }
+      body.touch .cube {
+        box-sizing: content-box;
+        width: 36px;
+        height: 40px;
+        padding: 4px 6px;
+        margin-left: -2px;
+        border: 2px solid var(--rim);
+        background: var(--plate);
+        box-shadow: var(--bevel);
+        scale: none;
+        translate: none;
+        animation: none;
+      }
+      body.touch .cube.chosen {
+        position: relative;
+        z-index: 1;
+        border-color: var(--glow);
+        background-color: rgb(255 226 122 / 0.22);
+      }
+      /* The settings and the book, chips on a shared edge in the top left, each its key or picture and its word */
+      #corner {
+        top: var(--et);
+        left: var(--el);
+        display: grid;
+        grid-template-columns: auto auto;
+        justify-content: start;
+        row-gap: var(--g);
+      }
+      #tab,
+      #esc {
         all: unset;
-        position: fixed;
-        right: calc(var(--right) + var(--u) * 16);
-        bottom: calc(var(--bottom) + var(--u) * 16);
+        position: relative;
         display: flex;
         align-items: center;
-        gap: calc(var(--u) * 3);
+        box-sizing: border-box;
+        height: var(--chip);
+        padding: 0 calc(var(--u) * 7) 0 calc(var(--u) * 5);
+        gap: calc(var(--u) * 5);
         font-size: calc(var(--u) * 13);
         cursor: pointer;
         pointer-events: auto;
+      }
+      #esc {
+        margin-right: -2px;
       }
       #tab i[data-i] {
         width: calc(var(--u) * 14);
         height: calc(var(--u) * 14);
       }
-      #tab span {
+      #tab .count {
         color: var(--glow);
       }
-      /* At a desk, where the settings are: Esc, which a click opens too */
-      #esc {
-        all: unset;
-        position: fixed;
-        right: calc(var(--right) + var(--u) * 64);
-        bottom: calc(var(--bottom) + var(--u) * 16);
-        display: flex;
-        align-items: center;
-        gap: calc(var(--u) * 3);
-        font-size: calc(var(--u) * 11);
-        cursor: pointer;
-        pointer-events: auto;
-        opacity: 0.85;
+      #tab .count:empty {
+        display: none;
       }
-      /* By thumb, a gear under the book's tab */
-      body.touch #esc {
-        bottom: auto;
-        top: calc(var(--top) + 120px);
-        right: max(var(--right), 14px);
-        padding: 8px;
-        opacity: 1;
+      :is(#tab, #esc) .key {
+        margin: 0;
       }
-      body.touch #esc i[data-i] {
-        width: 22px;
-        height: 22px;
+      :is(#tab, #esc):hover {
+        background: rgb(255 255 255 / 0.14);
+      }
+      :is(#tab, #esc):active {
+        background: rgb(255 255 255 / 0.22);
+        box-shadow: var(--pressed);
+      }
+      body.touch :is(#tab, #esc) {
+        padding: 0 12px 0 10px;
+        gap: 8px;
+        font-size: 13px;
+      }
+      body.touch :is(#tab, #esc) i[data-i] {
+        width: 20px;
+        height: 20px;
+      }
+      body.touch #tab .count {
+        font-size: 13px;
       }
       #esc:focus-visible,
       #tab:focus-visible {
         outline: calc(var(--u) * 2) solid #fff;
         outline-offset: calc(var(--u) * 3);
       }
-      /* The book: pictures first, the way to do each under it */
+      /*
+       * The book: every page on one dark board, its top pinned where Graphics centres it, or high
+       * enough for the credit under it, so a tab never moves the tabs; a cell that grows with the
+       * screen and texels on whole pixels
+       */
       #book {
+        --u: var(--wide-u);
+        --c: var(--wide-c);
         inset: 0;
         display: grid;
-        align-content: center;
         justify-content: center;
+        align-content: start;
         gap: calc(var(--u) * 18);
-        /* Centred while it fits, scrolled inside the safe area on a short screen */
-        align-content: safe center;
         overflow-y: auto;
-        padding: calc(var(--top) + var(--u) * 12) var(--right) calc(var(--bottom) + var(--u) * 16) var(--left);
-        background: #000a;
+        padding: max(var(--et), min(calc(50vh - var(--u) * 150), calc(100vh - var(--u) * 376))) var(--right) calc(var(--bottom) + var(--u) * 16) var(--left);
+        background: #0005;
         pointer-events: auto;
       }
       #book[hidden] {
         display: none;
       }
-      #book section {
-        display: flex;
-        gap: calc(var(--u) * 6);
-        align-items: flex-start;
+      /* By thumb clear of the close chip, the board's top on the chip's */
+      body.touch #book {
+        gap: 10px;
+        padding-left: calc(var(--el) + var(--close) + var(--g));
+        padding-right: var(--er);
       }
-      #book h3 {
-        width: calc(var(--u) * 70);
-        margin: calc(var(--u) * 10) 0 0;
+      body.touch:has(#book:not([hidden])) #tab {
+        width: var(--close);
+      }
+      /* The ways: under each heading a list in two columns, a line each, its picture, its name and how */
+      #book .ways {
+        display: grid;
+        grid-template-columns: auto repeat(2, max(16px, calc(var(--u) * 8)) auto auto);
+        column-gap: max(8px, calc(var(--u) * 4));
+        row-gap: calc(var(--c) * 7);
+      }
+      #book .ways section {
+        display: grid;
+        grid-column: 1 / -1;
+        grid-template-columns: subgrid;
+        align-items: center;
+      }
+      #book .ways h3 {
+        align-self: start;
+        margin: 0 max(4px, calc(var(--u) * 4)) 0 0;
+        line-height: max(24px, calc(var(--u) * 11));
         font-weight: normal;
-        font-size: calc(var(--u) * 12);
+        font-size: max(13px, calc(var(--u) * 11));
         color: var(--glow);
         letter-spacing: 0.08em;
         text-transform: uppercase;
       }
-      #book figure {
-        width: calc(var(--u) * 76);
-        margin: 0;
+      #book .ways ul {
         display: grid;
-        justify-items: center;
-        gap: calc(var(--u) * 5);
-        font-size: calc(var(--u) * 12);
-        text-align: center;
+        grid-column: 2 / -1;
+        grid-template-columns: subgrid;
+        margin: 0;
+        padding: 0;
+        list-style: none;
       }
-      #book figure > i[data-i] {
-        width: calc(var(--u) * 30);
-        height: calc(var(--u) * 30);
+      #book .ways li {
+        display: grid;
+        grid-column: span 3;
+        grid-template-columns: subgrid;
+        align-items: center;
+        min-height: max(24px, calc(var(--u) * 11));
+        font: max(14px, calc(var(--u) * 8)) / 1.2 var(--read);
+        color: #b7ada0;
+        white-space: nowrap;
       }
-      #book figure.untried > i[data-i] {
+      #book .ways li > i[data-i] {
+        width: 100%;
+        height: auto;
+        aspect-ratio: 1;
+      }
+      /* The left column's ways keep a heading's width from the right column's pictures */
+      #book .ways li:nth-child(odd) span {
+        padding-right: max(10px, calc(var(--u) * 6));
+      }
+      #book .ways li b {
+        font-weight: 600;
+        color: #f4eee4;
+      }
+      #book .ways li.untried > i[data-i] {
         color: var(--glow);
         animation: bob 0.8s steps(2) infinite;
       }
       @keyframes bob {
         50% {
-          translate: 0 calc(var(--u) * -3);
+          translate: 0 calc(var(--u) * -2);
         }
       }
+      /* At a desk the keys, sized to the words beside them */
+      #book .ways .key {
+        min-width: 1.6em;
+        height: 1.6em;
+        padding: 0 0.35em;
+        margin: 0 0.4em 0 0;
+        border-width: 2px;
+        box-sizing: border-box;
+        font: 0.75em / 1 Future, ui-sans-serif, sans-serif;
+      }
       #book footer {
-        font-size: calc(var(--u) * 11);
-        opacity: 0.85;
-        text-align: center;
-        max-width: calc(var(--u) * 520);
+        grid-column: 1 / -1;
+        max-width: calc(var(--u) * 300);
+        margin-top: calc(var(--c) * 4);
         justify-self: center;
+        font: max(13px, calc(var(--u) * 6)) / 1.5 var(--read);
+        color: #b7ada0;
+        text-align: center;
       }
       /* The book's tabs, and the pages under them */
-      #book .board {
-        display: grid;
-        justify-items: center;
-        gap: calc(var(--u) * 18);
-      }
-      #book nav {
-        display: flex;
-        justify-content: center;
-        gap: calc(var(--u) * 14);
-      }
       #book nav button,
       #book .slot,
       #book .press {
@@ -494,7 +620,7 @@
         border-bottom: calc(var(--u) * 2) solid transparent;
         white-space: nowrap;
         font-size: calc(var(--u) * 13);
-        letter-spacing: 0.08em;
+        letter-spacing: 0.05em;
         text-transform: uppercase;
         opacity: 0.7;
       }
@@ -503,26 +629,12 @@
         color: var(--glow);
         border-bottom-color: var(--glow);
       }
-      #book .ways {
-        display: grid;
-        gap: calc(var(--u) * 18);
-      }
       #book [hidden] {
         display: none !important;
       }
-      /*
-       * The settings: one dark board, its top pinned where Graphics centres it, or high enough for
-       * the credit under it, so a tab never moves the tabs; a cell that grows with the screen and
-       * texels on whole pixels
-       */
-      #book.settings {
-        --u: var(--wide-u);
-        --c: var(--wide-c);
-        align-content: start;
-        padding-top: max(calc(var(--top) + var(--u) * 8), min(calc(50vh - var(--u) * 150), calc(100vh - var(--u) * 376)));
-        background: #0005;
-      }
-      #book.settings .board {
+      #book .board {
+        display: grid;
+        justify-items: center;
         gap: calc(var(--u) * 12);
         padding: calc(var(--c) * 8) calc(var(--c) * 10) calc(var(--c) * 7);
         background: #3d291b;
@@ -532,12 +644,11 @@
           inset 0 var(--c) 0 #ffffff14,
           0 calc(var(--c) * 2) 0 calc(var(--u) * 1) #0008;
       }
-      #book.settings nav {
+      #book nav {
+        display: flex;
+        justify-content: center;
         justify-self: stretch;
         gap: calc(var(--u) * 12);
-      }
-      #book.settings nav button {
-        letter-spacing: 0.05em;
       }
       #book .options {
         display: grid;
@@ -670,8 +781,7 @@
         flex: 1;
         width: 0;
         margin: 0;
-        text-wrap: balance;
-        font-size: max(12px, calc(var(--u) * 10));
+        font: max(14px, calc(var(--u) * 7)) / 1.3 var(--read);
         color: #978c7c;
       }
       #book .tell b {
@@ -732,12 +842,15 @@
         #book {
           gap: calc(var(--u) * 10);
         }
-        #book.settings .board {
-          gap: calc(var(--u) * 9);
-          padding-block: calc(var(--c) * 6) calc(var(--c) * 5);
+        #book .board {
+          gap: calc(var(--u) * 6);
+          padding-block: calc(var(--c) * 5) calc(var(--c) * 4);
+        }
+        #book .options {
+          gap: calc(var(--u) * 6);
         }
         #book .line {
-          padding-block: calc(var(--c) * 2);
+          padding-block: calc(var(--c) * 1);
         }
       }
       body.touch #book footer,
@@ -745,26 +858,37 @@
       body:not(.touch) .thumb {
         display: none;
       }
+      body.touch #book nav button {
+        font-size: 14px;
+      }
       @media (prefers-reduced-motion: reduce) {
-        #book figure.untried > i[data-i] {
+        #book .ways li.untried > i[data-i] {
           animation: none;
         }
       }
 
-      /* Touch: a stick under the left thumb, a fan of buttons under the right, a wheel of the rest */
+      /*
+       * Touch: a stick under the left thumb, under the right a strip of slots, Place, Dig and Jump,
+       * More over Jump, and its wheel a grid of the rarer verbs beside it
+       */
       #touch {
         inset: 0;
         pointer-events: auto;
         touch-action: none;
-        --sr: max(var(--right), 14px);
-        --sb: max(var(--bottom), 12px);
-        /* The buttons' size, as the settings say */
+        --sr: var(--er);
+        --sb: var(--eb);
+        /* The buttons' size, as the settings say, and the step between slots sharing an edge */
         --s: 1;
+        --tile: calc(72px * var(--s));
+        --step: calc(var(--tile) - 2px);
       }
-      /* Left-handed: the fan by the left thumb, mirrored */
+      body.touch {
+        --cluster: 212px;
+      }
+      /* Left-handed: the buttons by the left thumb, mirrored */
       #touch.lefty {
         direction: rtl;
-        --sr: max(var(--left), 14px);
+        --sr: var(--el);
       }
       #touch[hidden] {
         display: none;
@@ -781,8 +905,10 @@
         width: 112px;
         height: 112px;
         translate: -50% -50%;
-        border: 3px dashed #fff8;
+        border: 2px solid rgb(255 255 255 / 0.45);
         border-radius: 50%;
+        background: rgb(12 16 24 / 0.18);
+        box-shadow: 0 0 0 2px var(--rim);
         pointer-events: none;
       }
       #stick[hidden] {
@@ -794,113 +920,127 @@
         top: 50%;
         width: 40px;
         height: 40px;
+        box-sizing: border-box;
         translate: -50% -50%;
-        border: 3px solid #fff;
-        background: #0005;
-        box-shadow: 0 0 0 2px #000;
+        border: 2px solid var(--rim);
+        background: rgb(255 255 255 / 0.3);
+        box-shadow: var(--bevel);
       }
       #touch button {
         all: unset;
         position: absolute;
-        display: grid;
-        place-items: center;
-        width: calc(62px * var(--s));
-        height: calc(62px * var(--s));
-        border: 3px solid #fff;
-        background: #0005;
-        box-shadow: 0 0 0 2px #000, inset 0 0 0 2px #000;
-        color: #fff;
         touch-action: none;
       }
-      #touch button i[data-i] {
-        width: calc(30px * var(--s));
-        height: calc(30px * var(--s));
+      /* The plate, after the buttons' and the chips' resets */
+      :is(#touch button, #wheel .wedge, #tab, #esc, #pace) {
+        box-sizing: border-box;
+        border: 2px solid var(--rim);
+        background: var(--plate);
+        box-shadow: var(--bevel);
+        color: #fff;
+      }
+      /* The outline on what stands on a plate, not on the plate, whose shade it would darken */
+      :is(#tab, #esc, #pace) {
+        filter: none;
+      }
+      :is(#tab, #esc, #pace) > * {
+        filter: var(--ink);
+      }
+      body.touch :is(#tab, #esc, #pace) > * {
+        filter: var(--ink-1);
+      }
+      /* A button or a wheel slot: its picture over its word */
+      :is(#touch button, #wheel .wedge) {
+        box-sizing: border-box;
+        width: var(--tile);
+        height: var(--tile);
+        display: grid;
+        grid-template-rows: auto auto;
+        place-content: center;
+        justify-items: center;
+        gap: 7px;
+      }
+      :is(#touch button, #wheel .wedge) i[data-i] {
+        width: calc(28px * var(--s));
+        height: calc(28px * var(--s));
+      }
+      :is(#touch button, #wheel .wedge, #wheel) :is(i[data-i], span, b) {
+        filter: var(--ink-1);
+      }
+      :is(#touch button, #wheel .wedge) span {
+        font-size: 13px;
+        line-height: 1;
       }
       #touch button.held {
-        background: #fff4;
+        background: rgb(255 255 255 / 0.22);
+        box-shadow: var(--pressed);
       }
       #touch button.moment {
         border-color: var(--glow);
         color: var(--glow);
       }
       #touch [data-b='jump'] {
-        inset-inline-end: calc(var(--sr) + 4px * var(--s));
-        bottom: calc(var(--sb) + 8px * var(--s));
-        width: calc(78px * var(--s));
-        height: calc(78px * var(--s));
-      }
-      #touch [data-b='jump'] i[data-i] {
-        width: calc(38px * var(--s));
-        height: calc(38px * var(--s));
+        inset-inline-end: var(--sr);
+        bottom: var(--sb);
       }
       #touch [data-b='dig'] {
-        inset-inline-end: calc(var(--sr) + 98px * var(--s));
-        bottom: calc(var(--sb) + 8px * var(--s));
+        inset-inline-end: calc(var(--sr) + var(--step));
+        bottom: var(--sb);
       }
       #touch [data-b='place'] {
-        inset-inline-end: calc(var(--sr) + 98px * var(--s));
-        bottom: calc(var(--sb) + 84px * var(--s));
+        inset-inline-end: calc(var(--sr) + var(--step) * 2);
+        bottom: var(--sb);
       }
       #touch [data-b='wheel'] {
-        inset-inline-end: calc(var(--sr) + 12px * var(--s));
-        bottom: calc(var(--sb) + 102px * var(--s));
+        inset-inline-end: var(--sr);
+        bottom: calc(var(--sb) + var(--tile) + var(--g));
       }
-      body.touch #tab {
-        bottom: auto;
-        top: calc(var(--top) + 76px);
-        right: max(var(--right), 14px);
-        padding: 8px;
-      }
-      body.touch #tab i[data-i] {
-        width: 22px;
-        height: 22px;
-      }
+      /* The wheel spreads its slots over the whole layer, each where the script sets it */
       #wheel {
         position: absolute;
-        width: 256px;
-        height: 256px;
-        translate: -50% -50%;
-        border-radius: 50%;
-        background: #000b;
-        box-shadow: 0 0 0 3px #fff, 0 0 0 5px #000;
+        inset: 0;
         pointer-events: none;
       }
       #wheel[hidden] {
         display: none;
       }
+      /* While the wheel is open it stands alone over the world */
+      body:has(#wheel:not([hidden])) :is(#corner, #sky, #cue, #trail, #label, #hotbar) {
+        visibility: hidden;
+      }
       #wheel .wedge {
         position: absolute;
-        width: 44px;
-        height: 44px;
         translate: -50% -50%;
-        display: grid;
-        place-items: center;
       }
-      #wheel .wedge i[data-i] {
-        width: 26px;
-        height: 26px;
-      }
-      #wheel .wedge.untried {
-        box-shadow: inset 0 0 0 2px var(--glow);
-        color: var(--glow);
+      /* Not tried yet: a glowing pixel in the slot's corner */
+      #wheel .wedge.untried::after {
+        content: '';
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        width: 6px;
+        height: 6px;
+        background: var(--glow);
+        box-shadow: 0 0 0 1px #000;
       }
       #wheel .wedge.hot {
         background: var(--glow);
-        color: #000;
-        box-shadow: 0 0 0 3px #000;
+        box-shadow: var(--pressed);
+        color: #241a06;
+      }
+      #wheel .wedge.hot :is(i[data-i], span) {
+        filter: none;
       }
       #wheel b {
         position: absolute;
-        left: 50%;
-        top: -34px;
-        translate: -50%;
-        font-size: 15px;
+        translate: -50% -100%;
+        font-size: 14px;
         font-weight: normal;
         color: var(--glow);
         white-space: nowrap;
       }
       /* Above the thumbs' layer, which covers the screen to take the stick and the look */
-      body.touch :is(#hotbar, #tab, #esc) {
+      body.touch :is(#hotbar, #corner) {
         z-index: 1;
         pointer-events: auto;
       }
@@ -1058,20 +1198,22 @@
       <ol id="trail" class="ink gone"></ol>
       <div id="sky" class="ink" aria-hidden="true"><i class="body" data-i="sun"></i><b>Day 1</b></div>
       <p id="told" class="ink" aria-live="polite"></p>
-      <p id="label" class="ink gone"></p>
+      <p id="label" class="ink"></p>
       <div id="hotbar" class="ink"></div>
-      <button id="esc" class="ink" type="button" aria-controls="book" aria-label="options"><b class="key desk">Esc</b><span class="desk">options</span><i class="thumb" data-i="gear"></i></button>
-      <button id="tab" class="ink" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span></span></button>
+      <div id="corner">
+        <button id="esc" type="button" aria-controls="book"><b class="key desk">Esc</b><i class="thumb" data-i="gear"></i><span class="word">options</span></button>
+        <button id="tab" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span class="word">help</span><span class="count"></span></button>
+        <div id="pace" hidden aria-label="flight speed"><b class="key desk">-</b><span class="track"></span><b class="key desk">=</b><span class="value"></span></div>
+      </div>
       <div id="touch" hidden>
         <div id="safe"></div>
         <div id="stick" hidden><i></i></div>
-        <button type="button" data-b="jump" aria-label="jump"><i data-i="jump"></i></button>
-        <button type="button" data-b="dig" aria-label="dig"><i data-i="dig"></i></button>
-        <button type="button" data-b="place" aria-label="place"><i data-i="place"></i></button>
-        <button type="button" data-b="wheel" aria-label="more"><i data-i="more"></i></button>
+        <button type="button" data-b="jump"><i data-i="jump"></i><span>Jump</span></button>
+        <button type="button" data-b="dig"><i data-i="dig"></i><span>Dig</span></button>
+        <button type="button" data-b="place"><i data-i="place"></i><span>Place</span></button>
+        <button type="button" data-b="wheel"><i data-i="more"></i><span>More</span></button>
         <div id="wheel" hidden><b></b></div>
       </div>
-      <div id="pace" class="ink" hidden aria-label="flight speed"><b class="key desk">-</b><span class="track"></span><b class="key desk">=</b><span class="value"></span></div>
       <section id="book" hidden aria-label="What you can do, and the settings"></section>
       <p id="turn" class="ink">Turn the phone sideways</p>
     </div>

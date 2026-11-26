@@ -14,6 +14,18 @@ export interface World {
   surface?(x: number, z: number): number | undefined;
   /** Whether a cell holds what fast flight cannot pass: the land and what was built, not its trees. Default `solid`. */
   firm?(x: number, y: number, z: number): boolean;
+  /**
+   * How fast the water runs at a point's column, in cells a second: along x, down as a fall pours
+   * onto it (0 or less), and along z; undefined where it lies still or is not known.
+   */
+  current?(x: number, z: number): readonly [number, number, number] | undefined;
+}
+
+export interface Options {
+  /** How many times `WALK` a sprint on foot runs. Default `RUN`. */
+  readonly sprint?: number;
+  /** How many times `SWIM` a sprint in the water swims. Default `STROKE`. */
+  readonly swim?: number;
 }
 
 export interface Target {
@@ -86,6 +98,24 @@ const LOW_EYE = LOW / 2;
 const WALK = 4.5;
 const SWIM = 2;
 /**
+ * A sprint: W tapped twice within `TAPS` seconds, Shift held or the stick pushed to `RIM` of its
+ * reach, forward, runs `RUN` times `WALK` on foot and swims `STROKE` times `SWIM` along the view in
+ * the water, until the body stops going forward, meets a wall, or the stick falls under `LETGO`.
+ */
+const RUN = 2.2;
+const STROKE = 4;
+const TAPS = 0.3;
+const RIM = 0.95;
+const LETGO = 0.8;
+/** A sprint at the surface stays afloat until the view tips this far up or down, in radians. */
+const LEVELS = 0.3;
+/**
+ * Running water carries the body at its speed, at most `CARRIED` cells a second, its course easing
+ * to it at `CARRIES_AT` a second, fully once the body floats and less the shallower it wades.
+ */
+const CARRIED = 5;
+const CARRIES_AT = 3;
+/**
  * Water: the body swims once it stands `CHEST` deep. Near the surface it floats `FLOAT` deep,
  * bobbing `BOB` up and down every `BOBS` seconds, and with Space held `LIFTED` deep, never out of
  * the water; its course eases to the wanted one at `SETTLE` a second, `PULL` a second for each cell
@@ -104,6 +134,21 @@ const PULL = 4;
 const UP = 2.3;
 const SINK = -1.2;
 const HAUL = 7.6;
+/**
+ * The view's bob, for the camera alone: on the ground a dip of `DIP` cells and a sway of `SWAY` to
+ * each side per step of `STRIDE` cells at a walk, `SPRINT_BOB` times deeper and `SPRINT_STRIDE`
+ * times longer in a sprint; under the water a stroke every `STROKES` seconds, `STROKES_SPRINT` in a
+ * sprint, dipping `STROKE_DIP`. It eases in and out at `BOBS_AT` a second.
+ */
+const DIP = 0.07;
+const SWAY = 0.035;
+const STRIDE = 1.6;
+const SPRINT_BOB = 1.4;
+const SPRINT_STRIDE = 1.6;
+const STROKES = 1.3;
+const STROKES_SPRINT = 0.8;
+const STROKE_DIP = 0.06;
+const BOBS_AT = 8;
 /** The deepest the body reads the water, and how finely it finds the surface. */
 const DEEP = 3;
 const SOUNDINGS = 8;
@@ -199,7 +244,7 @@ export const paceWords = (pace: number) => (pace < 0 ? `1/${2 ** -pace}×` : `${
  * Creates the player: a body that walks, jumps, swims and flies through `world`, and the cell it
  * aims at. Its position is the point between its feet.
  */
-export function create(world: World) {
+export function create(world: World, { sprint: run = RUN, swim: stroke = STROKE }: Options = {}) {
   const position: [number, number, number] = [0, 0, 0];
   const direction: [number, number, number] = [0, 0, 0];
   const eye: [number, number, number] = [0, 0, 0];
@@ -219,6 +264,18 @@ export function create(world: World) {
   let gliding = false;
   /** Whether the body was in water at its last step, and whether it pushed into a wall. */
   let swimming = false;
+  /** Whether the body sprints, the seconds the player has played, when W was last pressed and whether it was held, and whether it was just tapped twice. */
+  let sprinting = false;
+  let clock = 0;
+  let tappedAt = Number.NEGATIVE_INFINITY;
+  let wWas = false;
+  let dashed = false;
+  /** The view's bob: the steps walked and how fully they bob, and the strokes swum under the water and how fully. */
+  let strides = 0;
+  let striding = 0;
+  let strokes = 0;
+  let stroking = 0;
+  const bob: [number, number] = [0, 0];
   let against = false;
   /** Seconds in the water, which time the bob. */
   let afloat = 0;
@@ -277,9 +334,15 @@ export function create(world: World) {
     if (!gliding) tuck = carried = 0;
     const forward = Math.max(-1, Math.min(1, held('KeyW') - held('KeyS') + stick[1]));
     const right = Math.max(-1, Math.min(1, held('KeyD') - held('KeyA') + stick[0]));
-    // W follows the view; D steps to its right
-    const alongX = right * Math.cos(yaw) - forward * Math.sin(yaw);
-    const alongZ = -right * Math.sin(yaw) - forward * Math.cos(yaw);
+    const thumbed = !keys.has('KeyW') && stick[1] > 0;
+    const reach = Math.hypot(stick[0], stick[1]);
+    if (forward > 0 && (dashed || TUCKED.some(pressed) || (thumbed && reach >= RIM && stick[1] > reach / 2))) sprinting = true;
+    if (forward <= 0 || (thumbed && reach < LETGO) || flying || gliding) sprinting = false;
+    // W follows the view, D steps to its right; a sprint in the water swims along the view, its
+    // level share ahead
+    const ahead = forward * (swimming && sprinting ? Math.cos(pitch) : 1);
+    const alongX = right * Math.cos(yaw) - ahead * Math.sin(yaw);
+    const alongZ = -right * Math.sin(yaw) - ahead * Math.cos(yaw);
     if (flying) {
       const scale = Math.max(1, Math.hypot(forward, right));
       fly(dt, alongX / scale, alongZ / scale);
@@ -315,7 +378,10 @@ export function create(world: World) {
       return;
     }
 
-    const speed = ((swimming ? SWIM : WALK) * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
+    const pace = swimming ? SWIM * (sprinting ? stroke : 1) : WALK * (sprinting ? run : 1);
+    const speed = (pace * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
+    const flow = depth > 0 ? world.current?.(position[0], position[2]) : undefined;
+    const grip = flow ? saturate(depth / FLOAT) : 0;
     const pushing = forward !== 0 || right !== 0;
     if (grounded && space) rising = JUMP * (1 + surge * SPRING);
     if (depth > 0 && depth < EYE && against && pushing) {
@@ -324,30 +390,57 @@ export function create(world: World) {
     } else if (swimming) {
       afloat += dt;
       if (entered) rising = Math.max(rising, -JUMP);
-      let towards = depth > HEIGHT + 0.25 ? SINK : PULL * (depth - FLOAT - BOB * Math.sin((afloat * Math.PI * 2) / BOBS));
-      // Forward swims along the view, and against a wall up it
-      const along = forward * Math.sin(pitch) * SWIM;
-      if (Math.abs(along) > 0.3) towards = along;
+      const under = depth > HEIGHT + 0.25;
+      let towards = under ? SINK : PULL * (depth - FLOAT - BOB * Math.sin((afloat * Math.PI * 2) / BOBS));
+      // Forward swims along the view, a sprint level under the water too, and against a wall up it;
+      // a sprint at the surface stays afloat until the view tips
+      const along = forward * Math.sin(pitch) * (sprinting ? speed : SWIM);
+      const afloatAhead = sprinting && !under && Math.abs(pitch) < LEVELS;
+      if ((Math.abs(along) > 0.3 && !afloatAhead) || (sprinting && under)) towards = along;
       if (space || (against && pushing)) towards = UP;
-      rising += (Math.min(towards, UP) - rising) * (1 - Math.exp(-SETTLE * dt));
+      // A fall pouring onto the body pushes it down
+      towards += (flow?.[1] ?? 0) * grip;
+      rising += (Math.min(towards, sprinting ? Math.max(UP, speed) : UP) - rising) * (1 - Math.exp(-SETTLE * dt));
       // Never out of the water: up to `LIFTED` deep, and slowing as it nears it
       rising = Math.min(rising, PULL * (depth - LIFTED));
     } else {
       afloat = 0;
       rising -= GRAVITY * dt;
     }
-    pushX *= Math.exp(-5 * dt);
-    pushZ *= Math.exp(-5 * dt);
+    if (flow) {
+      // Running water carries the body, the faster the deeper it lies in it
+      const fast = Math.hypot(flow[0], flow[2]);
+      const kept = grip * Math.min(1, CARRIED / Math.max(fast, 1e-6));
+      const eased = 1 - Math.exp(-CARRIES_AT * dt);
+      pushX += (flow[0] * kept - pushX) * eased;
+      pushZ += (flow[2] * kept - pushZ) * eased;
+    } else {
+      pushX *= Math.exp(-5 * dt);
+      pushZ *= Math.exp(-5 * dt);
+    }
 
     move[0] = (pushX + alongX * speed) * dt;
     move[1] = rising * dt;
     move[2] = (pushZ + alongZ * speed) * dt;
+    const [fromX, , fromZ] = position;
     const stopped = travel(move);
     against = (stopped & 0b101) !== 0;
+    // A sprint ends at a wall: when the body went less than half as far along its way as it meant to
+    const meant = move[0] * alongX + move[2] * alongZ;
+    if (meant > 0 && (position[0] - fromX) * alongX + (position[2] - fromZ) * alongZ < meant / 2) sprinting = false;
     if (stopped & 0b010) {
       grounded = rising < 0;
       rising = 0;
     }
+    // The bob follows the steps on the ground, and the strokes under the water
+    const walked = Math.hypot(position[0] - fromX, position[2] - fromZ);
+    const onFoot = grounded && !swimming;
+    const sunk = swimming && depth > EYE + 0.3 && pushing;
+    strides += onFoot ? walked / (STRIDE * (sprinting ? SPRINT_STRIDE : 1)) : 0;
+    strokes += sunk ? dt / (sprinting ? STROKES_SPRINT : STROKES) : 0;
+    const eased = 1 - Math.exp(-BOBS_AT * dt);
+    striding += ((onFoot ? Math.min(1, walked / dt / WALK) * (sprinting ? SPRINT_BOB : 1) : 0) - striding) * eased;
+    stroking += ((sunk ? (sprinting ? 1 : 0.6) : 0) - stroking) * eased;
   }
 
   /** How deep the water stands over the feet, up to `DEEP`: 0 where they are dry. */
@@ -631,6 +724,22 @@ export function create(world: World) {
     get swimming() {
       return swimming;
     },
+    /**
+     * The view's bob, for the camera alone, in cells: to the view's right and up. The body and its
+     * aim stay where they are.
+     */
+    get bob(): readonly [number, number] {
+      if (flying || gliding) return bob.fill(0);
+      const step = strides * Math.PI;
+      const stroke = strokes * Math.PI * 2;
+      bob[0] = Math.sin(step) * SWAY * striding + Math.sin(stroke) * SWAY * stroking;
+      bob[1] = -Math.abs(Math.cos(step)) * DIP * striding - ((1 - Math.cos(stroke)) / 2) * STROKE_DIP * stroking;
+      return bob;
+    },
+    /** Whether the body sprints, on foot or in the water. */
+    get sprinting() {
+      return sprinting;
+    },
     /** The course on open wings or in flight, in cells a second. */
     velocity,
     /** How fast the view turns, in radians a second, smoothed. */
@@ -700,11 +809,20 @@ export function create(world: World) {
       position[2] - RADIUS < z + 1,
 
     update(dt: number) {
+      // W tapped twice sprints
+      clock += dt;
+      const w = keys.has('KeyW');
+      if (w && !wWas) {
+        dashed = clock - tappedAt < TAPS;
+        tappedAt = clock;
+      }
+      wWas = w;
       floor = flying ? floorOf(flightSpeed()) : Number.NEGATIVE_INFINITY;
       for (let left = Math.min(dt, 0.1); left > 1e-6; left -= STEP) {
         settle();
         step(Math.min(left, STEP));
       }
+      dashed = false;
       rise *= Math.exp(-12 * dt);
       if (dt > 0) turning += (turned / dt - turning) * (1 - Math.exp(-8 * dt));
       turned = 0;

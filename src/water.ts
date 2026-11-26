@@ -728,6 +728,16 @@ export function create(
     const held = fluid.columnAt(column);
     return std.select(d.f32(-1e9), held.x + held.z + held.y, held.y > WET && eye.y >= held.x);
   };
+  /** The surface of the water in the other space of the eye's column the eye stands in, as a tunnel flooded under a lake; -1e9 where it stands in none that holds water. */
+  const shelfOver = (eye: d.v3f) => {
+    'use gpu';
+    const shelves = fluid.shelvesOf(d.vec2i(std.floor(eye.xz)));
+    for (let k = d.u32(0); k < shelves.y; k++) {
+      const space = fluid.shelfAt(shelves.x + k);
+      if (space.water > WET && space.floor <= eye.y && eye.y < space.ceiling) return space.floor + space.water;
+    }
+    return d.f32(-1e9);
+  };
 
   /**
    * The sea in the levels' tints, keeping its brightness: blue where the sea reads an even level
@@ -833,7 +843,8 @@ export function create(
     // Under the water or not, a pixel at a time: where its point on the near plane lies, against the
     // surface the water's quads draw there, so the line follows the waves as the eye passes through,
     // and the ripples' fine layer, where the sea draws it
-    const over = surfaceOver(view.position);
+    const shelf = shelfOver(view.position);
+    const over = std.select(surfaceOver(view.position), shelf, shelf > -1e8);
     const nearest = cameras.distanceOf(view, d.f32(1 - cameras.farDepth())) / std.dot(ray.direction, cameras.forwardOf(view));
     let line = view.position.y - over;
     let sunken = line < 0;
@@ -841,7 +852,7 @@ export function create(
     if (std.abs(line) < 1) {
       const lens = ray.origin + ray.direction * nearest;
       let surface = fluid.surfaceAt(lens.xz);
-      if (surface < -1e8) surface = over;
+      if (surface < -1e8 || shelf > -1e8) surface = over;
       surface += perlin2d.sample(lens.xz * 1.7 + d.vec2f(time.$ * -0.52, time.$ * 0.38)) * RIPPLES;
       line = lens.y - surface;
       sunken = line < 0;

@@ -46,6 +46,7 @@ const resolved = resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent
 const worldPercent = Number(query.get('world'));
 /** With `?budget=6`, the world is drawn smaller, down to half per side, while the picture's GPU time runs over 6 ms. */
 const budgetMs = Number(query.get('budget'));
+/** With `?sprint=2.2` and `?swim=4`, a sprint runs 2.2 times as fast as a walk and swims 4 times as fast as a swim; `?bob=0` holds the view still. */
 /** The frames a second the loop may run, `?fps=30|60|max`. */
 const fpsAsked = query.get('fps');
 /**
@@ -60,6 +61,8 @@ const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   world: worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : profiling ? 1 : undefined,
   budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
   puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
+  bob: query.get('bob') === '0' ? false : undefined,
+  hints: query.get('hints') === '0' ? false : query.get('hints') === '1' ? true : undefined,
 };
 const settings = optionsOf.load(fixed);
 gpu.tell({ quality: settings.quality, view: VIEW, water: WATER, budget: settings.budget, world: settings.world });
@@ -88,8 +91,15 @@ const blocks = await Promise.all(
   ),
 );
 
-/** The verbs used so far, kept between visits. */
+/** What the hints taught so far, kept between visits; `?hints=0` turns them off, `?hints=1` on. */
 const SAVED = 'loam.hints';
+const keep = (saved: hintsOf.Saved) => {
+  try {
+    localStorage.setItem(SAVED, JSON.stringify(saved));
+  } catch {
+    // Unsaved, the hints start over on the next visit
+  }
+};
 let hints = hintsOf.create(
   (() => {
     try {
@@ -98,15 +108,9 @@ let hints = hintsOf.create(
       return undefined;
     }
   })(),
+  keep,
 );
-const used = (verb: hintsOf.Verb) => {
-  if (!hints.use(verb)) return;
-  try {
-    localStorage.setItem(SAVED, JSON.stringify(hints.saved));
-  } catch {
-    // Unsaved, the hints start over on the next visit
-  }
-};
+const used = (verb: hintsOf.Verb) => hints.use(verb);
 /** The keys that do a verb the hints teach. */
 const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'spring', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
 /** Choosing a block, which a tapped cube does as keys 1 to 7 do; the scene sets it once attached. */
@@ -149,7 +153,7 @@ const turns = wheelOf.create();
 
 web.host(
   createScene,
-  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', variety: query.get('variety') ?? undefined, air: Number(query.get('air') ?? skyOf.AIR), after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
+  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', variety: query.get('variety') ?? undefined, air: Number(query.get('air') ?? skyOf.AIR), moves: { sprint: Number(query.get('sprint')) || undefined, swim: Number(query.get('swim')) || undefined }, bob: settings.bob, after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
   {
     canvas,
     schedule: paced(() => fps),
@@ -205,6 +209,7 @@ web.host(
         Tab: ['toggleBrushes', () => {
           lift();
           ui.tell(brushes.toggle() ? 'Brushes' : 'Brushes off');
+          ui.tool(brushes.on ? brushes.brush : undefined);
         }],
       };
       pace = (to) => {
@@ -250,6 +255,7 @@ web.host(
         if (brushes.on && code === 'KeyX') {
           lift();
           ui.tell(brushes.cycle());
+          ui.tool(brushes.brush);
         }
         if (brushes.on && code === 'KeyZ') {
           lift();
@@ -332,6 +338,7 @@ web.host(
           if (playing && !locked()) ui.book(true, 'graphics');
           if (locked()) ui.book(false);
           playing = locked();
+          if (playing) hints.begin();
           ui.playing(playing);
         },
         listen,
@@ -354,7 +361,7 @@ web.host(
           use,
           lift,
           run: (code) => press(code),
-        });
+        }, [document.querySelector<HTMLElement>('#corner')!]);
         layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
         fit();
       };
@@ -382,6 +389,7 @@ web.host(
           if (name === 'world') scene.setWorld(settings.world);
           if (name === 'budget') scene.setBudget(settings.budget || undefined);
           if (name === 'puffs') return scene.setFlatPuffs(settings.puffs === 'flat');
+          if (name === 'bob') scene.bob = settings.bob;
           if (name === 'buttons' || name === 'stick') fit();
         },
         () => {
@@ -390,12 +398,13 @@ web.host(
           } catch {
             // The saved hints stay, and come back on the next visit
           }
-          hints = hintsOf.create(undefined);
+          hints = hintsOf.create(undefined, keep);
         },
       ));
       /** Starts play by touch. */
       const play = () => {
         playing = true;
+        hints.begin();
         ui.playing(true);
         // A phone plays best filling the screen, which a page put on the home screen already does; either may be refused
         if (!installed) document.documentElement.requestFullscreen?.().catch(() => {});
@@ -471,7 +480,7 @@ web.host(
       was = { gliding: body.gliding, flying: body.flying, dived };
       const falling = !body.grounded && !body.gliding && !body.flying && !body.swimming && sinking > 5;
       const { prompt, step } = hints.update(frame.dt, {
-        playing,
+        playing: playing && settings.hints,
         aiming: body.aim.found,
         falling,
         gliding: body.gliding,
@@ -479,7 +488,8 @@ web.host(
         dusk: hour >= DUSK[0] && hour < DUSK[1],
       });
       if (frame.index % 3 === 0) {
-        const untried = hints.untried();
+        // Hints off, nothing is marked untried either
+        const untried = settings.hints ? hints.untried() : [];
         ui.hint(prompt, step, untried, hints.finished);
         ui.hour(hour, days);
         const { towards } = scene.day;

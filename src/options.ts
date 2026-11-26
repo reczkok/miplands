@@ -47,6 +47,8 @@ const SETTINGS = {
   },
   puffs: { label: 'Big charge smoke', icon: 'smoke', values: ['full', 'flat'], words: ['Full', 'Flat'], tells: ['the plume lit at every pixel', 'each puff lit once, lighter on the GPU'] },
   look: { label: 'Look speed', icon: 'eye', values: [0.5, 0.75, 1, 1.5, 2], words: ['0.5×', '0.75×', '1×', '1.5×', '2×'], tells: ['the view turns at half speed', 'the view turns at three quarters', 'the view turns as far as the mouse or thumb moves', 'the view turns half again as fast', 'the view turns twice as fast'] },
+  bob: { label: 'View bob', icon: 'jump', values: [false, true], words: ['Off', 'On'], tells: ['the view holds still as you walk and swim', 'the view bobs with your steps and strokes'] },
+  hints: { label: 'Hints', icon: 'scroll', values: [false, true], words: ['Off', 'On'], tells: ['no prompts and no first steps', 'a prompt once, the first time each move can be done, and a few first steps'] },
   invert: { label: 'Invert look', icon: 'flip', values: [false, true], words: ['Off', 'On'], tells: ['pushing up looks up', 'pushing up looks down, as a plane’s stick does'] },
   buttons: { label: 'Buttons', icon: 'hand', values: [0.85, 1, 1.2], words: ['Small', 'Medium', 'Large'], tells: ['the thumbs’ buttons a size smaller', 'the thumbs’ buttons as made', 'the thumbs’ buttons a size larger'], thumb: true },
   stick: { label: 'Stick', icon: 'stick', values: ['left', 'right'], words: ['Left', 'Right'], tells: ['the stick under the left thumb', 'the stick under the right thumb'], thumb: true },
@@ -58,14 +60,18 @@ export type Values = { -readonly [K in Name]: Settings[K]['values'][number] };
 /** The book's pages of settings, by their tabs' names. */
 const GROUPS: Readonly<Record<string, readonly Name[]>> = {
   graphics: ['quality', 'view', 'water', 'fps', 'world', 'budget', 'puffs'],
-  controls: ['look', 'invert', 'buttons', 'stick'],
+  controls: ['look', 'invert', 'bob', 'hints', 'buttons', 'stick'],
 };
+
+/** Whether the page is served from this machine or the local network, as while it is made, where hints start off. */
+const DEV = /^(localhost|127\.|\[?::1\]?$|0\.0\.0\.0$|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/.test(location.hostname);
 
 /**
  * The first visit's settings: on a phone, medium, the nearest View distance, today's water, and
- * the world drawn smaller while a frame takes over 12 ms; saved choices and the address still win.
+ * the world drawn smaller while a frame takes over 12 ms; hints off while the game is made. Saved
+ * choices and the address still win.
  */
-const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', view: VIEW_DEFAULT, water: WATER_DEFAULT, fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, buttons: 1, stick: 'left' };
+const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', view: VIEW_DEFAULT, water: WATER_DEFAULT, fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, bob: true, hints: !DEV, buttons: 1, stick: 'left' };
 const SAVED = 'loam.options';
 
 /**
@@ -139,6 +145,8 @@ export function create(
     const first = [...tells.keys()].find((line) => line.offsetParent !== null);
     if (first) say(first);
   });
+  /** Each changeable line's pick, by its setting. */
+  const picks = new Map<Name, (n: number) => void>();
   const labelOf = (label: string, icon: string) => `<label><i data-i="${icon}"></i><span>${label}</span></label>`;
 
   const line = (name: Name) => {
@@ -207,6 +215,7 @@ export function create(
       value.classList.add('applying');
       void done.finally(() => mine === applying && value.classList.remove('applying'));
     };
+    picks.set(name, pick);
     slots.forEach((slot, n) => slot.addEventListener('click', () => pick(n)));
     // The arrow keys move along the choices, as a radio group's do
     choices.addEventListener('keydown', (event) => {
@@ -233,9 +242,10 @@ export function create(
   other.dataset.group = 'other';
   other.innerHTML = `<div class="line">${labelOf('Hints', 'scroll')}<div class="strip"><button type="button" class="press">Show again</button></div><span class="value"></span></div>`;
   const again = other.firstElementChild as HTMLElement;
-  told(again, () => '<b>Show again:</b> the first minute’s steps start over');
+  told(again, () => '<b>Show again:</b> every prompt and the first steps start over, and hints turn on');
   again.querySelector('button')!.addEventListener('click', () => {
     hints();
+    picks.get('hints')?.((SETTINGS.hints.values as readonly boolean[]).indexOf(true));
     again.querySelector('.value')!.textContent = 'from the start';
   });
   page.replaceChildren(...groups, other, foot);

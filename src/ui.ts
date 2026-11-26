@@ -17,7 +17,7 @@ type Page = (typeof PAGES)[number];
 
 /** How each verb is done, at a desk and by thumb, and the picture for it. */
 const WAYS: Record<Verb, { icon: string; desk: string; thumb: string }> = {
-  walk: { icon: 'jump', desk: `${key('W')}${key('A')}${key('S')}${key('D')} walk ${key('Space')} jump`, thumb: 'left thumb walks, drag to look' },
+  walk: { icon: 'jump', desk: `${key('W')}${key('A')}${key('S')}${key('D')} walk ${key('W')}${key('W')} run ${key('Space')} jump`, thumb: 'left thumb walks, to the rim runs' },
   dig: { icon: 'dig', desk: `${key('click')} dig`, thumb: `${button('dig')} dig` },
   place: { icon: 'place', desk: `${key('right click')} place`, thumb: `${button('place')} place` },
   wings: { icon: 'wings', desk: `${key('Space')} open wings`, thumb: `${button('wings')} open wings` },
@@ -42,28 +42,31 @@ const STEPS: Partial<Record<Verb, { desk: string; thumb: string }>> = {
   charge: { desk: `throw a charge ${key('G')}`, thumb: `throw a charge from ${button('more')}` },
 };
 
-/** The book's pages: each card a picture, its words and how it is done. */
+/** More, then a slot of its wheel: how a thumb does the rarer verbs. */
+const more = (word: string) => `More → ${word}`;
+/** The book's ways: under each heading a line each, its picture, its name and how it is done. */
 const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: string; desk: string; thumb: string }[]][] = [
   ['Move', [
-    { icon: 'jump', words: 'jump', desk: key('Space'), thumb: button('jump') },
-    { verb: 'wings', icon: 'wings', words: 'wings, in a fall', desk: key('Space'), thumb: button('jump') },
-    { verb: 'dive', icon: 'dive', words: 'dive, on wings', desk: `hold ${key('Shift')}`, thumb: `hold ${button('dive')}` },
-    { verb: 'fly', icon: 'fly', words: 'fly', desk: key('F'), thumb: button('more') },
-    { verb: 'speed', icon: 'fly', words: 'flight speed', desk: `${key('-')}${key('=')} ${key('Alt')}`, thumb: 'slide, top left' },
+    { icon: 'jump', words: 'Jump', desk: key('Space'), thumb: 'Jump button' },
+    { icon: 'jump', words: 'Run, swim fast', desk: `${key('W')}${key('W')} or hold ${key('Shift')}`, thumb: 'stick to the rim' },
+    { verb: 'wings', icon: 'wings', words: 'Wings, in a fall', desk: key('Space'), thumb: 'Wings button' },
+    { verb: 'dive', icon: 'dive', words: 'Dive, on wings', desk: `hold ${key('Shift')}`, thumb: 'hold Dive' },
+    { verb: 'fly', icon: 'fly', words: 'Fly', desk: key('F'), thumb: more('Fly') },
+    { verb: 'speed', icon: 'fly', words: 'Flight speed', desk: `${key('-')}${key('=')}, faster ${key('Alt')}`, thumb: 'slide it, top left' },
   ]],
   ['Build', [
-    { verb: 'dig', icon: 'dig', words: 'dig', desk: key('click'), thumb: button('dig') },
-    { verb: 'place', icon: 'place', words: 'place', desk: key('right click'), thumb: button('place') },
-    { icon: 'place', words: 'block', desk: `${key('1')}–${key('7')} ${key('wheel')}`, thumb: 'tap a cube' },
-    { verb: 'heap', icon: 'heap', words: 'heap', desk: key('Q'), thumb: button('more') },
-    { verb: 'brushes', icon: 'brush', words: 'brushes', desk: key('Tab'), thumb: button('more') },
+    { verb: 'dig', icon: 'dig', words: 'Dig', desk: key('click'), thumb: 'Dig button' },
+    { verb: 'place', icon: 'place', words: 'Place', desk: key('right click'), thumb: 'Place button' },
+    { icon: 'place', words: 'Pick a block', desk: `${key('1')}–${key('7')} or ${key('wheel')}`, thumb: 'tap a cube' },
+    { verb: 'heap', icon: 'heap', words: 'Heap', desk: key('Q'), thumb: more('Heap') },
+    { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: key('Tab'), thumb: more('Brush') },
   ]],
   ['Shape', [
-    { verb: 'charge', icon: 'charge', words: 'throw a charge', desk: key('G'), thumb: button('more') },
-    { verb: 'set', icon: 'set', words: 'set a charge', desk: key('B'), thumb: button('more') },
-    { verb: 'big', icon: 'big', words: 'big charge', desk: key('M'), thumb: button('more') },
-    { verb: 'spring', icon: 'spring', words: 'spring', desk: key('R'), thumb: button('more') },
-    { verb: 'hour', icon: 'sun', words: 'next hour', desk: key('T'), thumb: button('more') },
+    { verb: 'charge', icon: 'charge', words: 'Throw a charge', desk: key('G'), thumb: more('Throw') },
+    { verb: 'set', icon: 'set', words: 'Set a charge', desk: key('B'), thumb: more('Set') },
+    { verb: 'big', icon: 'big', words: 'Big charge', desk: key('M'), thumb: more('Big') },
+    { verb: 'spring', icon: 'spring', words: 'Spring', desk: key('R'), thumb: more('Spring') },
+    { verb: 'hour', icon: 'sun', words: 'Next hour', desk: key('T'), thumb: more('Hour') },
   ]],
 ];
 const TOOLS =
@@ -143,14 +146,13 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
   book.innerHTML =
     '<div class="board"><nav class="ink">' +
     PAGES.map((page) => `<button type="button" data-page="${page}">${page}</button>`).join('') +
-    '</nav><div class="ways ink"></div><div class="options"></div></div><p class="beside ink desk">click beside the book to play</p>';
+    '</nav><div class="ways"></div><div class="options"></div></div><p class="beside ink desk">click beside the book to play</p>';
   const ways = book.querySelector<HTMLElement>('.ways')!;
   const options = book.querySelector<HTMLElement>('.options')!;
   const tabs = [...book.querySelectorAll<HTMLButtonElement>('nav button')];
   const turn = (to: Page) => {
     ways.hidden = to !== 'ways';
     options.hidden = to === 'ways';
-    book.classList.toggle('settings', to !== 'ways');
     for (const group of options.querySelectorAll<HTMLElement>('[data-group]')) group.hidden = group.dataset.group !== to;
     tabs.forEach((tab) => tab.setAttribute('aria-pressed', String(tab.dataset.page === to)));
     options.dispatchEvent(new Event('turn'));
@@ -173,9 +175,9 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
     ways.innerHTML =
       BOOK.map(
         ([title, cards]) =>
-          `<section><h3>${title}</h3>${cards
-            .map((card) => `<figure class="${card.verb && untried.includes(card.verb) ? 'untried' : ''}"><i data-i="${card.icon}"></i>${card.words}<span>${touch ? card.thumb : card.desk}</span></figure>`)
-            .join('')}</section>`,
+          `<section><h3>${title}</h3><ul>${cards
+            .map((card) => `<li class="${card.verb && untried.includes(card.verb) ? 'untried' : ''}"><i data-i="${card.icon}"></i><b>${card.words}</b><span>${touch ? card.thumb : card.desk}</span></li>`)
+            .join('')}</ul></section>`,
       ).join('') + `<footer>${TOOLS}</footer>`;
     paint(ways);
   };
@@ -183,6 +185,7 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
     if (page) turn(page);
     book.hidden = !open;
     tab.setAttribute('aria-expanded', String(open));
+    tab.querySelector('.word')!.textContent = open ? 'close' : 'help';
   };
   const toggle = () => extend(book.hidden !== false, 'ways');
   tab.addEventListener('click', () => {
@@ -205,7 +208,12 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
 
   let quiet: ReturnType<typeof setTimeout> | undefined;
   let rested: ReturnType<typeof setTimeout> | undefined;
-  let named: ReturnType<typeof setTimeout> | undefined;
+  /** The block placing puts down, and the brush while brushes are on, which the label names instead. */
+  let block = '';
+  let brush: string | undefined;
+  const name = () => {
+    label.textContent = brush ? `${brush} brush` : block;
+  };
   /** What the prompt and the trail show, as last drawn. */
   let said = '';
   let walked = '';
@@ -214,17 +222,20 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
   drawBook([]);
 
   return {
-    /** Marks the cube of the kind that placing puts down, and names it for a moment. */
+    /** Marks the cube of the kind that placing puts down, and names it under the bar. */
     select(kind: number) {
       cubes.forEach((cube, n) => cube.classList.toggle('chosen', KINDS[n] === kind));
-      label.textContent = NAMES[KINDS.indexOf(kind as (typeof KINDS)[number])] ?? '';
-      label.classList.remove('gone');
-      clearTimeout(named);
-      named = setTimeout(() => label.classList.add('gone'), 1500);
+      block = NAMES[KINDS.indexOf(kind as (typeof KINDS)[number])] ?? '';
+      name();
       // The bar shows itself as the choice changes, then steps back
       bar.classList.remove('idle');
       clearTimeout(rested);
       rested = setTimeout(() => bar.classList.add('idle'), 2500);
+    },
+    /** Names the brush in hand under the bar while brushes are on, or the block again with `undefined`. */
+    tool(named: string | undefined) {
+      brush = named;
+      name();
     },
     /** Shows a few words in the middle of the screen for a moment, as a day begins or a wisp is caught. */
     tell(words: string) {
@@ -332,7 +343,7 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
         drawn = listed;
         drawBook(untried);
       }
-      tab.querySelector('span')!.textContent = finished && untried.length ? String(untried.length) : '';
+      tab.querySelector('.count')!.textContent = finished && untried.length ? String(untried.length) : '';
     },
   };
 }

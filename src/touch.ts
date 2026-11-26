@@ -17,26 +17,29 @@ export interface Controls {
   run(code: string): void;
 }
 
-/** What the body is doing, which the fan's buttons follow. */
+/** What the body is doing, which the buttons follow. */
 export type Moment = 'foot' | 'fall' | 'wings' | 'flight';
 
-/** The rarer verbs, round the wheel from the top. */
-const WEDGES: readonly { code: string; verb: Verb; icon: string; words: string }[] = [
-  { code: 'KeyG', verb: 'charge', icon: 'charge', words: 'throw a charge' },
-  { code: 'KeyB', verb: 'set', icon: 'set', words: 'set a charge' },
-  { code: 'KeyM', verb: 'big', icon: 'big', words: 'big charge' },
-  { code: 'KeyR', verb: 'spring', icon: 'spring', words: 'spring' },
-  { code: 'KeyQ', verb: 'heap', icon: 'heap', words: 'heap' },
-  { code: 'Tab', verb: 'brushes', icon: 'brush', words: 'brushes' },
-  { code: 'KeyT', verb: 'hour', icon: 'sun', words: 'next hour' },
-  { code: 'KeyF', verb: 'fly', icon: 'fly', words: 'fly' },
+/** The rarer verbs, round the wheel from the top, each with its word under it and its words while picked. */
+const WEDGES: readonly { code: string; verb: Verb; icon: string; word: string; words: string }[] = [
+  { code: 'KeyG', verb: 'charge', icon: 'charge', word: 'Throw', words: 'throw a charge' },
+  { code: 'KeyB', verb: 'set', icon: 'set', word: 'Set', words: 'set a charge' },
+  { code: 'KeyM', verb: 'big', icon: 'big', word: 'Big', words: 'big charge' },
+  { code: 'KeyR', verb: 'spring', icon: 'spring', word: 'Spring', words: 'spring' },
+  { code: 'KeyQ', verb: 'heap', icon: 'heap', word: 'Heap', words: 'heap' },
+  { code: 'Tab', verb: 'brushes', icon: 'brush', word: 'Brush', words: 'brushes' },
+  { code: 'KeyT', verb: 'hour', icon: 'sun', word: 'Hour', words: 'next hour' },
+  { code: 'KeyF', verb: 'fly', icon: 'fly', word: 'Fly', words: 'fly' },
 ];
+/** Pixels past a slot's edge a thumb still picks it. */
+const SLACK = 6;
 /** The share of the screen's width the stick may start in, from its side. */
 const STICK_SIDE = 0.45;
-/** How far the stick's knob travels, how far a wedge sits from the wheel's middle and how near a pick may be, in pixels. */
+/** How far the stick's knob travels, in pixels. */
 const STICK = 56;
-const WHEEL = 92;
-const DEAD = 30;
+/** Pixels between the open wheel and More, and the width of the edge the wheel's slots share. */
+const GAP = 8;
+const EDGE = 2;
 /** How much a drag turns the view, against a mouse's movement. */
 const LOOK = 2.4;
 /** A held dig or place repeats after `FIRST` ms, every `EVERY` ms. */
@@ -45,20 +48,25 @@ const EVERY = 220;
 /** A wheel let go this soon after opening stays open for a tap. */
 const TAP = 350;
 
-/** The icon each button shows in each moment, and the moments it is the verb that just became possible. */
+/** The icon and the word each button shows in each moment, and the moments it is the verb that just became possible. */
 const ICONS: Record<string, Record<Moment, string>> = {
   jump: { foot: 'jump', fall: 'wings', wings: 'fold', flight: 'fly' },
   dig: { foot: 'dig', fall: 'dig', wings: 'dive', flight: 'dive' },
 };
+const WORDS: Record<string, Record<Moment, string>> = {
+  jump: { foot: 'Jump', fall: 'Wings', wings: 'Fold', flight: 'Up' },
+  dig: { foot: 'Dig', fall: 'Dig', wings: 'Dive', flight: 'Down' },
+};
 const MOMENTS: Record<string, readonly Moment[]> = { jump: ['fall'], dig: ['wings'] };
 
 /**
- * Creates the thumbs' controls over `layer`: a stick that appears under the left thumb, a drag
- * anywhere else to look, a fan of buttons by the right thumb that changes with the moment, and a
- * wheel of the rarer verbs, held and slid to pick one or tapped open. `setStickSide` swaps the
- * thumbs for the left-handed, the layer's `.lefty` class mirroring the fan.
+ * Creates the thumbs' controls over `layer`: a stick that appears under the left thumb, clear of
+ * `above`, the HUD's chips on the screen's edge; a drag anywhere else to look; buttons by the right
+ * thumb that change with the moment; and a wheel of the rarer verbs beside More, held and slid to a
+ * slot to pick one, or tapped open. `setStickSide` swaps the thumbs for the left-handed, the layer's
+ * `.lefty` class mirroring the buttons.
  */
-export function create(layer: HTMLElement, controls: Controls) {
+export function create(layer: HTMLElement, controls: Controls, above: readonly HTMLElement[] = []) {
   const stick = layer.querySelector<HTMLElement>('#stick')!;
   const knob = stick.querySelector('i')!;
   const wheel = layer.querySelector<HTMLElement>('#wheel')!;
@@ -71,13 +79,10 @@ export function create(layer: HTMLElement, controls: Controls) {
   const listen = { signal: abort.signal };
   let moment: Moment = 'foot';
 
-  const wedges = WEDGES.map((wedge, n) => {
+  const wedges = WEDGES.map((wedge) => {
     const element = document.createElement('div');
     element.className = 'wedge';
-    const angle = -Math.PI / 2 + (n / WEDGES.length) * Math.PI * 2;
-    element.style.left = `calc(50% + ${Math.cos(angle) * WHEEL}px)`;
-    element.style.top = `calc(50% + ${Math.sin(angle) * WHEEL}px)`;
-    element.innerHTML = `<i data-i="${wedge.icon}"></i>`;
+    element.innerHTML = `<i data-i="${wedge.icon}"></i><span>${wedge.word}</span>`;
     wheel.append(element);
     return element;
   });
@@ -93,14 +98,18 @@ export function create(layer: HTMLElement, controls: Controls) {
     (event) => {
       if (event.target !== layer) return;
       event.preventDefault();
-      if (picking) return pickAt(event.clientX, event.clientY, true, wheelAt);
+      if (picking) return pickAt(event.clientX, event.clientY, true);
       const clear = safe();
       const left = side === 'left';
       if (stickId === undefined && (left ? event.clientX < clear.left + clear.width * STICK_SIDE : event.clientX > clear.right - clear.width * STICK_SIDE)) {
         stickId = event.pointerId;
-        // The ring kept clear of the edges, so a thumb by the island still gets the whole stick
+        // The ring kept clear of the edges and of the chips over its side, so a thumb by the island still gets the whole stick
         const x = left ? Math.max(clear.left + STICK, event.clientX) : Math.min(clear.right - STICK, event.clientX);
-        const y = Math.min(Math.max(clear.top + STICK, event.clientY), clear.bottom - STICK);
+        const roof = Math.max(
+          clear.top,
+          ...above.map((chip) => chip.getBoundingClientRect()).filter((box) => box.height > 0 && (left ? box.left < x + STICK : box.right > x - STICK)).map((box) => box.bottom),
+        );
+        const y = Math.min(Math.max(roof + STICK, event.clientY), clear.bottom - STICK);
         centre.splice(0, 2, x, y);
         stick.style.left = `${x}px`;
         stick.style.top = `${y}px`;
@@ -189,14 +198,11 @@ export function create(layer: HTMLElement, controls: Controls) {
   let picking = false;
   let opened = 0;
   let hot = -1;
-  /** Where the wheel stands, and where the thumb pressed, which a slide picks by its way from. */
-  const wheelAt = [0, 0];
-  const pressedAt = [0, 0];
-  const pickAt = (x: number, y: number, done: boolean, from = pressedAt) => {
-    const [dx, dy] = [x - from[0]!, y - from[1]!];
-    const distance = Math.hypot(dx, dy);
-    const turn = (Math.atan2(dy, dx) + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2);
-    hot = distance > DEAD && distance < WHEEL * 1.7 ? Math.round(turn / ((Math.PI * 2) / WEDGES.length)) % WEDGES.length : -1;
+  /** Where each slot stands, on the screen. */
+  const spots = WEDGES.map(() => [0, 0] as [number, number]);
+  const pickAt = (x: number, y: number, done: boolean) => {
+    const reach = wedges[0]!.offsetWidth / 2 + SLACK;
+    hot = spots.findIndex(([sx, sy]) => Math.abs(x - sx) < reach && Math.abs(y - sy) < reach);
     wedges.forEach((wedge, n) => wedge.classList.toggle('hot', n === hot));
     named.textContent = hot >= 0 ? WEDGES[hot]!.words : '';
     if (!done) return;
@@ -215,21 +221,8 @@ export function create(layer: HTMLElement, controls: Controls) {
       event.preventDefault();
       event.stopPropagation();
       if (picking) return close();
-      // Beside the fan, clear of the screen's edges, the island and the home bar
-      const box = more.getBoundingClientRect();
-      const clear = safe();
-      const reach = WHEEL + 36;
-      const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
-      wheelAt.splice(
-        0,
-        2,
-        Math.max(clear.left + reach, Math.min(clear.right - reach - 60, x - 150)),
-        Math.max(clear.top + reach, Math.min(clear.bottom - reach, y - 60)),
-      );
-      pressedAt.splice(0, 2, x, y);
-      wheel.style.left = `${wheelAt[0]}px`;
-      wheel.style.top = `${wheelAt[1]}px`;
       wheel.hidden = false;
+      open(more.getBoundingClientRect());
       picking = true;
       opened = performance.now();
       pickAt(event.clientX, event.clientY, false);
@@ -237,6 +230,24 @@ export function create(layer: HTMLElement, controls: Controls) {
     },
     listen,
   );
+  /**
+   * Two rows of four slots on shared edges beside More, level with its foot and clear of the island,
+   * More left free to close it, and the picked slot's words over them.
+   */
+  const open = (box: DOMRect) => {
+    const tile = wedges[0]!.offsetWidth;
+    const step = tile - EDGE;
+    const columns = WEDGES.length / 2;
+    const left = side === 'left' ? box.left - GAP - columns * step - EDGE : box.right + GAP;
+    const top = Math.max(safe().top, box.bottom - 2 * step - EDGE);
+    spots.forEach((spot, n) => {
+      spot.splice(0, 2, left + (n % columns) * step + tile / 2, top + Math.floor(n / columns) * step + tile / 2);
+      wedges[n]!.style.left = `${spot[0]}px`;
+      wedges[n]!.style.top = `${spot[1]}px`;
+    });
+    named.style.left = `${left + (columns * step + EDGE) / 2}px`;
+    named.style.top = `${top - GAP}px`;
+  };
   more.addEventListener('pointermove', (event) => picking && more.hasPointerCapture(event.pointerId) && pickAt(event.clientX, event.clientY, false), listen);
   more.addEventListener(
     'pointerup',
@@ -249,12 +260,12 @@ export function create(layer: HTMLElement, controls: Controls) {
   );
 
   return {
-    /** Puts the stick under the left thumb and the fan under the right, or the other way round. */
+    /** Puts the stick under the left thumb and the buttons under the right, or the other way round. */
     setStickSide(to: 'left' | 'right') {
       side = to;
       layer.classList.toggle('lefty', to === 'right');
     },
-    /** Turns the fan's buttons to the moment, and lights the wedges not tried yet. */
+    /** Turns the buttons to the moment, and lights the wedges not tried yet. */
     update(now: Moment, untried: readonly Verb[]) {
       if (now !== moment) {
         moment = now;
@@ -265,6 +276,7 @@ export function create(layer: HTMLElement, controls: Controls) {
             glyph.dataset.i = icons[now];
             paint(button);
           }
+          button.querySelector('span')!.textContent = WORDS[name]![now];
           button.classList.toggle('moment', MOMENTS[name]!.includes(now));
         }
       }
