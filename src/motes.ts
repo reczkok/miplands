@@ -329,7 +329,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const pass = frame.encoder.beginComputePass();
       billows.bake(pass);
       for (const system of systems) system.spawn(pass);
-      for (let steps = sim.advance(frame.dt); steps > 0; steps--) for (const system of systems) system.step(pass);
+      for (let steps = sim.update(frame.dt); steps > 0; steps--) for (const system of systems) system.step(pass);
       for (const system of systems) system.compact(pass, sim.ahead);
       pass.end();
     },

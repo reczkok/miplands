@@ -80,7 +80,7 @@ const GIANT_SEEDS = 12;
 /** The world's palms: four leans, each in `PALM_SEEDS` templates, all leaning along +x before their turn. */
 const PALM_LEANS = [0.2, 0.5, 0.8, 1] as const;
 const PALM_SEEDS = 8;
-/** `variety.trees`' spires: two sizes, each in `SPIRE_SEEDS` templates. */
+/** The spires: two sizes, each in `SPIRE_SEEDS` templates. */
 const SPIRE_SIZES = [0.8, 1.05] as const;
 const SPIRE_SEEDS = 12;
 /** Wood this thick and over fills whole cells. */
@@ -653,7 +653,7 @@ const palm = (seed: number, way: number, lean: number) => {
 };
 
 /**
- * A spire of `size` 1 when grown: a tall narrow tree for `variety.trees`, a trunk a cell wide
+ * A spire of `size` 1 when grown: a tall narrow tree, a trunk a cell wide
  * standing straight up through a column of rounded masses that narrow and shorten towards a
  * pointed top, each on a short twig out from the trunk and turning round it a little, so the
  * crown reads as one tall column, not stacked plates; the lowest leaves a third of the way up.
@@ -704,7 +704,7 @@ export const BENCH: readonly Planted[] = [
   { species: 'palm', seed: 0x9d4, at: [3732, -2799], lean: 1 },
   { species: 'palm', seed: 0x9e5, at: [3746, -2789], lean: 0.4 },
 ];
-/** Where `?bench=trees` stands the player: south of the stands on the meadow, the jungle nearest, looking at them. */
+/** Where the tree bench stands the player: south of the stands on the meadow, the jungle nearest, looking at them. */
 export const BENCH_SPAWN = { position: [3688.5, 70, -2722.5], yaw: -0.35, pitch: 0.16 } as const;
 
 const grow = (tree: Planted): Built => {

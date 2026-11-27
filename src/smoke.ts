@@ -25,13 +25,97 @@ export const softAt = (at: d.v2f, distance: number, reach: number) => {
   return std.saturate((cameras.distanceOf(cameras.current.$, held) - distance) / reach);
 };
 
+/** How many of the scene's pixels along each side a pixel of reduced smoke, as a big charge's plume draws, covers. */
+export const REDUCE = 4;
+const SPREAD = Array.from({ length: REDUCE }, (_, n) => n);
+/**
+ * Smoke drawn at `REDUCE` times less resolution, and the depth it was drawn over: of the scene's
+ * pixels each of its pixels covers, the nearest, which smoke's `behind` reads in its place.
+ */
+export const reduced = bindings.layout({
+  puffs: { texture: d.texture2d(d.f32) },
+  nearest: { texture: d.textureDepth2d() },
+});
+/** How far a reduced pixel's depth may lie from a pixel's own, as a share of its distance, for the pixel to take its smoke. */
+const MATCH = 0.03;
+/** The distance a depth stands for, held finite where nothing was drawn. */
+const distanceAt = (depth: number) => {
+  'use gpu';
+  return std.min(cameras.distanceOf(cameras.current.$, depth), 1e7);
+};
+const Nearest = d.struct({ depth: d.f32 });
+const Seen = d.struct({ color: d.vec4f });
+
+/**
+ * Writes the nearest of the scene's depths under each pixel of a reduced depth target, read
+ * through `behind`: the greatest, as the scene's depth is reversed.
+ */
+export const reduction = passes.drawing({
+  ...passes.fullScreen,
+  label: 'smoke depth',
+  pixelOf: (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
+    'use gpu';
+    const last = d.vec2i(std.textureDimensions(behind.$.depth)) - 1;
+    const from = d.vec2i(corner.position.xy) * REDUCE;
+    let nearest = d.f32(0);
+    for (const y of tgpu.unroll(SPREAD)) {
+      for (const x of tgpu.unroll(SPREAD)) nearest = std.max(nearest, std.textureLoad(behind.$.depth, std.min(from + d.vec2i(x, y), last), 0));
+    }
+    return Nearest({ depth: nearest });
+  },
+  depthOf: (pixel: d.Infer<typeof Nearest>) => {
+    'use gpu';
+    return pixel.depth;
+  },
+  draw: (pass) => pass.draw(3),
+});
+
+/**
+ * Lays the reduced smoke over the picture: each pixel takes the four reduced pixels round it, weighed by how near they lie and how closely their depth matches its own, so
+ * smoke stays off what stands in front of it; where none matches, the closest in depth.
+ */
+export const composite = passes.drawing({
+  ...passes.fullScreen,
+  label: 'reduced smoke',
+  pixelOf: (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
+    'use gpu';
+    const own = distanceAt(std.textureLoad(behind.$.depth, d.vec2i(corner.position.xy), 0));
+    const last = d.vec2i(std.textureDimensions(reduced.$.puffs)) - 1;
+    const at = corner.position.xy / REDUCE - 0.5;
+    const base = d.vec2i(std.floor(at));
+    const f = at - std.floor(at);
+    let sum = d.vec4f();
+    let weight = d.f32(0);
+    let best = d.vec4f();
+    let closest = d.f32(3.4e38);
+    for (const y of tgpu.unroll([0, 1])) {
+      for (const x of tgpu.unroll([0, 1])) {
+        const tap = std.clamp(base + d.vec2i(x, y), d.vec2i(), last);
+        const gap = std.abs(distanceAt(std.textureLoad(reduced.$.nearest, tap, 0)) - own);
+        const value = std.textureLoad(reduced.$.puffs, tap, 0);
+        const near = std.mix(1 - f, f, d.vec2f(x, y));
+        const w = near.x * near.y * std.exp(-gap / (MATCH * own));
+        sum += value * w;
+        weight += w;
+        if (gap < closest) {
+          closest = gap;
+          best = d.vec4f(value);
+        }
+      }
+    }
+    return Seen({ color: std.select(best, sum / weight, weight > 1e-4) });
+  },
+  color: passes.shaded,
+  blend: pipelines.blend.over,
+  draw: (pass) => pass.draw(3),
+});
+
 /** The farthest puff the sort orders, in cells, keyed in 2^24 steps. */
 const FARTHEST = 16000;
 const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1, 1)]);
 /** Off the screen, where a slot with no puff puts its corners. */
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 const Corner = d.struct({ position: d.vec4f, local: d.vec2f, distance: d.f32, reach: d.f32, slot: d.u32 });
-const Seen = d.struct({ color: d.vec4f });
 
 /**
  * Draws the puffs of a particle system far to near, soft against what lies behind them. The kit's

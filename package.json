@@ -12,9 +12,9 @@
     "test:visual": "vitest run --project visual"
   },
   "dependencies": {
-    "@typegpu/kit": "^0.0.8",
+    "@typegpu/kit": "^0.1.1",
     "@typegpu/noise": "0.12.1",
-    "typegpu": "0.12.10",
+    "typegpu": "0.12.12",
     "wgpu-matrix": "^3.4.2"
   },
   "devDependencies": {
@@ -23,7 +23,7 @@
     "@webgpu/types": "^0.1.74",
     "pngjs": "^7.0.0",
     "typescript": "npm:tsover@6.0.2",
-    "unplugin-typegpu": "0.12.8",
+    "unplugin-typegpu": "0.12.9",
     "vite": "8.3.6",
     "vitest": "^5.1.0",
     "webgpu": "^0.6.2"

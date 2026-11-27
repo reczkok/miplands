@@ -2659,7 +2659,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       probePoint.y = Math.floor(z);
       probeAt.write(probePoint);
 
-      const steps = sim.advance(frame.dt);
+      const steps = sim.update(frame.dt);
       // A tile a pour reaches stays awake past the window, which may have left it since it began
       if (steps > 0) for (const pour of running) sourcedTiles(pour, wake);
       for (const [index, key] of terrain.bedded) {

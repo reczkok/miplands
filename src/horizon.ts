@@ -348,6 +348,8 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   let first = true;
   /** The levels refilled since they were last traced. */
   let waiting = 0;
+  /** The level a spread trace looks at first, so the finest, which a flight refills most, starves none. */
+  let cursor = 0;
   const sun = [0, 0, 0];
   const origins = Array.from({ length: LEVELS }, () => d.vec4i());
 
@@ -357,16 +359,17 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
 
     /**
      * Traces the levels the land filled again, on the next frame that fills none or when one fills
-     * again, and the next in turn as `EVERY` and `TRAVEL` say, towards the sun, or all of them once
-     * the sun jumps. A level keeps its casters where it stood when traced, which still hold every
-     * column it serves. `refilled` has a bit per level; `towards` is the direction to the sun.
+     * again, and the next in turn as `EVERY` and `TRAVEL` say, towards the sun, one a frame in turn,
+     * or all of them once the sun jumps or every level filled again. A level keeps its casters where
+     * it stood when traced, which still hold every column it serves. `refilled` has a bit per level; `towards` is the direction to the sun.
      */
     record(frame: Frame, towards: ArrayLike<number>, refilled: number) {
       const moved = Math.hypot(towards[0]! - sun[0]!, towards[1]! - sun[1]!, towards[2]! - sun[2]!);
       for (let axis = 0; axis < 3; axis++) sun[axis] = towards[axis]!;
       travel = Math.min(travel + moved, TRAVEL * LEVELS);
       const due = refilled === 0 || (waiting & refilled) !== 0 ? waiting : 0;
-      let traced = first || moved > JUMP ? levels : due & levels;
+      const all = first || moved > JUMP || refilled === levels;
+      let traced = all ? levels : due & levels;
       first = false;
       const turns = Math.max(Math.floor(travel / TRAVEL), ++frames >= EVERY ? 1 : 0);
       if (turns > 0) {
@@ -374,6 +377,15 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
         next = (next + turns) % LEVELS;
         travel = Math.max(travel - turns * TRAVEL, 0);
         frames = 0;
+      }
+      // But at the start, on a jump of the sun or once every level filled again, one level traces a
+      // frame, in turn from the cursor, and the rest wait, so the levels a fast flight refills spread
+      if (!all && traced) {
+        const after = traced & ~((1 << cursor) - 1) || traced;
+        const one = after & -after;
+        waiting |= traced & ~one;
+        traced = one;
+        cursor = (31 - Math.clz32(one) + 1) % LEVELS;
       }
       waiting = (waiting | refilled) & ~traced;
       if (traced === 0) return;

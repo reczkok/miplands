@@ -84,6 +84,8 @@ const drawn = tgpu.privateVar(d.vec2f);
 const clouded = tgpu.privateVar(d.bool);
 /** How far over the water's surface the pixel's point on the near plane lies, in pixels. */
 const meniscus = tgpu.privateVar(d.f32);
+/** How much of the pixel the water's moving surface covers, which TAA takes as how little history to keep. */
+const stirred = tgpu.privateVar(d.f32);
 /**
  * The meniscus where the surface crosses the near plane: a dark line `MENISCUS.dark` pixels wide
  * under it, dimming by `MENISCUS.dims`, and a bright one `MENISCUS.bright` wide over it.
@@ -105,13 +107,13 @@ const finite = (value: number) => {
 
 /**
  * The colour the picture holds for a pixel: one that is not finite, which no surface should
- * make, turns black, and a brighter one stops at `BRIGHTEST`. Its alpha holds what the clouds
- * in front let through, which nothing downstream reads but a look at the picture may.
+ * make, turns black, and a brighter one stops at `BRIGHTEST`. Its alpha holds how much of the
+ * pixel moving water covers, over which translucent drawings blend their own cover, for TAA.
  */
-const seen = (color: d.v3f, clear: number) => {
+const seen = (color: d.v3f, moving: number) => {
   'use gpu';
   const kept = finite(color.x) && finite(color.y) && finite(color.z);
-  return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), clear) });
+  return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), moving) });
 };
 const Surface = d.struct({ position: d.vec4f, world: d.vec3f });
 /** Runs of cells listed per level, each a top over at most `RUN` cells whose corners meet as one along x. */
@@ -867,6 +869,7 @@ export function create(
     }
     if (sunken) {
       clouded.$ = true;
+      stirred.$ = 1;
       return beneath(ray.origin, ray.direction, land, held === cameras.farDepth(), reach, over, ndc);
     }
     // Over the water from an eye just under it: the ray rose through the surface before the near plane
@@ -1005,6 +1008,7 @@ export function create(
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
     const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
     const shaded = std.mix(land, water, covered);
+    stirred.$ = covered;
     if (shown.$.levels === 1) return tinted(shaded, at, exact, patch);
     return d.vec3f(shaded);
   };
@@ -1026,7 +1030,8 @@ export function create(
       const bright = std.select(d.f32(0), 1 - std.smoothstep(MENISCUS.bright * 0.4, MENISCUS.bright, line), line >= 0);
       color *= (1 - MENISCUS.dims * dark) * (1 + MENISCUS.brightens * bright);
     }
-    return seen(color, clear);
+    // Water under a veil of cloud keeps its history as the cloud does
+    return seen(color, stirred.$ * clear);
   };
 
   /**

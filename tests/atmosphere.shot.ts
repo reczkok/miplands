@@ -1,18 +1,17 @@
 import { it } from 'vitest';
 import { SPAWN } from '../src/scene.ts';
-import { AIR, AIRS, HOURS, towards } from '../src/sky.ts';
+import { HOURS, towards } from '../src/sky.ts';
 import type { View } from '../src/views.ts';
 import { place, savePng, stage } from './shoot.ts';
 
 /**
- * The air's looks side by side, `AIR` picking one as the page's `?air=` does, at 2560×1440 with
- * the hour held: towards a low sun through the trees behind the start and in a wood, across the lake at dawn, over a valley at golden hour, over far
+ * The air at 2560×1440 with the hour held: towards a low sun through the trees behind the start and in a wood, across the lake at dawn, over a valley at golden hour, over far
  * ranges at noon, in a wood towards the moon and over open land at night. Saves each picture
  * halved, into shots/generated/atmosphere/`<view>-<TAG>.png`, and its 1:1 crops, `-crop-<n>`.
- * `VIEWS` picks some, and `LOOK`, as JSON, changes fields of the look for a trial.
+ * `VIEWS` picks some.
  */
 const [DAWN, NOON, GOLDEN, NIGHT] = HOURS;
-const TAG = process.env.TAG ?? `air${process.env.AIR ?? 'default'}`;
+const TAG = process.env.TAG ?? 'air';
 const [WIDTH, HEIGHT] = [2560, 1440];
 const CROP = [760, 428] as const;
 
@@ -62,7 +61,6 @@ function crop(pixels: Uint8Array, [cx, cy]: readonly [number, number]) {
 }
 
 it('shoots the air at its hours', async () => {
-  if (process.env.LOOK) Object.assign(AIRS[Number(process.env.AIR ?? AIR)]!, JSON.parse(process.env.LOOK));
   const only = process.env.VIEWS?.split(',');
   for (const look of LOOKS.filter(({ name }) => !only || only.includes(name))) {
     const shot = await stage(WIDTH, HEIGHT, { aim: false });

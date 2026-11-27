@@ -1,31 +1,28 @@
-/**
- * The `taa` module of @typegpu/kit 0.0.8, its `src/post/taa.ts`, with one change: a resolve at
- * `size` stops trusting history for longer where the eye's move carries the surface. Use the kit's again
- * once a release carries that change.
- *
- * @module
- */
-import { cameras, frames, history, memo, passes, targets, type CameraBase, type Depth, type Frame, type SizeSource } from '@typegpu/kit';
-import type * as profiler from '@typegpu/kit/profiler';
-import {
-  common,
-  d,
-  std,
-  tgpu,
-  type TgpuBindGroup,
-  type TgpuCommandEncoder,
-  type TgpuRoot,
-  type TgpuUniform,
-} from 'typegpu';
-import { regionOf, textureOf, within, type FloatTexture, type Rendered, type Source } from '@typegpu/kit/post';
+// A local copy of @typegpu/kit 0.1.1's post/taa.ts for the reconstruction experiments; what wins
+// goes back into the kit
+import { cameras, history, passes, targets, type Frame } from '@typegpu/kit';
+import { memo, passInto } from '@typegpu/kit/memo';
+import { within, type FloatTexture, type Rendered, type Source } from '@typegpu/kit/post';
+import { type CameraBase } from '@typegpu/kit/cameras';
+import { type Depth, type SizeSource } from '@typegpu/kit/targets';
+import { common, d, std, tgpu, type TgpuBindGroup, type TgpuCommandEncoder, type TgpuRoot, type TgpuUniform } from 'typegpu';
 
-const { encoderOf } = frames;
-/** The kit's `passOf`, which it does not export: a memo of passes that clear a view and store. */
-const passOf = () =>
-  memo((view: GPUTextureView) => ({
-    colorAttachments: { view, clearValue: [0, 0, 0, 0] as GPUColor, loadOp: 'clear' as GPULoadOp, storeOp: 'store' as GPUStoreOp },
-    timestampWrites: undefined as GPURenderPassTimestampWrites | undefined,
-  }));
+type Timed = { timestampWrites?: GPURenderPassTimestampWrites };
+
+const encoderOf = (target: Frame | TgpuCommandEncoder) => ('encoder' in target ? target.encoder : target);
+
+const fitRegion = (size: number[], texture: FloatTexture, region: SizeSource | undefined) => {
+  const [width, height = 1] = texture.props.size;
+  size[0] = Math.min(width, region?.width ?? width);
+  size[1] = Math.min(height, region?.height ?? height);
+};
+
+function sourceOf(options: { source: Source; region?: SizeSource | undefined }): Rendered {
+  const { source, region } = options;
+  if (typeof source === 'function') return { get output() { return source(); }, region };
+  if (region === undefined) return source;
+  return { get output() { return source.output; }, region };
+}
 
 export const Settings = d.struct({
   /**
@@ -38,11 +35,18 @@ export const Settings = d.struct({
    * pixel. Lower values reduce ghosting behind moving objects but increase flicker.
    */
   spread: d.f32,
+  /**
+   * Takes history away by the source's own alpha, the most over the nine source pixels around,
+   * times this: for a source whose translucent drawings blend their coverage into its alpha over
+   * a surface that writes its own, such as moving water. Values above 0.9 count as 0.9.
+   */
+  reactive: d.f32,
 });
 
 export const defaults: d.Infer<typeof Settings> = {
   blend: 0.1,
   spread: 1,
+  reactive: 0,
 };
 
 export interface Options {
@@ -50,12 +54,14 @@ export interface Options {
    * Provides the current linear-colour picture, drawn through `jitter`: a function returning a
    * texture, such as `() => screen.textures.hdr`, or a rendered picture. `record` reads it on
    * every call.
+   * @cpu
    */
   readonly source: Source;
   /**
    * Returns the motion texture written by `motion`. Each vector is the preceding UV position
    * minus the current UV position. `record` reads it on every call. Default none, which moves
    * every pixel as `camera` moves `depth`, or keeps it in place without both.
+   * @cpu
    */
   readonly motion?: () => FloatTexture;
   /**
@@ -63,6 +69,7 @@ export interface Options {
    * Motion then follows the nearest surrounding surface to avoid smearing moving edges over the
    * background. `record` reads it on every call. Unused without `motion` or `camera`. With `null`,
    * motion is read at each pixel.
+   * @cpu
    */
   readonly depth: (() => Depth) | null;
   /**
@@ -94,9 +101,12 @@ export interface Options {
    * at each pixel, for translucent, dithered or particle drawings that write no motion of their
    * own. 0 accumulates as usual; values above 0.9 count as 0.9, so history never drops out.
    * `record` reads it on every call. Default none.
+   * @cpu
    */
   readonly reactive?: () => FloatTexture;
-  /** Sets initial values over `defaults`. Default `defaults`, with blend 0.1 and spread 1. */
+  /** The sharpening `setSharpen` sets, from the start. Default 0, none. */
+  readonly sharpen?: number;
+  /** Sets initial values over `defaults`. Default `defaults`, with blend 0.1, spread 1 and no reactive. */
   readonly settings?: Partial<d.InferInput<typeof Settings>>;
 }
 
@@ -135,13 +145,21 @@ export interface Taa extends Rendered, Disposable {
   enable(on: boolean): void;
   /** Resets history to the current frame, for example after a camera cut. */
   reset(): void;
+  /**
+   * Sharpens what `output` gives, from 0 to 1, by an unsharp mask over the four pixels beside each,
+   * held within their least and greatest so it rings nowhere, in a tone space that keeps bright
+   * pixels from overshooting. History stays unsharpened. Above 0 it costs a pass, and the first
+   * time a target at `size`, kept from then on. 0 records no pass.
+   */
+  setSharpen(amount: number): void;
   /** Compiles the pipeline and binds both history textures. Calling it is optional. */
   initAsync(): Promise<void>;
   /**
    * Records the resolve after source and motion passes, then sets jitter for the next frame.
-   * Records nothing while disabled. Optional timer writes measure the resolve.
+   * Records nothing while disabled. Optional timer writes measure the resolve. Given a frame, a
+   * resolve that never submits leaves the history as it was.
    */
-  record(target: Frame | TgpuCommandEncoder, options?: profiler.Timed): void;
+  record(target: Frame | TgpuCommandEncoder, options?: Timed): void;
   /** Destroys the history textures and the jitter sequence. */
   destroy(): void;
 }
@@ -175,7 +193,7 @@ const uvOf = (clip: d.v4f) => {
  * code with `history.previously`, which reads the preceding camera and values of other
  * `temporal` fills.
  */
-export const motion = passes.output(d.vec2f, {
+export const motion = /* @__PURE__ */ passes.output(d.vec2f, {
   clear: d.vec2f(UNWRITTEN),
   varyings: Clips,
   previous: true,
@@ -189,12 +207,8 @@ export const motion = passes.output(d.vec2f, {
   },
 });
 
-const clipOf = (world: d.v3f) => {
-  'use gpu';
-  return cameras.current.$.viewProjection * d.vec4f(world, 1);
-};
-const clipBefore = history.previously(clipOf);
-const eyeBefore = history.previously(() => {
+const clipBefore = /* @__PURE__ */ history.previously(cameras.toClip);
+const eyeBefore = /* @__PURE__ */ history.previously(() => {
   'use gpu';
   return d.vec3f(cameras.current.$.position);
 });
@@ -216,7 +230,7 @@ const COUNT = 8;
 /** Phases at most, which a source half the output's size per side reaches. */
 const MOST = 32;
 const offsetsOf = (count: number) =>
-  Array.from({ length: count }, (_, i) => [halton(i + 1, 2), halton(i + 1, 3)]);
+  Array.from({ length: count }, (_, i): [number, number] => [halton(i + 1, 2), halton(i + 1, 3)]);
 
 /** The largest value an `rgba16float` picture holds. */
 const LARGEST = 65504;
@@ -268,9 +282,11 @@ const toYCoCg = (color: d.v3f) => {
   );
 };
 
+/** The clamp boxes reach outside the RGB cube, so this cuts the negative channels it would give. */
 const fromYCoCg = (color: d.v3f) => {
   'use gpu';
-  return d.vec3f(color.x + color.y - color.z, color.x + color.z, color.x - color.y - color.z);
+  const rgb = d.vec3f(color.x + color.y - color.z, color.x + color.z, color.x - color.y - color.z);
+  return std.max(rgb, d.vec3f());
 };
 
 const NEAR = [-1, 0, 1];
@@ -289,8 +305,9 @@ const lanczos = (x: number) => {
  * the local colour spread to reduce trails and weights by brightness to reduce bright-pixel
  * flicker. With `size`, it resolves a smaller source up to that size: each output pixel rebuilds
  * the current frame from the nine source pixels around it with Lanczos-2 weights placed by this
- * frame's jitter, and blends less of it where those weights add up to less. Record its single
- * pass after scene passes and before the final pass reads `output`.
+ * frame's jitter, and blends less of it where those weights add up to less, unless the eye's move
+ * shifts the nearest surface by a source pixel a frame. Record its single pass after scene passes
+ * and before the final pass reads `output`.
  *
  * @allocates on resize: targets for the new size and the bind groups of its passes; so does a new
  * source, motion, depth or reactive texture
@@ -310,8 +327,7 @@ const lanczos = (x: number) => {
  */
 export function create(root: TgpuRoot, options: Options): Taa {
   const { motion: moved, depth, camera: view } = options;
-  const source = textureOf(options.source);
-  const region = regionOf(options.source, options.region);
+  const source = sourceOf(options);
   const moving = moved !== undefined;
   const reprojected = depth !== null && view !== undefined;
   const dilated = depth !== null && (moving || reprojected);
@@ -321,18 +337,31 @@ export function create(root: TgpuRoot, options: Options): Taa {
 
   const full: SizeSource = {
     get width() {
-      return source().props.size[0];
+      return source.output.props.size[0];
     },
     get height() {
-      return source().props.size[1] ?? 1;
+      return source.output.props.size[1] ?? 1;
     },
   };
-  const drawn = region ?? full;
+  // The source texture at the last `record`, which history follows without `size`
+  let latest = source.output;
+  const taken: SizeSource = {
+    get width() {
+      return latest.props.size[0];
+    },
+    get height() {
+      return latest.props.size[1] ?? 1;
+    },
+  };
 
-  const screen = targets.create(root, options.size ?? full, {
+  let sharpening = options.sharpen ?? 0;
+  const screen = targets.create(root, options.size ?? taken, {
     even: { format: 'rgba16float', sampled: true },
     odd: { format: 'rgba16float', sampled: true },
   });
+  const sharpenedOf = () => targets.create(root, options.size ?? taken, { sharp: { format: 'rgba16float', sampled: true } });
+  let sharpened = sharpening > 0 ? sharpenedOf() : undefined;
+  const sharpness = root.createUniform(d.f32, sharpening);
   const offsets = offsetsOf(upscaled ? MOST : COUNT);
   const settings = root.createUniform(Settings, { ...defaults, ...options.settings });
   const state = root.createUniform(State);
@@ -444,14 +473,19 @@ export function create(root: TgpuRoot, options: Options): Taa {
     if (upscaled) pixel = gatherAt(position.xy);
     const last = d.vec2i(part) - 1;
 
+    let current = d.vec3f();
     let sum = d.vec3f();
     let squares = d.vec3f();
     let nearest = d.f32(cameras.farDepth());
     let nearestAt = d.vec2i(pixel);
+    let quick = d.f32(0);
     for (const y of tgpu.unroll(NEAR)) {
       for (const x of tgpu.unroll(NEAR)) {
         const at = std.clamp(pixel + d.vec2i(x, y), d.vec2i(), last);
-        const color = toYCoCg(std.textureLoad(pictures.$.source, at, 0).xyz);
+        const loaded = std.textureLoad(pictures.$.source, at, 0);
+        const color = toYCoCg(loaded.xyz);
+        quick = std.max(quick, loaded.w);
+        if (x === 0 && y === 0) current = d.vec3f(color);
         sum += color;
         squares += color * color;
         if (upscaled) gather(at, color);
@@ -465,11 +499,12 @@ export function create(root: TgpuRoot, options: Options): Taa {
       }
     }
 
-    let current = toYCoCg(std.textureLoad(pictures.$.source, pixel, 0).xyz);
     if (upscaled) {
       const filtered = gathered.$.color / std.max(gathered.$.weight, 0.0001);
       current = std.clamp(filtered, gathered.$.low, gathered.$.high);
     }
+    if (state.$.valid === 0) return d.vec4f(fromYCoCg(current), 1);
+
     let travelled = d.vec2f();
     if (moving) {
       travelled = std.textureLoad(movingLayout.$.motion, nearestAt, 0).xy;
@@ -487,9 +522,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
       before = position.xy + travelled * size;
       outside = before.x < 0 || before.y < 0 || before.x > size.x || before.y > size.y;
     }
-    if (state.$.valid === 0 || outside) {
-      return d.vec4f(fromYCoCg(current), 1);
-    }
+    if (outside) return d.vec4f(fromYCoCg(current), 1);
 
     const mean = sum / 9;
     let extent = std.max(
@@ -504,15 +537,17 @@ export function create(root: TgpuRoot, options: Options): Taa {
     let held = d.f32(1);
     if (upscaled) {
       const ratio = std.max(gathered.$.ratio.x, gathered.$.ratio.y);
-      // Under an orthographic camera the eye's move shifts everything alike
-      const m = cameras.current.$.viewProjection;
-      const w = d.vec3f(m.columns[0].w, m.columns[1].w, m.columns[2].w);
-      if (reprojected && std.dot(w, w) > 0) {
-        const eye = cameras.current.$.position;
-        const distance = std.length(surfaceAt(d.vec2f(nearestAt) + 0.5, nearest) - eye);
-        // The eye's move as seen from the nearest surface around, in source pixels
-        const focal = cameras.lensOf(cameras.current.$).y * part.y * 0.5;
-        held = 1 - std.saturate((std.length(eye - eyeBefore()) / distance) * focal);
+      if (reprojected) {
+        // Under an orthographic camera the eye's move shifts everything alike
+        const m = cameras.current.$.viewProjection;
+        const w = d.vec3f(m.columns[0].w, m.columns[1].w, m.columns[2].w);
+        if (std.dot(w, w) > 0) {
+          const eye = cameras.current.$.position;
+          const distance = std.length(surfaceAt(d.vec2f(nearestAt) + 0.5, nearest) - eye);
+          // The eye's move as seen from the nearest surface around, in source pixels
+          const focal = cameras.lensOf(cameras.current.$).y * part.y * 0.5;
+          held = 1 - std.saturate((std.length(eye - eyeBefore()) / distance) * focal);
+        }
       }
       extent *= std.mix(1, ratio, held);
     }
@@ -529,6 +564,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
     if (responsive) {
       then *= 1 - std.clamp(std.textureLoad(reactiveLayout.$.reactive, pixel, 0).x, 0, RESPONSIVE);
     }
+    then *= 1 - std.clamp(quick * settings.$.reactive, 0, RESPONSIVE);
     return d.vec4f(fromYCoCg((current * now + previous * then) / (now + then)), 1);
   });
 
@@ -542,6 +578,43 @@ export function create(root: TgpuRoot, options: Options): Taa {
       targets: { format: 'rgba16float' },
     })
     .$name('taa');
+
+  // Tone each colour as c / (1 + c) to sharpen, so a bright pixel weighs as a white one
+  const toned = (color: d.v3f) => {
+    'use gpu';
+    return color / (1 + std.max(color.x, std.max(color.y, color.z)));
+  };
+  const untoned = (color: d.v3f) => {
+    'use gpu';
+    return color / std.max(1 - std.max(color.x, std.max(color.y, color.z)), 1 / 65504);
+  };
+  const sharpLayout = tgpu.bindGroupLayout({ resolved: { texture: d.texture2d(d.f32) } });
+  const sharpPipeline = root
+    .createRenderPipeline({
+      vertex: common.fullScreenTriangle,
+      fragment: tgpu.fragmentFn({ in: { position: d.builtin.position }, out: d.vec4f })(({ position }) => {
+        'use gpu';
+        const at = d.vec2i(position.xy);
+        const last = d.vec2i(std.textureDimensions(sharpLayout.$.resolved)) - 1;
+        const c = toned(std.textureLoad(sharpLayout.$.resolved, at, 0).xyz);
+        const n = toned(std.textureLoad(sharpLayout.$.resolved, std.clamp(at - d.vec2i(0, 1), d.vec2i(), last), 0).xyz);
+        const s = toned(std.textureLoad(sharpLayout.$.resolved, std.clamp(at + d.vec2i(0, 1), d.vec2i(), last), 0).xyz);
+        const w = toned(std.textureLoad(sharpLayout.$.resolved, std.clamp(at - d.vec2i(1, 0), d.vec2i(), last), 0).xyz);
+        const e = toned(std.textureLoad(sharpLayout.$.resolved, std.clamp(at + d.vec2i(1, 0), d.vec2i(), last), 0).xyz);
+        const low = std.min(c, std.min(std.min(n, s), std.min(w, e)));
+        const high = std.max(c, std.max(std.max(n, s), std.max(w, e)));
+        const lifted = c + (c * 4 - n - s - w - e) * (sharpness.$ * 0.25);
+        return d.vec4f(untoned(std.clamp(lifted, low, high)), 1);
+      }),
+      targets: { format: 'rgba16float' },
+    })
+    .$name('taa sharpen');
+  const sharpGroup = memo((resolved: FloatTexture) => {
+    const group = root.createBindGroup(sharpLayout, { resolved });
+    root.unwrap(group);
+    return sharpPipeline.with(group);
+  });
+  const sharpInto = passInto();
 
   // Keep one memo entry per history texture and share the depth group. Store groups on the
   // pipeline so recording only sets the pipeline on the pass
@@ -576,24 +649,27 @@ export function create(root: TgpuRoot, options: Options): Taa {
     return held;
   });
   const boundTo = (read: FloatTexture) =>
-    bound(
-      pictured(source(), moved?.(), read),
-      dilated ? depth?.() : undefined,
-      options.reactive?.(),
-    );
-  const passInto = passOf();
+    bound(pictured(latest, moved?.(), read), dilated ? depth?.() : undefined, options.reactive?.());
+  const into = passInto();
 
   let enabled = true;
   let fresh = true;
   let parity = 0;
   let index = 0;
+  // A resolve whose encoder never submits wrote no history, so the next one starts where it did
+  const start = { parity: 0, index: 0, fresh: true };
+  let unsent = false;
+  const sent = () => {
+    unsent = false;
+  };
   const measured = { width: 0, height: 0, valid: -1, phases: COUNT };
+  const fitted = [0, 0];
 
   const measure = () => {
-    const width = Math.min(full.width, drawn.width);
-    const height = Math.min(full.height, drawn.height);
+    fitRegion(fitted, latest, source.region);
+    const [width, height] = fitted;
     if (width !== measured.width || height !== measured.height) {
-      sequence.write(offsets.map(([x, y]) => d.vec2f((x! * 2) / width, (y! * 2) / height)));
+      sequence.write(offsets.map(([x, y]) => d.vec2f((x * 2) / width, (y * 2) / height)));
       // History at `size` stays put while the source region changes
       if (!upscaled) fresh = true;
     }
@@ -614,6 +690,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
 
   const destroy = () => {
     screen.destroy();
+    sharpened?.destroy();
     sequence.destroy();
   };
 
@@ -623,12 +700,13 @@ export function create(root: TgpuRoot, options: Options): Taa {
     offset,
 
     get output() {
-      if (!enabled) return source();
+      if (!enabled) return source.output;
+      if (sharpened && sharpening > 0) return sharpened.textures.sharp;
       return parity === 1 ? screen.textures.even : screen.textures.odd;
     },
 
     get region() {
-      return upscaled && enabled ? screen : drawn;
+      return upscaled && enabled ? screen : (source.region ?? full);
     },
 
     get enabled() {
@@ -647,6 +725,13 @@ export function create(root: TgpuRoot, options: Options): Taa {
       fresh = true;
     },
 
+    setSharpen(amount) {
+      if (amount === sharpening) return;
+      sharpening = amount;
+      sharpness.write(amount);
+      if (amount > 0) sharpened ??= sharpenedOf();
+    },
+
     initAsync() {
       // Bound before the wait: a destroy during compilation frees the histories
       boundTo(screen.textures.odd);
@@ -656,6 +741,18 @@ export function create(root: TgpuRoot, options: Options): Taa {
 
     record(target, timing) {
       if (!enabled) return;
+      if (unsent) {
+        parity = start.parity;
+        index = start.index;
+        fresh ||= start.fresh;
+      }
+      start.parity = parity;
+      start.index = index;
+      start.fresh = fresh;
+      unsent = 'encoder' in target;
+      if ('encoder' in target) target.afterSubmit(sent);
+
+      latest = source.output;
       const encoder = encoderOf(target);
       const timestampWrites = timing?.timestampWrites;
       if (screen.fit()) fresh = true;
@@ -663,16 +760,21 @@ export function create(root: TgpuRoot, options: Options): Taa {
 
       const reading = parity === 0 ? screen.textures.odd : screen.textures.even;
       const writing = parity === 0 ? screen.views.even : screen.views.odd;
-      const descriptor = passInto(writing);
-      descriptor.timestampWrites = timestampWrites;
-      const pass = encoder.beginRenderPass(descriptor);
-      if (!upscaled && (measured.width < full.width || measured.height < full.height)) {
+      const pass = encoder.beginRenderPass(into(writing, timestampWrites));
+      if (!upscaled && (measured.width < taken.width || measured.height < taken.height)) {
         pass.setViewport(0, 0, measured.width, measured.height, 0, 1);
       }
       pass.setPipeline(boundTo(reading));
       pass.draw(3);
       pass.end();
       parity = 1 - parity;
+      if (sharpened && sharpening > 0) {
+        sharpened.fit();
+        const sharp = encoder.beginRenderPass(sharpInto(sharpened.views.sharp));
+        sharp.setPipeline(sharpGroup(parity === 1 ? screen.textures.even : screen.textures.odd));
+        sharp.draw(3);
+        sharp.end();
+      }
 
       // Copy the next jitter offset through the encoder to avoid a CPU write each frame
       index = (index + 1) % measured.phases;

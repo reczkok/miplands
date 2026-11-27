@@ -32,9 +32,9 @@ const BELOW = [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]] as const;
 /** A shape that only glows, as bright as its instance's `glow`. */
 const Wisp = instances.define('Wisp', {
   host: { glow: d.f32 },
-  material: (_point, wisp) => {
+  material: (pixel) => {
     'use gpu';
-    return materials.glow(LIGHT, wisp.glow);
+    return materials.glow(LIGHT, pixel.instance.glow);
   },
 });
 

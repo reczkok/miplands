@@ -9,7 +9,6 @@ import { loading, type Stacked } from './loading.ts';
 import { paced } from './pace.ts';
 import { PATTERNS } from './faces.ts';
 import { createScene, QUALITY } from './scene.ts';
-import * as skyOf from './sky.ts';
 import * as sessionOf from './session.ts';
 import * as touchOf from './touch.ts';
 import * as wheelOf from './wheel.ts';
@@ -46,7 +45,6 @@ const resolved = resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent
 const worldPercent = Number(query.get('world'));
 /** With `?budget=6`, the world is drawn smaller, down to half per side, while the picture's GPU time runs over 6 ms. */
 const budgetMs = Number(query.get('budget'));
-/** With `?sprint=2.2` and `?swim=4`, a sprint runs 2.2 times as fast as a walk and swims 4 times as fast as a swim; `?bob=0` holds the view still. */
 /** The frames a second the loop may run, `?fps=30|60|max`. */
 const fpsAsked = query.get('fps');
 /**
@@ -61,14 +59,13 @@ const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   world: worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : profiling ? 1 : undefined,
   budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
   puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
-  bob: query.get('bob') === '0' ? false : undefined,
-  hints: query.get('hints') === '0' ? false : query.get('hints') === '1' ? true : undefined,
 };
 const settings = optionsOf.load(fixed);
 gpu.tell({ quality: settings.quality, view: VIEW, water: WATER, budget: settings.budget, world: settings.world });
 let fps = settings.fps;
 /** How many times smaller per side the world is drawn than shown. */
-let upscale: number = QUALITY[settings.quality].upscale;
+const smallerOf = (preset: (typeof QUALITY)[keyof typeof QUALITY]) => preset.upscale / ('share' in preset ? preset.share : 1);
+let upscale = smallerOf(QUALITY[settings.quality]);
 readout.hidden = !stats;
 /** When each part of the load ended, in milliseconds since the navigation. */
 const load = stats ? { script: performance.now(), scene: 0, world: 0, mirror: 0 } : undefined;
@@ -91,7 +88,7 @@ const blocks = await Promise.all(
   ),
 );
 
-/** What the hints taught so far, kept between visits; `?hints=0` turns them off, `?hints=1` on. */
+/** What the hints taught so far, kept between visits. */
 const SAVED = 'loam.hints';
 const keep = (saved: hintsOf.Saved) => {
   try {
@@ -153,7 +150,7 @@ const turns = wheelOf.create();
 
 web.host(
   createScene,
-  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', treeBench: query.get('bench') === 'trees', variety: query.get('variety') ?? undefined, air: Number(query.get('air') ?? skyOf.AIR), moves: { sprint: Number(query.get('sprint')) || undefined, swim: Number(query.get('swim')) || undefined }, bob: settings.bob, clouds: query.get('clouds') === '1', after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
+  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', bob: settings.bob, after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
   {
     canvas,
     schedule: paced(() => fps),
@@ -201,7 +198,7 @@ web.host(
         KeyM: ['throwBig', () => scene.throwBig()],
         KeyQ: ['raise', () => scene.raise()],
         KeyR: ['spring', () => scene.spring()],
-        KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn 1/${upscale}`)],
+        KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn ${Math.round(100 / upscale)}%`)],
         KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
         KeyL: ['toggleLevels', () => scene.toggleLevels()],
         KeyN: ['freezeWater', () => ui.tell(scene.freezeWater() ? 'Water still' : 'Water runs')],
@@ -381,7 +378,7 @@ web.host(
         { world: `${Math.round(settings.world * 100)}%`, budget: settings.budget ? `${settings.budget} ms` : 'Off', fps: settings.fps ? String(settings.fps) : 'Max' },
         (name) => {
           if (name === 'quality') {
-            upscale = QUALITY[settings.quality].upscale;
+            upscale = smallerOf(QUALITY[settings.quality]);
             return scene.setQuality(QUALITY[settings.quality]);
           }
           if (name === 'water') scene.fluid.speed = settings.water;
@@ -547,7 +544,7 @@ web.host(
             `mirror ${(load.mirror - load.scene).toFixed(0)}`
           : '';
       readout.textContent =
-        `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn 1/${upscale}`}${budgeted === undefined ? '' : `, ${Math.round(budgeted * 100)}% for the budget`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+        `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn ${Math.round(100 / upscale)}%`}${budgeted === undefined ? '' : `, ${Math.round(budgeted * 100)}% for the budget`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
         `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
         `${cpu.toFixed(2)} ms CPU · kit ${import.meta.env.KIT_VERSION}${loaded}`;

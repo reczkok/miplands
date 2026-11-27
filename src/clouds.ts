@@ -156,6 +156,15 @@ const SUN_STEPS = 24;
 const FAR_SUN_TEXELS = FAR_N / SUN_FINE;
 const FAR_SUN_GROUPS = LAYERS / 4;
 const FAR_SUN_ROWS = FAR_SUN_TEXELS / BANDS;
+/** The bakes' lanes a workgroup, and the workgroups a row of their dispatch; the sizes' powers of two, to index by. */
+const BAKE_LANES = 64;
+const BAKE_STRIDE = 1024;
+/** The far levels' sun-depth texels a workgroup bakes, four lanes each. */
+const TEXELS_A_GROUP = BAKE_LANES / 4;
+const SHADOW_SHIFT = Math.log2(SHADOW_TEXELS);
+const SUN_SHIFT = Math.log2(SUN_TEXELS);
+const LAYER_SHIFT = Math.log2(LAYERS);
+const FAR_SUN_SHIFT = Math.log2(FAR_SUN_TEXELS);
 const NEAR_REACH = CUBE * (NEAR_STEPS * FIRST + (GROWS * NEAR_STEPS * (NEAR_STEPS - 1)) / 2);
 const MARCH_REACH = CUBE * (STEPS * FIRST + (GROWS * STEPS * (STEPS - 1)) / 2);
 /** How much of the sun's light and the sky's a cloud sends back, in the land's exposure. */
@@ -186,6 +195,8 @@ const Field = d.struct({
   fineWas: d.vec2i,
   coarse: d.vec2i,
   coarseWas: d.vec2i,
+  /** Where each of the bakes' parts ends, in workgroups of one dispatch: the eye's nearest cube, the sun's depth, the far levels' and the land's shadow. */
+  split: d.vec4u,
 });
 
 /**
@@ -544,12 +555,12 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   const shadowsIn = shadows.createView(d.texture2d(d.f32));
   const tiled = root.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
   const ROWS = SHADOW_TEXELS / BANDS;
-  const bake = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
-      if (id.x >= SHADOW_TEXELS || id.y >= ROWS) return;
+  /** Bakes the `i`th texel of this frame's band of the land's shadow map. */
+  const bakeShadow = (i: number) => {
+    'use gpu';
+    {
       const at = fieldOf.$;
-      const texel = d.vec2u(id.x, at.band * ROWS + id.y);
+      const texel = d.vec2u(i & (SHADOW_TEXELS - 1), at.band * ROWS + (i >>> SHADOW_SHIFT));
       const low = d.vec2f(at.low) * CUBE;
       const span = d.f32(N * CUBE);
       // The window's point the texel holds, at the floor's level
@@ -564,21 +575,21 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         if (std.all(std.ge(inside, d.vec2f(0))) && std.all(std.lt(inside, d.vec2f(1)))) depth += densityAt(point);
       }
       std.textureStore(shadowsOut.$, texel, d.vec4f((depth * step * SIGMA) / CUBE, 0, 0, 1));
-    }),
-  });
+    }
+  };
 
   /** Bakes a band of the sun's optical depth through the field, from each texel's middle on along the sun past the per-pixel march. */
   const sunDepths = root.createTexture({ size: [SUN_TEXELS, LAYERS, SUN_TEXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
   const sunDepthsOut = sunDepths.createView(d.textureStorage3d('rgba16float', 'write-only'));
   const sunDepthsIn = sunDepths.createView(d.texture3d(d.f32));
   const SUN_ROWS = SUN_TEXELS / BANDS;
-  const bakeSun = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [8, 4, 2], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
+  /** Bakes the `i`th texel of this frame's band of the sun's depth, or of the whole volume on the first frame. */
+  const bakeSun = (i: number) => {
+    'use gpu';
+    {
       const at = fieldOf.$;
-      const rows = std.select(d.u32(SUN_ROWS), d.u32(SUN_TEXELS), at.all === 1);
-      if (id.x >= SUN_TEXELS || id.y >= LAYERS || id.z >= rows) return;
-      const texel = d.vec3u(id.x, id.y, std.select(at.band * SUN_ROWS + id.z, id.z, at.all === 1));
+      const row = i >>> (SUN_SHIFT + LAYER_SHIFT);
+      const texel = d.vec3u(i & (SUN_TEXELS - 1), (i >>> SUN_SHIFT) & (LAYERS - 1), std.select(at.band * SUN_ROWS + row, row, at.all === 1));
       const low = d.vec2f(at.low) * CUBE;
       const span = d.f32(N * CUBE);
       const into = ((d.vec2f(d.f32(texel.x), d.f32(texel.z)) + 0.5) * (CUBE * SUN_FINE) - low) / span;
@@ -594,63 +605,77 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         if (std.all(std.ge(inside, d.vec2f(0))) && std.all(std.lt(inside, d.vec2f(1)))) depth += densityAt(point);
       }
       std.textureStore(sunDepthsOut.$, texel, d.vec4f(depth * step, 0, 0, 1));
-    }),
-  });
+    }
+  };
 
   /**
    * Finds how far the eye is from the nearest cube round it, and, in a cube, how far from the
    * nearest clear cube it is.
    */
-  const near = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [1], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
-      if (id.x > 0) return;
-      const eye = fieldOf.$.eye;
-      const local = d.vec3f(eye.x, eye.y - BASE_Y, eye.z) / CUBE;
-      const reach = d.i32(std.ceil(VEIL_DEEP / CUBE));
-      const middle = d.vec2i(std.floor(local.xz));
+  const nearest = tgpu.workgroupVar(d.atomic(d.u32));
+  const clearest = tgpu.workgroupVar(d.atomic(d.u32));
+  const REACH = Math.ceil(VEIL_DEEP / CUBE);
+  const AROUND = 2 * REACH + 1;
+  /** One of a workgroup's lanes, each looking a column round the eye over. */
+  const near = (lane: number) => {
+    'use gpu';
+    if (lane === 0) {
+      std.atomicStore(nearest.$, std.bitcastF32toU32(d.f32(1e9)));
+      std.atomicStore(clearest.$, std.bitcastF32toU32(d.f32(VEIL_DEEP)));
+    }
+    std.workgroupBarrier();
+    const eye = fieldOf.$.eye;
+    const local = d.vec3f(eye.x, eye.y - BASE_Y, eye.z) / CUBE;
+    const middle = d.vec2i(std.floor(local.xz));
+    if (lane < AROUND * AROUND) {
+      const dz = d.i32(std.floor(d.f32(lane) / AROUND));
+      const x = middle.x + d.i32(lane) - dz * AROUND - REACH;
+      const z = middle.y + dz - REACH;
+      const mask = columnsIn.$[d.u32(z & (N - 1)) * N + d.u32(x & (N - 1))];
+      let closest = d.f32(1e9);
+      let clear = d.f32(VEIL_DEEP);
+      for (let y = d.u32(0); y < LAYERS; y++) {
+        // The distance from the eye to this cube, 0 inside it
+        const corner = d.vec3f(d.f32(x), d.f32(y), d.f32(z));
+        const off = std.length(std.clamp(local, corner, corner + 1) - local) * CUBE;
+        if (((mask >>> y) & 1) === 1) closest = std.min(closest, off);
+        else clear = std.min(clear, off);
+      }
+      // Distances are never negative, so their bits order as they do
+      std.atomicMin(nearest.$, std.bitcastF32toU32(closest));
+      std.atomicMin(clearest.$, std.bitcastF32toU32(clear));
+    }
+    std.workgroupBarrier();
+    if (lane === 0) {
       const own = d.i32(std.floor(local.y));
       const ownMask = columnsIn.$[d.u32(middle.y & (N - 1)) * N + d.u32(middle.x & (N - 1))];
       const inside = own >= 0 && own < LAYERS && ((ownMask >>> d.u32(own)) & 1) === 1;
-      let closest = d.f32(1e9);
-      let clear = d.f32(VEIL_DEEP);
-      for (let dz = -reach; dz <= reach; dz++) {
-        for (let dx = -reach; dx <= reach; dx++) {
-          const x = middle.x + dx;
-          const z = middle.y + dz;
-          const mask = columnsIn.$[d.u32(z & (N - 1)) * N + d.u32(x & (N - 1))];
-          for (let y = d.u32(0); y < LAYERS; y++) {
-            // The distance from the eye to this cube, 0 inside it
-            const corner = d.vec3f(d.f32(x), d.f32(y), d.f32(z));
-            const off = std.length(std.clamp(local, corner, corner + 1) - local) * CUBE;
-            if (((mask >>> y) & 1) === 1) closest = std.min(closest, off);
-            else clear = std.min(clear, off);
-          }
-        }
-      }
       // Over the top layer and under the lowest lies clear air too
-      // Over the top layer and under the lowest lies clear air too
-      clear = std.min(clear, std.min(LAYERS - local.y, local.y) * CUBE);
-      nearestOut.$.closest = closest;
+      const clear = std.min(std.bitcastU32toF32(std.atomicLoad(clearest.$)), std.min(LAYERS - local.y, local.y) * CUBE);
+      nearestOut.$.closest = std.bitcastU32toF32(std.atomicLoad(nearest.$));
       nearestOut.$.deep = std.select(d.f32(0), clear, inside);
-    }),
-  });
+    }
+  };
   const seen = readback.create(root, listed, { decode: (value: { deep: number }) => value.deep });
   const tally = readback.create(root, counted, { bytes: true, hz: 2, decode: (bytes: ArrayBuffer) => new Uint32Array(bytes)[0]! });
 
   // The far levels: each column's run in a window of `FAR_N` a side, the fine level's columns a
-  // cube wide, then the coarse level's two; and how many columns each lists, then the fine
-  // level's columns and the coarse level's. A vertex stage binds few storage buffers, so the
-  // levels share two
-  const runs = root.createBuffer(d.arrayOf(d.u32, 2 * FAR_N * FAR_N)).$usage('storage');
+  // cube wide and the coarse level's two, as textures, so one gather reads the four columns a
+  // point blends between; and how many columns each lists, then the fine level's columns and the
+  // coarse level's. A vertex stage binds few storage buffers, so the lists share one
+  const runsOf = () => root.createTexture({ size: [FAR_N, FAR_N], format: 'r32uint' }).$usage('storage', 'sampled');
+  const fineRuns = runsOf();
+  const coarseRuns = runsOf();
+  const fineRunsOut = fineRuns.createView(d.textureStorage2d('r32uint', 'write-only'));
+  const fineRunsIn = fineRuns.createView(d.texture2d(d.u32));
+  const coarseRunsOut = coarseRuns.createView(d.textureStorage2d('r32uint', 'write-only'));
+  const coarseRunsIn = coarseRuns.createView(d.texture2d(d.u32));
+  const repeated = root.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'repeat', addressModeV: 'repeat' });
   const farList = root.createBuffer(d.arrayOf(d.u32, 2 + FAR_MOST[0] + FAR_MOST[1])).$usage('storage');
   const farCounted = root.createBuffer(d.arrayOf(d.atomic(d.u32), 2)).$usage('storage');
-  const runsOut = runs.as('mutable');
-  const runsIn = runs.as('readonly');
   const farListOut = farList.as('mutable');
   const farListIn = farList.as('readonly');
-  /** Where the coarse level's runs and listed columns start. */
-  const COARSE_RUNS = FAR_N * FAR_N;
+  /** Where the coarse level's listed columns start. */
   const FINE_LIST = 2;
   const COARSE_LIST = FINE_LIST + FAR_MOST[0];
   const farCountedOut = farCounted.as('mutable');
@@ -659,16 +684,25 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   /** A far level's texel for a column. */
   const farTexel = (x: number, z: number) => {
     'use gpu';
-    return d.u32(z & (FAR_N - 1)) * FAR_N + d.u32(x & (FAR_N - 1));
+    return d.vec2i(x & (FAR_N - 1), z & (FAR_N - 1));
   };
   /** The fine level's run for a column, and the coarse level's. */
   const fineRunAt = (x: number, z: number) => {
     'use gpu';
-    return runsIn.$[farTexel(x, z)];
+    return std.textureLoad(fineRunsIn.$, farTexel(x, z), 0).x;
   };
   const coarseRunAt = (x: number, z: number) => {
     'use gpu';
-    return runsIn.$[COARSE_RUNS + farTexel(x, z)];
+    return std.textureLoad(coarseRunsIn.$, farTexel(x, z), 0).x;
+  };
+  /** The runs of the four columns round a texel corner, in a texture's coordinates, in a gather's order. */
+  const fineRunsAround = (corner: d.v2f) => {
+    'use gpu';
+    return std.textureGather(0, fineRunsIn.$, repeated.$, corner);
+  };
+  const coarseRunsAround = (corner: d.v2f) => {
+    'use gpu';
+    return std.textureGather(0, coarseRunsIn.$, repeated.$, corner);
   };
   /** The coarse level's run over a fine column. */
   const parentOf = (column: d.v2i) => {
@@ -685,7 +719,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       const x = farHeldAt(d.i32(id.x), at.fine.x);
       const z = farHeldAt(d.i32(id.y), at.fine.y);
       if (at.all === 0 && x === farHeldAt(d.i32(id.x), at.fineWas.x) && z === farHeldAt(d.i32(id.y), at.fineWas.y)) return;
-      runsOut.$[id.y * FAR_N + id.x] = runOf(columnAt(d.vec2f(d.f32(x), d.f32(z))));
+      std.textureStore(fineRunsOut.$, id.xy, d.vec4u(runOf(columnAt(d.vec2f(d.f32(x), d.f32(z)))), 0, 0, 0));
     }),
   });
 
@@ -714,7 +748,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         const top = std.dot(held, d.vec4f(topOf(a), topOf(b), topOf(c), topOf(e))) / count;
         run = d.u32(std.round(floor * 8)) | (d.u32(std.round(top * 8)) << 8);
       }
-      runsOut.$[COARSE_RUNS + id.y * FAR_N + id.x] = run;
+      std.textureStore(coarseRunsOut.$, id.xy, d.vec4u(run, 0, 0, 0));
     }),
   });
 
@@ -728,7 +762,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       if (id.x >= FAR_N || id.y >= FAR_N) return;
       const at = fieldOf.$;
       const column = d.vec2i(farHeldAt(d.i32(id.x), at.fine.x), farHeldAt(d.i32(id.y), at.fine.y));
-      if (runsIn.$[id.y * FAR_N + id.x] === 0 && parentOf(column) === 0) return;
+      if (std.textureLoad(fineRunsIn.$, d.vec2i(id.xy), 0).x === 0 && parentOf(column) === 0) return;
       const off = std.distance((d.vec2f(column) + 0.5) * CUBE, at.eye.xz);
       if (off < FINE_BAND[0] || off > FINE_BAND[1]) return;
       const slot = std.atomicAdd(farCountedOut.$[0], 1);
@@ -741,7 +775,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       if (id.x >= FAR_N || id.y >= FAR_N) return;
-      if (runsIn.$[COARSE_RUNS + id.y * FAR_N + id.x] === 0) return;
+      if (std.textureLoad(coarseRunsIn.$, d.vec2i(id.xy), 0).x === 0) return;
       const at = fieldOf.$;
       const column = d.vec2i(farHeldAt(d.i32(id.x), at.coarse.x), farHeldAt(d.i32(id.y), at.coarse.y));
       const off = (d.vec2f(column) + 0.5) * (2 * CUBE) - at.eye.xz;
@@ -752,23 +786,24 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   });
 
   /** A far level's density at a point, as `densityAt` blends the cubes, from its columns' runs. */
-  const runsDensityOf = (runAt: (x: number, z: number) => number, wide: number) => (at: d.v3f) => {
+  const runsDensityOf = (runsAround: (corner: d.v2f) => d.v4u, wide: number) => (at: d.v3f) => {
     'use gpu';
     const layer = (at.y - BASE_Y) / CUBE;
     if (layer < 0 || layer > LAYERS) return d.f32(0);
     const texel = at.xz / wide - 0.5;
     const whole = std.floor(texel);
     const blend = std.smoothstep(d.vec2f(0.125), d.vec2f(0.875), texel - whole);
-    const x = d.i32(whole.x);
-    const z = d.i32(whole.y);
-    const a = heldIn(runAt(x, z), layer);
-    const b = heldIn(runAt(x + 1, z), layer);
-    const c = heldIn(runAt(x, z + 1), layer);
-    const e = heldIn(runAt(x + 1, z + 1), layer);
+    // The gather's corner between the column and the next ones along x and z, which it reads as
+    // (x, z + 1), (x + 1, z + 1), (x + 1, z) and (x, z)
+    const around = runsAround((whole + 1) / FAR_N);
+    const a = heldIn(around.w, layer);
+    const b = heldIn(around.z, layer);
+    const c = heldIn(around.x, layer);
+    const e = heldIn(around.y, layer);
     return std.mix(std.mix(a, b, blend.x), std.mix(c, e, blend.x), blend.y);
   };
-  const fineAt = runsDensityOf(fineRunAt, CUBE);
-  const coarseAt = runsDensityOf(coarseRunAt, 2 * CUBE);
+  const fineAt = runsDensityOf(fineRunsAround, CUBE);
+  const coarseAt = runsDensityOf(coarseRunsAround, 2 * CUBE);
   /** The far levels' density at a point: the fine level's, giving way to the coarse one's as the fine columns grow into it. */
   const farDensityAt = (at: d.v3f) => {
     'use gpu';
@@ -935,31 +970,51 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   const farSunDepths = root.createTexture({ size: [FAR_SUN_TEXELS, FAR_SUN_GROUPS, FAR_SUN_TEXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
   const farSunDepthsOut = farSunDepths.createView(d.textureStorage3d('rgba16float', 'write-only'));
   const farSunDepthsIn = farSunDepths.createView(d.texture3d(d.f32));
-  const bakeFarSun = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [8, 4, 2], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
+  const layered = tgpu.workgroupVar(d.arrayOf(d.f32, BAKE_LANES));
+  /**
+   * Bakes a workgroup's share of this frame's band of the far levels' sun depth, or of all of it
+   * on the first frame: its `group`th run of texels, a lane each of a texel's four layers.
+   */
+  const bakeFarSun = (group: number, lane: number) => {
+    'use gpu';
+    {
       const at = fieldOf.$;
-      const rows = std.select(d.u32(FAR_SUN_ROWS), d.u32(FAR_SUN_TEXELS), at.all === 1);
-      if (id.x >= FAR_SUN_TEXELS || id.y >= FAR_SUN_GROUPS || id.z >= rows) return;
-      const texel = d.vec3u(id.x, id.y, std.select(at.band * FAR_SUN_ROWS + id.z, id.z, at.all === 1));
+      const i = group * d.u32(TEXELS_A_GROUP) + (lane >>> 2);
+      const row = i >>> (FAR_SUN_SHIFT + 2);
+      const texel = d.vec3u(i & (FAR_SUN_TEXELS - 1), (i >>> FAR_SUN_SHIFT) & (FAR_SUN_GROUPS - 1), std.select(at.band * FAR_SUN_ROWS + row, row, at.all === 1));
       const low = d.vec2f(at.fine) * CUBE;
       const span = d.f32(FAR_N * CUBE);
       const into = ((d.vec2f(d.f32(texel.x), d.f32(texel.z)) + 0.5) * (CUBE * SUN_FINE) - low) / span;
       const flat = low + (into - std.floor(into)) * span;
       const sun = at.sun;
       const step = (MARCH_REACH - NEAR_REACH) / SUN_STEPS;
-      let depths = d.vec4f();
-      for (let layer = 0; layer < 4; layer++) {
-        const from = d.vec3f(flat.x, BASE_Y + (d.f32(texel.y * 4 + d.u32(layer)) + 0.5) * CUBE, flat.y);
-        let depth = d.f32(0);
-        for (let i = 0; i < SUN_STEPS; i++) {
-          const point = from + sun * (step * (d.f32(i) + 0.5));
-          if (point.y > CEILING) break;
-          depth += farDensityAt(point);
-        }
-        depths += only(layer) * (depth * step);
+      const from = d.vec3f(flat.x, BASE_Y + (d.f32(texel.y * 4 + (lane & 3)) + 0.5) * CUBE, flat.y);
+      let depth = d.f32(0);
+      for (let k = 0; k < SUN_STEPS; k++) {
+        const point = from + sun * (step * (d.f32(k) + 0.5));
+        if (point.y > CEILING) break;
+        depth += farDensityAt(point);
       }
-      std.textureStore(farSunDepthsOut.$, texel, depths);
+      layered.$[lane] = depth * step;
+      std.workgroupBarrier();
+      if ((lane & 3) === 0) std.textureStore(farSunDepthsOut.$, texel, d.vec4f(layered.$[lane], layered.$[lane + 1], layered.$[lane + 2], layered.$[lane + 3]));
+    }
+  };
+
+  /**
+   * The frame's bakes in one dispatch, so they run side by side rather than one after another:
+   * the first workgroup finds the eye's nearest cube, then runs of workgroups bake the sun's
+   * depth, the far levels' and the land's shadow, as the field's `split` divides them.
+   */
+  const bakes = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [BAKE_LANES], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
+      'use gpu';
+      const ends = fieldOf.$.split;
+      const group = wid.y * BAKE_STRIDE + wid.x;
+      if (group === 0) near(lid);
+      else if (group < ends.y) bakeSun((group - 1) * BAKE_LANES + lid);
+      else if (group < ends.z) bakeFarSun(group - ends.y, lid);
+      else if (group < ends.w) bakeShadow((group - ends.z) * BAKE_LANES + lid);
     }),
   });
   /** The baked depth past the near steps from a point, sampled as the cubes' is, a layer's four channels at a time. */
@@ -1138,6 +1193,11 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       coarse = windowFor(coarseWas, [Math.floor(own[0] / (2 * CUBE)), Math.floor(own[2] / (2 * CUBE))], FAR_N, FAR_STRAY, FAR_SNAP);
       const coarseScrolls = coarse !== coarseWas;
       const baking = sun.y >= SHADOW_SUN;
+      const lit = sun.y > 0.01;
+      const sunGroups = lit ? (SUN_TEXELS * LAYERS * (was ? SUN_ROWS : SUN_TEXELS)) / BAKE_LANES : 0;
+      const farSunGroups = lit ? (FAR_SUN_TEXELS * FAR_SUN_GROUPS * 4 * (was ? FAR_SUN_ROWS : FAR_SUN_TEXELS)) / BAKE_LANES : 0;
+      const shadowGroups = baking ? (SHADOW_TEXELS * ROWS) / BAKE_LANES : 0;
+      const split = [1, 1 + sunGroups, 1 + sunGroups + farSunGroups, 1 + sunGroups + farSunGroups + shadowGroups] as const;
       field.write({
         drift: d.vec3f(drift[0], 0, drift[1]),
         low: d.vec2i(...low),
@@ -1148,6 +1208,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         coarseWas: d.vec2i(...(coarseWas ?? coarse)),
         all: was ? 0 : 1,
         band,
+        split: d.vec4u(...split),
         sun: d.vec3f(sun.x, sun.y, sun.z),
         eye: d.vec3f(...own),
       });
@@ -1186,13 +1247,8 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       fineSet.flush();
       coarseSet.flush();
       const pass = frame.encoder.beginComputePass();
-      if (sun.y > 0.01) {
-        bakeSun.with(pass).dispatchWorkgroups(SUN_TEXELS / 8, LAYERS / 4, (was ? SUN_ROWS : SUN_TEXELS) / 2);
-        bakeFarSun.with(pass).dispatchWorkgroups(FAR_SUN_TEXELS / 8, FAR_SUN_GROUPS / 4, (was ? FAR_SUN_ROWS : FAR_SUN_TEXELS) / 2);
-      }
-      if (baking) bake.with(pass).dispatchWorkgroups(SHADOW_TEXELS / 8, ROWS / 8);
+      bakes.with(pass).dispatchWorkgroups(Math.min(split[3], BAKE_STRIDE), Math.ceil(split[3] / BAKE_STRIDE));
       band = (band + 1) % BANDS;
-      near.with(pass).dispatchWorkgroups(1);
       for (const drawn of renderers) drawn.cull(pass);
       pass.end();
       seen.request();
@@ -1200,13 +1256,14 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
     },
 
     initAsync: () =>
-      Promise.all([grow, gather, growFine, growCoarse, gatherFine, gatherCoarse, bake, bakeSun, bakeFarSun, near].map((kernel) => kernel.initAsync?.())).then(() => undefined),
+      Promise.all([grow, gather, growFine, growCoarse, gatherFine, gatherCoarse, bakes].map((kernel) => kernel.initAsync?.())).then(() => undefined),
 
     destroy() {
       set.destroy();
       fineSet.destroy();
       coarseSet.destroy();
-      runs.destroy();
+      fineRuns.destroy();
+      coarseRuns.destroy();
       farList.destroy();
       farCounted.destroy();
       farTally.destroy();

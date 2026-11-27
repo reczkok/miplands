@@ -98,7 +98,8 @@ it('creates nothing and waits on nothing while it flies fast over new land', asy
 });
 
 it('changes Medium’s flight viewport without creating GPU objects', async () => {
-  const scene = await recordedScene(QUALITY.medium);
+  // The recording root copies no buffers into textures, as the clouds' field scrolls
+  const scene = await recordedScene({ ...QUALITY.medium, clouds: false });
   const { loam, log, run } = scene;
   warmRings(scene);
   const { player, screen, blocks } = loam;
@@ -139,24 +140,27 @@ it('changes Medium’s flight viewport without creating GPU objects', async () =
   expect(log.submissions).toBe(submitted + 96);
 });
 
-it("relists the rings over the coarser maps when an edit patches level 0's, once the laying has compiled", async () => {
+it("relists the tiles under the lays when an edit patches level 0's, once the laying has compiled", async () => {
   const { root } = recordingRoot();
   const blocks = blocksOf.create();
   const terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing));
-  const stale: number[] = [];
+  const records: { stale: number; patched: boolean; touched: number[] }[] = [];
   const loop = frames.create(root, (frame) => {
-    stale.push(terrain.record(frame, 0.5, 60, 0.5).stale);
+    const { stale, patched, touched } = terrain.record(frame, 0.5, 60, 0.5);
+    records.push({ stale, patched, touched: [...touched] });
   });
   loop.run(0);
   loop.run(1 / 60);
-  expect(stale[1]).toBe(0);
+  expect(records[1]!.stale).toBe(0);
   blocks.set(2, 50, 3, Kind.stone);
   loop.run(2 / 60);
   // Until the laying compiles, the edit goes into the volume alone
-  expect(stale[2]).toBe(0b1);
+  expect(records[2]!.stale).toBe(0b1);
   await terrain.later();
   loop.run(3 / 60);
-  // Then the rings of levels 0 to 3, which slide to the coarser maps
-  expect(stale[3]! & 0b11110).toBe(0b11110);
+  // Then the patch lists no ring again whole, but the tiles of level 0's ring the lays laid over
+  const { stale, patched, touched } = records[3]!;
+  expect([stale & 0b11110, patched]).toEqual([0, true]);
+  expect(touched[2]! > touched[0]! && touched[3]! > touched[1]!).toBe(true);
   terrain.destroy();
 });

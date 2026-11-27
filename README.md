@@ -41,8 +41,8 @@ The Dawn bench appends labelled results to the tracked `shots/benchcost.txt` led
 
 ## Debug and replay
 
-Use `?stats` for the readout and `?debug` for `window.loam`. Add `?quality=low`, `medium` or
-`max` to choose a graphics preset, or `?bench=trees` to grow the recipe stands.
+Use `?stats` for the readout; `window.loam` holds the stage. Add `?quality=low`, `medium` or
+`max` to choose a graphics preset.
 `?profile=2560x1440` opens the GPU debug panel and exposes `loamTime()`. In Vite dev, run
 `(await import('/tests/perf.page.ts')).bench(window.loam.scene, window.loamDebug)` for the
 page bench. It sets the scene to 1.5× upscale. See `DESIGN.md` for the timing protocol.

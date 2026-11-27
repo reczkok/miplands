@@ -12,9 +12,6 @@ type Schedule = ReturnType<typeof web.paced>;
 /** How early a refresh may come and still count as on the beat, in milliseconds, for a display's jitter. */
 const EARLY = 2;
 
-/** The rates offered, frames a second, 0 for every refresh the display makes. */
-export const RATES = [30, 60, 0] as const;
-
 /** A schedule for `web.host` that runs at most `rate()` frames a second, read anew each refresh. */
 export function paced(rate: () => number): Schedule {
   let request = 0;

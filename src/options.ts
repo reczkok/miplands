@@ -19,7 +19,7 @@ const SETTINGS = {
     icon: 'tree',
     values: ['low', 'medium', 'high', 'max'],
     words: ['Low', 'Medium', 'High', 'Max'],
-    tells: ['the world at half size, without twigs or falling leaves', 'the world at two thirds, without twigs or falling leaves', 'the world at two thirds, with twigs and falling leaves', 'the world at full size, every twig and falling leaf'],
+    tells: ['the world at half size, without twigs or falling leaves, and from the next load without clouds', 'the world at two thirds, without twigs or falling leaves', 'the world at two thirds, with twigs and falling leaves', 'the world at full size, every twig and falling leaf'],
     stacks: true,
   },
   view: {

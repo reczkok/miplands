@@ -370,6 +370,11 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       pass.end();
     },
 
+    /** Whether any plume shows this frame. */
+    get shown() {
+      return compiled && shown();
+    },
+
     initAsync: () =>
       Promise.all([sort.initAsync(), place.initAsync(), billows.initAsync()]).then(() => {
         compiled = true;

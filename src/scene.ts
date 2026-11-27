@@ -10,7 +10,6 @@ import {
   passes,
   pipelines,
   profiler,
-
   table,
   targets,
   tone,
@@ -20,7 +19,6 @@ import {
 import { perlin2d } from '@typegpu/noise';
 import tgpu, { d, std, type Configurable, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
-import { setVariety } from './variety.ts';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
 import * as bodiesOf from './bodies.ts';
@@ -34,7 +32,6 @@ import { heatOf } from './mushroom.ts';
 import { SHOCKS, shockOf, shockStrength } from './plume.ts';
 import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
-import * as taa from './taa.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
 import { surfaceOf, wetOf } from './land.ts';
@@ -50,7 +47,9 @@ import * as foliage from './foliage.ts';
 import * as skyOf from './sky.ts';
 import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
+import * as taa from './taa.ts';
 import * as causticsOf from './caustics.ts';
+import * as standsOf from './stands.ts';
 import * as wispsOf from './wisps.ts';
 import * as airOf from './air.ts';
 import * as birdsOf from './birds.ts';
@@ -145,16 +144,21 @@ const FAST_STEPS = 6;
 const DETAIL = ['twigs', 'leaves'] as const;
 
 /**
- * The graphics presets, each the same world in less detail. `max` draws everything at full size;
- * `high` draws it `UPSCALE` times smaller per side, as without a preset; `medium` does so without
- * `DETAIL`; `low` draws it half the size per side.
+ * The graphics presets, each the same world in less detail. `max` draws everything at three
+ * quarters per side; `high` draws it `UPSCALE` times smaller per side, as without a preset;
+ * `medium` does so without `DETAIL`; each of them TAA resolves to full size, sharpened, taking
+ * history from moving water and translucent drawings. `low` draws it half the size per side,
+ * without the low cloud either.
  */
 export const QUALITY = {
-  low: { upscale: 2, without: DETAIL },
-  medium: { upscale: UPSCALE, without: DETAIL, fastFlightScale: true },
-  high: { upscale: UPSCALE, without: [] },
-  max: { upscale: 1, without: [] },
-} as const satisfies Record<string, Pick<Options, 'upscale' | 'without' | 'fastFlightScale'>>;
+  low: { upscale: 2, without: DETAIL, clouds: false },
+  medium: { upscale: UPSCALE, reactive: 0.3, sharpen: 0.4, without: DETAIL, fastFlightScale: true, clouds: true },
+  high: { upscale: UPSCALE, reactive: 0.3, sharpen: 0.4, without: [], clouds: true },
+  max: { upscale: 1, share: 0.75, reactive: 0.3, sharpen: 0.4, without: [], clouds: true },
+} as const satisfies Record<string, Preset & Pick<Options, 'clouds'>>;
+
+/** What a graphics preset sets, which `setQuality` changes. */
+export type Preset = Pick<Options, 'upscale' | 'share' | 'reactive' | 'sharpen' | 'without' | 'fastFlightScale'>;
 
 /** The cells of noise the drawn noise repeats over. */
 const GRADIENTS = 256;
@@ -232,7 +236,10 @@ const grade = (color: d.v3f, _uv: d.v2f, night: number) => {
 };
 
 export interface Options {
-  /** Whether a field of low heaped cloud drifts over the land. Default false. */
+  /**
+   * Whether a field of low heaped cloud drifts over the land. The pipelines compile it in, so a
+   * preset's choice takes the next load. Default false.
+   */
   readonly clouds?: boolean;
   /** Tells the player something, as a line on the screen. Default nothing. */
   readonly tell?: (words: string) => void;
@@ -262,8 +269,17 @@ export interface Options {
    * scales the rest of the way. Default 1.
    */
   readonly resolved?: number;
+  /**
+   * The share of each side the preset draws the world at, which TAA resolves up to its size;
+   * `world` multiplies it. Default 1.
+   */
+  readonly share?: number;
   /** The share of each side of what the preset draws that the world is drawn at. Default 1. */
   readonly world?: number;
+  /** How much of TAA's history moving water and translucent drawings take away, from 0. Default 0. */
+  readonly reactive?: number;
+  /** How much TAA sharpens what it resolves, from 0 to 1. Default 0. */
+  readonly sharpen?: number;
   /**
    * Keeps the picture's GPU time, from the first depth pass to the overlay, under this many
    * milliseconds by drawing the world smaller, down to half per side, where the device times
@@ -284,19 +300,11 @@ export interface Options {
    * Omits fine twigs and vines or falling leaves. Carrying wood remains visible.
    */
   readonly without?: readonly ('twigs' | 'leaves')[];
-  /** Which of the air's looks, `sky.AIRS`, the day draws. Default `sky.AIR`. */
-  readonly air?: number;
-  /** The world's variety, as `variety.ts` names it, such as `ground` or `base`. Default all of it. */
-  readonly variety?: string;
-  /** How much faster a sprint runs and swims. Default the player's. */
-  readonly moves?: playerOf.Options;
   /** Bobs the view with the steps on foot and the strokes under the water. Default on. */
   readonly bob?: boolean;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
-  // Before any pipeline is built, so each compiles with the switches
-  setVariety(options.variety);
   const view = cameras.custom(root, { reversed: true });
   // Past the volume's floor and top, the land's height comes from the levels' maps
   const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
@@ -361,7 +369,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       surface: skimmed,
       firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
     },
-    options.moves,
   );
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
@@ -373,8 +380,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const time = root.createUniform(d.f32);
   const fluid = fluidOf.create(root, terrain, time);
   const falls = fallsOf.create(root, fluid, time);
+  /** The preset's choices, and whether `toggleUpscale` swapped its size for the other. */
+  let chosen: Preset = options;
+  let swapped = false;
   /** How many times smaller per side the world is drawn than TAA resolves it. */
   let upscale = options.upscale ?? 1;
+  /** The share of each side the preset draws the world at, within what TAA resolves. */
+  let share = options.share ?? 1;
   let scaledFlight = options.fastFlightScale === true;
   let fastFlight = false;
   let flightRamp = 0;
@@ -406,7 +418,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // At the drawn size, so passes load and store no tiles outside the picture; flight draws less of it
   const screen = targets.create(
     root,
-    targets.scaled(surface, () => drawn() * world),
+    targets.scaled(surface, () => drawn() * world * share),
     {
       hdr: { format: 'rgba16float', sampled: true },
       depth: { format: 'depth32float', sampled: true },
@@ -418,6 +430,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       nearest: { format: 'depth32float', sampled: true },
       // The far water's boxes, nearest first
       boxes: { format: 'depth32float' },
+      // A big charge's plume at reduced resolution, and the nearest of the land under each of its pixels
+      puffs: { format: 'rgba16float', sampled: true, scale: 1 / smokeOf.REDUCE },
+      puffsDepth: { format: 'depth32float', sampled: true, scale: 1 / smokeOf.REDUCE },
       ...(options.coverage ? { probeMin: { format: 'rgba16float', sampled: true }, probeSum: { format: 'rgba16float', sampled: true } } : {}),
     },
     { resolution: drawnShare },
@@ -439,7 +454,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     else for (const drawing of drawings) drawing.draw(pass);
     pass.end();
   }
-  const faces = facesOf.create(root, terrain, shown, view, screen.textures.nearest, options.blocks);
+  // What the land, lava, sea, vapour and grass read noise's gradients from, not hashes, repeating
+  // every so many cells of noise
+  const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
+  const stands = standsOf.create(root, gradients);
+  const faces = facesOf.create(root, terrain, shown, view, screen.textures.nearest, stands, options.blocks);
   const fadesRead = bindings.share(root, { nearest: faces.nearest });
   const aimed = options.aim === false ? undefined : highlightOf.create(root);
   const lamps = table.create(root, lighting.PointLight, {
@@ -474,13 +493,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     view,
     sheet.weather,
     { sunlit: shadow.sunlit, sunAt: shadow.sunAt, warmthAt: fluid.warmthAt, cloudAt, airCloudAt: sheet.shadowAt, skyAt: airSky },
-    options.air,
   );
   const { light } = day;
   const air = airOf.create(terrain, () => 1 - day.night);
-  // What the land, lava, sea, vapour and grass read noise's gradients from, not hashes, repeating
-  // every so many cells of noise
-  const gradients = perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) });
   // What the main pass fills, for the grass's kernel to read alike
   const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).pipe(gradients.inject());
   const grass = grassOf.create(root, terrain, drawnBy, time, shown);
@@ -531,8 +546,24 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     camera: view,
     // A gentler blend and a wider clamp than the defaults settle jittered edges of grass and
     // far shores, which otherwise change from frame to frame on a still view
-    settings: { blend: 0.07, spread: 1.4 },
+    settings: { blend: 0.07, spread: 1.4, reactive: options.reactive ?? 0 },
+    sharpen: options.sharpen ?? 0,
   });
+  /**
+   * Draws as the preset chose or, swapped, at full size without its reconstruction, or `UPSCALE`
+   * times smaller per side for a preset drawn at full size.
+   */
+  const choose = () => {
+    const native = (chosen.upscale ?? 1) === 1 && (chosen.share ?? 1) === 1;
+    const full = swapped && !native;
+    upscale = swapped && native ? UPSCALE : full ? 1 : (chosen.upscale ?? 1);
+    share = full ? 1 : (chosen.share ?? 1);
+    aa.settings.patch({ reactive: full ? 0 : (chosen.reactive ?? 0) });
+    aa.setSharpen(full ? 0 : (chosen.sharpen ?? 0));
+    fastFlight = false;
+    flightRamp = 0;
+    flightScale = 1;
+  };
   if (options.smooth === false) aa.enable(false);
   const land = () => ({ depth: screen.textures.depth, land: screen.textures.hdr, waterline: screen.textures.waterline, nearest: screen.textures.nearest });
   const caustics = causticsOf.create(root);
@@ -576,12 +607,30 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // Smoke over everything drawn, which it reads the depth of rather than testing against it, so
   // it fades out softly where it meets the land
   const smokeBehind = smokeOf.behind.bind({ depth: screen.textures.depth }, { unshared: 'Smoke reads the scene\'s depth: give it to the pass that draws smoke as `shared`.' });
+  const plumed = smokeOf.reduced.bind({ puffs: screen.textures.puffs, nearest: screen.textures.puffsDepth });
+  // The smoke and the plume's depth read the scene's depth; laying the plume reads it again, beside
+  // the reduced targets, which the plume's depth pass writes and so must not bind
+  const smoky = bindings.share(root, { behind: smokeBehind });
+  const overBehind = smokeOf.behind.bind({ depth: screen.textures.depth });
   const smoke = passes
-    .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: { behind: smokeBehind } })
+    .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: smoky })
     .pipe(view.inject())
     .pipe(gradients.inject())
     .pipe(day.sky.inject())
     .beneath(light.inject());
+  // A big charge's plume, drawn at reduced resolution over the nearest of the land each of its
+  // pixels covers and laid over the picture where its depth matches
+  const reducedBehind = smokeOf.behind.bind({ depth: screen.textures.puffsDepth });
+  const plumeDepth = passes.create(root, screen, { puffsDepth: passes.depth }, { depthClear: 0, depthCompare: 'always', shared: smoky });
+  const plumePass = passes
+    .create(root, screen, { puffs: passes.color }, { jitter: aa.jitter, shared: { behind: reducedBehind } })
+    .pipe(view.inject())
+    .pipe(gradients.inject())
+    .pipe(day.sky.inject())
+    .beneath(light.inject());
+  const plumeOver = passes.create(root, screen, { lit: passes.color }, { shared: { behind: overBehind, reduced: plumed } }).pipe(view.inject());
+  const plumeReduced = plumeDepth.add(smokeOf.reduction);
+  const plumeLaid = plumeOver.add(smokeOf.composite);
   // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
   // outline too
   const blades = grass.drawings.map((drawing) => scene.add(drawing));
@@ -603,7 +652,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const main = parts.flatMap((part) => part.drawn);
   let mainDrawn = main;
   const nearestOf = [nearest.add(faces.nearestDepth[0]), nearest.add(faces.nearestDepth[1])];
-  const fading = [fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
+  const fading = [fades.add(faces.depth), fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
   const waves = [boxed.add(fluid.water), boxed.add(fluid.shelves), boxed.add(sea.tops)];
   function createFadeProbe() {
     const config = { jitter: aa.jitter, shared: fadesRead };
@@ -715,15 +764,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   });
 
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([...(banks ? [banks] : []), terrain, fluid, falls, caustics, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, aa, glow, adapted, final, overlay], {
+  await pipelines.compile([...(banks ? [banks] : []), terrain, fluid, falls, caustics, stands, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, plumeDepth, plumePass, plumeOver, aa, glow, adapted, final, overlay], {
     onProgress: (share) => options.progress?.('shaders', share),
   });
   const compiled = options.stats ? performance.now() - compiling : 0;
 
   // What the first frames never draw or dispatch compiles behind them, the editor's laying first:
   // until each has, edits and moves wait for it, and blasts and the brushes' ring go without
-  plumes[Number(flatPuffs)] = smoke.add(effects.plumes[Number(flatPuffs)]);
-  const smoked = [smoke.add(effects.dust), plumes[Number(flatPuffs)]!];
+  plumes[Number(flatPuffs)] = plumePass.add(effects.plumes[Number(flatPuffs)]);
+  const smoked = [smoke.add(effects.dust)];
+  let plume = plumes[Number(flatPuffs)]!;
   shells = aloft.add(effects.shells);
   mushroom = aloft.add(effects.mushroom.renderer);
   [airborne, heavyAirborne] = sort();
@@ -736,7 +786,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .then(() =>
       Promise.all([
         terrain.later(),
-        effects.later([shells, mushroom, ...smoked]),
+        effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid]),
         ring.initAsync().then(() => {
           ringReady = true;
         }),
@@ -786,6 +836,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     depths: [0, 0] as [number, number],
     resolved: 1,
     twigs: options.without?.includes('twigs') ? 0 : 1,
+    world: 1,
   };
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
   let fov = FOV;
@@ -1262,6 +1313,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       sea.beds.replace({ depth: screen.textures.depth, land: screen.textures.hdr, nearest: screen.textures.nearest });
       faces.nearest.replace({ nearest: screen.textures.nearest });
       smokeBehind.replace({ depth: screen.textures.depth });
+      overBehind.replace({ depth: screen.textures.depth });
+      reducedBehind.replace({ depth: screen.textures.puffsDepth });
+      plumed.replace({ puffs: screen.textures.puffs, nearest: screen.textures.puffsDepth });
     }
     // A blast shakes the view, hard at first and dying fast, and a big one's ring
     shake *= Math.exp(-SHAKE.dies * frame.dt);
@@ -1302,7 +1356,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
-    showing.focal = height / 2 / Math.tan(fov / 2);
+    // At the preset's size, however much smaller the world is drawn, so no switch measured in its
+    // pixels comes nearer
+    showing.focal = height / (world * share) / 2 / Math.tan(fov / 2);
+    showing.world = world * share;
     showing.resolved = width / resolve.width;
     showing.depths[0] = -near / (FAR - near);
     showing.depths[1] = (-near * FAR) / (FAR - near);
@@ -1354,7 +1411,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     const centre = holding ?? eye;
-    let { stale, moved, wet, strips, edited, scrolled, touched } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    let { stale, moved, wet, strips, edited, patched, scrolled, touched, burnt } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
     if (relisting) {
       relisting = false;
       const rings = ((1 << terrainOf.LEVELS) - 1) << 1;
@@ -1365,12 +1422,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
     faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2], touched);
     caustics.record(frame);
+    stands.record(frame, eye[0], eye[2]);
     sea.record(frame, wet, moved, eye, strips);
     const bodiesNear = stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5);
-    const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (stale & 1);
+    // A burn changes the trees that cast, and the heights of the levels that rise to crowns alone
+    const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (burnt & terrainOf.CROWNED) | (stale & 1);
     sheet.record(frame, eye, frame.time);
     banks?.record(frame, day.towards, eye);
-    shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0, edited);
+    shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0 || patched || (burnt & 0b111) !== 0, edited);
     day.record(frame);
     if (mainDrawn.includes(blades[0]!)) grass.record(frame);
     recordScreen(frame, nearest, nearestOf, budget && pictureBegins ? { timestampWrites: pictureBegins.writes() } : undefined);
@@ -1383,6 +1442,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     recordScreen(frame, level, surfaced, kept);
     recordScreen(frame, aloft, effects.heavy ? heavyAirborne : airborne, kept);
     if (effects.smoky) recordScreen(frame, smoke, smoked, kept);
+    if (effects.plumy) {
+      plumeDepth.record(frame, plumeReduced);
+      plumePass.record(frame, plume);
+      recordScreen(frame, plumeOver, plumeLaid, kept);
+    }
     aa.record(frame);
     glow.record(frame);
     adapted.record(frame);
@@ -1536,26 +1600,27 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       showing.levels = levels ? 1 : 0;
     },
 
-    /** Draws the world at full size or `UPSCALE` times smaller per side, and says how many times smaller. */
+    /**
+     * Draws the world at full size, without the preset's sharpening or reactive history, or back as
+     * the preset chose, and says how many times smaller per side it is drawn: 1 at full size. A
+     * preset that draws at full size toggles to `UPSCALE` times smaller per side.
+     */
     toggleUpscale() {
-      upscale = upscale === 1 ? UPSCALE : 1;
-      fastFlight = false;
-      flightRamp = 0;
-      flightScale = 1;
-      return upscale;
+      swapped = !swapped;
+      choose();
+      return upscale / share;
     },
 
     /**
      * Sets the graphics preset: how many times smaller per side the world is drawn, which fine
      * detail is left out, and whether fast flight draws less. Falling leaves compile the first time
-     * a preset asks for them, which the promise waits for.
+     * a preset asks for them, which the promise waits for; the clouds keep the load's preset.
      */
-    async setQuality(preset: Pick<Options, 'upscale' | 'without' | 'fastFlightScale'>) {
-      upscale = preset.upscale ?? 1;
+    async setQuality(preset: Preset) {
+      chosen = preset;
+      swapped = false;
       scaledFlight = preset.fastFlightScale === true;
-      fastFlight = false;
-      flightRamp = 0;
-      flightScale = 1;
+      choose();
       showing.twigs = preset.without?.includes('twigs') ? 0 : 1;
       leafy = !preset.without?.includes('leaves');
       // The frames record and draw the leaves only once they are kept here, after they compiled
@@ -1590,10 +1655,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       flatPuffs = flat;
       const at = Number(flat);
       if (!plumes[at]) {
-        plumes[at] = smoke.add(effects.plumes[at]!);
+        plumes[at] = plumePass.add(effects.plumes[at]!);
         await plumes[at].initAsync();
       }
-      if (flatPuffs === flat) smoked[1] = plumes[at]!;
+      if (flatPuffs === flat) plume = plumes[at]!;
     },
 
     /** Turns TAA off or on again, and says which. */
@@ -1658,7 +1723,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [banks, timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, boxes, effects, motes, leaves, lamps, faces, sea, caustics, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [banks, timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, boxes, effects, motes, leaves, lamps, faces, sea, caustics, stands, falls, fluid, terrain, recipes, gradients]) {
         made?.destroy();
       }
     },

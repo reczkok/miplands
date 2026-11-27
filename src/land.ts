@@ -1,7 +1,6 @@
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
 import { CEILING, DRAFT, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, TREE_SHIFT, turfy } from './cells.ts';
-import { variety } from './variety.ts';
 
 /** One tree may stand in each square of this many columns, its crown inside the square. */
 export const GROVE = 8;
@@ -92,19 +91,18 @@ export const pebbleOf = (kind: number, ground: d.v3f) => {
   const stone = std.select(GRAVEL, colorOf(kind) * 0.8, kind === Kind.clay || kind === Kind.ash);
   return std.mix(stone, ground, 0.35) * 0.75;
 };
-/** Blades vary between these, and towards the turf's colour where the land is dry. */
-const LUSH = d.vec3f(0.04, 0.125, 0.02);
-const YOUNG = d.vec3f(0.12, 0.19, 0.028);
-/** `variety.ground`'s blades: deeper and less yellow, so a lawn lit through reads green, not lime. */
-const LUSH_DEEP = d.vec3f(0.028, 0.082, 0.017);
-const YOUNG_DEEP = d.vec3f(0.07, 0.115, 0.022);
+/**
+ * Blades vary between these, and towards the turf's colour where the land is dry: deep and not
+ * too yellow, so a lawn lit through reads green, not lime.
+ */
+const LUSH = d.vec3f(0.028, 0.082, 0.017);
+const YOUNG = d.vec3f(0.07, 0.115, 0.022);
 /** The colour of a blade over turf of colour `bare`: `shade` picks between lush and young. */
 export const bladeOf = (bare: d.v3f, dry: number, shade: number) => {
   'use gpu';
-  // Where the ground varies, blades take more of the turf's patch, so its tones read through them
-  const own = std.select(d.f32(0.3), d.f32(0.55), variety.ground);
-  const blade = std.select(std.mix(LUSH, YOUNG, shade), std.mix(LUSH_DEEP, YOUNG_DEEP, shade), variety.ground);
-  return std.mix(blade, bare, own + dry * (1 - own));
+  // Blades take much of the turf's patch, so its tones read through them
+  const own = 0.55;
+  return std.mix(std.mix(LUSH, YOUNG, shade), bare, own + dry * (1 - own));
 };
 /** Flowers' petals: cream, yellow and violet. */
 const PETALS = tgpu.const(d.arrayOf(d.vec3f, 3), [d.vec3f(0.85, 0.82, 0.7), d.vec3f(0.9, 0.6, 0.08), d.vec3f(0.45, 0.25, 0.75)]);
@@ -119,10 +117,9 @@ const BLOOMS_SEEN = 600;
  */
 export const bloomOf = (xz: d.v2f) => {
   'use gpu';
-  // Where the ground varies, a colony keeps to whole cells and thickens in steps
-  const at = std.select(xz, std.floor(xz) + 0.5, variety.ground);
-  let colony = std.saturate((perlin2d.sample(at * 0.045 + 11.3) - 0.2) * 3);
-  if (variety.ground) colony = std.floor(colony * 3 + 0.5) / 3;
+  // A colony keeps to whole cells and thickens in steps
+  const at = std.floor(xz) + 0.5;
+  const colony = std.floor(std.saturate((perlin2d.sample(at * 0.045 + 11.3) - 0.2) * 3) * 3 + 0.5) / 3;
   const hue = perlin2d.sample(at * 0.02 + 3.7);
   const petal = PETALS.$[std.select(std.select(d.u32(2), d.u32(1), hue < 0.2), d.u32(0), hue < -0.2)];
   return d.vec4f(petal, colony);
@@ -219,7 +216,7 @@ export const kept = (wavelength: number, spacing: number) => {
 };
 
 /**
- * `variety.ground`: how much of a cell `spacing` wide round `p` lies under a wood's litter, in x,
+ * How much of a cell `spacing` wide round `p` lies under a wood's litter, in x,
  * and of that under moss, in y: 0 or 1 at a column, and the shares a coarser cell covers, so each
  * level's colour holds the mean of the finer ones. Litter covers the ground where woods stand thick,
  * in patches tens of cells across broken a few cells at a time, and moss takes the damp of it.
@@ -921,7 +918,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
   const forest = (0.02 + woods * (0.65 + clumps * 0.35) * valley) * treeline * std.select(d.f32(1), 0, pond > 0) * std.select(d.f32(1), BASALT.wooded, kind === Kind.basalt);
   // A wood's turf gives way to its litter, and to moss where it lies damp
   let litter = d.vec2f();
-  if (variety.ground && kind === Kind.grass) {
+  if (kind === Kind.grass) {
     litter = floorOf(p, forest, parched, spacing);
     if (litter.x >= 0.5) kind = std.select(d.u32(Kind.podzol), d.u32(Kind.moss), litter.y >= 0.5);
   }
@@ -938,7 +935,7 @@ const groundAt = tgpu.fn([d.vec2f, d.f32], Ground)((xz, spacing) => {
 });
 
 /**
- * `variety.trees`: the stands a world point lies in, each 0 or 1 but for a cell or two at its edge,
+ * The stands a world point lies in, each 0 or 1 but for a cell or two at its edge,
  * from fields 140 to 230 cells across, so a hillside holds a few and they read from afar: in x a
  * stand of aspens turned gold, in y a deep green one, in z a light green one of young trees, and
  * in w a stand of spires.
@@ -950,9 +947,15 @@ export const standsAt = (xz: d.v2f, blur: number) => {
   // Far off, the edges' breaks fade and each edge widens to the pixel, so no stand flickers
   const broken = kept(STANDS.broken, blur);
   const edge = STANDS.edge + blur * 0.03;
-  const autumn = perlin2d.sample(p / STANDS.autumn + 41.3) + 0.3 * perlin2d.sample(p / STANDS.broken + 9.9) * broken;
-  const tone = perlin2d.sample(p / STANDS.tone + 17.9) + 0.25 * perlin2d.sample(p / STANDS.broken + 2.2) * broken;
-  const spires = perlin2d.sample(p / STANDS.spires + 61.1) + 0.25 * perlin2d.sample(p / STANDS.broken + 5.4) * broken;
+  let autumn = perlin2d.sample(p / STANDS.autumn + 41.3);
+  let tone = perlin2d.sample(p / STANDS.tone + 17.9);
+  let spires = perlin2d.sample(p / STANDS.spires + 61.1);
+  // The breaks are read only where they still show
+  if (broken > 0) {
+    autumn += 0.3 * perlin2d.sample(p / STANDS.broken + 9.9) * broken;
+    tone += 0.25 * perlin2d.sample(p / STANDS.broken + 2.2) * broken;
+    spires += 0.25 * perlin2d.sample(p / STANDS.broken + 5.4) * broken;
+  }
   const gold = std.smoothstep(0.14 - edge, 0.14 + edge, autumn);
   const spired = std.smoothstep(0.18 - edge, 0.18 + edge, spires) * (1 - gold);
   return d.vec4f(
@@ -971,7 +974,7 @@ const lumaOf = (color: d.v3f) => {
   return std.dot(color, d.vec3f(0.2126, 0.7152, 0.0722));
 };
 /**
- * `variety.trees`: a crown's colour `color` in the stands `stand`, as `standsAt` gives them, as
+ * A crown's colour `color` in the stands `stand`, as `standsAt` gives them, as
  * far as it is `broad`leaf: gold at its own lightness where aspens turn, darker in a deep stand
  * and lighter in a young one.
  */
@@ -999,12 +1002,10 @@ const standOf = (xz: d.v2f, height: number, pick: number) => {
   const broadLed = 1 - firLed - birchLed;
   let fir = firLed * 0.7 + broadLed * std.mix(0.25, 0.05, low) + birchLed * 0.05;
   let birch = firLed * 0.05 + broadLed * std.mix(0.05, 0.25, low) + birchLed * 0.7;
-  if (variety.trees) {
-    // A stand of aspens is mostly white-barked birch, with a few firs and broadleaves among them
-    const gold = standsAt(xz, d.f32(0)).x;
-    fir = std.mix(fir, 0.08, gold);
-    birch = std.mix(birch, 0.72, gold);
-  }
+  // A stand of aspens is mostly white-barked birch, with a few firs and broadleaves among them
+  const gold = standsAt(xz, d.f32(0)).x;
+  fir = std.mix(fir, 0.08, gold);
+  birch = std.mix(birch, 0.72, gold);
   let leaf = d.u32(Kind.leaf);
   if (pick < fir) leaf = Kind.fir;
   else if (pick < fir + birch) leaf = Kind.birch;
@@ -1057,22 +1058,19 @@ const zoned = (grove: d.Infer<typeof Grove>, height: number, forest: number) => 
   if (forest < 0.75 && clump && montane < 0.5 && leaf === Kind.leaf) leaf = Kind.rust;
   // The stand's height, then a cell or two either way; saplings at edges, one old tree in thirty
   const grown = 5 + 3.5 * std.smoothstep(0.15, 0.8, forest) + montane * (1 - high) - high * 2.5;
-  // Where trees vary, heights spread wider, young stands stand lower, a few broadleaves among the
-  // aspens rust, and a stand of spires takes the place of its broadleaves and firs
-  const spread = std.select(d.f32(3.5), d.f32(5.5), variety.trees);
-  let tall = std.clamp(std.round(grown + std.select(d.f32(0), 1, leaf === Kind.fir) + (grove.grain - 0.5) * spread), std.select(d.f32(5), d.f32(4), variety.trees), 9);
+  // Heights spread wide, young stands stand lower, a few broadleaves among the aspens rust, and a
+  // stand of spires takes the place of its broadleaves and firs
+  let tall = std.clamp(std.round(grown + std.select(d.f32(0), 1, leaf === Kind.fir) + (grove.grain - 0.5) * 5.5), 4, 9);
   if (grove.age < edge * 0.45) tall = 4;
   if (grove.age > 0.967 && high < 0.5) tall = 10;
-  if (variety.trees) {
-    const stand = standsAt(d.vec2f(grove.trunk), d.f32(0));
-    if (stand.z > 0.5) tall = std.max(tall - 1, 4);
-    if (stand.x > 0.5 && leaf === Kind.leaf && grove.age > 0.8) leaf = Kind.rust;
-    // Among the aspens half stand as gold spires
-    const aspen = stand.x > 0.5 && (leaf === Kind.birch || leaf === Kind.leaf) && grove.grain > 0.5;
-    if ((aspen || (stand.w > 0.5 && (leaf === Kind.leaf || leaf === Kind.fir) && grove.grain > 0.12)) && high < 0.8) {
-      leaf = Kind.leaf;
-      tall = SPIRE_ZONE;
-    }
+  const stand = standsAt(d.vec2f(grove.trunk), d.f32(0));
+  if (stand.z > 0.5) tall = std.max(tall - 1, 4);
+  if (stand.x > 0.5 && leaf === Kind.leaf && grove.age > 0.8) leaf = Kind.rust;
+  // Among the aspens half stand as gold spires
+  const aspen = stand.x > 0.5 && (leaf === Kind.birch || leaf === Kind.leaf) && grove.grain > 0.5;
+  if ((aspen || (stand.w > 0.5 && (leaf === Kind.leaf || leaf === Kind.fir) && grove.grain > 0.12)) && high < 0.8) {
+    leaf = Kind.leaf;
+    tall = SPIRE_ZONE;
   }
   return Grove({ trunk: grove.trunk, roll: grove.roll, tall: d.u32(tall), leaf, pick: grove.pick, age: grove.age, grain: grove.grain });
 };
@@ -1093,7 +1091,7 @@ export const trunkOf = tgpu.fn([d.vec2i], d.vec2i)((xz) => {
  * of size 0, 1 or 2 from `OAK_TALL`, and of a broadleaf a small giant, a grown giant or a palm.
  */
 export const OAK_TALL = 4;
-/** `variety.trees`: a spire's packed height, beside the broadleaves' recipes, and the height `zoned` marks one with. */
+/** A spire's packed height, beside the broadleaves' recipes, and the height `zoned` marks one with. */
 export const SPIRE_TALL = 10;
 const SPIRE_ZONE = 11;
 export const SMALL_GIANT_TALL = 7;
@@ -1128,7 +1126,7 @@ const [SMALL_GIANT_TOP, GIANT_TOP, PALM_TOP] = [15, 37, 15];
  */
 export const OAK_REACH = [8.5, 11, 12.5] as const;
 export const SMALL_GIANT_REACH = 6;
-/** `variety.trees`: how far a spire's crown reaches, and how high it stands far off, as the library's templates do. */
+/** How far a spire's crown reaches, and how high it stands far off, as the library's templates do. */
 export const SPIRE_REACH = 3;
 const SPIRE_TOP = 20;
 const OAK_REACHES = tgpu.const(d.arrayOf(d.f32, 3), [...OAK_REACH]);
@@ -1279,15 +1277,30 @@ export const FLOOR = d.vec3f(0.03, 0.05, 0.02);
  */
 export const treeColorOf = (kind: number, square: d.v2f) => {
   'use gpu';
+  const toned = tonedTreeColorOf(kind, square);
+  if (!standing(kind)) return toned;
+  // The grove's stand, read at its middle, so a crown takes its stand's colour on every level
+  return standColorOf(toned, standsAt(square * GROVE + GROVE / 2, d.f32(0)), broadleafOf(kind));
+};
+/** Whether `treeColorOf` gives `kind` its stand's colour. */
+export const standing = (kind: number) => {
+  'use gpu';
+  return leafy(kind) && kind !== Kind.frond;
+};
+/** How far a crown of `kind` turns gold with its stand. */
+export const broadleafOf = (kind: number) => {
+  'use gpu';
+  return std.select(d.f32(0), d.f32(1), kind === Kind.leaf || kind === Kind.birch);
+};
+/** A tree part's colour before its stand's, as `treeColorOf` starts from it. */
+export const tonedTreeColorOf = (kind: number, square: d.v2f) => {
+  'use gpu';
   if (!(leafy(kind) || kind === Kind.wood) || kind === Kind.frond) return colorOf(kind);
   randf.seed2(square + 0.5);
   const value = 1 + (randf.sample() - 0.5) * 0.24;
   const tone = perlin2d.sample((square * GROVE + SEED) / 160 + 7.7) * 0.12;
   const color = LEAVES.$[std.select(std.select(kind - Kind.fir + 1, d.u32(0), kind === Kind.leaf), d.u32(4), kind === Kind.wood)];
-  const toned = color * value * d.vec3f(1 + tone, 1, 1 - tone);
-  if (!variety.trees || kind === Kind.wood) return toned;
-  // The grove's stand, read at its middle, so a crown takes its stand's colour on every level
-  return standColorOf(toned, standsAt(square * GROVE + GROVE / 2, d.f32(0)), std.select(d.f32(0), d.f32(1), kind === Kind.leaf || kind === Kind.birch));
+  return color * value * d.vec3f(1 + tone, 1, 1 - tone);
 };
 
 /** How much darker rock `height` cells high lies in the stratum `tread` gives: from the treeline up, in bands, filtered to cells `spacing` wide. */
@@ -1298,7 +1311,7 @@ export const alpineToneOf = (height: number, tread: number, spacing: number) => 
 };
 
 /**
- * `variety.ground`: turf's tones, from the lush dark of a wood's edge to the olive of open
+ * Turf's tones, from the lush dark of a wood's edge to the olive of open
  * meadow, that it takes in patches: a few hundred cells across, then tens, then a few, each step
  * a tone of its own at a column, and the shares of them a coarser cell covers.
  */
@@ -1343,10 +1356,10 @@ export const groundColorOf = (kind: number, dry: number, forest: number, height:
     color = std.mix(color, MEADOW, std.saturate(tint * 1.6) * 0.55);
     color = std.mix(color, MOSS, std.saturate(-tint * 1.6) * 0.45);
     // The tones step the turf's colour wherever it lies, as far as it is not straw
-    if (variety.ground) color = color * std.mix(d.vec3f(1), toneOf(p, spacing) / TONE_MEAN, 1 - dry * 0.7);
+    color = color * std.mix(d.vec3f(1), toneOf(p, spacing) / TONE_MEAN, 1 - dry * 0.7);
   }
-  // Patches of their own kinds take the place of these soft overlays on turf where the ground varies
-  const soft = (kind === Kind.grass && !variety.ground) || kind === Kind.soil || kind === Kind.stone;
+  // Turf's patches are kinds of their own; soil and stone take these soft overlays
+  const soft = kind === Kind.soil || kind === Kind.stone;
   const mossy = perlin2d.sample(p / 23 + 7.1) * kept(23, spacing) + perlin2d.sample(p / 96 + 2.9) * 0.7 + (0.55 - dry) * 1.2;
   // Moss keeps to rock under the treeline
   const mossGrows = std.select(d.f32(1), 1 - std.smoothstep(ALPINE.treeline - 200, ALPINE.treeline, height), kind === Kind.stone);
@@ -1365,6 +1378,10 @@ export const groundColorOf = (kind: number, dry: number, forest: number, height:
  * scorched fringe where crowns thin, most burnt bare, the rest turned.
  */
 const BURNT = { bare: 0.22, charred: 0.45 };
+/** How far out a blast's lobes push its outline, and how far out a lobe may still scorch, in reaches. */
+const [LOBES, SCORCHES] = [0.6, 1.5];
+/** How far a blast's footprint reaches at most, in its reaches: 2D Perlin noise stays within half a root of 2. */
+export const BURNT_REACH = SCORCHES * (1 + LOBES * Math.SQRT1_2);
 /**
  * How far into a blast a point lies, before the lee of the land: its reach, how broken its edge
  * is, and whether the land 8 cells on from the burst can still move it, which `leeOf` then adds.
@@ -1386,8 +1403,8 @@ const BROWNED = d.vec3f(0.085, 0.072, 0.056);
 const burntOf = (blast: d.v4f, xz: d.v2f, spacing: number) => {
   'use gpu';
   const way = blast.yz;
-  const lobed = blast.x / (1 + 0.6 * perlin2d.sample(way * 0.7 + blast.w * 7.31));
-  if (lobed >= 1.5) return Burn({ reach: lobed, broken: 0, lee: false });
+  const lobed = blast.x / (1 + LOBES * perlin2d.sample(way * 0.7 + blast.w * 7.31));
+  if (lobed >= SCORCHES) return Burn({ reach: lobed, broken: 0, lee: false });
   const streaks = perlin2d.sample(way * 14 + lobed * 0.6 + 4.1) * 0.6 + perlin2d.sample(way * 37 + lobed * 1.2 + 9.7) * 0.4 * kept(13, spacing);
   const fields = perlin2d.sample((xz + SEED) / 60 + 3.9);
   const broken = std.smoothstep(0, 0.45, lobed);
@@ -1519,7 +1536,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   let color = groundColorOf(kind, dry, ground.forest, ground.height, centre, d.f32(spacing));
   // A far wood keeps its stand's colour, toned as its trees are, over a floor dark as their shade
   if (leafy(kind)) color = treeColorOf(kind, d.vec2f(std.bitShiftRight(grove.trunk, d.vec2u(3))));
-  const floored = variety.ground && (kind === Kind.grass || kind === Kind.podzol || kind === Kind.moss);
+  const floored = kind === Kind.grass || kind === Kind.podzol || kind === Kind.moss;
   if (floored) {
     // Turf darkens in a wood's shade less, its litter and moss carrying the dark; a coarse cell
     // takes each in the share it covers
@@ -1527,7 +1544,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
     const litter = groundColorOf(Kind.podzol, dry, ground.forest, ground.height, centre, d.f32(spacing));
     const moss = groundColorOf(Kind.moss, dry, ground.forest, ground.height, centre, d.f32(spacing));
     color = std.mix(turf, std.mix(litter, moss, ground.floor.y), ground.floor.x);
-  } else if (kind === Kind.grass || kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
+  } else if (kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
   if (burnt < 1.1 && !crowned && ground.pond === 0) color = heatOf(burnt, color);
   return Cell({
     column: height | (kind << KIND_SHIFT) | (d.u32(dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),

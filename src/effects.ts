@@ -240,6 +240,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     get smoky() {
       return compiled && clockTime <= Math.max(heavyUntil, dustUntil);
     },
+    /** Whether a big charge's plume shows this frame. */
+    get plumy() {
+      return compiled && plumes.shown;
+    },
     /** The air rushing past the eye, drawn over the finished picture. */
     overlay: winds.drawing,
 
@@ -370,7 +374,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       const pass = frame.encoder.beginComputePass();
       const systems = compiled && clockTime <= heavyUntil ? withShells : ordinary;
       for (const system of systems) system.spawn(pass);
-      for (let steps = sim.advance(frame.dt); steps > 0; steps--) {
+      for (let steps = sim.update(frame.dt); steps > 0; steps--) {
         for (const system of systems) system.step(pass);
       }
       for (const system of systems) system.compact(pass, sim.ahead);

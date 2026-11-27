@@ -6,7 +6,7 @@ import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STO
 import { WET } from './fluid.ts';
 import { columnAt, GROVE, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
-import { groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
+import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
 
 /** Words of voxels the cells set in a frame can patch at once. */
 const EDITS = 1 << 17;
@@ -49,10 +49,16 @@ const WATER_ONLY = 1 << 8;
 const LISTED = 1 << 16;
 /** Awake tiles bedded in a frame at most. */
 const BEDS = 128;
-const BedJob = d.struct({ tile: d.vec2i, index: d.i32, fill: d.u32, slots: d.vec2u, neighbours: d.vec4u });
+/**
+ * The columns the land's lays wider than a tile sweep in a frame at most, past their first: a burst
+ * of edits lays the far levels, which wait for edits anyway, over the frames after.
+ */
+const SWEPT = 1 << 15;
+const BedJob = d.struct({ tile: d.vec2i, index: d.i32, fill: d.u32, slots: d.vec2u, known: d.u32, neighbours: d.vec4u });
 const BED_WORDS = d.sizeOf(BedJob) / 4;
 const BED_SLOTS = d.memoryLayoutOf(BedJob, (job) => job.slots).offset / 4;
 const BED_NEIGHBOURS = d.memoryLayoutOf(BedJob, (job) => job.neighbours).offset / 4;
+const BED_KNOWN = d.memoryLayoutOf(BedJob, (job) => job.known).offset / 4;
 /**
  * A derived column's bit set where the edits changed it, where the generated top lies in it, and
  * where the depth of a pond the generator lays over that top does.
@@ -148,8 +154,17 @@ export function create(
   const lists = root.createBuffer(d.arrayOf(d.u32, LISTED)).$usage('storage');
   /** Beside each tile's slot in `lists`, the slot of the water it holds, or `SHUT` where it holds the generator's. */
   const poolLists = root.createBuffer(d.arrayOf(d.u32, LISTED)).$usage('storage');
-  /** Each bed job's tile, awake index and whether it takes the generator's water, then its derived slot and its water's slot. */
+  /**
+   * Each bed job's tile, awake index and whether it takes the generator's water, then its derived
+   * slot and its water's slot, and whether its index was bedded as its tile before.
+   */
   const bedJobs = root.createBuffer(d.arrayOf(BedJob, BEDS)).$usage('storage');
+  /**
+   * Each awake index's rim cells as generated, as its tile was last bedded: their shaped height
+   * and still surface, or -1 for none. The generator never changes them, so a tile bedded again
+   * reads them, and its sea sides, rather than generating them again.
+   */
+  const madeRims = root.createMutable(d.arrayOf(d.vec2f, AWAKE * 4 * SIDE));
   /** A bit for each map cell whose word an edit laid this frame, for `lookRuns` to give its look. */
   const relooks = root.createMutable(d.arrayOf(d.atomic(d.u32), (LEVELS * SPAN * SPAN) / 32));
   const bedding = bedJobs.as('readonly');
@@ -463,6 +478,26 @@ export function create(
     'use gpu';
     const slot = listed.$[list + (z >>> SIDE_SHIFT) * n + (x >>> SIDE_SHIFT)];
     return std.select(slot * COLUMNS + (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1)), SHUT, slot === SHUT);
+  };
+  /**
+   * The `j`th column a lay job's cell `side` columns wide sweeps, in its square `n` tiles a side:
+   * tile by tile where the cell covers more than one.
+   */
+  const sweptAt = (j: number, side: number, n: number) => {
+    'use gpu';
+    if (n === 1) return d.vec2u(j % side, std.intdiv(j, side));
+    const tile = j >>> (2 * SIDE_SHIFT);
+    return d.vec2u((tile % n) * SIDE + (j & (SIDE - 1)), std.intdiv(tile, n) * SIDE + ((j >>> SIDE_SHIFT) & (SIDE - 1)));
+  };
+  /**
+   * How many columns the `j`th a lay job sweeps stands for: in a cell over many tiles, the first
+   * column of a tile with none derived stands for its every column, all the generated one, and its
+   * others for none.
+   */
+  const sweptWeight = (list: number, n: number, j: number) => {
+    'use gpu';
+    if (n === 1 || listed.$[list + (j >>> (2 * SIDE_SHIFT))] !== SHUT) return d.u32(1);
+    return std.select(d.u32(0), d.u32(COLUMNS), (j & (COLUMNS - 1)) === 0);
   };
   /** The derived column `x, z` columns into a lay job's square, or 0 where none is. */
   const derivedIn = (list: number, n: number, x: number, z: number) => {
@@ -903,19 +938,23 @@ export function create(
       if (side === 3) past = d.vec2i(k, -1);
       const cell = job.tile * SIDE + past;
       // The generated columns it reads, from one call of the generator: its cell's still water, the
-      // cell's in each of the four tiles beside it, and a rim cell's and its neighbours'
+      // cells of the four tiles beside it, and a rim cell's and its neighbours'. Each 32 threads take
+      // a side's 32 cells a round, a side a round, and pass over a side found to hold land
       let still = d.u32(0);
-      let landed = d.u32(0);
       let around = Around();
       for (let n = 0; n < 10; n++) {
         if (n === 0 && job.fill === 0) continue;
-        if (n > 0 && job.index < 0) break;
+        if (n > 0 && (job.index < 0 || job.known !== 0)) break;
         if (n > 4 && lid >= 4 * SIDE) break;
-        const beside = (job.tile + SIDES.$[d.u32(std.clamp(n - 1, 0, 3))]) * SIDE + local;
+        const round = d.u32(std.clamp(n - 1, 0, 3));
+        const way = ((lid >>> 5) + round) & 3;
+        if (n > 1 && n < 5 && ((std.atomicLoad(landSides.$) >>> way) & 1) !== 0) continue;
+        const at = (lid & 31) + 32 * ((lid >>> 7) + 2 * round);
+        const beside = (job.tile + SIDES.$[way]) * SIDE + d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
         const made = generated(std.select(std.select(besideAt(cell, n - 5), beside, n < 5), job.tile * SIDE + local, n === 0));
         if (n === 0) still = made.y;
         else if (n < 5) {
-          if (made.y !== SEA || heightOf(made.x) >= SEA) landed |= d.u32(1) << d.u32(n - 1);
+          if (made.y !== SEA || heightOf(made.x) >= SEA) std.atomicOr(landSides.$, d.u32(1) << way);
         } else around = takenInto(around, n - 5, made);
       }
       if (job.fill !== 0) {
@@ -931,12 +970,15 @@ export function create(
       if (job.index < 0) return;
       const index = d.u32(job.index);
       beds.$[index * COLUMNS + lid] = bedOf(column, slots.x * COLUMNS + lid);
-      if (landed !== 0) std.atomicOr(landSides.$, landed);
       std.workgroupBarrier();
-      if (lid === 0) seaTiles.$[index] = ~std.atomicLoad(landSides.$) & 15;
+      if (lid === 0 && job.known === 0) seaTiles.$[index] = ~std.atomicLoad(landSides.$) & 15;
       if (lid >= 4 * SIDE) return;
-      const made = around.made;
-      let height = d.f32(heightOf(shapedFrom(made.x, around.beside, cell)));
+      const rim = index * 4 * SIDE + lid;
+      if (job.known === 0) {
+        const made = around.made;
+        madeRims.$[rim] = d.vec2f(d.f32(heightOf(shapedFrom(made.x, around.beside, cell))), std.select(-1, stillOf(made.y), made.y > 0));
+      }
+      let height = madeRims.$[rim].x;
       // An edited tile past the side is judged by its derived bed, awake or asleep
       const near = job.neighbours[side];
       if (near !== SHUT) {
@@ -944,7 +986,7 @@ export function create(
         const at = d.u32(near) * COLUMNS + d.u32(there);
         height = bedOf(derived.$[at], at);
       }
-      rims.$[index * 4 * SIDE + lid] = d.vec2f(height, std.select(height, std.max(stillOf(made.y), height), made.y > 0));
+      rims.$[rim] = d.vec2f(height, std.max(madeRims.$[rim].y, height));
     }),
   });
 
@@ -955,6 +997,8 @@ export function create(
   /** The height its sweep stands at, or -1 once it is done, and whether any of its columns has a list. */
   const standing = tgpu.workgroupVar(d.arrayOf(d.i32, MOST));
   const holding = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  /** How many of its columns a cell wider than a tile takes as generated. */
+  const generatedCount = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
   /**
    * The band it measures this step, from x up to y between the open stretches from z and from w, or
    * x of -1; the sums of its columns' tops and bottoms there and their count; and the votes of their
@@ -1131,12 +1175,20 @@ export function create(
       const cell = std.bitShiftRight(least + d.vec2i(corner) - origin, d.vec2u(level));
       const inside = std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN)));
       if (lid === 0 && level > 4) generatedWord.$ = columnAt(least, d.i32(side), blastedAt(d.vec2f(least) + d.f32(side) * 0.5)).column;
+      const coarse = level > 4;
       for (let j = m; j < footprint; j += group) {
-        if (sourceIn(list, n, corner.x + j % side, corner.y + std.intdiv(j, side), d.u32(0), false).x !== 0) std.atomicOr(holding.$[c], 1);
+        const weight = sweptWeight(list, n, j);
+        if (weight === 0) continue;
+        const column = corner + sweptAt(j, side, n);
+        const at = pooledIn(list, n, column.x, column.y);
+        if (at !== SHUT && derived.$[LISTS + at] !== 0) std.atomicOr(holding.$[c], 1);
+        if (coarse && (at === SHUT || (derived.$[at] & EDITED) === 0)) std.atomicAdd(generatedCount.$[c], weight);
       }
       std.workgroupBarrier();
       const prior = generatedWord.$;
-      const coarse = level > 4;
+      // Where most of a cell's columns are the generated one, it alone is solid where the cell is, so
+      // the sweep stops only where it changes; the bands kept still measure every column
+      const generatedMost = 2 * std.atomicLoad(generatedCount.$[c]) > footprint;
       const lists = inside && std.atomicLoad(holding.$[c]) !== 0;
       let block = d.u32(0);
       let found = d.u32(0);
@@ -1168,8 +1220,13 @@ export function create(
           const at = standing.$[c];
           if (at >= 0) {
             for (let j = m; j < footprint; j += group) {
-              const probed = probe(sourceIn(list, n, corner.x + j % side, corner.y + std.intdiv(j, side), prior, coarse), at);
-              if (probed.x !== 0) std.atomicAdd(covered.$[c], 1);
+              const weight = sweptWeight(list, n, j);
+              if (weight === 0) continue;
+              const column = corner + sweptAt(j, side, n);
+              const source = sourceIn(list, n, column.x, column.y, prior, coarse);
+              if (generatedMost && (source.x !== 0 || source.y !== prior)) continue;
+              const probed = probe(source, at);
+              if (probed.x !== 0) std.atomicAdd(covered.$[c], weight);
               std.atomicMin(changes.$[c], d.u32(probed.y));
             }
           }
@@ -1196,13 +1253,16 @@ export function create(
           const band = measured.$[c];
           if (emitting && band.x >= 0) {
             for (let j = m; j < footprint; j += group) {
-              const reached = reaching(sourceIn(list, n, corner.x + j % side, corner.y + std.intdiv(j, side), prior, coarse), band.xy);
+              const weight = sweptWeight(list, n, j);
+              if (weight === 0) continue;
+              const column = corner + sweptAt(j, side, n);
+              const reached = reaching(sourceIn(list, n, column.x, column.y, prior, coarse), band.xy);
               if (reached.x < 0) continue;
-              std.atomicAdd(sums.$[c * 3], d.u32(std.clamp(reached.z, band.x + 1, band.w)));
-              std.atomicAdd(sums.$[c * 3 + 1], d.u32(std.clamp(reached.x, band.z, band.y - 1)));
-              std.atomicAdd(sums.$[c * 3 + 2], 1);
-              std.atomicAdd(votes.$[c * 32 + (d.u32(reached.w) >>> 1)], d.u32(1) << ((d.u32(reached.w) & 1) * 16));
-              std.atomicAdd(votes.$[c * 32 + 16 + (d.u32(reached.y) >>> 1)], d.u32(1) << ((d.u32(reached.y) & 1) * 16));
+              std.atomicAdd(sums.$[c * 3], weight * d.u32(std.clamp(reached.z, band.x + 1, band.w)));
+              std.atomicAdd(sums.$[c * 3 + 1], weight * d.u32(std.clamp(reached.x, band.z, band.y - 1)));
+              std.atomicAdd(sums.$[c * 3 + 2], weight);
+              std.atomicAdd(votes.$[c * 32 + (d.u32(reached.w) >>> 1)], weight << ((d.u32(reached.w) & 1) * 16));
+              std.atomicAdd(votes.$[c * 32 + 16 + (d.u32(reached.y) >>> 1)], weight << ((d.u32(reached.y) & 1) * 16));
             }
           }
           std.workgroupBarrier();
@@ -1441,6 +1501,8 @@ export function create(
   }
   /** The awake tiles to bed by index, each one's key; those bedded this frame; the tiles edited. */
   const bedQueue = new Map<number, number>();
+  /** The tile each awake index was last bedded as, whose generated rims and sea sides it keeps. */
+  const beddedAs = new Map<number, number>();
   let bedded: [number, number][] = [];
   let edited: number[] = [];
   /** Whether any column was ever derived, so blocks may wait to be recycled. */
@@ -1652,10 +1714,12 @@ export function create(
       // Each place with its tiles' slots, deriving the tiles that changed or left the pool
       const lays: Lay[] = [];
       let listing = 0;
+      let swept = 0;
       waiting = [];
       for (const place of places.values()) {
         const n = Math.max(1, (1 << place.level) / SIDE);
-        if (lays.length === LAYS || listing + n * n > LISTED) {
+        const sweeps = n > 1 && !place.water ? 1 << (2 * place.level) : 0;
+        if (lays.length === LAYS || listing + n * n > LISTED || (sweeps > 0 && swept > 0 && swept + sweeps > SWEPT)) {
           waiting.push(place);
           continue;
         }
@@ -1679,6 +1743,7 @@ export function create(
         layWords.set([place.level | (place.water ? WATER_ONLY : 0), place.x, place.z, listing], lays.length * 4);
         lays.push(place);
         listing += n * n;
+        swept += sweeps;
       }
 
       // The awake tiles to bed, each derived as it now is
@@ -1734,7 +1799,9 @@ export function create(
         bedWords[at + BED_SLOTS] = slot;
         bedWords[at + BED_SLOTS + 1] = waterSlots.get(key)!.slot;
         bedWords.set(near, at + BED_NEIGHBOURS);
+        bedWords[at + BED_KNOWN] = Number(index >= 0 && beddedAs.get(index) === key);
         if (index < 0) return;
+        beddedAs.set(index, key);
         bedQueue.delete(index);
         bedded.push([index, key]);
         if (fill) fills.push(key);
@@ -1861,6 +1928,14 @@ export function create(
       const key = tileKey(bx, bz);
       waterSlots.get(key)!.filled = true;
       watered.add(key);
+    },
+
+    relay(level, x0, z0, x1, z1) {
+      const side = Math.max(SIDE, 1 << level);
+      tilesWithin(x0, z0, x1, z1, (_key, bx, bz) => {
+        const [x, z] = [Math.floor((bx * SIDE) / side) * side, Math.floor((bz * SIDE) / side) * side];
+        waiting.push({ level, x, z, water: false });
+      });
     },
 
     regenerated(x0, z0, x1, z1) {

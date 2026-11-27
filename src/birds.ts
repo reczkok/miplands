@@ -14,9 +14,9 @@ const BANK = 0.42;
 
 /** A dark bird against the sky, its back a little lighter. */
 const Bird = instances.define('Bird', {
-  material: (point) => {
+  material: (pixel) => {
     'use gpu';
-    return materials.matte(d.vec3f(0.05, 0.045, 0.04) + d.vec3f(0.03, 0.025, 0.02) * point.normal.y);
+    return materials.matte(d.vec3f(0.05, 0.045, 0.04) + d.vec3f(0.03, 0.025, 0.02) * pixel.point.normal.y);
   },
 });
 

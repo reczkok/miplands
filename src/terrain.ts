@@ -2,13 +2,12 @@ import { cameras, pipelines, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
 import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, turfy, VOLUME, woody } from './cells.ts';
-import { variety } from './variety.ts';
 import { perlin2d } from '@typegpu/noise';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
 import { VIEW, WATER } from './reach.ts';
 import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
-import { ALPINE, bareSlopeAt, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
+import { ALPINE, bareSlopeAt, BURNT_REACH, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
 /** Tiles whose water the GPU keeps: 8 MiB, and as much again for their water at rest. */
 export const POOLS = 8192;
@@ -43,6 +42,8 @@ export const RESERVED = 512;
 export const AWAKE = 512 * WATER;
 /** Clipmap levels: level `k` holds a column every `2 ** k` cells. */
 export const LEVELS = 8;
+/** The levels whose columns rise to the crowns of trees, a bit each: those wider than a grove's spacing, as level `k` is `2 ** k` cells wide. */
+export const CROWNED = ((1 << LEVELS) - 1) & ~(GROVE * 2 - 1);
 /** Cells along a level's side, wider with the reach the page loaded with. */
 export const SPAN = 256 * VIEW;
 /** Rows of a level's map whose changed words `record` reports together, a bit each. */
@@ -126,6 +127,8 @@ const Where = d.struct({
   kept: d.arrayOf(d.vec4i, LEVELS),
   /** For each level, the columns that fill again as the edits over them changed, from x and y to z and w. */
   redone: d.arrayOf(d.vec4i, LEVELS),
+  /** For each level, the columns that fill again as a burn changed them, from x and y to z and w. */
+  burned: d.arrayOf(d.vec4i, LEVELS),
   /** A bit per level whose map fills this frame. */
   moved: d.u32,
   /** The height of the volume's lowest layer. */
@@ -221,6 +224,8 @@ export interface Editor {
   raisedWithin(x0: number, z0: number, x1: number, z1: number): number;
   /** Takes the land generated from `x0, z0` up to `x1, z1` to have changed, as a blast burns it. */
   regenerated(x0: number, z0: number, x1: number, z1: number): void;
+  /** Lays the edited tiles within the world's cells `x0, z0` to `x1, z1` over `level`'s map again at the next upload, as its columns fill again. */
+  relay(level: number, x0: number, z0: number, x1: number, z1: number): void;
   /**
    * The slot in the terrain's pools of the water of the tile at `bx, bz` in tiles, once the GPU
    * has written all its depths, or -1 where it holds the generator's: a slot claimed and not yet
@@ -300,7 +305,7 @@ export const groundKind = tgpu.fn([d.u32, d.i32], d.u32)((surface, depth) => {
   return std.select(d.u32(Kind.soil), d.u32(Kind.sand), surface === Kind.sand);
 });
 
-/** `variety.ground`: the slopes, in cells per cell, over which turf wears to coarse dirt and to gravel, ragged by `ragged` either way. */
+/** The slopes, in cells per cell, over which turf wears to coarse dirt and to gravel, ragged by `ragged` either way. */
 const SLOPES = { coarse: 1.7, gravel: 2.6, ragged: 0.8 };
 
 /**
@@ -324,14 +329,14 @@ export const shapedColumn = (column: number, around: d.v4i, drop: number, xz: d.
   }
   // Where the ground varies, open turf on a slope wears to coarse dirt, and steeper to gravel, in
   // patches; a tree on it stands
-  if (variety.ground && kind === Kind.grass && laid === kind) {
+  if (kind === Kind.grass && laid === kind) {
     const patches = perlin2d.sample(xz / 19 + 2.7);
     if (steep > SLOPES.coarse + SLOPES.ragged * patches) laid = Kind.coarse;
     if (steep > SLOPES.gravel + SLOPES.ragged * 0.6 * patches) laid = Kind.gravel;
     if (laid !== kind) return (column & ~(d.u32(KIND_MASK) << KIND_SHIFT)) | (laid << KIND_SHIFT);
   }
   if (laid === kind) return column;
-  return (column & (HEIGHT_MASK | (DRY_MASK << DRY_SHIFT))) | (laid << KIND_SHIFT);
+  return (column & d.u32(HEIGHT_MASK | (DRY_MASK << DRY_SHIFT))) | (laid << KIND_SHIFT);
 };
 
 /**
@@ -560,6 +565,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     const at = d.vec2i(column);
     const redone = where.$.redone[level];
     if (std.all(std.ge(at, redone.xy)) && std.all(std.lt(at, redone.zw))) return true;
+    const burned = where.$.burned[level];
+    if (std.all(std.ge(at, burned.xy)) && std.all(std.lt(at, burned.zw))) return true;
     if (((where.$.moved >>> d.u32(level)) & 1) === 0) return false;
     const kept = where.$.kept[level];
     return std.any(std.lt(at, kept.xy)) || std.any(std.ge(at, kept.zw));
@@ -752,13 +759,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   });
 
   /**
-   * The volume's cells as last generated, before the bricks, so a move of level 0 that keeps the
-   * floor takes the cells it keeps from here and generates only the slab it uncovered.
+   * The volume's cells as last generated, before the bricks, so a move of level 0 or of the floor
+   * takes the cells it keeps from here and generates only the slabs it uncovered.
    */
   const generated = root.createBuffer(d.arrayOf(d.u32, (VOLUME * VOLUME * STOREYS) / 4)).$usage('storage');
   const generatedBefore = generated.as('readonly');
-  /** How far the volume moved since it was generated, in words along x and rows along z. */
-  const slide = root.createUniform(d.vec2i);
+  /** How far the volume moved since it was generated, in words along x, rows along z and storeys up. */
+  const slide = root.createUniform(d.vec3i);
   const scrollVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 8, 8],
@@ -766,13 +773,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     })(({ id, wid, lid }) => {
       'use gpu';
       // Only a workgroup with words the move uncovered generates any, and reads the oaks for them
-      const first = d.vec2i(d.i32(wid.x * 4), d.i32(wid.y * 8)) + slide.$;
-      if (std.any(std.lt(first, d.vec2i())) || first.x + 4 > ROW || first.y + 8 > VOLUME) gatherOaks(wid, lid);
+      const first = d.vec3i(d.i32(wid.x * 4), d.i32(wid.y * 8), d.i32(wid.z * 8)) + slide.$;
+      if (std.any(std.lt(first, d.vec3i())) || first.x + 4 > ROW || first.y + 8 > VOLUME || first.z + 8 > STOREYS) gatherOaks(wid, lid);
       std.workgroupBarrier();
       if (id.x >= ROW || id.y >= VOLUME || id.z >= STOREYS) return;
-      const from = d.vec2i(id.xy) + slide.$;
+      const from = d.vec3i(id) + slide.$;
       let word = d.u32(0);
-      if (from.x >= 0 && from.y >= 0 && from.x < ROW && from.y < VOLUME) word = generatedBefore.$[d.u32(from.x) + ROW * (d.u32(from.y) + VOLUME * id.z)];
+      if (std.all(std.ge(from, d.vec3i())) && from.x < ROW && from.y < VOLUME && from.z < STOREYS) word = generatedBefore.$[d.u32(from.x) + ROW * (d.u32(from.y) + VOLUME * d.u32(from.z))];
       else word = generatedWord(id);
       cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = word;
       if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(where.$.levels[0].xy + MARGIN, where.$.floor, 0);
@@ -990,8 +997,17 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const filled = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
   const kept = Array.from({ length: LEVELS }, () => d.vec4i());
   const redone = Array.from({ length: LEVELS }, () => d.vec4i());
+  const burned = Array.from({ length: LEVELS }, () => d.vec4i());
   /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
   let forced = 0;
+  /**
+   * Levels a burn fills again at the next frame, a bit each, and of each the world's cells round
+   * the footprints that came or went, from x and z to x and z. A burn changes the land's kinds,
+   * trees and looks, and the coarse levels' heights where crowns burn off, never the ground or
+   * its water, so only those columns fill and only what reads them follows.
+   */
+  let burning = 0;
+  const burnRects = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
   /** How many times the grounds were raised, which the water's spaces follow. */
   let raised = 0;
 
@@ -1075,6 +1091,31 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
    * column's neighbours, clamped at the map's edge, so a level fills again the columns its move
    * uncovered, the old edge beside them, and the new edge across. Level 0's base scrolls with it.
    */
+  /**
+   * Sets each level's `burned` columns: those round the footprints a burn left in `levels`, a
+   * column more each way for shaping, and nothing for the rest; adds them to the cells whose
+   * faces list again. Returns a bit for each level whose map holds any.
+   */
+  function burnColumns(levels: number) {
+    if (!editor) counts.touched.fill(0);
+    let burnt = 0;
+    for (let level = 0; level < LEVELS; level++) {
+      const [origin, cells, rect] = [origins[level]!, burned[level]!, burnRects[level]!];
+      cells.x = cells.y = cells.z = cells.w = 0;
+      if (((levels >> level) & 1) === 0) continue;
+      const cellOf = (along: number, from: number, round: (n: number) => number, out: number) => Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
+      const [x0, z0, x1, z1] = [cellOf(rect[0]!, origin.x, Math.floor, -1), cellOf(rect[1]!, origin.y, Math.floor, -1), cellOf(rect[2]!, origin.x, Math.ceil, 1), cellOf(rect[3]!, origin.y, Math.ceil, 1)];
+      rect.splice(0, 4, Infinity, Infinity, -Infinity, -Infinity);
+      if (x0 >= x1 || z0 >= z1) continue;
+      [cells.x, cells.y, cells.z, cells.w] = [x0, z0, x1, z1];
+      burnt |= 1 << level;
+      const [at, touched] = [level * 4, counts.touched];
+      const none = touched[at]! >= touched[at + 2]!;
+      touched.set(none ? [x0, z0, x1, z1] : [Math.min(touched[at]!, x0), Math.min(touched[at + 1]!, z0), Math.max(touched[at + 2]!, x1), Math.max(touched[at + 3]!, z1)], at);
+    }
+    return burnt;
+  }
+
   function scroll(frame: Frame, moved: number, whole: number) {
     const raw = root.unwrap(frame.encoder);
     const shifts: [level: number, shift: number][] = [];
@@ -1230,8 +1271,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      * stale, `moved`, a bit for each level that followed the eye, and `wet`, a bit for each level
      * whose water words changed, as rings are numbered, `strips`, of each level that did not move,
      * the strips of its map those words changed in, `edited`, whether edits or a shape that
-     * landed changed the land itself, and `touched`, the cells of each level the lays laid land
-     * over, as `Edits` has them.
+     * landed changed the land itself, `patched`, whether edits filled any map's columns again,
+     * `touched`, the cells of each level the lays laid land over or a burn filled again, as
+     * `Edits` has them, and `burnt`, a bit for each level a burn filled columns of again.
      */
     record(frame: Frame, x: number, y: number, z: number) {
       editor?.take();
@@ -1251,25 +1293,32 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
           asked.splice(0, 4, Infinity, Infinity, -Infinity, -Infinity);
         });
       }
+      const burns = burning;
+      burning = 0;
       const whole = forced;
       const moved = follow(x, z) | whole;
       forced = 0;
-      // The volume fills again as level 0 moves or as its floor does
-      const shifted = rise(y, origins[0]!.x + MARGIN, origins[0]!.y + MARGIN) || (moved & 1) !== 0;
+      // The volume fills again as level 0 moves, as its floor does or where a burn meets it
+      const [vx, vz] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
+      const scorched = burnRects[0]!;
+      const burnsVolume = (burns & 1) !== 0 && scorched[0]! < vx + VOLUME && scorched[2]! > vx && scorched[1]! < vz + VOLUME && scorched[3]! > vz;
+      const shifted = rise(y, vx, vz) || (moved & 1) !== 0 || burnsVolume;
       const edited = editor?.changed() ?? false;
-      if (moved === 0 && !shifted && !edited) {
+      if (moved === 0 && !shifted && !edited && !burns) {
         editor?.capture(frame);
         far.capture(frame);
-        return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, scrolled: 0, touched: untouched };
+        return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, patched: false, scrolled: 0, touched: untouched, burnt: 0 };
       }
 
       if (moved) scroll(frame, moved, whole);
+      for (let level = 0; level < LEVELS; level++) if ((burns >> level) & 1) editor?.relay(level, ...(burnRects[level]! as [number, number, number, number]));
       editor?.upload(origins, kept, redone, floor, moved, shifted, counts);
-      where.write({ levels: origins, kept, redone, moved, floor, edits: counts.edits });
+      const burnt = burnColumns(burns);
+      where.write({ levels: origins, kept, redone, burned, moved, floor, edits: counts.edits });
 
       let pass = frame.encoder.beginComputePass();
-      if (moved || counts.patches) {
-        const count = !tiled || whole || counts.patches || counts.edits || counts.landed ? 0 : uploadTiles(moved);
+      if (moved || counts.patches || burnt) {
+        const count = !tiled || whole || counts.patches || counts.edits || counts.landed || burnt ? 0 : uploadTiles(moved);
         if (count) {
           fillTiles.with(pass).dispatchWorkgroups(count);
           shapeTiles.with(pass).dispatchWorkgroups(count);
@@ -1279,16 +1328,16 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         }
       }
       if (shifted || counts.refill) {
-        // A move that keeps the floor and the land as generated slides the cells it keeps
+        // A move that keeps the land as generated slides the cells it keeps
         const [x, z] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
-        const [dx, dz] = [x - generatedAt[0]!, z - generatedAt[1]!];
-        const slid = tiled && floor === generatedAt[2] && (whole & 1) === 0 && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME;
+        const [dx, dz, dy] = [x - generatedAt[0]!, z - generatedAt[1]!, floor - generatedAt[2]!];
+        const slid = tiled && (whole & 1) === 0 && !burnsVolume && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME && Math.abs(dy) < STOREYS;
         if (slid) {
-          slide.write(d.vec2i(dx / 4, dz));
+          slide.write(d.vec3i(dx / 4, dz, dy));
           scrollVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
         } else fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
         pass.end();
-        if (!slid || dx !== 0 || dz !== 0) root.unwrap(frame.encoder).copyBufferToBuffer(root.unwrap(volume), 16, root.unwrap(generated), 0, VOLUME * VOLUME * STOREYS);
+        if (!slid || dx !== 0 || dz !== 0 || dy !== 0) root.unwrap(frame.encoder).copyBufferToBuffer(root.unwrap(volume), 16, root.unwrap(generated), 0, VOLUME * VOLUME * STOREYS);
         generatedAt.splice(0, 3, x, z, floor);
         if (shifted) editor?.copy(frame);
         pass = frame.encoder.beginComputePass();
@@ -1302,23 +1351,26 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       pass.end();
       editor?.capture(frame);
       // The CPU's copy follows the maps as they move and as edits are laid over them
-      if (moved || counts.patches) {
+      if (moved || counts.patches || burnt) {
         for (let level = 0; level < LEVELS; level++) {
           const [origin, redo, asked] = [origins[level]!, redone[level]!, patchedAsked[level]!];
           farAsked[level]![0] = origin.x;
           farAsked[level]![1] = origin.y;
-          if (!counts.patches || redo.x >= redo.z || redo.y >= redo.w) continue;
-          const [x0, z0, x1, z1] = [origin.x + (redo.x << level), origin.y + (redo.y << level), origin.x + (redo.z << level), origin.y + (redo.w << level)];
-          asked.splice(0, 4, Math.min(asked[0]!, x0), Math.min(asked[1]!, z0), Math.max(asked[2]!, x1), Math.max(asked[3]!, z1));
+          for (const rect of [counts.patches ? redo : undefined, (burnt >> level) & 1 ? burned[level]! : undefined]) {
+            if (!rect || rect.x >= rect.z || rect.y >= rect.w) continue;
+            const [x0, z0, x1, z1] = [origin.x + (rect.x << level), origin.y + (rect.y << level), origin.x + (rect.z << level), origin.y + (rect.w << level)];
+            asked.splice(0, 4, Math.min(asked[0]!, x0), Math.min(asked[1]!, z0), Math.max(asked[2]!, x1), Math.max(asked[3]!, z1));
+          }
         }
         refilledAsked |= whole;
         far.request();
       }
       far.capture(frame);
 
-      // A ring is stale when its level moved or a shape landed, and the rings that slide to the
-      // coarser maps (levels 0–2, and level 3 under them) when an edit patched a map
-      const rings = counts.landed ? ((1 << LEVELS) - 1) << 1 : (moved << 1) | (counts.patches ? 0b11110 : 0);
+      // A ring is stale when its level moved. A patched map or a shape that landed lists none again
+      // whole: the lays that lay the edits over the columns filled again list their rings' tiles
+      // again, and the finer rings' tiles under them, which read their parents' tops
+      const rings = moved << 1;
       // The levels whose water words changed: those that moved, every one where edits fill the maps
       // again, and those the lays that ran laid
       const wet = (moved << 1) | (counts.patches ? ((1 << LEVELS) - 1) << 1 : 0) | (counts.laid << 1);
@@ -1329,7 +1381,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const keep = kept[level]!;
         if (!(keep.x < keep.z && keep.y < keep.w)) scrolled &= ~(1 << level);
       }
-      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, scrolled, touched: counts.touched };
+      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, patched: counts.patches > 0, scrolled, touched: counts.touched, burnt };
     },
 
     /**
@@ -1381,8 +1433,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
 
     /**
      * Burns big blasts' footprints, up to `BLASTS` of them, into the land: the levels that hold a
-     * footprint that came or went since the last burn, and the volume with level 0, fill again at
-     * the next frame.
+     * footprint that came or went since the last burn fill again at the next frame over the
+     * footprint's columns, and the volume where it meets the footprint.
      */
     burn(sites: readonly Burn[]) {
       const held = sites.slice(-BLASTS);
@@ -1390,12 +1442,16 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const changed = [...held.filter((site) => !burnt.some((was) => same(was, site))), ...burnt.filter((was) => !held.some((site) => same(was, site)))];
       burnt = held;
       blasts.write({ count: held.length, sites: Array.from({ length: BLASTS }, (_, n) => (held[n] ? d.vec4f(held[n].x, held[n].z, held[n].reach, held[n].seed) : d.vec4f())) });
-      for (const { x, z, reach } of changed) {
+      for (const site of changed) {
+        const [x, z, reach] = [site.x, site.z, Math.ceil(site.reach * BURNT_REACH)];
         editor?.regenerated(x - reach, z - reach, x + reach, z + reach);
         for (let level = 0; level < LEVELS; level++) {
           const half = (SPAN / 2) << level;
           const [cx, cz] = centres[level]!;
-          if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) < half + reach) forced |= 1 << level;
+          if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) >= half + reach) continue;
+          burning |= 1 << level;
+          const rect = burnRects[level]!;
+          rect.splice(0, 4, Math.min(rect[0]!, x - reach), Math.min(rect[1]!, z - reach), Math.max(rect[2]!, x + reach), Math.max(rect[3]!, z + reach));
         }
       }
     },

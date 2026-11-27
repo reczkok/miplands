@@ -7,8 +7,8 @@ import { outputPath, place, savePng, pixelsOf, stage } from './shoot.ts';
 
 /**
  * The share of each top kind in the volume's middle, 96 cells a side, round each of the views
- * `ONLY` names, or under-canopy and forest-edge: how `?variety=` lays the ground where it is shot.
- * Writes `variety/<VARIETY>/kinds.txt`.
+ * `ONLY` names, or under-canopy and forest-edge: how the ground is laid where it is shot.
+ * Writes `variety/kinds.txt`.
  */
 const NAMES = Object.fromEntries(Object.entries(Kind).map(([name, kind]) => [kind, name]));
 
@@ -35,12 +35,12 @@ it('counts the ground kinds round the views', async () => {
       shot.destroy();
     }
   }
-  writeFileSync(outputPath(`variety/${process.env.VARIETY ?? 'base'}/kinds.txt`), lines.join('\n') + '\n');
+  writeFileSync(outputPath('variety/kinds.txt'), lines.join('\n') + '\n');
 }, 600_000);
 
 /**
  * A low flight across the woods' 200 to 900 cell bands, the hillside's heading, at High: every
- * `EVERY`th frame of `FLIGHT_SECONDS` seconds into `variety/<VARIETY>/flight/`, 1920 by 1080, to watch the
+ * `EVERY`th frame of `FLIGHT_SECONDS` seconds into `variety/flight/`, 1920 by 1080, to watch the
  * far maps take over from the near land and the ring trees from the crowns, in motion.
  */
 it('flies low across the far bands', async () => {
@@ -70,7 +70,7 @@ it('flies low across the far bands', async () => {
       move(n / 60);
       await shot.run(1);
     }
-    const dir = `variety/${process.env.VARIETY ?? 'base'}/flight`;
+    const dir = 'variety/flight';
     for (let n = 0; n < seconds * 60; n++) {
       move(n / 60);
       await shot.run(1);

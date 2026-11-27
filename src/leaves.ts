@@ -168,7 +168,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
       const pass = frame.encoder.beginComputePass();
       shed.with(pass).dispatchWorkgroups(WOODS_NEAR / LANES);
       falling.spawn(pass);
-      for (let steps = sim.advance(frame.dt); steps > 0; steps--) falling.step(pass);
+      for (let steps = sim.update(frame.dt); steps > 0; steps--) falling.step(pass);
       falling.compact(pass, sim.ahead);
       pass.end();
     },

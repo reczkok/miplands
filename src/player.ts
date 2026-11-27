@@ -21,13 +21,6 @@ export interface World {
   current?(x: number, z: number): readonly [number, number, number] | undefined;
 }
 
-export interface Options {
-  /** How many times `WALK` a sprint on foot runs. Default `RUN`. */
-  readonly sprint?: number;
-  /** How many times `SWIM` a sprint in the water swims. Default `STROKE`. */
-  readonly swim?: number;
-}
-
 export interface Target {
   x: number;
   y: number;
@@ -244,7 +237,7 @@ export const paceWords = (pace: number) => (pace < 0 ? `1/${2 ** -pace}×` : `${
  * Creates the player: a body that walks, jumps, swims and flies through `world`, and the cell it
  * aims at. Its position is the point between its feet.
  */
-export function create(world: World, { sprint: run = RUN, swim: stroke = STROKE }: Options = {}) {
+export function create(world: World) {
   const position: [number, number, number] = [0, 0, 0];
   const direction: [number, number, number] = [0, 0, 0];
   const eye: [number, number, number] = [0, 0, 0];
@@ -378,7 +371,7 @@ export function create(world: World, { sprint: run = RUN, swim: stroke = STROKE 
       return;
     }
 
-    const pace = swimming ? SWIM * (sprinting ? stroke : 1) : WALK * (sprinting ? run : 1);
+    const pace = swimming ? SWIM * (sprinting ? STROKE : 1) : WALK * (sprinting ? RUN : 1);
     const speed = (pace * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
     const flow = depth > 0 ? world.current?.(position[0], position[2]) : undefined;
     const grip = flow ? saturate(depth / FLOAT) : 0;

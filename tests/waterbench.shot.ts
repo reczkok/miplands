@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { it, onTestFinished, vi } from 'vitest';
+import { globals } from 'webgpu';
 import * as blastsOf from '../src/blasts.ts';
 import { Kind, SEA, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
@@ -81,6 +82,8 @@ type Tarn = (typeof TARNS)[keyof typeof TARNS];
  * it was begun. Patches the encoders once; `attach` times a device's frames.
  */
 function timePasses() {
+  // Dawn's own classes: the kit installs them as globals only while a test's root lives
+  const { GPUCommandEncoder, GPUQueue } = globals as unknown as typeof globalThis;
   const encoder = GPUCommandEncoder.prototype;
   const queue = GPUQueue.prototype;
   const original = { compute: encoder.beginComputePass, render: encoder.beginRenderPass, finish: encoder.finish, write: queue.writeBuffer };

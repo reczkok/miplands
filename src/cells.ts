@@ -72,7 +72,7 @@ export const turfy = (kind: number) => {
   'use gpu';
   return kind === Kind.grass || (kind >= Kind.podzol && kind <= Kind.coarse);
 };
-/** Whether a kind is one of the soft grounds `variety.ground` lays: litter, moss, coarse dirt and gravel. */
+/** Whether a kind is one of the soft grounds woods and slopes lay: litter, moss, coarse dirt and gravel. */
 export const floored = (kind: number) => {
   'use gpu';
   return kind >= Kind.podzol && kind <= Kind.gravel;
