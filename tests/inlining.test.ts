@@ -15,8 +15,11 @@ const HEAVY = {
   generated: 'cell: vec2i',
 } as const;
 
-/** How many copies of each heavy function inlining writes out: its call paths from the entry points. */
-function copiesIn(code: string) {
+/** The library's 2D lattice gradient, which a Perlin sample hashes its corners with. */
+const GRADIENT = { computeJunctionGradient: 'pos: vec2i' } as const;
+
+/** How many copies of each of `heavy`'s functions inlining writes out: its call paths from the entry points. */
+function copiesIn<Heavy extends Record<string, string>>(code: string, heavy: Heavy) {
   const fns = new Map<string, { entry: boolean; params: string; body: string }>();
   const header = /(@(?:compute|vertex|fragment)[^\n]*\s*)?fn (\w+)\s*\(/g;
   for (let m = header.exec(code); m; m = header.exec(code)) {
@@ -45,11 +48,11 @@ function copiesIn(code: string) {
   const counts = new Map<string, number>();
   for (const [name, { entry }] of fns) if (entry) for (const [inner, n] of reached(name)) counts.set(inner, (counts.get(inner) ?? 0) + n);
   return Object.fromEntries(
-    Object.entries(HEAVY).map(([base, params]) => {
+    Object.entries(heavy).map(([base, params]) => {
       const name = [...fns.keys()].find((n) => (n === base || n.startsWith(`${base}_`)) && fns.get(n)?.params.startsWith(params));
       return [base, name ? (counts.get(name) ?? 0) : 0];
     }),
-  ) as Record<keyof typeof HEAVY, number>;
+  ) as Record<keyof Heavy, number>;
 }
 
 it('calls the generator once in each kernel', async () => {
@@ -74,7 +77,7 @@ it('calls the generator once in each kernel', async () => {
 
   const copies = Object.fromEntries(
     Object.entries(kernels)
-      .map(([label, code]) => [label, copiesIn(code)] as const)
+      .map(([label, code]) => [label, copiesIn(code, HEAVY)] as const)
       .filter(([, counts]) => Object.values(counts).some(Boolean)),
   );
   const ground = { groundAt: 1, columnAt: 0, burntOf: 0, downhillOf: 0, generated: 0 };
@@ -86,12 +89,29 @@ it('calls the generator once in each kernel', async () => {
     bed: { ...column, generated: 1 },
     fillTiles: column,
     fillMaps: column,
+    prepare: column,
     lay: column,
     layRuns: column,
     listTrees: trees,
     listWoods: trees,
     fillVolume: trees,
     scrollVolume: trees,
+  });
+  // Each Perlin sample writes out one lattice gradient, its hashing and its random generator's
+  // steps, where `perlin2d.sample` wrote four: a sample more in the ground adds one to each kernel
+  const gradients = Object.fromEntries(Object.keys(copies).map((label) => [label, copiesIn(kernels[label] ?? '', GRADIENT).computeJunctionGradient]));
+  expect(gradients).toEqual({
+    derive: 321,
+    bed: 216,
+    fillTiles: 223,
+    fillMaps: 223,
+    prepare: 216,
+    lay: 216,
+    layRuns: 216,
+    listTrees: 101,
+    listWoods: 101,
+    fillVolume: 101,
+    scrollVolume: 101,
   });
   loam.destroy();
   surface.destroy();

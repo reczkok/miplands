@@ -200,7 +200,7 @@ it.skipIf(!process.env.SESSION)('measures the water grain of a recording', async
   const scale = Number(process.env.SCALE ?? 1);
   const shot = await stage(Math.round(width * devicePixelRatio * scale), Math.round(height * devicePixelRatio * scale), { upscale, shafts: !process.env.NOSHAFTS });
   const { loam } = shot;
-  if (process.env.WATER) loam.fluid.speed = Number(process.env.WATER);
+  if (process.env.WATER) loam.fluid.steps = Number(process.env.WATER);
   for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
   await replay({ loam, run: (dt) => shot.run(1, dt) }, session);
   if (!!last.flying !== loam.player.flying) loam.player.toggleFlying();

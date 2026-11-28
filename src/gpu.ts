@@ -9,7 +9,7 @@
 import { tgpu, type TgpuRoot } from 'typegpu';
 import { LARGEST_BINDING } from './faces.ts';
 import { STORAGE_BUFFERS } from './fluid.ts';
-import { calmer, nearer, VIEW } from './reach.ts';
+import { calmer, graphicsWereReset, keepGraphics, nearer, resetGraphics, VIEW } from './reach.ts';
 import { featuresOf, off } from './suspects.ts';
 
 const asked = new URLSearchParams(location.search).get('compile');
@@ -366,7 +366,7 @@ if (last) {
 /**
  * Asks for the device with the features the game can use, watching its loss from now: a loss
  * stops the page and reloads it once. A View distance past today's asks for the adapter's largest
- * buffers, which its rings' lists outgrow the default's 128 MiB in, and falls back to today's on a
+ * buffers, which the land's list of faces outgrows the default's 128 MiB in, and falls back to today's on a
  * GPU without room for them; the farthest Water step asks for a storage buffer past the default's
  * 8 a stage, and falls back to 2× without it.
  */
@@ -425,6 +425,7 @@ export function loaded() {
   } catch {
     // Without storage a loss stops on its message
   }
+  keepGraphics();
   store.remove(LAST);
   if (!DEBUG) panel.remove();
 }
@@ -448,8 +449,9 @@ function reloadOnce() {
 }
 
 /**
- * Stops on an error the load or the frames met: a lost GPU process reloads the page once, and
- * otherwise the page says what stopped, over the loading screen.
+ * Stops on an error the load or the frames met: a lost GPU process reloads the page once, a load
+ * that fails loads it again once with the default graphics, and otherwise the page says what
+ * stopped, over the loading screen.
  */
 export function stop(error: unknown) {
   if (stopped) return;
@@ -461,7 +463,12 @@ export function stop(error: unknown) {
     say('The graphics device stopped. Reloading…', []);
     return;
   }
+  if (!lost && !ready && resetGraphics()) {
+    say('Miplands stopped. Reloading with the default graphics…', []);
+    return;
+  }
   say(lost ? 'The graphics device stopped while building the world.' : 'Miplands stopped.', [
+    ...(!lost && !ready && graphicsWereReset() ? ['the graphics settings were reset, and it still stopped'] : []),
     lost ? 'Reload to try again. If it stops again, open the address with ?compile=serial and send a screenshot.' : message.slice(0, 400),
     ...describe(),
   ]);

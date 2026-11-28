@@ -189,6 +189,37 @@ it('takes a tower and a blast at spawn into the volume before the laying compile
   shot.destroy();
 });
 
+it('refuses a stroke before the laying compiles, changing nothing, and lays it into the maps once it has', async () => {
+  let open!: () => void;
+  const after = new Promise<void>((resolve) => (open = resolve));
+  const shot = await stage(320, 180, { early: true, after });
+  const { loam } = shot;
+  const { blocks, brushes, player, terrain } = loam;
+  for (let n = 0; n < 40 && !blocks.ready; n++) await shot.run(1);
+  const x = Math.floor(player.position[0]) + 6;
+  const z = Math.floor(player.position[2]);
+  const columnAt = async () => {
+    const map = await terrain.maps.read();
+    const origin = terrain.origins[0]!;
+    return map[(z - origin.y) * SPAN + (x - origin.x)]!;
+  };
+  const ground = blocks.ground(x, z);
+  const generated = await columnAt();
+  const tick: Tick = { brush: 'sphere', target: { x, y: ground - 1, z, nx: 0, ny: 1, nz: 0 }, radius: 4, strength: 1, inverse: true, kind: Kind.soil };
+  brushes.apply(tick);
+  await shot.run(3);
+  expect([blocks.working, blocks.ground(x, z), await columnAt()]).toEqual([false, ground, generated]);
+
+  open();
+  await loam.later;
+  brushes.apply(tick);
+  for (let n = 0; n < 40 && blocks.working; n++) await shot.run(1);
+  await shot.run(3);
+  expect(blocks.ground(x, z)).toBeLessThan(ground);
+  expect((await columnAt()) & HEIGHT_MASK).toBe(blocks.ground(x, z));
+  shot.destroy();
+});
+
 /** The faces ring level `level` listed when its count was last read back: each one's corner, height, direction, flags and size. */
 async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number) {
   const { root, loam } = shot;

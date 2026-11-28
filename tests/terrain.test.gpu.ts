@@ -205,7 +205,7 @@ async function edited(eye: number[], pooled?: number) {
     terrain.destroy();
     root.destroy();
   };
-  return { blocks, terrain, editor: () => editor, store: () => store, run, settle, maps, destroy };
+  return { root, blocks, terrain, editor: () => editor, store: () => store, run, settle, maps, destroy };
 }
 
 /** A flat plain at height 207 and 208, and a big crater's place on it. */
@@ -325,6 +325,30 @@ it('lays a crater made far out as one made nearby, on every map, after a blast b
   expect(afar[0]!.held).toBe(0);
   expect(afar[2]!.held).toBe(40 * 40);
   expect(arrived[0]!.held).toBe(160 * 160);
+}, 120_000);
+
+it('fills a burn generated ahead as one generated as it burns, and one it did not foresee as before', async () => {
+  const [x, z] = PLAIN;
+  const site = { x: x + 20.5, z: z + 0.5, reach: 430, seed: 0.37 };
+  const burnt = async (foreseen?: terrainOf.Burn) => {
+    const at = await edited([x, 220, z]);
+    await at.settle();
+    if (foreseen) {
+      at.terrain.prepare(foreseen);
+      await at.run(60);
+    }
+    at.terrain.burn([site]);
+    await at.run(1);
+    const read = async () => [await wordsOf(at.root, at.terrain.maps as TgpuBuffer<never>), await wordsOf(at.root, at.terrain.looks as TgpuBuffer<never>)];
+    const seen = [await read()];
+    await at.settle();
+    seen.push(await read());
+    at.destroy();
+    return seen;
+  };
+  const generated = await burnt();
+  expect(await burnt(site)).toEqual(generated);
+  expect(await burnt({ ...site, x: site.x + 200 })).toEqual(generated);
 }, 120_000);
 
 it('derives the tiles a small pool dropped again to the same maps', async () => {

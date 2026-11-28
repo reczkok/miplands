@@ -340,8 +340,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return depths.water > fluidOf.WET && y >= ground && y < ground + depths.lava + depths.water;
   };
   /**
-   * How fast the water runs at a column, as the probe about the player last read it, at the
-   * water's speed, and how hard the falls landing about it pour down.
+   * How fast the water runs at a column, as the probe about the player last read it, and how hard
+   * the falls landing about it pour down.
    */
   const current = (x: number, z: number): [number, number, number] | undefined => {
     const drift = fluid.driftAt(x, z);
@@ -350,7 +350,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     for (const spot of fluid.churning()) {
       if (Math.abs(spot.x - x) < POURS.reach && Math.abs(spot.z - z) < POURS.reach) churn = Math.max(churn, spot.churn);
     }
-    return [drift[0] * fluid.speed, -Math.min(POURS.top, churn * POURS.speed), drift[1] * fluid.speed];
+    return [drift[0], -Math.min(POURS.top, churn * POURS.speed), drift[1]];
   };
   /** The cells, and out of the volume the land up to its height as the levels' maps were last read. */
   const solid = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY));
@@ -928,7 +928,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
     if (look.plume) effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
     if (look.burns) {
-      burns.push({ x: centre[0]!, z: centre[2]!, reach: BIG.burns, seed: (centre[0]! * 0.0131 + centre[2]! * 0.0217) % 1 });
+      burns.push(burnAt(centre));
       if (burns.length > terrainOf.BLASTS) burns.shift();
       terrain.burn(burns);
     }
@@ -1029,6 +1029,23 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         if (step.done) prepared.shapes = step.value;
       }
     }
+  }
+  /** The burn a big charge bursting at `at` leaves, round the middle of its cell. */
+  function burnAt(at: readonly number[]) {
+    const [x, z] = [Math.floor(at[0]!) + 0.5, Math.floor(at[2]!) + 0.5];
+    return { x, z, reach: BIG.burns, seed: (x * 0.0131 + z * 0.0217) % 1 };
+  }
+  /** The burn each quiet big charge was last foreseen to leave, which the terrain generates ahead of it. */
+  const foreseen = new WeakMap<blastsOf.Charge, { x: number; z: number }>();
+  /** Has the terrain generate the burn a quiet big charge will leave, again whenever its landing moves to another cell. */
+  function foresee(charge: blastsOf.Charge) {
+    const landing = blasts.landing(charge);
+    if (!landing) return;
+    const burn = burnAt(landing);
+    const was = foreseen.get(charge);
+    if (was?.x === burn.x && was.z === burn.z) return;
+    foreseen.set(charge, burn);
+    terrain.prepare(burn);
   }
   /**
    * Whether a big charge's fuse has gone quiet: for the last second before it bursts, resting or
@@ -1211,8 +1228,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
   }
 
-  /** Whether the water store is too full for the player to change the land, telling them so. */
+  /** Whether the player may not change the land yet, or the water store is too full for it, telling them so. */
   function refused() {
+    // Until laying compiles an edit would reach the volume alone, under the maps' land as it was
+    if (!terrain.laying) {
+      options.tell?.('The land is still getting ready');
+      return true;
+    }
     if (terrain.roomy && fluid.roomy) return false;
     options.tell?.('The water store is full: the land takes no more changes');
     return true;
@@ -1264,6 +1286,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         else {
           effects.shell(charge.position, charge.resting ? calm : charge.velocity);
           if (!quietens(charge)) effects.fizz(charge.position, true);
+          else foresee(charge);
         }
       }
     }

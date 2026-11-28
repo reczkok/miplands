@@ -8,6 +8,7 @@ import { PNG } from 'pngjs';
 import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
 import { VOLUME } from '../src/cells.ts';
+import { STORAGE_BUFFERS } from '../src/fluid.ts';
 import { PATTERNS } from '../src/faces.ts';
 import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
 import { SPAN } from '../src/terrain.ts';
@@ -243,6 +244,8 @@ export async function stage(width: number, height: number, options?: Options & {
   // milliseconds, is the page's `?budget=`, which times passes
   const root = await gpuRoot({
     optionalFeatures: process.env.BUDGET ? ['timestamp-query'] : [],
+    // The farthest Water step binds a storage buffer past the 8 a stage the default allows, as the page asks for
+    ...(STORAGE_BUFFERS > 8 ? { limits: { maxStorageBuffersPerShaderStage: STORAGE_BUFFERS } } : {}),
     ...(process.env.DAWN_FLAGS ? { dawn: process.env.DAWN_FLAGS.split(';') } : {}),
   });
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });

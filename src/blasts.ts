@@ -170,6 +170,12 @@ export interface Charge {
  */
 export function create(world: World, burst: (charge: Readonly<Charge>) => void) {
   const charges: Charge[] = [];
+  /** A flight's next place after `dt`, its velocity pulled down as it goes, or undefined where that place is solid. */
+  const flown = (position: readonly number[], velocity: number[], dt: number) => {
+    velocity[1]! -= GRAVITY * dt;
+    const next = position.map((along, n) => along + velocity[n]! * dt);
+    return world.solid(Math.floor(next[0]!), Math.floor(next[1]!), Math.floor(next[2]!)) ? undefined : next;
+  };
 
   return {
     /** The charges burning, for the fizz of their fuses. */
@@ -192,6 +198,22 @@ export function create(world: World, burst: (charge: Readonly<Charge>) => void) 
       return charge as Readonly<Charge>;
     },
 
+    /**
+     * Where a charge comes to rest: its place when resting, or where its flight, stepped `dt` at a
+     * time as the frames step it, meets the land within `seconds`, or undefined past them.
+     */
+    landing(charge: Readonly<Charge>, dt = 1 / 60, seconds = 2): readonly number[] | undefined {
+      if (charge.resting) return charge.position;
+      let position: readonly number[] = charge.position;
+      const velocity = [...charge.velocity];
+      for (let n = 0; n * dt < seconds; n++) {
+        const next = flown(position, velocity, dt);
+        if (!next) return position;
+        position = next;
+      }
+      return undefined;
+    },
+
     /** Sets a charge down on a cell's top. */
     place(x: number, y: number, z: number, radius = 8) {
       charges.push({ position: [x + 0.5, y + 0.15, z + 0.5], velocity: [0, 0, 0], fuse: FUSE, resting: true, radius, big: false });
@@ -202,9 +224,8 @@ export function create(world: World, burst: (charge: Readonly<Charge>) => void) 
         const charge = charges[n]!;
         if (!charge.big || charge.resting) charge.fuse -= dt;
         if (!charge.resting) {
-          charge.velocity[1]! -= GRAVITY * dt;
-          const next = charge.position.map((along, n) => along + charge.velocity[n]! * dt);
-          if (world.solid(Math.floor(next[0]!), Math.floor(next[1]!), Math.floor(next[2]!))) {
+          const next = flown(charge.position, charge.velocity, dt);
+          if (!next) {
             charge.resting = true;
             if (charge.big && Math.hypot(...charge.velocity) > IMPACT) charge.fuse = 0;
             else if (!charge.big) charge.fuse = Math.min(charge.fuse, LANDED);

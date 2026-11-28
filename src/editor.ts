@@ -141,7 +141,7 @@ export function create(
   editing: Editing,
   { size = CACHE, pooled = POOL }: EditorOptions = {},
 ): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused' | 'lost', number>> } {
-  const { where, cells, map, looks, pools, records, volume, blastedAt, beds, rims, seas: seaTiles, store, recipes } = editing;
+  const { where, cells, map, looks, pools, records, volume, blastedAt, landAt, beds, rims, seas: seaTiles, store, recipes } = editing;
   // The map's own fills read whether it grows recipe trees
   const edits = root.createBuffer(d.arrayOf(Edit, EDITS)).$usage('storage');
   const cache = root.createBuffer(d.arrayOf(d.u32, size)).$usage('storage');
@@ -158,7 +158,7 @@ export function create(
    * Each bed job's tile, awake index and whether it takes the generator's water, then its derived
    * slot and its water's slot, and whether its index was bedded as its tile before.
    */
-  const bedJobs = root.createBuffer(d.arrayOf(BedJob, BEDS)).$usage('storage');
+  const bedJobs = root.createBuffer(d.arrayOf(BedJob, BEDS)).$usage('uniform');
   /**
    * Each awake index's rim cells as generated, as its tile was last bedded: their shaped height
    * and still surface, or -1 for none. The generator never changes them, so a tile bedded again
@@ -167,7 +167,7 @@ export function create(
   const madeRims = root.createMutable(d.arrayOf(d.vec2f, AWAKE * 4 * SIDE));
   /** A bit for each map cell whose word an edit laid this frame, for `lookRuns` to give its look. */
   const relooks = root.createMutable(d.arrayOf(d.atomic(d.u32), (LEVELS * SPAN * SPAN) / 32));
-  const bedding = bedJobs.as('readonly');
+  const bedding = bedJobs.as('uniform');
   const edit = edits.as('readonly');
   const cached = cache.as('readonly');
   const table = tables.as('readonly');
@@ -242,6 +242,16 @@ export function create(
     'use gpu';
     const made = columnAt(cell, 1, blastedAt(d.vec2f(cell) + 0.5));
     return d.vec2u(made.column, made.still);
+  };
+  /**
+   * Whether the columns from `corner`, `size` a side, lie inside level 0's map short of its edge
+   * columns, which shape against themselves: there `landAt` holds what the generator and shaping
+   * give, and a kernel reads it in place of calling the generator.
+   */
+  const inBase = (corner: d.v2i, size: number) => {
+    'use gpu';
+    const at = corner - where.$.levels[0].xy;
+    return std.all(std.ge(at, d.vec2i(1))) && std.all(std.lt(at + size, d.vec2i(SPAN - 1)));
   };
   /**
    * The `n`th cell of a cell's neighbourhood: its neighbours by x then z, then the cell itself.
@@ -391,6 +401,8 @@ export function create(
       const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
       // Only a brick's rule reads the trees: a tile of no bricks passes every brick whole
       const grows = lid < 36 && deriving.$[job + DERIVE.top] !== 0;
+      // Inside level 0's map the region and the groves' trunks two squares out read its base, shaped
+      const based = inBase(corner - 24, SIDE + 48);
       const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
       const trunk = trunkOf(square * GROVE);
       // The region's columns, a thread's every `COLUMNS`th, then a grove's trunk and its neighbours
@@ -402,7 +414,10 @@ export function create(
         if (!regional && !grows) break;
         const n = d.i32(step) - REGION_STEPS;
         const at = d.vec2i(d.i32(i % AROUND) - 1, d.i32(std.intdiv(i, AROUND)) - 1);
-        const made = generated(std.select(besideAt(d.vec2i(trunk), n), corner + at, regional));
+        const place = std.select(besideAt(d.vec2i(trunk), n), corner + at, regional);
+        let made = d.vec2u();
+        if (based) made = landAt(place);
+        else made = generated(place);
         if (regional) {
           region.$[i] = made.x;
           if (std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SIDE)))) stills.$[d.u32(at.y * SIDE + at.x)] = made.y;
@@ -412,7 +427,8 @@ export function create(
         const slot = groveSlot(square);
         trunks.$[slot] = d.vec2i(trunk);
         // A grove's tree that gives way to a recipe's grows nothing
-        let under = shapedFrom(around.made.x, around.beside, trunk);
+        let under = around.made.x;
+        if (!based) under = shapedFrom(around.made.x, around.beside, trunk);
         if (recipes.clears(trunk)) under = under & ((d.u32(1) << TREE_SHIFT) - 1);
         unders.$[slot] = under;
       }
@@ -420,7 +436,8 @@ export function create(
       const local = d.vec2u(lid & (SIDE - 1), lid >>> SIDE_SHIFT);
       const cell = corner + d.vec2i(local);
       const at = (local.y + 1) * AROUND + local.x + 1;
-      const column = shapedFrom(region.$[at], d.vec4u(region.$[at - 1], region.$[at + 1], region.$[at - AROUND], region.$[at + AROUND]), cell);
+      let column = region.$[at];
+      if (!based) column = shapedFrom(column, d.vec4u(region.$[at - 1], region.$[at + 1], region.$[at - AROUND], region.$[at + AROUND]), cell);
       const ground = heightOf(column);
       const surface = kindOf(column);
       const still = stills.$[lid];
@@ -937,25 +954,30 @@ export function create(
       if (side === 2) past = d.vec2i(k, SIDE);
       if (side === 3) past = d.vec2i(k, -1);
       const cell = job.tile * SIDE + past;
-      // The generated columns it reads, from one call of the generator: its cell's still water, the
-      // cells of the four tiles beside it, and a rim cell's and its neighbours'. Each 32 threads take
-      // a side's 32 cells a round, a side a round, and pass over a side found to hold land
+      // The generated columns it reads, from one call of the generator or from level 0's base: its
+      // cell's still water, the cells of the four tiles beside it, and a rim cell's, whose height
+      // shaping keeps. Each 32 threads take a side's 32 cells a round, a side a round, and pass over
+      // a side found to hold land
+      const based = inBase(job.tile * SIDE - SIDE, 3 * SIDE);
       let still = d.u32(0);
-      let around = Around();
-      for (let n = 0; n < 10; n++) {
+      let rimmed = d.vec2u();
+      for (let n = 0; n < 6; n++) {
         if (n === 0 && job.fill === 0) continue;
         if (n > 0 && (job.index < 0 || job.known !== 0)) break;
-        if (n > 4 && lid >= 4 * SIDE) break;
+        if (n === 5 && lid >= 4 * SIDE) break;
         const round = d.u32(std.clamp(n - 1, 0, 3));
         const way = ((lid >>> 5) + round) & 3;
         if (n > 1 && n < 5 && ((std.atomicLoad(landSides.$) >>> way) & 1) !== 0) continue;
         const at = (lid & 31) + 32 * ((lid >>> 7) + 2 * round);
         const beside = (job.tile + SIDES.$[way]) * SIDE + d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
-        const made = generated(std.select(std.select(besideAt(cell, n - 5), beside, n < 5), job.tile * SIDE + local, n === 0));
+        const place = std.select(std.select(cell, beside, n < 5), job.tile * SIDE + local, n === 0);
+        let made = d.vec2u();
+        if (based) made = landAt(place);
+        else made = generated(place);
         if (n === 0) still = made.y;
         else if (n < 5) {
           if (made.y !== SEA || heightOf(made.x) >= SEA) std.atomicOr(landSides.$, d.u32(1) << way);
-        } else around = takenInto(around, n - 5, made);
+        } else rimmed = d.vec2u(made);
       }
       if (job.fill !== 0) {
         // The window's rest: the generator's still surface over the shaped land as it was. While the
@@ -975,8 +997,7 @@ export function create(
       if (lid >= 4 * SIDE) return;
       const rim = index * 4 * SIDE + lid;
       if (job.known === 0) {
-        const made = around.made;
-        madeRims.$[rim] = d.vec2f(d.f32(heightOf(shapedFrom(made.x, around.beside, cell))), std.select(-1, stillOf(made.y), made.y > 0));
+        madeRims.$[rim] = d.vec2f(d.f32(heightOf(rimmed.x)), std.select(-1, stillOf(rimmed.y), rimmed.y > 0));
       }
       let height = madeRims.$[rim].x;
       // An edited tile past the side is judged by its derived bed, awake or asleep
@@ -1908,6 +1929,10 @@ export function create(
 
     get roomy() {
       return waterSlots.size + RESERVED <= POOLS;
+    },
+
+    get laying() {
+      return compiled;
     },
 
     claim: (bx, bz) => claimWater(tileKey(bx, bz))?.slot ?? -1,

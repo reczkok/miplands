@@ -12,8 +12,9 @@ import { globals } from 'webgpu';
 import { paceDawnPolls, place, stage } from './shoot.ts';
 
 /**
- * The perf ledger's benches at 2560×1440, every pass timed with the kit's debug instrument, one
- * file for every build it compares, so each build runs the same paths with the same hooks:
+ * The perf ledger's benches at 2560×1440, or SIZE such as 3440x1440, every pass timed with the
+ * kit's debug instrument, one file for every build it compares, so each build runs the same paths
+ * with the same hooks:
  * - `spawn`: the start view, held;
  * - `cruise`: 250 cells a second, 30 over the land, as flightcost's cruise, 10 s;
  * - `dive`: flightcost's dive from 900 cells, 7 s;
@@ -24,7 +25,10 @@ import { paceDawnPolls, place, stage } from './shoot.ts';
  * - `sea`: a heavy crater 48 across in the sea's bed by the shore, 15 s.
  * QUALITY picks the preset, BENCHES some benches, LABEL names the run, CLOUDS=0 leaves the clouds
  * out (builds without them ignore it), OUT is the directory for the ledger lines and the JSON.
+ * FACES=1 notes the most faces each region lost to its capacity in each bench.
+ * SEEDED=1 seeds the stage, as for stills a candidate's are compared with.
  */
+const [WIDTH, HEIGHT] = (process.env.SIZE ?? '2560x1440').split('x').map(Number) as [number, number];
 const ALL = ['spawn', 'cruise', 'dive', 'top', 'charge', 'lake', 'sea'] as const;
 type Bench = (typeof ALL)[number];
 const CRUISE = { from: [3700, -2600], towards: [2600, -6200], speed: 250, seconds: 10, lift: 30, pitch: -0.12 } as const;
@@ -236,7 +240,9 @@ it('records the perf ledger benches', async () => {
   const gc = observeGc();
   paceDawnPolls();
   let timing = { record: 0, queue: 0 };
-  const make = () => stage(2560, 1440, { ...QUALITY[preset], clouds, seeded: false, frameTiming: (began, recorded, completed) => (timing = { record: recorded - began, queue: completed - recorded }) });
+  /** The most faces each region lost in the bench running, for FACES=1. */
+  let lost: number[] = [];
+  const make = () => stage(WIDTH, HEIGHT, { ...QUALITY[preset], clouds, frameTiming: (began, recorded, completed) => (timing = { record: recorded - began, queue: completed - recorded }) });
 
   async function sample(shot: Shot, frames: number, move?: (n: number) => void, dt = 1 / 60) {
     // SHORT=1 runs a quarter of each bench's frames, to check the benches run
@@ -253,16 +259,17 @@ it('records the perf ledger benches', async () => {
       const passes = timer.begin();
       const began = performance.now();
       await shot.run(1, dt);
+      if (process.env.FACES === '1') shot.loam.stats().lost.forEach((n, region) => (lost[region] = Math.max(lost[region] ?? 0, n)));
       samples.push({ ...timing, passes, began, ended: performance.now(), major: false });
       if (FRAMES && stillOf && n >= FRAMES[0]! && n <= FRAMES[1]!) {
-        const png = new PNG({ width: 2560, height: 1440 });
+        const png = new PNG({ width: WIDTH, height: HEIGHT });
         png.data.set(await shot.pixels());
         writeFileSync(`${stillOf}-${String(n).padStart(3, '0')}.png`, PNG.sync.write(png));
       }
     }
     timer.end();
     if (process.env.STILL === '1' && stillOf) {
-      const png = new PNG({ width: 2560, height: 1440 });
+      const png = new PNG({ width: WIDTH, height: HEIGHT });
       png.data.set(await shot.pixels());
       writeFileSync(`${stillOf}.png`, PNG.sync.write(png));
     }
@@ -282,6 +289,8 @@ it('records the perf ledger benches', async () => {
   }
 
   function report(bench: Bench, samples: Sample[], note = '') {
+    if (process.env.FACES === '1') note += `, lost ${lost.join('/')}`;
+    lost = [];
     const gpu = samples.map((s) => s.gpu!);
     const s = sortedOf(gpu);
     const q = sortedOf(samples.map((x) => x.queue));

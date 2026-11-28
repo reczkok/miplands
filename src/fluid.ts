@@ -9,9 +9,10 @@ import { heightOf, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
 import { WATER } from './reach.ts';
 import { AWAKE, MARGIN, RECORD, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
 /**
- * The sim's step, how hard a difference of surfaces drives a flow, and how much of a flow lasts a
- * step. The steps run `speed` times 60 a second, each still `STEP` long, so the water and lava move
- * that many times as fast.
+ * The step the sim's constants are given for, how hard a difference of surfaces drives a flow, and
+ * how much of a flow lasts such a step. The Water setting splits each into `steps` finer ones, each
+ * keeping the share of a flow that makes a `STEP` keep `KEEPS`, so a second of water runs the same
+ * at every setting and only moves in smaller strides.
  */
 const STEP = 1 / 60;
 const PULL = 30;
@@ -52,14 +53,16 @@ const QUENCH = 1.5;
 const BOILS = 0.6;
 /**
  * Water falling into a column from a surface this much higher churns it, by the flow times the
- * drop past this, the churn following it at this share a step.
+ * drop past this, the churn following it at this share a `STEP`. Only water that leaves a floor
+ * over the column's surface falls through air: a surge's front in one pool runs, it does not churn.
  */
 const CHURNS = { drop: 1.5, follows: 0.04 };
 /** Water churned this hard throws up spray, from this many columns at most. */
 const SPRAYS = 0.5;
 const SPRAYING = 48;
-/** The share of lava's glow that spreads to each column further from it. */
+/** The share of lava's glow that spreads to each column further from it, and the share of the way to it a column's glow goes a `STEP`. */
 const SPREADS = 0.82;
+const GLOWS = 0.2;
 /** Lava this deep and this hot burns what grows where it lies. */
 const BURNS = { deep: 0.1, hot: 0.3 };
 
@@ -214,6 +217,8 @@ const Cell = d.struct({
   scale: d.f32,
   /** The flows out as they crossed at the last step, once what lay past each side took them. */
   kept: d.vec4f,
+  /** The water and lava before the last step, which the drawings blend towards the column's own. */
+  before: d.vec2f,
 });
 /**
  * A space of a column other than the ground's, the open cells between two stretches of rock or
@@ -371,16 +376,6 @@ const deepOf = (here: d.v3f, there: d.v3f) => {
   'use gpu';
   return std.clamp(std.min(std.max(here.z, there.z), std.min(here.y, there.y)) - std.max(here.x, there.x), 1, DEEPEST);
 };
-/** The flows of a column's ground space from the last step's, the falls across its sides and their depths. */
-const pulled = (kept: d.v4f, falls: d.v4f, deep: d.v4f, open: d.v4f) => {
-  'use gpu';
-  const keeps = d.vec4f(1) - std.inverseSqrt(std.max(deep - 1, d.vec4f(1))) * (1 - KEEPS);
-  return (kept * keeps + falls * deep * (STEP * PULL)) * open;
-};
-const limitedFlow = (out: d.v4f, water: number) => {
-  'use gpu';
-  return out * std.min(1, water / std.max(std.dot(out, d.vec4f(STEP)), 1e-6));
-};
 
 const QUAD_CORNERS = [[0, 0], [0, 1], [1, 0], [1, 0], [0, 1], [1, 1]] as const;
 const QUAD = tgpu.const(d.arrayOf(d.vec2i, 6), QUAD_CORNERS.map(([x, z]) => d.vec2i(x, z)));
@@ -485,26 +480,48 @@ interface Running {
 }
 
 /**
+ * The seconds of water a step runs, its share of a `STEP`, and how far the frame lies past the
+ * last step towards the next, which the drawings blend the last two steps' depths by.
+ */
+const Pace = d.struct({ step: d.f32, share: d.f32, alpha: d.f32 });
+
+/**
  * A column keeps its slot as the window moves, by wrapping its world coordinates to the window.
  * Water and flows cross the window edge into awake tiles; lava is cached until its column returns.
  */
-/**
- * The water a pour adds to a column in a step: its rate, or with a `top`, toward the top and no
- * further, filling up to it, or with a negative rate drawing down to it.
- */
-const pouredStep = (rate: number, top: number, ground: number, water: number) => {
-  'use gpu';
-  const step = STEP * rate;
-  return std.select(step, std.clamp(std.max(top - ground, 0) - water, std.min(step, 0), std.max(step, 0)), top > 0);
-};
-
 export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32>) {
   /**
-   * How many times 60 steps a second the water runs, and the clock that runs them, which gives a
-   * slow frame as many seconds of steps as 60 a second would.
+   * How many steps the water takes in each 60th of a second, and the clock that runs them, which
+   * gives a slow frame as many seconds of steps as 60 a second would.
    */
-  let speed: number = WATER;
-  let sim = clock.fixedStep({ step: STEP / speed, maxSteps: 3 * speed });
+  let steps: number = WATER;
+  let sim = clock.fixedStep({ step: STEP / steps, maxSteps: 3 * steps });
+  const pace = { step: sim.step, share: 1 / steps, alpha: 0 };
+  const paced = root.createUniform(Pace, pace);
+  /** What lasts a step of what lasts a `STEP` at a share `keeps`. */
+  const lasting = (keeps: number) => {
+    'use gpu';
+    return std.pow(keeps, paced.$.share);
+  };
+  /** The flows of a column's ground space from the last step's, the falls across its sides and their depths. */
+  const pulled = (kept: d.v4f, falls: d.v4f, deep: d.v4f, open: d.v4f) => {
+    'use gpu';
+    const keeps = std.pow(d.vec4f(1) - std.inverseSqrt(std.max(deep - 1, d.vec4f(1))) * (1 - KEEPS), d.vec4f(paced.$.share));
+    return (kept * keeps + falls * deep * (paced.$.step * PULL)) * open;
+  };
+  const limitedFlow = (out: d.v4f, water: number) => {
+    'use gpu';
+    return out * std.min(1, water / std.max(std.dot(out, d.vec4f(paced.$.step)), 1e-6));
+  };
+  /**
+   * The water a pour adds to a column in a step: its rate, or with a `top`, toward the top and no
+   * further, filling up to it, or with a negative rate drawing down to it.
+   */
+  const pouredStep = (rate: number, top: number, ground: number, water: number) => {
+    'use gpu';
+    const step = paced.$.step * rate;
+    return std.select(step, std.clamp(std.max(top - ground, 0) - water, std.min(step, 0), std.max(step, 0)), top > 0);
+  };
   const cells = root.createBuffer(Cells).$usage('storage');
   const shelfDraws = root.createBuffer(ShelfDraw).$usage('storage', 'indirect');
   shelfDraws.write({ vertexCount: 6, instanceCount: 0, firstVertex: 0, firstInstance: 0, wanted: 0, listed: 0, toward: 0 });
@@ -707,7 +724,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /**
    * What comes into space `k` of the column at `slot`, on `ground`, across side `side` from the
    * spaces of the column past it at `there`, on `beside`, before it takes its share: as `x`, and
-   * as `y` the flux times how far it falls, which churns it.
+   * as `y` the flux times how far it falls from a floor over this space's water, which churns it.
    */
   const comingOf = (slot: number, ground: number, k: number, side: number, there: number, beside: number, scale: number) => {
     'use gpu';
@@ -721,8 +738,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const share = shareOf(gap, slot, ground, own, k);
       if (share <= 0) continue;
       const inflow = along(outOf(there, beside, j), side ^ 1) * share * scale;
-      // Deep water runs as fast as shallow under more of it: what churns is how fast it falls
-      coming += d.vec2f(inflow, (inflow / deepOf(gap, space)) * std.max(gap.z - top - CHURNS.drop, 0));
+      // Deep water runs as fast as shallow under more of it: what churns is how fast it falls,
+      // and only water leaving a floor over this surface falls
+      const drop = std.select(d.f32(0), gap.z - top - CHURNS.drop, gap.x > top);
+      coming += d.vec2f(inflow, (inflow / deepOf(gap, space)) * std.max(drop, 0));
     }
     return coming;
   };
@@ -852,6 +871,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         ceiling: SKY,
         scale: 1,
         kept: moved,
+        before: d.vec2f(water, lava),
       });
     }),
   });
@@ -1038,6 +1058,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         cell.$.spaces[first + n].top = space.floor + held - carry;
       }
       cell.$.columns[slot].water = water;
+      cell.$.columns[slot].before = d.vec2f(water, here.lava);
       cell.$.columns[slot].ceiling = ceiling;
       cell.$.columns[slot].shelves = first | (count << 17);
       cell.$.columns[slot].flags = here.flags & ~d.u32(ARRIVED);
@@ -1063,7 +1084,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           coming += comingOf(slot, ground, k, side, slotOf(thread.xy + SIDES.$[side]), groundAt(next), d.f32(1)).x;
         }
         const gap = gapOf(slot, ground, k, false);
-        const scale = std.min(1, std.max(gap.y - gap.z, 0) / std.max(coming * STEP, 1e-9));
+        const scale = std.min(1, std.max(gap.y - gap.z, 0) / std.max(coming * paced.$.step, 1e-9));
         if (k === 0) cell.$.columns[slot].scale = scale;
         else cell.$.spaces[firstOf(cell.$.columns[slot].shelves) + k - 1].scale = scale;
       }
@@ -1240,16 +1261,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const n = ringAt(thread.xy + SIDES.$[side]);
         if ((wakes & (d.u32(1) << d.u32(side))) !== 0) std.atomicOr(activity.$[AWAKE * 2 + (n >>> 5)], d.u32(1) << (n & 31));
       }
-      const lavaOut = std.max(here.lavaOut * LAVA_KEEPS + slides * (STEP * PULL * pull), d.vec4f());
+      const lavaOut = std.max(here.lavaOut * lasting(LAVA_KEEPS) + slides * (paced.$.step * PULL * pull), d.vec4f());
       // No column gives more than it holds, nor lava its film; the sea gives as much as is drawn
       cell.$.columns[slot].waterOut = limitedFlow(waterOut, here.water) + std.min(flows, d.vec4f()) * fed + here.waterOut * waits;
-      cell.$.columns[slot].lavaOut = lavaOut * std.min(1, std.max(here.lava - film, 0) / std.max(std.dot(lavaOut, d.vec4f(STEP)), 1e-6));
+      cell.$.columns[slot].lavaOut = lavaOut * std.min(1, std.max(here.lava - film, 0) / std.max(std.dot(lavaOut, d.vec4f(paced.$.step)), 1e-6));
       cell.$.columns[slot].melted = here.melt;
       cell.$.columns[slot].top = top;
       // Lava glows where it lies, as hot as it is, and the glow spreads, fading a share with each
       // column it crosses
       const source = std.max(std.min(here.lava, 1) * here.melt, here.embers * EMBERS.glow);
-      cell.$.columns[slot].glow = std.mix(here.heat, std.max(source, around * (SPREADS / 4)), 0.2);
+      cell.$.columns[slot].glow = std.mix(here.heat, std.max(source, around * (SPREADS / 4)), 1 - lasting(1 - GLOWS));
       // The column's other spaces flow as the ground's does, to the spaces past each side they
       // meet; the window's edge walls them in
       const count = countOf(here.shelves);
@@ -1267,7 +1288,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           rises += mask * fall.x;
           meets += mask * fall.y;
         }
-        const out = std.max((space.kept * KEEPS + rises * (STEP * PULL)) * meets, d.vec4f());
+        const out = std.max((space.kept * lasting(KEEPS) + rises * (paced.$.step * PULL)) * meets, d.vec4f());
         cell.$.spaces[index].out = limitedFlow(out, space.water);
         cell.$.spaces[index].top = surface;
       }
@@ -1300,26 +1321,26 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         if (!within(next)) continue;
         sent = std.select(sent, d.vec4f(sentOf(slot, ground, 0, side, slotOf(thread.xy + SIDES.$[side]), groundAt(next))), sideOf(side));
       }
-      let water = here.water - STEP * std.dot(sent, d.vec4f(1));
-      let lava = here.lava - STEP * std.dot(here.lavaOut, d.vec4f(1));
+      let water = here.water - paced.$.step * std.dot(sent, d.vec4f(1));
+      let lava = here.lava - paced.$.step * std.dot(here.lavaOut, d.vec4f(1));
       // The lava's heat, as heat times depth, goes with it
       let heat = lava * here.melt;
       let falling = d.f32(0);
       for (let side = 0; side < 4; side++) {
         if (!within(thread.zw + SIDES.$[side])) {
           const past = ringed.$.codes[ringAt(thread.xy + SIDES.$[side])];
-          if (past.x < AWAKE) water += STEP * along(flowed.$[past.x * COLUMNS + inTile(thread.xy + SIDES.$[side])], side ^ 1);
+          if (past.x < AWAKE) water += paced.$.step * along(flowed.$[past.x * COLUMNS + inTile(thread.xy + SIDES.$[side])], side ^ 1);
           // The flow held across a waiting tile's face stays here
-          if (past.x === WAITING) water += STEP * along(here.waterOut, side);
+          if (past.x === WAITING) water += paced.$.step * along(here.waterOut, side);
           continue;
         }
         // A neighbour's flow towards this column runs along the opposite side; flows and tops are
         // the members this phase does not write
         const there = slotOf(thread.xy + SIDES.$[side]);
         const inflow = comingOf(slot, ground, 0, side, there, groundAt(thread.zw + SIDES.$[side]), here.scale);
-        water += STEP * inflow.x;
+        water += paced.$.step * inflow.x;
         falling += inflow.y;
-        const coming = STEP * along(cell.$.columns[there].lavaOut, side ^ 1);
+        const coming = paced.$.step * along(cell.$.columns[there].lavaOut, side ^ 1);
         lava += coming;
         heat += coming * cell.$.columns[there].melted;
       }
@@ -1330,27 +1351,27 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const off = d.vec2f(thread.xy - pour.at);
         if (std.dot(off, off) > pour.reach * pour.reach) continue;
         if (pour.water !== 0 && pouredInto(slot, ground, pour.y) === 0) water += pouredStep(pour.water, pour.top, ground, water);
-        if (pour.hot === 0 || (here.flags & HEATED) !== 0) welled += STEP * pour.lava;
+        if (pour.hot === 0 || (here.flags & HEATED) !== 0) welled += paced.$.step * pour.lava;
       }
       const laked = (here.flags & LAKED) !== 0;
-      if (laked) welled += std.max(std.min(LAKE.depth - lava, STEP * LAKE.rate), 0);
+      if (laked) welled += std.max(std.min(LAKE.depth - lava, paced.$.step * LAKE.rate), 0);
       lava += welled;
       heat += welled;
-      if (water < WET) water -= STEP * DRIES;
+      if (water < WET) water -= paced.$.step * DRIES;
       water = std.max(water, 0);
       lava = std.max(lava, 0);
       // A lake stays molten; other lava cools, its thin edges faster
       let melt = std.saturate(heat / std.max(lava, 1e-6));
       if (laked) melt = 1;
-      else melt = std.max(melt - STEP * (COOLS.base + COOLS.thin / (lava + 0.1)), 0);
+      else melt = std.max(melt - paced.$.step * (COOLS.base + COOLS.thin / (lava + 0.1)), 0);
 
       let flags = here.flags;
       let rock = here.rock;
-      let embers = std.max(here.embers - STEP / EMBERS.seconds, 0);
+      let embers = std.max(here.embers - paced.$.step / EMBERS.seconds, 0);
       // The ground rose under the column by the rock it told of, or by a block set in it
       let built = std.max(here.built - std.max(ground - here.seen, 0), 0);
       if (lava > WET && water > WET) {
-        const set = std.min(lava, STEP * QUENCH);
+        const set = std.min(lava, paced.$.step * QUENCH);
         lava -= set;
         rock += set;
         water = std.max(water - set * BOILS, 0);
@@ -1386,8 +1407,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       cell.$.columns[slot].embers = embers;
       std.textureStore(warming.$, id.xy, d.vec4f(here.glow, ground + lava, 0, 1));
       cell.$.columns[slot].drift = (sent.xz - sent.yw) / std.max(water, 0.25);
-      cell.$.columns[slot].churn = std.mix(here.churn, falling, CHURNS.follows);
+      cell.$.columns[slot].churn = std.mix(here.churn, falling, 1 - lasting(1 - CHURNS.follows));
       cell.$.columns[slot].kept = d.vec4f(sent);
+      cell.$.columns[slot].before = d.vec2f(here.water, here.lava);
       depth.$[slot] = d.vec4f(water, lava, melt, here.churn);
       // The column's other spaces trade water as the ground's does, and take what is poured at their height
       const count = countOf(here.shelves);
@@ -1403,13 +1425,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           out = std.select(out, d.vec4f(sentOf(slot, ground, k, side, there, groundAt(next))), sideOf(side));
           coming += comingOf(slot, ground, k, side, there, groundAt(next), space.scale).x;
         }
-        let held = space.water - STEP * std.dot(out, d.vec4f(1)) + STEP * coming;
+        let held = space.water - paced.$.step * std.dot(out, d.vec4f(1)) + paced.$.step * coming;
         for (let n = d.u32(0); n < poured.$.count; n++) {
           const pour = poured.$.items[n];
           const off = d.vec2f(thread.xy - pour.at);
-          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && pouredInto(slot, ground, pour.y) === d.i32(k)) held += STEP * pour.water;
+          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && pouredInto(slot, ground, pour.y) === d.i32(k)) held += paced.$.step * pour.water;
         }
-        if (held < WET) held -= STEP * DRIES;
+        if (held < WET) held -= paced.$.step * DRIES;
         cell.$.spaces[index].water = std.max(held, 0);
         cell.$.spaces[index].kept = d.vec4f(out);
       }
@@ -1598,7 +1620,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             if (surface > edge.x + WAKE_HEAD) marks |= d.u32(1) << d.u32(side);
           }
         }
-        const sends = std.max((records.flowsOf(record, 8) * KEEPS + rises * (STEP * PULL)) * meets, d.vec4f());
+        const sends = std.max((records.flowsOf(record, 8) * lasting(KEEPS) + rises * (paced.$.step * PULL)) * meets, d.vec4f());
         const sent = limitedFlow(sends, holds);
         records.setFlows(record, 4, sent);
         records.setValue(record, 2, surface);
@@ -1632,7 +1654,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           coming += farComingOf(own, lid, k, side, farColumnOf(past, at), at, d.f32(1));
         }
         const gap = farGapOf(own, lid, k, false);
-        const scale = std.min(1, std.max(gap.y - gap.z, 0) / std.max(coming * STEP, 1e-9));
+        const scale = std.min(1, std.max(gap.y - gap.z, 0) / std.max(coming * paced.$.step, 1e-9));
         if (k === 0) flowed.$[SET + wid.x * COLUMNS + lid] = d.vec4f(gap.z, scale, 0, 0);
         else records.setValue(records.firstIn(own.z, own.w) + (k - 1) * RECORD, 3, scale);
       }
@@ -1665,17 +1687,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           const at = acrossOf(local, side);
           const there = farColumnOf(past, at);
           sent = std.select(sent, d.vec4f(farSentOf(own, lid, d.u32(0), side, there, at)), sideOf(side));
-          water += STEP * farComingOf(own, lid, d.u32(0), side, there, at, scale);
+          water += paced.$.step * farComingOf(own, lid, d.u32(0), side, there, at, scale);
         }
         // The flow held across a waiting tile's face stays here
-        else if (past === WAITING) water += STEP * along(flowed.$[wid.x * COLUMNS + lid], side);
+        else if (past === WAITING) water += paced.$.step * along(flowed.$[wid.x * COLUMNS + lid], side);
         else if (past === WINDOW) {
           const inflow = along(held.$.columns[slotOf(column + SIDES.$[side])].waterOut, side ^ 1);
-          water += STEP * inflow;
+          water += paced.$.step * inflow;
           coming = std.max(coming, inflow);
         }
       }
-      water -= STEP * std.dot(sent, d.vec4f(1));
+      water -= paced.$.step * std.dot(sent, d.vec4f(1));
       flowed.$[MOVED + wid.x * COLUMNS + lid] = d.vec4f(sent);
       // The water poured on its columns, as the window's take it
       for (let n = d.u32(0); n < poured.$.count; n++) {
@@ -1683,7 +1705,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const off = d.vec2f(column - pour.at);
         if (std.dot(off, off) <= pour.reach * pour.reach && pour.water !== 0 && farPouredInto(own, lid, pour.y) === 0) water += pouredStep(pour.water, pour.top, bed.$[own.x * COLUMNS + lid], water);
       }
-      if (water < WET) water -= STEP * DRIES;
+      if (water < WET) water -= paced.$.step * DRIES;
       water = std.max(water, 0);
       pool.$.depths[me.slot * COLUMNS + lid] = water;
       let moved = std.abs(water - was);
@@ -1703,15 +1725,15 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           const at = acrossOf(local, side);
           const there = farColumnOf(past, at);
           out = std.select(out, d.vec4f(farSentOf(own, lid, k, side, there, at)), sideOf(side));
-          held += STEP * farComingOf(own, lid, k, side, there, at, share);
+          held += paced.$.step * farComingOf(own, lid, k, side, there, at, share);
         }
-        held -= STEP * std.dot(out, d.vec4f(1));
+        held -= paced.$.step * std.dot(out, d.vec4f(1));
         for (let n = d.u32(0); n < poured.$.count; n++) {
           const pour = poured.$.items[n];
           const off = d.vec2f(column - pour.at);
-          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && farPouredInto(own, lid, pour.y) === d.i32(k)) held += STEP * pour.water;
+          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && farPouredInto(own, lid, pour.y) === d.i32(k)) held += paced.$.step * pour.water;
         }
-        if (held < WET) held -= STEP * DRIES;
+        if (held < WET) held -= paced.$.step * DRIES;
         held = std.max(held, 0);
         records.setValue(record, 1, held);
         records.setFlows(record, 8, out);
@@ -1781,13 +1803,25 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return d.vec4f(lip, landing.x, flux, std.select(d.f32(-1), d.f32(1), side === 0 || side === 2));
   };
 
-  /** The ground, water and lava of a world column in the window; a ground of -1 outside it. */
+  /**
+   * The water and lava over a slot's ground as drawn: between the last two steps', as far as the
+   * frame lies past the last step, so they move on every frame whatever the steps' rate.
+   */
+  const shownAt = (slot: number) => {
+    'use gpu';
+    return std.mix(held.$.columns[slot].before, d.vec2f(held.$.columns[slot].water, held.$.columns[slot].lava), paced.$.alpha);
+  };
+  /** A space's water as drawn, from the depth its flows were set at to its own. */
+  const shownIn = (space: d.Infer<typeof Space>) => {
+    'use gpu';
+    return std.mix(space.top - space.floor, space.water, paced.$.alpha);
+  };
+  /** The ground, water and lava of a world column in the window as drawn; a ground of -1 outside it. */
   const columnAt = (column: d.v2i) => {
     'use gpu';
     const local = column - cornerOf();
     if (!within(local)) return d.vec3f(-1, 0, 0);
-    const there = held.$.columns[slotOf(column)];
-    return d.vec3f(groundAt(local), there.water, there.lava);
+    return d.vec3f(groundAt(local), shownAt(slotOf(column)));
   };
 
   /**
@@ -1872,9 +1906,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         continue;
       }
       const there = held.$.columns[slotOf(column)];
-      const amount = std.select(there.water, there.lava, lava);
-      const surface = groundAt(local) + there.lava + std.select(there.water, d.f32(0), lava);
-      if (amount > WET && (surface <= under || (!lava && under - FALL > groundAt(local) + there.lava))) {
+      const shown = shownAt(slotOf(column));
+      const amount = std.select(shown.x, shown.y, lava);
+      const surface = groundAt(local) + shown.y + std.select(shown.x, d.f32(0), lava);
+      if (amount > WET && (surface <= under || (!lava && under - FALL > groundAt(local) + shown.y))) {
         top = std.max(top, surface);
         sums += d.vec4f(amount, there.churn, there.drift);
         melt += there.melt;
@@ -1952,10 +1987,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     const packed = held.$.columns[slotOf(column)].shelves;
     return d.vec2u(packed & 0x1ffff, packed >>> 17);
   };
-  /** A space by its index, as `shelvesOf` gives them. */
+  /** A space by its index, as `shelvesOf` gives them, its water as drawn. */
   const shelfAt = (index: number) => {
     'use gpu';
-    return Space(held.$.spaces[index]);
+    const space = Space(held.$.spaces[index]);
+    space.water = shownIn(space);
+    return space;
   };
 
   /**
@@ -1977,10 +2014,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const local = column - cornerOf();
       if (!within(local)) continue;
       const there = held.$.columns[slotOf(column)];
-      const ground = groundAt(local) + there.lava;
-      if (there.water > WET && there.ceiling > floor && (ground + there.water <= under || surface > ground)) {
-        top = std.max(top, ground + there.water);
-        sums += d.vec3f(there.water, there.drift);
+      const shown = shownAt(slotOf(column));
+      const ground = groundAt(local) + shown.y;
+      if (shown.x > WET && there.ceiling > floor && (ground + shown.x <= under || surface > ground)) {
+        top = std.max(top, ground + shown.x);
+        sums += d.vec3f(shown.x, there.drift);
         wet += 1;
       }
       const shelves = shelvesOf(column);
@@ -2444,14 +2482,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     placeBeside,
     groundOf,
     sentFrom,
-    /** How many times 60 steps a second the water runs, each `STEP` long, from the next frame. */
-    get speed() {
-      return speed;
+    /** How many steps the water takes in each 60th of a second, from the next frame: more move it in smaller strides, at the same pace. */
+    get steps() {
+      return steps;
     },
-    set speed(value: number) {
-      if (value === speed) return;
-      speed = value;
-      sim = clock.fixedStep({ step: STEP / speed, maxSteps: 3 * speed });
+    set steps(value: number) {
+      if (value === steps) return;
+      steps = value;
+      sim = clock.fixedStep({ step: STEP / steps, maxSteps: 3 * steps });
+      pace.step = sim.step;
+      pace.share = 1 / steps;
     },
 
     /** How many awake tiles' indices the far kernels last ran over. */
@@ -2486,8 +2526,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const local = column - cornerOf();
       if (!within(local)) return d.f32(-1e9);
       const there = held.$.columns[slotOf(column)];
-      const ground = groundAt(local) + there.lava;
-      let found = d.vec3f(ground, there.ceiling, there.water);
+      const shown = shownAt(slotOf(column));
+      const ground = groundAt(local) + shown.y;
+      let found = d.vec3f(ground, there.ceiling, shown.x);
       const shelves = shelvesOf(column);
       for (let k = d.u32(0); k < shelves.y; k++) {
         const space = shelfAt(shelves.x + k);
@@ -2495,11 +2536,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       return std.select(d.f32(-1e9), found.x + found.z, found.z > WET && found.y > y);
     },
-    /** The water over a world column's ground in the window, in cells deep, or 0 past it. */
+    /** The water over a world column's ground in the window as drawn, in cells deep, or 0 past it. */
     wetAt: (column: d.v2i) => {
       'use gpu';
       if (!within(column - cornerOf())) return d.f32(0);
-      return held.$.columns[slotOf(column)].water;
+      return shownAt(slotOf(column)).x;
     },
     /** Whether a world column lies in the window, where the columns, not the sea's plane, hold the water. */
     inside: (column: d.v2i) => {
@@ -2659,9 +2700,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       probePoint.y = Math.floor(z);
       probeAt.write(probePoint);
 
-      const steps = sim.update(frame.dt);
+      const due = sim.update(frame.dt);
+      pace.alpha = sim.alpha;
+      paced.write(pace);
       // A tile a pour reaches stays awake past the window, which may have left it since it began
-      if (steps > 0) for (const pour of running) sourcedTiles(pour, wake);
+      if (due > 0) for (const pour of running) sourcedTiles(pour, wake);
       for (const [index, key] of terrain.bedded) {
         if (awakeKeys[index] !== key || ready[index]) continue;
         ready[index] = 1;
@@ -2802,7 +2845,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       // A pour runs, and its clock with it, only while every column its water reaches is stepped: a
       // tile past the window waiting for an entry or a slot holds it back, so it owes nothing
-      if (steps > 0) {
+      if (due > 0) {
         pouring.length = 0;
         for (const pour of running) {
           let stepped = true;
@@ -2810,8 +2853,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             const index = awakeOf.get(tileKey(bx, bz));
             if (!inWindow(bx, bz) && (index === undefined || !ready[index] || farTiles[index]!.slot === SHUT)) stepped = false;
           });
-          pour.held = stepped ? 0 : pour.held + steps * sim.step;
-          if (stepped && (pour.left -= steps * STEP) >= 0) pouring.push(pour);
+          pour.held = stepped ? 0 : pour.held + due * sim.step;
+          if (stepped && (pour.left -= due * sim.step) >= 0) pouring.push(pour);
         }
         for (let n = running.length - 1; n >= 0; n--) {
           const pour = running[n]!;
@@ -2868,7 +2911,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       if (priming && high > 0) prime.with(pass).dispatchWorkgroups(high);
       // The far tiles step beside the window's, each reading the other's flows across their faces
-      for (let n = 0; n < steps; n++) {
+      for (let n = 0; n < due; n++) {
         flow.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         if (high > 0) farFlow.with(pass).dispatchWorkgroups(high);
         accept.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);

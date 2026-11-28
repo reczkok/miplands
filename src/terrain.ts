@@ -2,12 +2,12 @@ import { cameras, pipelines, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
 import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, turfy, VOLUME, woody } from './cells.ts';
-import { perlin2d } from '@typegpu/noise';
+import * as perlin from './perlin.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
 import { VIEW, WATER } from './reach.ts';
 import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
-import { ALPINE, bareSlopeAt, BURNT_REACH, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
+import { ALPINE, bareSlopeAt, BURNT_REACH, Cell, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
 /** Tiles whose water the GPU keeps: 8 MiB, and as much again for their water at rest. */
 export const POOLS = 8192;
@@ -66,6 +66,8 @@ export const STEP = 16;
 const MAP_TILE = 8;
 const MAP_TILES = SPAN / MAP_TILE;
 const TILED_REFILL = tgpu.slot(false);
+/** Tiles of a burn generated ahead of it in a frame: 512 tiles of 64 columns. */
+const AHEAD = 512;
 /** The CPU keeps each level's highest column over tiles of this many of its cells a side. */
 const TILE = 16;
 const TILES = SPAN / TILE;
@@ -167,6 +169,12 @@ export interface Editing {
   readonly records: Records;
   readonly volume: TgpuBuffer<typeof Volume>;
   readonly blastedAt: (xz: d.v2f) => d.v4f;
+  /**
+   * Level 0's column at the world's column `xz` as filled and shaped before the edits, and its still
+   * water's top, both as this frame fills them: the generator's height and still water, with the
+   * kind and tree shaping leaves.
+   */
+  readonly landAt: (xz: d.v2i) => d.v2u;
   /** Each awake tile's columns' heights by its index, and the land past its four sides: see `Terrain.beds` and `Terrain.rims`. */
   readonly beds: TgpuMutable<d.WgslArray<d.F32>>;
   readonly rims: TgpuMutable<d.WgslArray<d.Vec2f>>;
@@ -255,6 +263,8 @@ export interface Editor {
   watered(bx: number, bz: number): void;
   /** Whether the pools have room past `RESERVED` for the water of another edit. */
   readonly roomy: boolean;
+  /** Whether what lays edits over the maps has compiled, which `later` does: until then an edit reaches the volume alone. */
+  readonly laying: boolean;
   /**
    * Lays the heights of the tile at `bx, bz` into the beds of awake tile `index`, and the land
    * past its sides into its rims, at the next upload; the first time, gives the tile a slot of
@@ -330,7 +340,7 @@ export const shapedColumn = (column: number, around: d.v4i, drop: number, xz: d.
   // Where the ground varies, open turf on a slope wears to coarse dirt, and steeper to gravel, in
   // patches; a tree on it stands
   if (kind === Kind.grass && laid === kind) {
-    const patches = perlin2d.sample(xz / 19 + 2.7);
+    const patches = perlin.sample(xz / 19 + 2.7);
     if (steep > SLOPES.coarse + SLOPES.ragged * patches) laid = Kind.coarse;
     if (steep > SLOPES.gravel + SLOPES.ragged * 0.6 * patches) laid = Kind.gravel;
     if (laid !== kind) return (column & ~(d.u32(KIND_MASK) << KIND_SHIFT)) | (laid << KIND_SHIFT);
@@ -442,15 +452,16 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   /** Each map cell's look, as `land.packLook` packs it. */
   const looks = root.createBuffer(d.arrayOf(d.vec2u, LEVELS * SPAN * SPAN)).$usage('storage');
   /**
-   * Level 0's map as filled and shaped, before the edits patch it: the volume fills from it, and
-   * the edits go in after, so a patched column's top never fills the air under what was placed.
+   * Level 0's still water as generated, its top as `land.columnAt` gives it, which the window takes
+   * where no tile holds water, then from `BASE` its map as filled and shaped, before the edits
+   * patch it: the volume fills from that, and the edits go in after, so a patched column's top
+   * never fills the air under what was placed. One buffer holds both: the editor's kernels that
+   * read them are at the stage's limit of storage buffers.
    */
-  const bases = root.createBuffer(d.arrayOf(d.u32, SPAN * SPAN)).$usage('storage');
-  const base = bases.as('mutable');
-  const unedited = bases.as('readonly');
-  /** Level 0's still water as generated, its top as `land.columnAt` gives it, which the window takes where no tile holds water. */
-  const stills = root.createBuffer(d.arrayOf(d.u32, SPAN * SPAN)).$usage('storage');
+  const stills = root.createBuffer(d.arrayOf(d.u32, 2 * SPAN * SPAN)).$usage('storage');
   const still = stills.as('mutable');
+  const unedited = stills.as('readonly');
+  const BASE = SPAN * SPAN;
   const pools = root.createBuffer(Pools).$usage('storage');
   const pool = pools.as('mutable');
   const RECORDS_AT = 2 * RESTS * 4;
@@ -483,7 +494,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const uneditedAt = (xz: d.v2i) => {
     'use gpu';
     const at = std.clamp(xz - where.$.levels[0].xy, d.vec2i(), d.vec2i(SPAN - 1));
-    return unedited.$[d.u32(at.y * SPAN + at.x)];
+    return unedited.$[BASE + d.u32(at.y * SPAN + at.x)];
+  };
+  const landAt = (xz: d.v2i) => {
+    'use gpu';
+    const at = std.clamp(xz - where.$.levels[0].xy, d.vec2i(), d.vec2i(SPAN - 1));
+    const word = d.u32(at.y * SPAN + at.x);
+    return d.vec2u(unedited.$[BASE + word], unedited.$[word]);
   };
   /**
    * A fill's workgroup, 16 cells along x by 8 along z, reads the world's oaks of the grove squares
@@ -517,20 +534,44 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   let burnt: readonly Burn[] = [];
 
   /**
+   * The nearer to `xz` of `nearest` and the blast `site`, as `blastedAt` gives it.
+   */
+  const nearer = (nearest: d.v4f, site: d.v4f, xz: d.v2f) => {
+    'use gpu';
+    const off = xz - site.xy;
+    const apart = std.length(off);
+    return std.select(nearest, d.vec4f(apart / site.z, off / std.max(apart, 1e-3), site.w), apart / site.z < nearest.x);
+  };
+  /**
    * Where a point lies in the nearest blast's footprint, as `land.burntOf` takes it: how far out,
    * in its reaches, under 1 inside, the way from its burst and its seed.
    */
   const blastedAt = (xz: d.v2f) => {
     'use gpu';
     let nearest = d.vec4f(2, 0, 0, 0);
-    for (let n = d.u32(0); n < blasts.$.count; n++) {
-      const site = blasts.$.sites[n];
-      const off = xz - site.xy;
-      const apart = std.length(off);
-      if (apart / site.z < nearest.x) nearest = d.vec4f(apart / site.z, off / std.max(apart, 1e-3), site.w);
-    }
+    for (let n = d.u32(0); n < blasts.$.count; n++) nearest = nearer(nearest, blasts.$.sites[n], xz);
     return nearest;
   };
+  /**
+   * A burn generated before it happens: the sites the land burns with once it does, each level's
+   * columns it fills then, and a bit for each level whose fill this frame reads them from
+   * `prepared` instead of generating them.
+   */
+  const ahead = root.createUniform(d.struct({ blasts: Blasts, rects: d.arrayOf(d.vec4i, LEVELS), reads: d.u32 }));
+  /** Where a point lies in the prepared burn's footprints, as `blastedAt` gives it for the land's. */
+  const aheadAt = (xz: d.v2f) => {
+    'use gpu';
+    let nearest = d.vec4f(2, 0, 0, 0);
+    for (let n = d.u32(0); n < ahead.$.blasts.count; n++) nearest = nearer(nearest, ahead.$.blasts.sites[n], xz);
+    return nearest;
+  };
+  /** Each level's columns as the prepared burn generates them, laid out as the maps: column, look and still, three words each. */
+  const prepared = root.createBuffer(d.arrayOf(d.u32, 3 * LEVELS * SPAN * SPAN)).$usage('storage');
+  const preparing = prepared.as('mutable');
+  const ready = prepared.as('readonly');
+  /** The tiles the burn generates ahead this frame, packed as the sparse refill's. */
+  const aheadTiles = root.createUniform(d.arrayOf(d.vec4u, AHEAD / 4));
+  const aheadWords = new Uint32Array(AHEAD);
   const map = maps.as('mutable');
   const store = createRuns(root, maps, map, HANDLES, LEVELS * SPAN * SPAN);
   const look = looks.as('mutable');
@@ -595,7 +636,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (!fresh && !beside) return;
       const spacing = d.i32(1) << id.z;
       const cell = where.$.levels[id.z].xy + d.vec2i(id.xy) * spacing;
-      const filled = columnAt(cell, spacing, blastedAt(d.vec2f(cell) + d.f32(spacing) * 0.5));
+      // A burn generated ahead fills its columns from what it generated
+      const word = ((id.z * SPAN + id.y) * SPAN + id.x) * 3;
+      const rect = ahead.$.rects[id.z];
+      let filled = Cell();
+      if (((ahead.$.reads >>> id.z) & 1) !== 0 && std.all(std.ge(d.vec2i(id.xy), rect.xy)) && std.all(std.lt(d.vec2i(id.xy), rect.zw))) {
+        filled = Cell({ column: ready.$[word], look: ready.$[word + 1], still: ready.$[word + 2] });
+      } else filled = columnAt(cell, spacing, blastedAt(d.vec2f(cell) + d.f32(spacing) * 0.5));
       // A grove's tree gives way where a recipe's stands
       let column = filled.column;
       if (spacing <= GROVE && column >>> TREE_SHIFT !== 0 && recipes.clears(trunkOf(cell + std.intdiv(spacing, 2)))) column = column & ((d.u32(1) << TREE_SHIFT) - 1);
@@ -622,6 +669,28 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   };
   const fillMaps = root.createComputePipeline(fillMap);
   const fillTiles = root.with(TILED_REFILL, true).createComputePipeline(fillMap);
+  /** Generates the prepared burn's columns of this frame's tiles. */
+  const prepare = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [MAP_TILE, MAP_TILE],
+      in: { thread: d.builtin.globalInvocationId },
+    })(({ thread }) => {
+      'use gpu';
+      const group = std.intdiv(thread.x, MAP_TILE);
+      const tile = aheadTiles.$[std.intdiv(group, 4)][group % 4];
+      const at = d.vec2i(d.i32((tile % MAP_TILES) * MAP_TILE + thread.x % MAP_TILE), d.i32((std.intdiv(tile, MAP_TILES) % MAP_TILES) * MAP_TILE + thread.y));
+      const level = std.intdiv(tile, MAP_TILES * MAP_TILES);
+      const rect = ahead.$.rects[level];
+      if (std.any(std.lt(at, rect.xy)) || std.any(std.ge(at, rect.zw))) return;
+      const spacing = d.i32(1) << level;
+      const cell = where.$.levels[level].xy + at * spacing;
+      const filled = columnAt(cell, spacing, aheadAt(d.vec2f(cell) + d.f32(spacing) * 0.5));
+      const word = ((level * SPAN + d.u32(at.y)) * SPAN + d.u32(at.x)) * 3;
+      preparing.$[word] = filled.column;
+      preparing.$[word + 1] = filled.look;
+      preparing.$[word + 2] = filled.still;
+    }),
+  });
 
   /**
    * Lays snow over the heights and bares grass and snow to rock on a column that drops steeply to
@@ -663,7 +732,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         first = packLookColor(bare, std.unpack4x8unorm(first).w);
       }
       look.$[at] = packLook(lookOf(first, kind, top, around, d.f32(spacing)));
-      if (id.z === 0) base.$[at] = shaped;
+      if (id.z === 0) still.$[BASE + at] = shaped;
     }),
   };
   const shape = root.createComputePipeline(shapeMap);
@@ -704,7 +773,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     const tops = d.vec4i();
     for (let k = 0; k < 4; k++) {
       const at = first + d.vec2i(k, 0);
-      const column = unedited.$[d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
+      const column = unedited.$[BASE + d.u32((at.y + MARGIN) * SPAN + at.x + MARGIN)];
       const top = heightOf(column);
       tops[k] = std.max(top, BEDROCK);
       // Under every column, a crater's and the sea's too, the world ends in bedrock
@@ -714,7 +783,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     const groves = grovesNear(corner + first);
     for (let n = 0; n < 4; n++) {
       const trunk = trunkOf((groves.xy + d.vec2i(n & 1, n >> 1) * groves.zw) * GROVE) - corner;
-      const under = unedited.$[d.u32((trunk.y + MARGIN) * SPAN + trunk.x + MARGIN)];
+      const under = unedited.$[BASE + d.u32((trunk.y + MARGIN) * SPAN + trunk.x + MARGIN)];
       // A grove's tree that a world oak stands for grows nothing of its own
       if (treeOf(under).tall === 0 || recipes.replaces(under)) continue;
       for (let k = 0; k < 4; k++) {
@@ -829,7 +898,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const column = map.$[(id.y + MARGIN) * SPAN + id.x + MARGIN];
       // The ground is the top of the stretch that holds the generated ground's top cell, or the
       // highest top under that cell where it is dug out: a roof or a deck over it is a stretch of its own
-      const generated = std.max(heightOf(unedited.$[(id.y + MARGIN) * SPAN + id.x + MARGIN]) - 1 - floor, 0);
+      const generated = std.max(heightOf(unedited.$[BASE + (id.y + MARGIN) * SPAN + id.x + MARGIN]) - 1 - floor, 0);
       let top = d.i32(0);
       let crown = d.i32(0);
       let ground = d.i32(-1);
@@ -951,7 +1020,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
 
-  const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, volume, blastedAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
+  const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, volume, blastedAt, landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
   /** No strips of any level changed. */
   const unchanged = new Uint32Array(LEVELS);
   const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS), touched: new Int32Array(LEVELS * 4) };
@@ -1008,6 +1077,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
    */
   let burning = 0;
   const burnRects = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
+  /**
+   * The burn being generated ahead: the site it adds, the sites it burns with, the levels it
+   * fills, the tiles to generate in order and how many are done, and
+   * where each level's tiles end. `using` holds the levels whose fill read it last frame.
+   */
+  let coming: { site: Burn; sites: readonly Burn[]; levels: number; tiles: number[]; done: number; ends: number[] } | undefined;
+  let using = 0;
   /** How many times the grounds were raised, which the water's spaces follow. */
   let raised = 0;
 
@@ -1103,8 +1179,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const [origin, cells, rect] = [origins[level]!, burned[level]!, burnRects[level]!];
       cells.x = cells.y = cells.z = cells.w = 0;
       if (((levels >> level) & 1) === 0) continue;
-      const cellOf = (along: number, from: number, round: (n: number) => number, out: number) => Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
-      const [x0, z0, x1, z1] = [cellOf(rect[0]!, origin.x, Math.floor, -1), cellOf(rect[1]!, origin.y, Math.floor, -1), cellOf(rect[2]!, origin.x, Math.ceil, 1), cellOf(rect[3]!, origin.y, Math.ceil, 1)];
+      const [x0, z0, x1, z1] = columnsOf(level, origin, rect);
       rect.splice(0, 4, Infinity, Infinity, -Infinity, -Infinity);
       if (x0 >= x1 || z0 >= z1) continue;
       [cells.x, cells.y, cells.z, cells.w] = [x0, z0, x1, z1];
@@ -1114,6 +1189,88 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       touched.set(none ? [x0, z0, x1, z1] : [Math.min(touched[at]!, x0), Math.min(touched[at + 1]!, z0), Math.max(touched[at + 2]!, x1), Math.max(touched[at + 3]!, z1)], at);
     }
     return burnt;
+  }
+
+  /** A level's columns round the world's cells `rect`, a column more each way for shaping, clamped to its map. */
+  function columnsOf(level: number, origin: d.v4i, rect: readonly number[]) {
+    const cellOf = (along: number, from: number, round: (n: number) => number, out: number) => Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
+    return [cellOf(rect[0]!, origin.x, Math.floor, -1), cellOf(rect[1]!, origin.y, Math.floor, -1), cellOf(rect[2]!, origin.x, Math.ceil, 1), cellOf(rect[3]!, origin.y, Math.ceil, 1)] as const;
+  }
+
+  const same = (a: Burn, b: Burn) => a.x === b.x && a.z === b.z && a.reach === b.reach && a.seed === b.seed;
+  /** The footprints that came or went between the sites `was` and `now`, with the world's cells round each, from x and z to x and z. */
+  const changedOf = (was: readonly Burn[], now: readonly Burn[]) =>
+    [...now.filter((site) => !was.some((old) => same(old, site))), ...was.filter((old) => !now.some((site) => same(old, site)))].map((site) => {
+      const reach = Math.ceil(site.reach * BURNT_REACH);
+      return [site.x - reach, site.z - reach, site.x + reach, site.z + reach] as const;
+    });
+  /** The levels holding any of the footprints `changed`, a bit each, with each footprint's cells grown into the levels' `rects`. */
+  function scorched(changed: readonly (readonly number[])[], rects: number[][]) {
+    let levels = 0;
+    for (const [x0, z0, x1, z1] of changed) {
+      const [x, z, reach] = [(x0! + x1!) / 2, (z0! + z1!) / 2, (x1! - x0!) / 2];
+      for (let level = 0; level < LEVELS; level++) {
+        const half = (SPAN / 2) << level;
+        const [cx, cz] = centres[level]!;
+        if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) >= half + reach) continue;
+        levels |= 1 << level;
+        const rect = rects[level]!;
+        rect.splice(0, 4, Math.min(rect[0]!, x0!), Math.min(rect[1]!, z0!), Math.max(rect[2]!, x1!), Math.max(rect[3]!, z1!));
+      }
+    }
+    return levels;
+  }
+
+  /**
+   * Lays out the generating ahead of a burn adding `site` to those burnt now, at the levels'
+   * places now: each level's columns that a fill would generate, its burned columns and those
+   * beside them, in tiles, finest level first.
+   */
+  function plan(site: Burn) {
+    const sites = [...burnt, site].slice(-BLASTS);
+    const world = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
+    const levels = scorched(changedOf(burnt, sites), world);
+    const rects = Array.from({ length: LEVELS }, () => d.vec4i());
+    const [tiles, ends] = [[] as number[], [] as number[]];
+    for (let level = 0; level < LEVELS; level++) {
+      if ((levels >> level) & 1) {
+        const [x0, z0, x1, z1] = columnsOf(level, origins[level]!, world[level]!);
+        const rect = (rects[level] = d.vec4i(Math.max(x0 - 1, 0), Math.max(z0 - 1, 0), Math.min(x1 + 1, SPAN), Math.min(z1 + 1, SPAN)));
+        for (let tz = Math.floor(rect.y / MAP_TILE); tz < Math.ceil(rect.w / MAP_TILE); tz++) {
+          for (let tx = Math.floor(rect.x / MAP_TILE); tx < Math.ceil(rect.z / MAP_TILE); tx++) tiles.push((level * MAP_TILES + tz) * MAP_TILES + tx);
+        }
+      }
+      ends.push(tiles.length);
+    }
+    ahead.write({ blasts: { count: sites.length, sites: Array.from({ length: BLASTS }, (_, n) => (sites[n] ? d.vec4f(sites[n].x, sites[n].z, sites[n].reach, sites[n].seed) : d.vec4f())) }, rects, reads: 0 });
+    coming = { site, sites, levels, tiles, done: 0, ends };
+  }
+
+  /** Generates the next tiles of the burn coming, if any are left, at the levels' places this frame. */
+  function generateAhead(frame: Frame, moved: number) {
+    if (!coming || !tiled) return;
+    if (moved & coming.levels) plan(coming.site);
+    const count = Math.min(AHEAD, coming!.tiles.length - coming!.done);
+    if (count === 0) return;
+    for (let n = 0; n < count; n++) aheadWords[n] = coming!.tiles[coming!.done + n]!;
+    root.device.queue.writeBuffer(root.unwrap(aheadTiles), 0, aheadWords, 0, count);
+    const pass = frame.encoder.beginComputePass();
+    prepare.with(pass).dispatchWorkgroups(count);
+    pass.end();
+    coming!.done += count;
+  }
+
+  /**
+   * The levels whose burned columns a fill this frame reads from the burn generated ahead: those
+   * it generated whole for the sites burnt now, at the levels' places now.
+   */
+  function readsAhead(burns: number) {
+    const was = coming;
+    coming = undefined;
+    if (!was || was.sites.length !== burnt.length || !was.sites.every((site, n) => same(site, burnt[n]!))) return 0;
+    let levels = 0;
+    for (let level = 0; level < LEVELS; level++) if ((burns >> level) & 1 && was.ends[level]! <= was.done) levels |= 1 << level;
+    return levels;
   }
 
   function scroll(frame: Frame, moved: number, whole: number) {
@@ -1163,7 +1320,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       }
     }
   }
-  /** What a level's scroll copies: a buffer, its bytes a column, where it waits in the scratch and where level 0 starts; level 0 adds its base. */
+  /** What a level's scroll copies: a buffer, its bytes a column, where it waits in the scratch and where level 0 starts; level 0 adds its still water and base. */
   const SCROLLED = [
     [maps, 4, 0, 0],
     [maps, 4, 0, HANDLES * 4],
@@ -1171,7 +1328,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     [maps, 4, 0, WATERS * 4],
     [maps, 4, 0, WETS * 4],
   ] as const;
-  const SCROLLED_0 = [...SCROLLED, [bases, 4, 0, 0], [stills, 4, 0, 0]] as const;
+  const SCROLLED_0 = [...SCROLLED, [stills, 4, 0, 0], [stills, 4, 0, BASE * 4]] as const;
 
   /** Lists tiles outside the kept rectangle after reserving a column for shaping along its edges. */
   function uploadTiles(moved: number) {
@@ -1244,6 +1401,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     recipes,
     /** The run lists of edited columns: each map cell's handle in the first words, as `runs.ts` lays them out. */
     looks,
+    /** Level 0's still water as generated, in the first `SPAN²` words. */
     stills,
     pools,
     records: recorded,
@@ -1298,6 +1456,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const whole = forced;
       const moved = follow(x, z) | whole;
       forced = 0;
+      // A burn generated ahead fills the levels it generated whole that kept their places
+      const reads = burns ? readsAhead(burns) & ~moved : 0;
+      if (!burns) generateAhead(frame, moved);
+      if (reads !== using) ahead.writePartial({ reads });
+      using = reads;
       // The volume fills again as level 0 moves, as its floor does or where a burn meets it
       const [vx, vz] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
       const scorched = burnRects[0]!;
@@ -1425,6 +1588,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     get roomy() {
       return editor?.roomy ?? true;
     },
+    /** Whether edits lay over the maps yet; the player's are refused until they do. */
+    get laying() {
+      return editor?.laying ?? true;
+    },
 
     /** The height of the volume's lowest layer. */
     get floor() {
@@ -1438,22 +1605,20 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      */
     burn(sites: readonly Burn[]) {
       const held = sites.slice(-BLASTS);
-      const same = (a: Burn, b: Burn) => a.x === b.x && a.z === b.z && a.reach === b.reach && a.seed === b.seed;
-      const changed = [...held.filter((site) => !burnt.some((was) => same(was, site))), ...burnt.filter((was) => !held.some((site) => same(was, site)))];
+      const changed = changedOf(burnt, held);
+      for (const [x0, z0, x1, z1] of changed) editor?.regenerated(x0, z0, x1, z1);
+      burning |= scorched(changed, burnRects);
       burnt = held;
       blasts.write({ count: held.length, sites: Array.from({ length: BLASTS }, (_, n) => (held[n] ? d.vec4f(held[n].x, held[n].z, held[n].reach, held[n].seed) : d.vec4f())) });
-      for (const site of changed) {
-        const [x, z, reach] = [site.x, site.z, Math.ceil(site.reach * BURNT_REACH)];
-        editor?.regenerated(x - reach, z - reach, x + reach, z + reach);
-        for (let level = 0; level < LEVELS; level++) {
-          const half = (SPAN / 2) << level;
-          const [cx, cz] = centres[level]!;
-          if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) >= half + reach) continue;
-          burning |= 1 << level;
-          const rect = burnRects[level]!;
-          rect.splice(0, 4, Math.min(rect[0]!, x - reach), Math.min(rect[1]!, z - reach), Math.max(rect[2]!, x + reach), Math.max(rect[3]!, z + reach));
-        }
-      }
+    },
+
+    /**
+     * Generates ahead, a few tiles a frame, the columns a burn adding `site` to the footprints
+     * burnt now fills, so the frame it burns reads them instead of generating them. A burn of
+     * other sites, or levels that moved before it, generates as before.
+     */
+    prepare(site: Burn) {
+      plan(site);
     },
 
     /**
@@ -1511,14 +1676,14 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      */
     later: () =>
       Promise.all([
-        pipelines.compile([fillTiles, shapeTiles, scrollVolume]).then(() => {
+        pipelines.compile([fillTiles, shapeTiles, scrollVolume, prepare]).then(() => {
           tiled = true;
         }),
         editor?.later([release]),
       ]).then(() => undefined),
 
     destroy() {
-      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, bases, scratch, tiles, volume, generated, roofs, grounds, shelters, far]) made.destroy();
+      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, scratch, tiles, volume, generated, roofs, grounds, shelters, far, prepared]) made.destroy();
       editor?.destroy();
     },
   };

@@ -381,7 +381,7 @@ web.host(
             upscale = smallerOf(QUALITY[settings.quality]);
             return scene.setQuality(QUALITY[settings.quality]);
           }
-          if (name === 'water') scene.fluid.speed = settings.water;
+          if (name === 'water') scene.fluid.steps = settings.water;
           if (name === 'fps') fps = settings.fps;
           if (name === 'world') scene.setWorld(settings.world);
           if (name === 'budget') scene.setBudget(settings.budget || undefined);

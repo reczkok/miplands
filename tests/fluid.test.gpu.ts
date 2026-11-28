@@ -208,21 +208,21 @@ it('floods a trench dug from the shore and sets lava poured into it to glass', a
 }, 300_000);
 
 /**
- * Pours lava on a lawn at `speed` times 60 steps a second, checks it spreads into a sheet thinner
- * than a cell, then that it cools and sets into basalt, each after as many steps at any speed.
+ * Pours lava on a lawn at `steps` steps a 60th of a second, checks it spreads into a sheet thinner
+ * than a cell, then that it cools and sets into basalt, each after as many seconds at any setting.
  */
-async function lavaSheet(speed: number) {
+async function lavaSheet(steps: number) {
   const shot = await landed(160, 90);
   const { loam } = shot;
-  loam.fluid.speed = speed;
+  loam.fluid.steps = steps;
   const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
   loam.fluid.pour(x, z, { lava: 5, reach: 1, seconds: 1 });
-  await shot.run(300 / speed, 1 / 30);
+  await shot.run(300, 1 / 30);
   const spread = (await fluidIn(loam, x - 12, z - 12, x + 13, z + 13)).filter(({ lava }) => lava > 0.02);
   expect(spread.length).toBeGreaterThan(20);
   expect(Math.max(...spread.map(({ lava }) => lava))).toBeLessThan(1);
 
-  await shot.run(2700 / speed, 1 / 30);
+  await shot.run(2700, 1 / 30);
   const left = (await fluidIn(loam, x - 12, z - 12, x + 13, z + 13)).reduce((sum, { lava }) => sum + lava, 0);
   let basalt = 0;
   for (let cz = z - 12; cz <= z + 12; cz++) {
@@ -235,7 +235,7 @@ async function lavaSheet(speed: number) {
 
 it('spreads lava poured on a lawn into a sheet that cools and sets into basalt', () => lavaSheet(1), 240_000);
 
-it('runs the lava four times as fast at Water 4×: the same sheet sets in a quarter of the frames', () => lavaSheet(4), 240_000);
+it('runs the lava at its own pace at Water 4×, in finer steps: the same sheet sets in the same seconds', () => lavaSheet(4), 240_000);
 
 it('draws the lake about a crater at its shore from afar as the window holds it, as the window swings', async () => {
   const shot = await landed(160, 90);
@@ -281,5 +281,37 @@ it("§6: fills a crater blasted in the lake past the window to the lake's surfac
   await shot.run(80 * 60);
   const far = await farFaults(shot, was);
   expect(far.faults, far.text).toBe(0);
+  shot.destroy();
+}, 300_000);
+
+it('churns water that falls off a ledge, not a surge running through one pool', async () => {
+  const shot = await landed(160, 90);
+  const { loam } = shot;
+  const [x, z] = [Math.floor(loam.player.position[0]!) + 4, Math.floor(loam.player.position[2]!) + 18];
+  const ground = loam.blocks.ground(x, z);
+  expect(ground).toBeGreaterThan(SEA + 2);
+  // A pool 3 wide and 20 long, 8 deep, filled 3 deep; away from it a pit as deep past a ledge 4 long
+  dig(loam, x, z, x + 20, z + 3, ground - 8, ground + 4);
+  dig(loam, x + 4, z + 16, x + 20, z + 19, ground - 8, ground + 4);
+  await shot.run(4);
+  loam.fluid.pour(x + 10, z + 1, { water: 180, seconds: 1, y: ground - 8 });
+  await shot.run(600);
+  /** The most churn in the box from `x0, z0` to `x1, z1` over the next three seconds. */
+  const churnIn = async (x0: number, z0: number, x1: number, z1: number) => {
+    let most = 0;
+    for (let n = 0; n < 12; n++) {
+      await shot.run(15);
+      const cells = (await loam.fluid.cells.read()).columns;
+      for (let cz = z0; cz < z1; cz++) {
+        for (let cx = x0; cx < x1; cx++) most = Math.max(most, cells[(((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)]!.churn);
+      }
+    }
+    return most;
+  };
+  // A surge poured into the pool's end runs its length several cells high, falling nowhere
+  loam.fluid.pour(x + 1, z + 1, { water: 120, seconds: 0.25, y: ground - 5, reach: 0 });
+  expect(await churnIn(x, z, x + 20, z + 3)).toBeLessThan(0.3);
+  loam.fluid.pour(x + 1, z + 17, { water: 60, seconds: 1, y: ground, reach: 0 });
+  expect(await churnIn(x + 4, z + 16, x + 20, z + 19)).toBeGreaterThan(0.3);
   shot.destroy();
 }, 300_000);

@@ -125,6 +125,8 @@ const dropAt = (t: number): [lift: number, squash: number] =>
   t < 140 ? [Math.round(-2 * RISE * (1 - (t / 140) ** 2)), 0] : t < 220 ? [0, 1] : t < 300 ? [-2, 0] : t < DROP ? [-1, 0] : [0, 0];
 
 function paint(now = performance.now()) {
+  // A pointer can cross the plot before the patterns decode, and there is nothing to draw until then
+  if (!tiles.size) return;
   context.clearRect(0, 0, width, height);
   // Back to front: the far corner first, each column bottom up
   for (let sum = 0; sum <= (SIDE - 1) * 2; sum++) {

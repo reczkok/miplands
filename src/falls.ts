@@ -21,6 +21,12 @@ const NOWHERE = d.vec4f(0, 0, 2, 1);
  * thick; its sheet starts `LEAD` seconds of flight before the lip and bends down in `SEGMENTS`.
  */
 const LAUNCH = [1, 3.2] as const;
+/**
+ * Of a face's bits: its fall is a cascade's step, one whose foot falls on over another lip. Its
+ * sheet runs a cell out onto that lip as it falls, closed and without the foam where a fall lands,
+ * so a stair's steps run on as one film.
+ */
+const CASCADE = 16;
 const THICKNESS = [0.05, 0.2] as const;
 const LEAD = 0.08;
 const SEGMENTS = 12;
@@ -88,14 +94,15 @@ const Sheet = d.struct({ normal: d.vec3f, cover: d.f32, white: d.f32, rough: d.f
  * A fall's sheet with body at `world`, where its surface turns `normal` out, falling `out`, `across`
  * cells along its lip, from its lip to its foot with `flux` crossing it, in cells a second: strands
  * round in section that catch the light on their own, a core that whitens as it falls and a foot
- * that breaks up.
+ * that breaks up. A `closed` sheet, a cascade's step, runs whole to its foot, where the next step
+ * takes it on.
  */
-const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, lip: number, foot: number, flux: number, time: number) => {
+const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, lip: number, foot: number, flux: number, closed: number, time: number) => {
   'use gpu';
   const along = d.vec3f(-out.z, 0, out.x);
   const dropped = lip - world.y;
   const ran = ranOf(dropped);
-  const thick = thickOf(flux);
+  const thick = std.max(thickOf(flux), closed);
   const strand = strandAt(across, ran, time);
   const fine = strandAt(across * 2.3 + 11.3, ran * 1.6, time);
   // Strands are round: their slope across tilts the surface
@@ -105,7 +112,7 @@ const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, lip: nu
   const strands = std.max(coverOf(strand, std.mix(0.15, 0.55, thick)), coverOf(fine, 0.1) * 0.85);
   // Thin water is its strands over a wet film; thick water closes, and both break up over the foot
   const whole = 1 - std.smoothstep(0.05, std.mix(0.25, 0.9, thick), dropped);
-  const breaking = std.smoothstep(0.15, 0.7, world.y - foot);
+  const breaking = std.max(std.smoothstep(0.15, 0.7, world.y - foot), closed);
   const film = std.mix(0.08, 0.25, thick);
   const sheet = std.max(std.mix(film + strands * (1 - film), 1, thick * breaking), whole * std.mix(0.6, 1, thick));
   // Inside it, seen through the strands along the ray, a slower, wider and duller layer slides
@@ -193,8 +200,8 @@ const Seen = d.struct({ color: d.vec4f });
 const Sheeted = d.struct({ position: d.vec4f, near: d.vec3f, normal: d.vec3f, deep: d.f32, drift: d.vec2f, tag: d.f32, across: d.f32 });
 
 /**
- * The face bits hold the axis, direction and open sides. Each end holds the lip, foot, flux and
- * direction of the fall it joins, or its own where that side stands open.
+ * The face bits hold the axis, direction, open sides and whether it is a cascade's step. Each end
+ * holds the lip, foot, flux and direction of the fall it joins, or its own where that side stands open.
  */
 const Face = d.struct({ column: d.vec2i, bits: d.u32, lip: d.f32, foot: d.f32, flux: d.f32, left: d.vec4f, right: d.vec4f });
 
@@ -212,12 +219,19 @@ const outOf = (code: number) => {
   return std.select(d.vec3f(0, 0, sign), d.vec3f(sign, 0, 0), (code & 2) === 0);
 };
 
-// Sheets encode directions as -1 to -4, foam as -5 to -8.
+// Sheets encode directions as -1 to -4, foam as -5 to -8, a cascade's steps as -9 to -12.
 const fallAt = (world: d.v3f, normal: d.v3f, tag: number, across: number, lip: number, foot: number, flux: number, time: number) => {
   'use gpu';
   const code = d.u32(-tag - 0.5);
+  if (code >= 8) return bodyAt(world, normal, outOf(code - 8), across, lip, foot, flux, d.f32(1), time);
   if (code >= 4) return moundAt(world, normal, -flux, time);
-  return bodyAt(world, normal, outOf(code), across, lip, foot, flux, time);
+  return bodyAt(world, normal, outOf(code), across, lip, foot, flux, d.f32(0), time);
+};
+
+/** Whether a fall's tag is the foam where it lands. */
+const foamOf = (tag: number) => {
+  'use gpu';
+  return tag < -4.5 && tag > -8.5;
 };
 
 const Sides = d.struct({ bits: d.u32, left: d.vec4f, right: d.vec4f });
@@ -348,7 +362,10 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     return fallFrom(fluid.placeBeside(past, out), toward ^ 1, floor);
   };
 
-  /** Lists the fall out of a place's space on `floor` across side `side`, with the falls it joins at its ends. */
+  /**
+   * Lists the fall out of a place's space on `floor` across side `side`, with the falls it joins at
+   * its ends, and whether it is a cascade's step: a fall from the ground's space whose foot falls on.
+   */
   const listFall = (place: d.v4i, side: number, floor: number, fall: d.v4f) => {
     'use gpu';
     const onX = side < 2;
@@ -356,13 +373,18 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     // The side to its right, looking the way it falls
     const right = std.select(3 - side, side + 2, onX);
     const sides = sidesOf(onX, fall, besideOf(place, side, right ^ 1, floor), besideOf(place, side, right, floor));
+    let cascade = d.u32(0);
+    if (floor < 0) {
+      const foot = fluid.placeBeside(place, side);
+      for (let on = 0; on < 4; on++) if (groundFall(foot, on).z > 0) cascade = CASCADE;
+    }
     const slot = std.atomicAdd(counts.$.instanceCount, 1);
     if (slot >= FACES) {
       std.atomicSub(counts.$.instanceCount, 1);
       return;
     }
     const column = std.select(place.xy - step, place.xy, fall.w > 0);
-    listing.$[slot] = Face({ column, bits: sides.bits, lip: fall.x, foot: fall.y, flux: fall.z, left: sides.left, right: sides.right });
+    listing.$[slot] = Face({ column, bits: sides.bits | cascade, lip: fall.x, foot: fall.y, flux: fall.z, left: sides.left, right: sides.right });
   };
 
   /** Lists the falls out of the window's columns, from the ground's space, 0, and the others, a thread to a column's side. */
@@ -411,8 +433,12 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const part = std.intdiv(vertexIndex, PART);
     const local = vertexIndex % PART;
     const quad = std.intdiv(local, 6);
-    const leftOpen = (face.bits & 4) !== 0;
-    const rightOpen = (face.bits & 8) !== 0;
+    // A cascade's step runs whole across its riser, as the water down a stair does
+    const cascade = (face.bits & CASCADE) !== 0;
+    const leftEnds = (face.bits & 4) !== 0;
+    const rightEnds = (face.bits & 8) !== 0;
+    const leftOpen = leftEnds && !cascade;
+    const rightOpen = rightEnds && !cascade;
     const way = face.bits & 3;
     const onX = way < 2;
     const out = outOf(way);
@@ -424,7 +450,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     if (part === 2) {
       // The foam where it lands: a ridge along the foot, six steps around and six across, that
       // runs on into the foam of a fall beside it the same way and ends only where none stands
-      if (strengthOf(face.flux * (face.lip - face.foot) * (face.lip - face.foot)) === 0) return nothing;
+      if (cascade || strengthOf(face.flux * (face.lip - face.foot) * (face.lip - face.foot)) === 0) return nothing;
       const across = std.intdiv(quad, 6) + d.u32(corner.x);
       const leftJoins = !leftOpen;
       const rightJoins = !rightOpen;
@@ -472,10 +498,11 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const turned = outOf(d.u32(beside.w));
     const outward = std.normalize(std.mix(out, turned, std.abs(lateral)));
     const thick = thickOf(fall.z);
-    const speed = std.mix(LAUNCH[0], LAUNCH[1], thick);
     const halfway = std.mix(THICKNESS[0], THICKNESS[1], thick) * 0.5 * std.mix(1, 0.7, k);
     const fallen = std.max(fall.x - THICKNESS[1] * 0.5 - fall.y, 0.01);
     const ending = std.sqrt((2 * fallen) / PULL);
+    // A cascade's step runs a cell out as it falls, onto the next step's lip
+    const speed = std.select(std.mix(LAUNCH[0], LAUNCH[1], thick), 1 / ending, cascade);
     const flight = k * (ending + LEAD);
     const t = flight - LEAD;
     const middle = outward * (speed * t) + d.vec3f(0, fall.x - halfway - 0.5 * PULL * std.max(t, 0) * t, 0);
@@ -483,7 +510,10 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const normal = outward * bend.x + d.vec3f(0, bend.y, 0);
     // Where no fall stands beside, the side fans out and wavers
     const fan = (fall.x - middle.y) * FAN * (0.6 + 0.8 * perlin2d.sample(d.vec2f(k * 3 + cell.x * 0.37, cell.y * 0.41)));
-    const fanned = std.select(d.f32(0), -fan, at === 0 && leftOpen) + std.select(d.f32(0), fan, at === 3 && rightOpen);
+    // A cascade's step reaches a cell past its open ends, round a stair's turn onto the steps beside it
+    const reaches = std.select(d.f32(0), d.f32(1), cascade);
+    const fanned = std.select(d.f32(0), -fan, at === 0 && leftOpen) + std.select(d.f32(0), fan, at === 3 && rightOpen) -
+      std.select(d.f32(0), reaches, at === 0 && leftEnds) + std.select(d.f32(0), reaches, at === 3 && rightEnds);
     const thinned = (at === 0 && leftOpen) || (at === 3 && rightOpen);
     const half = std.select(halfway, d.f32(0), thinned);
     const world = edge + middle + along * (lateral + fanned) + normal * std.select(-half, half, front);
@@ -496,7 +526,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       normal: normal * std.select(d.f32(-1), d.f32(1), front),
       deep: fall.z,
       drift: d.vec2f(fall.x - world.y, world.y - fall.y),
-      tag: -1 - d.f32(way),
+      tag: std.select(d.f32(-1), d.f32(-9), cascade) - d.f32(way),
       across,
     });
   };
@@ -514,14 +544,14 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const sheet = fallAt(at, wave.normal, wave.tag, wave.across, lip, foot, wave.deep, time.$);
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(wave.deep / 5)), FROTH, sheet.white);
     const color = shading.shadeClear(materials.glossy(body, sheet.rough), shading.pointAt(at, sheet.normal), sheet.cover);
-    const faded = std.select(std.smoothstep(0.05, 0.5, wave.deep) * std.smoothstep(FALL, FALL * 2, lip - foot), d.f32(1), wave.tag < -4.5);
+    const faded = std.select(std.smoothstep(0.05, 0.5, wave.deep) * std.smoothstep(FALL, FALL * 2, lip - foot), d.f32(1), foamOf(wave.tag));
     return Seen({ color: color * (sheet.shown * faded) });
   };
 
   // The foam where a fall lands shows only where it boils up
   const cutout = (wave: d.Infer<typeof Sheeted>) => {
     'use gpu';
-    if (wave.tag > -4.5) return false;
+    if (!foamOf(wave.tag)) return false;
     return frothAt(wave.near + cameras.current.$.position, -wave.deep, time.$) < 0;
   };
   const drawn = { Vertex: Sheeted, at: bodyCorner, cutout, invariant: true, primitive: { cullMode: 'back' }, draw: (pass: TgpuRenderPass) => pass.drawIndirect(draws) } as const;

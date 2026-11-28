@@ -63,10 +63,6 @@ const CAPACITIES = [9 << 15, 9 << 15, 13 << 15, 25 << 15, 45 << 15, 1 << 18, 1 <
 /** Where each region's faces start in the list. */
 export const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).reduce((sum: number, count) => sum + count, 0));
 const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1]!;
-/** The rings' faces in view are listed in this many groups, each with room for every ring's face. */
-const IN_VIEW_GROUPS = 6;
-/** The largest buffer the land binds, its rings' faces in view, which a far View distance takes past WebGPU's default limits. */
-export const LARGEST_BINDING = IN_VIEW_GROUPS * (LISTED - STARTS[1]!) * 4;
 const STARTS_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), STARTS);
 const CAPACITIES_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), [...CAPACITIES]);
 /** Where each region's pages start, from level 0's ring's first, then the rings' pages in all. */
@@ -234,9 +230,25 @@ const wrapRing =
       };
 /** How many faces a ring's tile gathers before it lists them, and whether a kernel gathers them. */
 const STAGE = 768;
+/** How many world trees a ring's tile lists across its lanes. */
+const GROWN = 32;
+const NO_JOB = 0xffffffff;
+/** A world tree a ring's tile lists: its template's runs and clusters to list, where and how it stands. */
+const Grown = d.struct({ trunk: d.vec2i, foot: d.vec3i, top: d.i32, turn: d.u32, leaf: d.u32, start: d.u32, runs: d.u32, first: d.u32, count: d.u32, crown: d.vec2i });
+/** The cells a world tree's run covers before it reaches down to the land, and whether it is thin. */
+const RunCells = d.struct({ low: d.vec3i, size: d.vec3i, thin: d.u32 });
 const STAGED = tgpu.slot(false);
 /** The most runs of faces in view a frame opens, one workgroup each. */
 const VIEW_CHUNKS = 65535;
+/** The rings' faces in view are listed in this many groups. */
+const IN_VIEW_GROUPS = 6;
+/**
+ * Faces each group of the rings' faces in view holds: all a frame can list, a page from each of
+ * `VIEW_CHUNKS` runs, or every ring's face where the rings hold fewer.
+ */
+export const IN_VIEW = Math.min(LISTED - STARTS[1]!, VIEW_CHUNKS * PAGE);
+/** The largest buffer the land binds, its list or its rings' faces in view, which a far View distance takes past WebGPU's default limits. */
+export const LARGEST_BINDING = Math.max(LISTED * d.sizeOf(Face), IN_VIEW_GROUPS * IN_VIEW * 4);
 const SIZE_MASK = 0xfff;
 export const DIRECTION_SHIFT = 24;
 /**
@@ -641,6 +653,10 @@ export function create(
   const stagedLow = tgpu.workgroupVar(d.arrayOf(d.atomic(d.i32), 3));
   const stagedHigh = tgpu.workgroupVar(d.arrayOf(d.atomic(d.i32), 3));
   const stagedSides = tgpu.workgroupVar(d.atomic(d.u32));
+  /** This lane's staged faces' bounds and sides, joined into the tile's once it has listed them. */
+  const laneLow = tgpu.privateVar(d.vec3i, d.vec3i(0x7fffffff));
+  const laneHigh = tgpu.privateVar(d.vec3i, d.vec3i(-0x7fffffff));
+  const laneSides = tgpu.privateVar(d.u32);
   const tilePages = tgpu.workgroupVar(d.arrayOf(d.u32, TILE_PAGES));
   const spanFits = tgpu.workgroupVar(d.u32);
   const lanesBefore = tgpu.workgroupVar(d.arrayOf(d.u32, 64));
@@ -649,6 +665,21 @@ export function create(
   const placedAt = tgpu.privateVar(d.u32);
   /** How many faces this lane listed into the stage. */
   const mine = tgpu.privateVar(d.u32);
+  /**
+   * The world trees a ring's tile lists, whose boxes its lanes share, as their trunk cells named
+   * them, and this lane's place among them: past `GROWN` a lane lists its tree alone.
+   */
+  const grownJobs = tgpu.workgroupVar(d.arrayOf(Grown, GROWN));
+  const grownCount = tgpu.workgroupVar(d.atomic(d.u32));
+  const ownJob = tgpu.privateVar(d.u32, NO_JOB);
+  /**
+   * Each world tree's faces and this lane's share of others', so a tile that drops faces places
+   * them as each tree's own lane listed it alone, and drops the same ones.
+   */
+  const grownTotals = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), GROWN));
+  const sharedFaces = tgpu.privateVar(d.u32);
+  const serialTile = tgpu.workgroupVar(d.u32);
+  const ownWord = tgpu.privateVar(d.u32);
   const clusters = root.createBuffer(d.arrayOf(Cluster, 2 * LEVELS * RING_TILES)).$usage('storage');
   const clustersOut = clusters.as('mutable');
   const clustersRead = clusters.as('readonly');
@@ -671,11 +702,9 @@ export function create(
     mine.$ += 1;
     const along = sidesOf(direction & 7);
     const high = corner + AXES.$[along.x] * size.x + AXES.$[along.y] * size.y;
-    for (let k = 0; k < 3; k++) {
-      std.atomicMin(stagedLow.$[k], corner[k]);
-      std.atomicMax(stagedHigh.$[k], high[k]);
-    }
-    std.atomicOr(stagedSides.$, d.u32(1) << (direction & 7));
+    laneLow.$ = std.min(laneLow.$, corner);
+    laneHigh.$ = std.max(laneHigh.$, high);
+    laneSides.$ |= d.u32(1) << (direction & 7);
     const local = std.atomicAdd(stagedCount.$, 1);
     if (local < STAGE) staged.$[local] = Face(made);
   };
@@ -1109,6 +1138,100 @@ export function create(
       }
     }
   };
+  /** A ring's world tree as `grownBoxes` lists it, for the tile's lanes to share. */
+  const grownJob = (region: number, template: number, foot: d.v3i, turn: number, leaf: number, spacing: number, top: number, bare: boolean, trunk: d.v2i) => {
+    'use gpu';
+    const grown = recipes.table.$.templates[template];
+    const baked = grown.rings[region - 1];
+    let first = grown.clusters.x;
+    let count = grown.clusters.y;
+    if (spacing > 2 && grown.far.y > 0) {
+      first = std.select(grown.far.x, grown.far.x + (grown.far.y & 0xff), spacing >= GROVE);
+      count = std.select(grown.far.y & 0xff, grown.far.y >>> 8, spacing >= GROVE);
+    }
+    return Grown({
+      trunk,
+      foot,
+      top,
+      turn,
+      leaf,
+      start: std.select(baked.x, grown.runs.x, bare),
+      runs: std.select(baked.y, std.min(grown.boxed, grown.runs.y), bare),
+      first,
+      count: std.select(count, d.u32(0), bare),
+      crown: grown.crown,
+    });
+  };
+  const runCells = (job: d.Infer<typeof Grown>, n: number) => {
+    'use gpu';
+    const run = recipes.table.$.runs[job.start + n];
+    let low = d.vec3f(run.low);
+    let high = d.vec3f(run.high);
+    const thin = run.radius < recipesOf.FULL;
+    if (thin) {
+      const narrow = std.lt(high - low, d.vec3f(1));
+      const middle = std.floor((low + high) * 0.5);
+      low = std.select(low, middle, narrow);
+      high = std.select(high, middle + 1, narrow);
+    }
+    const turned = recipes.turnedBounds(low, high, job.turn);
+    const cells = recipes.cellsOf(turned.low, turned.high);
+    return RunCells({ low: cells.low, size: d.vec3i(cells.size), thin: std.select(d.u32(0), d.u32(1), thin) });
+  };
+  /**
+   * Lists box `n` of a world tree for a tile's lane: its runs, then its clusters, as `grownBoxes`
+   * lists them one after another. A thin run falling in the cells of the thin run before it is
+   * left out, as there.
+   */
+  const grownItem = (region: number, job: d.Infer<typeof Grown>, n: number, spacing: number) => {
+    'use gpu';
+    if (n < job.runs) {
+      const own = runCells(job, n);
+      if (own.thin === 1) {
+        let k = d.i32(n) - 1;
+        while (k >= 0 && runCells(job, d.u32(k)).thin === 0) k--;
+        if (k >= 0) {
+          const before = runCells(job, d.u32(k));
+          if (std.all(std.eq(before.low, own.low)) && std.all(std.eq(before.size, own.size))) return;
+        }
+      }
+      let first = job.foot + own.low;
+      let size = d.vec3i(own.size);
+      if (own.low.y === 0 && job.top < job.foot.y) {
+        size = size + d.vec3i(0, job.foot.y - job.top, 0);
+        first = d.vec3i(first.x, job.top, first.z);
+      }
+      box(region, first, size, 0x3f, recipes.table.$.runs[job.start + n].kind, 0x55);
+      return;
+    }
+    const cluster = recipes.table.$.clusters[job.first + n - job.runs];
+    for (let c = d.u32(0); c < recipesOf.LAYERS; c++) {
+      if ((cluster.box === 1 || spacing > 1 || c === 1) && c > 0) continue;
+      let bounds = recipes.layerOf(cluster, c);
+      if (spacing > 1) bounds = recipesOf.Bounds({ low: cluster.centre - cluster.half * MASS_REACH, high: cluster.centre + cluster.half * MASS_REACH });
+      if (cluster.box === 1) bounds = recipesOf.Bounds({ low: cluster.centre - cluster.half, high: cluster.centre + cluster.half });
+      const turned = recipes.turnedBounds(bounds.low, bounds.high, job.turn);
+      const cells = recipes.cellsOf(turned.low, turned.high);
+      const size = cells.size;
+      if (std.any(std.le(size, d.vec3i()))) continue;
+      const placed = crownBits(cells.low.y - job.crown.x, job.crown.y - cells.low.y - size.y);
+      box(region, job.foot + cells.low, size, 0x3f, std.select(cluster.kind, job.leaf, cluster.kind === Kind.leaf), placed);
+    }
+  };
+  /** The tile's world trees, their boxes shared out over its lanes. */
+  const listGrown = (region: number, spacing: number, lane: number, lanes: number) => {
+    'use gpu';
+    const jobs = std.min(std.atomicLoad(grownCount.$), GROWN);
+    for (let j = d.u32(0); j < jobs; j++) {
+      const job = Grown(grownJobs.$[j]);
+      listedTrunk.$ = d.vec2i(job.trunk);
+      const before = mine.$;
+      for (let n = lane; n < job.runs + job.count; n += d.u32(lanes)) grownItem(region, job, n, spacing);
+      sharedFaces.$ += mine.$ - before;
+      std.atomicAdd(grownTotals.$[j], mine.$ - before);
+      listedTrunk.$ = d.vec2i(NO_TRUNK);
+    }
+  };
   /**
    * Lists the trees of a ring's cell at `at`, `spacing` wide, over the land `column` holds, `top`
    * high and of `kind`: a world recipe tree, the land's own tree in a few boxes, and the bench's
@@ -1121,12 +1244,21 @@ export function create(
     if (recipes.replaces(column)) {
       // A world recipe tree, as the volume grows it, on its foot at the grove's trunk
       const trunk = trunkOf(at);
-      const word = recipes.wordOf(trunk, column);
+      // Its word once, as a palm's reads the ground round it, kept for the tile's second pass
+      if (placing.$ === 0) ownWord.$ = recipes.wordOf(trunk, column);
+      const word = ownWord.$;
       const foot = low.y + tree.rise;
       // Its thin wood that carries a mass, a palm's trunk too, stands a cell across in every ring,
       // as far as its leaves
+      const footAt = d.vec3i(trunk.x, foot, trunk.y);
+      // The tile's lanes share the tree's boxes, as many trees as it has room for
+      if (placing.$ === 0) {
+        ownJob.$ = std.atomicAdd(grownCount.$, 1);
+        if (ownJob.$ < GROWN) grownJobs.$[ownJob.$] = grownJob(region, word & 0xff, footAt, (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, d.vec2i(trunk));
+      }
+      if (ownJob.$ < GROWN && (placing.$ === 0 || serialTile.$ === 0)) return;
       listedTrunk.$ = d.vec2i(trunk);
-      grownBoxes(region, word & 0xff, d.vec3i(trunk.x, foot, trunk.y), (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, false);
+      grownBoxes(region, word & 0xff, footAt, (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, false);
       listedTrunk.$ = d.vec2i(NO_TRUNK);
     } else if (tree.tall > 0) {
       const offset = std.select(tree.offset, tree.offset * 2 + 1, spacing === GROVE);
@@ -1371,6 +1503,8 @@ export function create(
     };
     // Each ring's land, then its trees, so the nearer rings' crowns lay their depth before farther land draws
     const listed = trees ? RING_TILES : 0;
+    // One lane a cell, whose lanes also share the tile's world trees' boxes
+    const lanes = 64;
     return root.with(STAGED, true).createComputePipeline({
       compute: tgpu.computeFn({
         workgroupSize: [8, 8],
@@ -1386,18 +1520,24 @@ export function create(
             std.atomicStore(stagedLow.$[k], 0x7fffffff);
             std.atomicStore(stagedHigh.$[k], -0x7fffffff);
           }
+          if (trees) {
+            std.atomicStore(grownCount.$, 0);
+            for (let j = 0; j < GROWN; j++) std.atomicStore(grownTotals.$[j], 0);
+          }
         }
         std.workgroupBarrier();
         const region = level + 1;
         // The cells list into the stage, and list again, placed, if the stage overflowed: from one
         // call, as phone compilers inline each call
+        let serial = d.u32(0);
         for (let pass = 0; pass < 2; pass++) {
           if (pass === 1) {
             lanesBefore.$[lane] = mine.$;
+            if (serial !== 0) lanesBefore.$[lane] = mine.$ - sharedFaces.$ + std.select(d.u32(0), std.atomicLoad(grownTotals.$[std.min(ownJob.$, GROWN - 1)]), ownJob.$ < GROWN);
             std.workgroupBarrier();
             if (lane === 0) {
               let sum = d.u32(0);
-              for (let i = 0; i < 64; i++) {
+              for (let i = 0; i < lanes; i++) {
                 const n = lanesBefore.$[i];
                 lanesBefore.$[i] = sum;
                 sum += n;
@@ -1407,8 +1547,17 @@ export function create(
             placing.$ = 1;
             placedAt.$ = lanesBefore.$[lane];
           }
-          ringCell(id);
+          if (lane < 64) ringCell(d.vec3u(id.xy, level));
+          if (trees && serial === 0) {
+            std.workgroupBarrier();
+            listGrown(region, d.i32(1) << level, lane, lanes);
+          }
           if (pass === 1) break;
+          for (let k = 0; k < 3; k++) {
+            std.atomicMin(stagedLow.$[k], laneLow.$[k]);
+            std.atomicMax(stagedHigh.$[k], laneHigh.$[k]);
+          }
+          std.atomicOr(stagedSides.$, laneSides.$);
           std.workgroupBarrier();
           if (lane === 0) {
             // The tile takes whole pages off its region's free ones, as many as are left
@@ -1421,6 +1570,7 @@ export function create(
             if (total > fits) std.atomicAdd(counts.$[region].lost, total - fits);
             stagedTotal.$ = total;
             spanFits.$ = fits;
+            if (trees) serialTile.$ = std.select(d.u32(0), d.u32(1), total > fits);
             const at = listed + level * 2 * RING_TILES + slotOf(level, d.vec2i(tile.xy));
             const base = PAGES_FROM.$[region];
             for (let k = d.u32(0); k < got; k++) {
@@ -1436,8 +1586,9 @@ export function create(
             clustersOut.$[at].sides = std.atomicLoad(stagedSides.$);
           }
           const total = std.workgroupUniformLoad(stagedTotal.$);
-          if (total <= STAGE) {
-            for (let i = lane; i < spanFits.$; i += 64) faces.$[STARTS_AT.$[region] + tilePages.$[i >>> 6] * PAGE + (i & (PAGE - 1))] = Face(staged.$[i]);
+          serial = std.workgroupUniformLoad(serialTile.$);
+          if (total <= STAGE && serial === 0) {
+            for (let i = lane; i < spanFits.$; i += d.u32(lanes)) faces.$[STARTS_AT.$[region] + tilePages.$[i >>> 6] * PAGE + (i & (PAGE - 1))] = Face(staged.$[i]);
             break;
           }
         }
@@ -1942,8 +2093,8 @@ export function create(
    * corner reads the land around it, and most of each ring lies out of view.
    */
   const inView = liveLists.create(root, {
-    // Every ring face fits a group; `lean` keeps half, as no view sees half of them
-    capacity: (LISTED - STARTS[1]!) / (off.has('lean') ? 2 : 1),
+    // `lean` keeps half, as no view sees half of them
+    capacity: IN_VIEW / (off.has('lean') ? 2 : 1),
     groups: IN_VIEW_GROUPS,
     label: 'rings in view',
   });
@@ -3396,7 +3547,12 @@ export function create(
         };
         if (laid && invalidates.land) take(laid[level * 4]!, laid[level * 4 + 1]!, laid[level * 4 + 2]!, laid[level * 4 + 3]!);
         const parent = touchedRects[level + 1];
-        if (parent && level < SMOOTH - 2 && parent.x < parent.z) take(parent.x * 2 - 2, parent.y * 2 - 2, parent.z * 2 + 2, parent.w * 2 + 2);
+        if (parent && level < SMOOTH - 2 && parent.x < parent.z) {
+          // The parent's cells in this level's, whose map starts elsewhere
+          const [finer, coarser] = [terrain.origins[level]!, terrain.origins[level + 1]!];
+          const [ox, oz] = [(coarser.x - finer.x) >> level, (coarser.y - finer.y) >> level];
+          take(parent.x * 2 + ox - 2, parent.y * 2 + oz - 2, parent.z * 2 + ox + 2, parent.w * 2 + oz + 2);
+        }
         if (rect.x < rect.z && rect.y < rect.w) touched |= 1 << (level + 1);
         else rect.x = rect.y = rect.z = rect.w = 0;
       }
