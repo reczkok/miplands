@@ -1,3 +1,4 @@
+import { direction } from './art.ts';
 import { cameras, materials, passes, shading } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
@@ -80,8 +81,8 @@ export function create(terrain: Terrain) {
     const grade = randf.sample();
     const size = (0.05 + 0.2 * grade * grade * grade) * shown;
     const turn = randf.sample() * 6.2832;
-    const stretch = d.vec3f(1 + 0.5 * randf.sample(), 0.3 + 0.2 * randf.sample(), 0.8) * size;
-    const tone = 0.67 + 0.66 * randf.sample();
+    const stretch = d.vec3f(1 + 0.5 * randf.sample(), (direction === 'smooth' ? 0.25 : 0.3) + 0.2 * randf.sample(), 0.8) * size;
+    const tone = (direction === 'crisp' ? 0.72 : 0.67) + (direction === 'crisp' ? 0.56 : 0.66) * randf.sample();
     const middle = d.vec3f(centre.x, top, centre.y);
     const first = std.intdiv(vertexIndex, 3) * 3;
     const a = cornerOf(FACES.$[first], stretch, turn, middle);

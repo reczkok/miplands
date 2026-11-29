@@ -1,3 +1,4 @@
+import { direction, printArt, reliefArt } from './art.ts';
 import { cameras, liveLists, materials, passes, shading, type Frame, type Inject } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
@@ -60,16 +61,18 @@ const SHAPE = tgpu.const(d.arrayOf(d.vec2f, 7), [
   d.vec2f(1, 0),
   d.vec2f(-0.85, 0.35),
   d.vec2f(0.85, 0.38),
-  d.vec2f(-0.55, 0.7),
-  d.vec2f(0.5, 0.72),
-  d.vec2f(0.05, 1),
+  d.vec2f(reliefArt ? -0.68 : -0.55, reliefArt ? 0.81 : 0.7),
+  d.vec2f(reliefArt ? 0.60 : 0.5, reliefArt ? 0.82 : 0.72),
+  d.vec2f(reliefArt ? -0.48 : 0.05, 1),
 ]);
 /** The eye of a flower's head. */
 const EYE = d.vec3f(0.22, 0.14, 0.03);
 /** The share of a lawn under crowns over which its flowers thin out and are gone: a wood's floor has none. */
 const SHADY = [0.1, 0.3] as const;
 /** How far a blade's normal turns across it, so it reads as folded along its middle rather than flat. */
-const FOLD = 0.45;
+const FOLD = direction === 'crisp' ? 0.34 : 0.45;
+const WIDTH = reliefArt ? 1.52 : direction === 'crisp' ? 1.12 : 1;
+const HEIGHT = reliefArt ? 0.76 : direction === 'crisp' ? 0.83 : direction === 'smooth' ? 0.93 : 1;
 const Blade = d.struct({
   position: d.vec4f,
   world: d.vec3f,
@@ -228,7 +231,7 @@ export function create(
   };
   const lengthOf = (placed: d.Infer<typeof Placed>, flower: boolean) => {
     'use gpu';
-    return placed.tall * placed.grown * std.select(d.f32(1), d.f32(1.3), flower) * (0.6 + 0.4 * placed.thick);
+    return HEIGHT * placed.tall * placed.grown * std.select(d.f32(1), d.f32(1.3), flower) * (0.6 + 0.4 * placed.thick);
   };
 
   const at = (vertexIndex: number, instanceIndex: number) => {
@@ -257,7 +260,7 @@ export function create(
     const gust = foliage.gustAt(foot.xz, time.$);
     const flutter = perlin2d.sample(foot.xz * 0.8 + time.$ * 1.9) * 0.07;
     // Wide enough to cover a pixel however far it stands; a flower's stalk opens into its head
-    const breadth = (0.055 + away * 0.0016) * std.select(d.f32(1), 0.4 + shape.y * 1.2, flower);
+    const breadth = WIDTH * (0.055 + away * 0.0016) * std.select(d.f32(1), 0.4 + shape.y * 1.2, flower);
     const height = lengthOf(placed, flower);
     // The blade arcs over its face away from the middle of its tuft, and the wind leans it on:
     // its tip reaches out `arc` for each cell it stands, along a curve that keeps its length
@@ -292,7 +295,8 @@ export function create(
     // A light midrib and darker edges, so a blade seen from above reads as a leaf, not a shard
     const rib = 1 - 0.3 * blade.side * blade.side + 0.12 * std.saturate(1 - std.abs(blade.side) * 5);
     const darkened = std.mix(std.mix(0.4, 0.16, blade.deep), 1.05, open);
-    let color = blade.color * darkened * rib;
+    const tone = printArt ? std.floor(darkened * 7 + 0.5) / 7 : darkened;
+    let color = blade.color * tone * rib;
     if (blade.petal.x > 0 && blade.up > 0.7) {
       // A flower's head: a dark eye ringed by petals, deeper towards their tips, shaded as its blade
       const ring = std.length(d.vec2f(blade.side * 1.4, (blade.up - 0.83) * 7));

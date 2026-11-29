@@ -108,7 +108,7 @@ export function create(root: TgpuRoot) {
     *sheets(columns: ReadonlyMap<number, readonly [x: number, z: number, height: number]>, keyOf: (x: number, z: number) => number, tone: number) {
       let laid = 0;
       for (const [x, z, height] of columns.values()) {
-        if (++laid % 1024 === 0) yield;
+        if (++laid % 256 === 0) yield;
         let edges = 0;
         // A top's sides run along z, then x
         [[0, 1], [1, 0]].forEach(([dx, dz], n) => {

@@ -3,7 +3,7 @@ import { globals } from 'webgpu';
 // `VIEW=1.5` and `WATER=4` run the tests and shots at that View distance and Water step, as
 // `?view=1.5&water=4` loads the page, on a device with the limits the page asks for then; without
 // `WATER` they run at today's step, whatever a desk's quality would choose
-const asked = new URLSearchParams(Object.entries({ view: process.env.VIEW, water: process.env.WATER ?? '1' }).filter((entry): entry is [string, string] => !!entry[1]));
+const asked = new URLSearchParams(Object.entries({ art: process.env.ART, view: process.env.VIEW, water: process.env.WATER ?? '1' }).filter((entry): entry is [string, string] => !!entry[1]));
 Object.assign(globalThis, { location: { search: `?${asked}` } });
 // Read once the address holds the Water step
 const storage = process.env.WATER ? (await import('../src/fluid.ts')).STORAGE_BUFFERS : 8;

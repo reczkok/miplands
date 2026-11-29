@@ -1,4 +1,4 @@
-import { it } from 'vitest';
+import { expect, it } from 'vitest';
 import type { Tick } from '../src/brushes.ts';
 import { Kind } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
@@ -6,9 +6,12 @@ import { landed } from './shoot.ts';
 
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 /** The slowest and the 95th percentile of some times, in milliseconds. */
+const p95s: number[] = [];
 const spread = (times: number[]) => {
   const sorted = [...times].sort((a, b) => a - b);
-  return `worst ${sorted.at(-1)!.toFixed(1)} ms, p95 ${sorted[Math.floor(sorted.length * 0.95)]!.toFixed(1)} ms`;
+  const p95 = sorted[Math.floor(sorted.length * 0.95)]!;
+  p95s.push(p95);
+  return `worst ${sorted.at(-1)!.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms`;
 };
 
 /**
@@ -50,7 +53,8 @@ it('times brush ticks and ghosts', async () => {
   }
   // The ghost, laid anew as the aim moves a cell at a time
   player.position.splice(0, 3, x + 0.5, ground + 12, z - 14.5);
-  for (const radius of [5, 16, 48]) {
+  // Once round at the smallest first, so the code is warm
+  for (const [round, radius] of [5, 5, 16, 48].entries()) {
     for (const brush of ['sphere', 'raise', 'smooth', 'water', 'fill']) {
       brushes.choose(brush);
       brushes.turn(-1e5, 'radius');
@@ -74,9 +78,12 @@ it('times brush ticks and ghosts', async () => {
           idle.push(performance.now() - began);
         }
       }
+      if (round === 0) continue;
       rows.push(`ghost ${brush} r${radius}: laying ${spread(shows)} over ${shows.length} frames, idle ${spread(idle)}, ${brushes.ghostFaces} faces`);
     }
   }
   console.log(rows.join('\n'));
+  // The hitch rule: a brush adds about 2 ms of main-thread work to a frame at most, on a quiet machine
+  expect(Math.max(...p95s)).toBeLessThan(3);
   shot.destroy();
 }, 600_000);

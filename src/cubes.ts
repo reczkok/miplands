@@ -1,9 +1,11 @@
 /**
  * The blocks the HUD shows, as pixel-art cubes drawn from the faces' own patterns, lit by the sky:
  * a 2:1 cube of `TEXELS` texels a face, every texel on whole cells so it scales up crisp. It reads
- * nothing of the world but `public/blocks.png`, so the loading screen draws them before the world
+ * the selected block strip, so the loading screen draws them before the world
  * is up.
  */
+import { brackenFaces, unpackBracken } from './bracken.ts';
+import { bracken, drawn, drawnSlots, layerCount, endGrain, faceLayers, painted } from './art.ts';
 import { Kind } from './cells.ts';
 
 /** What keys 1 to 9 place, in order, and their names. */
@@ -32,8 +34,8 @@ const LAYERS: Readonly<Record<number, readonly [top: number, side: number]>> = {
   [Kind.drain]: [Kind.lamp, Kind.lamp],
 };
 /** Texels along a face's edge, and how much a texel's pattern lifts its colour, more than the faces' as so few texels flatten it. */
-const TEXELS = 8;
-const DETAIL = 4;
+const TEXELS = bracken ? 16 : 8;
+const DETAIL = painted ? 1 : 4;
 /** A cube's size in texels: twice its edge across, and its top's height and its side's. */
 export const WIDE = TEXELS * 2;
 export const TALL = TEXELS * 2 + TEXELS / 4;
@@ -54,7 +56,13 @@ export function patterns(url: string) {
     const image = await createImageBitmap(await (await fetch(url)).blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const context = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })!;
     context.drawImage(image, 0, 0);
-    return context.getImageData(0, 0, image.width, image.height);
+    const pixels = context.getImageData(0, 0, image.width, image.height);
+    image.close();
+    if (bracken) {
+      const strip = unpackBracken(pixels);
+      return new ImageData(strip.data, strip.width, strip.height);
+    }
+    return pixels;
   })();
   return strip;
 }
@@ -64,29 +72,76 @@ const encode = (c: number) => {
   return Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055));
 };
 
+type Strip = Pick<ImageData, 'width' | 'data'>;
+const swatches = new WeakMap<Strip, Map<number, Float32Array>>();
+
+/** Average the very same linear pigment and glass mask as the world into one 16-texel HUD face. */
+function swatch(strip: Strip, layer: number) {
+  let faces = swatches.get(strip);
+  if (!faces) {
+    faces = new Map();
+    swatches.set(strip, faces);
+  }
+  const cached = faces.get(layer);
+  if (cached) return cached;
+  const result = new Float32Array(TEXELS * TEXELS * 4);
+  const step = strip.width / TEXELS;
+  const base = layer * strip.width * strip.width * 4;
+  for (let y = 0; y < strip.width; y++) {
+    for (let x = 0; x < strip.width; x++) {
+      const src = base + (y * strip.width + x) * 4;
+      const dst = (Math.floor(y / step) * TEXELS + Math.floor(x / step)) * 4;
+      for (let c = 0; c < 4; c++) result[dst+c]! += strip.data[src+c]!;
+    }
+  }
+  for (let i = 0; i < result.length; i++) result[i]! /= step * step * 255;
+  faces.set(layer, result);
+  return result;
+}
+
+function litPaint(strip: Strip, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
+  const paint = swatch(strip, brackenFaces[kind]![top ? 0 : 1]);
+  const pixels = new Uint8ClampedArray(TEXELS * TEXELS * 3);
+  for (let n = 0; n < TEXELS * TEXELS; n++) {
+    const emission = kind === Kind.lamp ? paint[n*4+3]! * (glow - 1) : 0;
+    for (let c = 0; c < 3; c++) pixels[n*3+c] = encode(paint[n*4+c]! * (light[c]! + emission) * 1.55);
+  }
+  return pixels;
+}
+
 /**
  * One face's texels: the kind's colour, its pattern's detail lifted, under `light`, each kind
  * brought to the same brightness on a fully lit face, as an icon wants and the world does not.
  * A grass side turns to turf and a lamp to glass where the pattern's mask says, as the faces do.
  */
-function face(strip: ImageData, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
+function face(strip: Strip, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
+  if (bracken) return litPaint(strip, kind, top, light, glow);
   const side = strip.width;
-  const layer = (LAYERS[kind] ?? [kind, kind])[top ? 0 : 1];
+  const layer = (painted ? faceLayers[kind]! : LAYERS[kind] ?? [kind, kind])[top ? 0 : 1];
+  const source = drawn && (kind === Kind.grass || kind === Kind.soil || kind === Kind.stone || kind === Kind.sand) ? drawnSlots[layer]! : -1;
+  const sourceLayer = source >= 0 ? layerCount + source : layer;
   const step = side / TEXELS;
+  const base = painted && kind === Kind.wood && top ? endGrain : TINTS[kind];
   const lift = Math.min(3.5, 0.8 / Math.max(...TINTS[kind]));
   const texels = new Uint8ClampedArray(TEXELS * TEXELS * 3);
   for (let y = 0; y < TEXELS; y++) {
     for (let x = 0; x < TEXELS; x++) {
-      let [detail, mask] = [0, 0];
+      let [detail, mask, blue] = [0, 0, 0];
       for (let sy = y * step; sy < (y + 1) * step; sy++) {
         for (let sx = x * step; sx < (x + 1) * step; sx++) {
-          const at = ((layer * side + sy) * side + sx) * 4;
+          const at = ((sourceLayer * side + sy) * side + sx) * 4;
           detail += strip.data[at]!;
           mask += strip.data[at + 1]!;
+          if (source >= 0) blue += strip.data[at + 2]!;
         }
       }
       [detail, mask] = [detail / (step * step * 255), mask / (step * step * 255)];
-      let color = TINTS[kind];
+      if (source >= 0) {
+        const rgb = [detail, mask, blue / (step * step * 255)];
+        for (let c = 0; c < 3; c++) texels[(y * TEXELS + x) * 3 + c] = encode(rgb[c]! * light[c]! * lift);
+        continue;
+      }
+      let color = base;
       if (kind === Kind.grass && !top) color = mix(TINTS[Kind.soil], TINTS[Kind.grass], mask);
       const lit = kind === Kind.lamp && mask > 0.5 ? glow : 1;
       if (kind === Kind.lamp) color = mix(TINTS[Kind.wood], TINTS[Kind.lamp], mask);
@@ -104,11 +159,9 @@ const mix = (a: Rgb, b: Rgb, t: number): Rgb => [a[0] + (b[0] - a[0]) * t, a[1] 
  * Draws a kind's cube into `canvas`, `WIDE` by `TALL`: the top a diamond twice as wide as tall,
  * the two sides under it, a lit rim where the top meets them and a dark seam where they meet.
  */
-export function draw(canvas: HTMLCanvasElement, strip: ImageData, kind: (typeof KINDS)[number], light: Light) {
-  canvas.width = WIDE;
-  canvas.height = TALL;
+export function cubePixels(strip: Strip, kind: (typeof KINDS)[number], light: Light) {
   const faces = [face(strip, kind, true, light.top, light.glow), face(strip, kind, false, light.left, light.glow), face(strip, kind, false, light.right, light.glow)];
-  const image = new ImageData(WIDE, TALL);
+  const pixels = new Uint8ClampedArray(WIDE * TALL * 4);
   /** Which face each pixel shows: 0 none, then the top, the left and the right. */
   const shows = new Uint8Array(WIDE * TALL);
   const half = TEXELS;
@@ -116,8 +169,8 @@ export function draw(canvas: HTMLCanvasElement, strip: ImageData, kind: (typeof 
   const put = (x: number, y: number, which: number, u: number, v: number) => {
     const from = (Math.min(TEXELS - 1, v) * TEXELS + Math.min(TEXELS - 1, u)) * 3;
     const at = (y * WIDE + x) * 4;
-    for (let c = 0; c < 3; c++) image.data[at + c] = faces[which]![from + c]!;
-    image.data[at + 3] = 255;
+    for (let c = 0; c < 3; c++) pixels[at + c] = faces[which]![from + c]!;
+    pixels[at + 3] = 255;
     shows[y * WIDE + x] = which + 1;
   };
   for (let y = 0; y < TALL; y++) {
@@ -139,10 +192,16 @@ export function draw(canvas: HTMLCanvasElement, strip: ImageData, kind: (typeof 
     for (let x = 1; x < WIDE; x++) {
       const here = shows[y * WIDE + x];
       const lift = here === 1 && shows[(y + 1) * WIDE + x]! > 1 ? 1.35 : here === 3 && shows[y * WIDE + x - 1] === 2 ? 0.8 : 1;
-      for (let c = 0; c < 3; c++) image.data[(y * WIDE + x) * 4 + c] = image.data[(y * WIDE + x) * 4 + c]! * lift;
+      for (let c = 0; c < 3; c++) pixels[(y * WIDE + x) * 4 + c] = pixels[(y * WIDE + x) * 4 + c]! * lift;
     }
   }
-  canvas.getContext('2d')!.putImageData(image, 0, 0);
+  return pixels;
+}
+
+export function draw(canvas: HTMLCanvasElement, strip: ImageData, kind: (typeof KINDS)[number], light: Light) {
+  canvas.width = WIDE;
+  canvas.height = TALL;
+  canvas.getContext('2d')!.putImageData(new ImageData(cubePixels(strip, kind, light), WIDE, TALL), 0, 0);
 }
 
 /** The sun's light and the sky's on a cube, by day and by the moon, at a luminance of 1. */

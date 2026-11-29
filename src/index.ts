@@ -1,5 +1,7 @@
+import { brackenPictures } from './bracken.ts';
+import { bracken, stripName } from './art.ts';
 import * as web from '@typegpu/kit/web';
-import { Kind } from './cells.ts';
+import { Kind, laidOf } from './cells.ts';
 import * as hintsOf from './hints.ts';
 import * as gpu from './gpu.ts';
 import * as optionsOf from './options.ts';
@@ -80,13 +82,18 @@ const clockOf = (hour: number) =>
   `${String(Math.floor(hour)).padStart(2, '0')}:${String(Math.floor((hour % 1) * 60)).padStart(2, '0')}`;
 
 /** The blocks' patterns: a strip of square layers, cut apart. */
-const strip = await (await fetch(`${import.meta.env.BASE_URL}blocks.png`)).blob();
-const side = (await createImageBitmap(strip)).width;
-const blocks = await Promise.all(
-  Array.from({ length: PATTERNS }, (_, layer) =>
+const patternUrl = `${import.meta.env.BASE_URL}${stripName}`;
+async function blockPictures() {
+  if (bracken) return brackenPictures(await patterns(patternUrl));
+  const strip = await (await fetch(patternUrl)).blob();
+  const image = await createImageBitmap(strip);
+  const side = image.width;
+  image.close();
+  return Promise.all(Array.from({ length: PATTERNS }, (_, layer) =>
     createImageBitmap(strip, 0, layer * side, side, side, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }),
-  ),
-);
+  ));
+}
+const blocks = await blockPictures();
 
 /** What the hints taught so far, kept between visits. */
 const SAVED = 'loam.hints';
@@ -122,7 +129,7 @@ let rate = (_fps: number) => {};
 let timed = { frames: 0, seconds: 0 };
 /** The last frames' times in milliseconds, for a record of a lost device. */
 const lately: number[] = [];
-const patterned = await patterns(`${import.meta.env.BASE_URL}blocks.png`);
+const patterned = await patterns(patternUrl);
 const ui = uiOf.create(patterned, (kind) => choose(kind), () => resume(), (to) => pace(to));
 ui.select(Kind.soil);
 /** The hours of the evening, when skipping to the morning is offered. */
@@ -518,7 +525,8 @@ web.host(
       }
       const { brushes } = scene;
       if (brushes.on) {
-        for (const tick of brushes.ticks(frame.dt, scene.selected)) {
+        // A spring or a drain stands one at a time, so the brushes lay stone for them
+        for (const tick of brushes.ticks(frame.dt, laidOf(scene.selected))) {
           session!.act('brush', undefined, tick);
           brushes.apply(tick);
         }

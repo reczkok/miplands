@@ -1,3 +1,5 @@
+import { unpackBracken } from '../src/bracken.ts';
+import { bracken, stripName } from '../src/art.ts';
 import { frames } from '@typegpu/kit';
 import { offscreenSurface } from '@typegpu/kit/testing';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
@@ -164,7 +166,8 @@ export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000,
 
 /** The blocks' patterns, cut from the strip in `public/`. */
 function readPatterns() {
-  const strip = PNG.sync.read(readFileSync(new URL('../public/blocks.png', import.meta.url)));
+  const png = PNG.sync.read(readFileSync(new URL(`../public/${stripName}`, import.meta.url)));
+  const strip = bracken ? unpackBracken(png) : png;
   const side = strip.width;
   return Array.from({ length: PATTERNS }, (_, layer) => ({
     width: side,

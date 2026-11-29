@@ -16,11 +16,19 @@ it('shoots a spring and a drain block, dry and pouring', async () => {
   if (!player.flying) player.toggleFlying();
   player.position.splice(0, 3, x + 1.5, ground + 2, z - 4);
   player.velocity.fill(0);
-  const [dx, dy, dz] = [1.5 - 0, ground + 0.5 - player.eye[1]!, z + 0.5 - player.eye[2]!];
-  player.face(Math.atan2(-dx * 0 , -dz), Math.atan2(dy, Math.hypot(dx * 0, dz)));
+  // Straight ahead along z, a little down onto them
+  const [dy, dz] = [ground + 0.5 - player.eye[1]!, z + 0.5 - player.eye[2]!];
+  player.face(Math.atan2(0, -dz), Math.atan2(dy, Math.abs(dz)));
   await shot.run(4);
   await shot.shoot('wells/dry');
   await shot.run(60 * 8);
   await shot.shoot('wells/pouring');
+  console.log('churning on the pedestal', JSON.stringify(loam.fluid.churning()));
+  // The same spring on flat grass, its water stepping down one cell
+  loam.put(x, ground + 1, z, Kind.air);
+  loam.put(x, ground, z, Kind.spring);
+  await shot.run(60 * 12);
+  console.log('churning on the grass', JSON.stringify(loam.fluid.churning()));
+  await shot.shoot('wells/flat');
   shot.destroy();
 }, 300_000);

@@ -44,11 +44,24 @@ it('pours with one held pour, stops at the lift, fills a pit to a level and drai
   const filled = await waterIn(loam, x, z, x + 8, z + 8);
   console.log('filled', Math.min(...filled), Math.max(...filled), 'want', level - floor);
   for (const depth of filled) expect(Math.abs(depth - (level - floor))).toBeLessThan(0.15);
+  // It ended its pours once the basin stood at its level
+  expect(brushes.filling).toBe(0);
   // Drain to a cell over the floor
   brushes.apply({ ...tickOf('fill', x - 1, floor, z + 4), target: { x: x - 1, y: floor, z: z + 4, nx: 1, ny: 0, nz: 0 } });
   await shot.run(60 * 20);
   const drained = await waterIn(loam, x, z, x + 8, z + 8);
   console.log('drained', Math.min(...drained), Math.max(...drained), 'want', 1);
   for (const depth of drained) expect(Math.abs(depth - 1)).toBeLessThan(0.15);
+  expect(brushes.filling).toBe(0);
+  // Strokes started and ended one after another take the pours' slots back: more than the fluid holds at once
+  for (let n = 0; n < 40; n++) {
+    brushes.apply(tickOf('water', x + 4, floor - 1, z + 4));
+    await shot.run(2);
+    const started = loam.fluid.stream(x + 0.5, z + 0.5, { seconds: 1, water: 0.1 });
+    expect(started).toBeDefined();
+    started!.stop();
+    brushes.lift();
+    await shot.run(2);
+  }
   shot.destroy();
 }, 300_000);

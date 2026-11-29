@@ -72,6 +72,8 @@ export const Kind = {
 } as const;
 /** Whether a kind is a spring or a drain, which pours while it stands. */
 export const welling = (kind: number) => kind === Kind.spring || kind === Kind.drain;
+/** The kind a heap or a brush lays for a kind: stone for a spring or a drain, which only stand one at a time. */
+export const laidOf = (kind: number) => (welling(kind) ? Kind.stone : kind);
 
 /** Whether a kind is ground that grows turf or trees: grass, and the floors and dirt that vary it. */
 export const turfy = (kind: number) => {

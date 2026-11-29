@@ -44,6 +44,8 @@ const GHOSTING = 1.5;
 const WALK = RADIUS.most + 2;
 /** Rows or cells a brush's or a ghost's work runs between yields. */
 const BATCH = 512;
+/** The most ticks a fast stroke spaces along its path between two frames' aims, one each half radius. */
+const SPACED = 4;
 /** How fast the water brush pours or drains each column under its ring at full strength, in cells a second. */
 const FLOW = 8;
 /** How long a water stroke's pour runs past its last tick, so a slow frame does not break it and a lost lift ends it. */
@@ -448,6 +450,8 @@ export function create(root: TgpuRoot, land: Land) {
   let held: { inverse: boolean; applied: number } | undefined;
   let stroke: Stroke | undefined;
   let due = 0;
+  /** Where the stroke's last tick aimed, from which a fast stroke spaces its next ones. */
+  let last: Target | undefined;
   /** The pour a water stroke moves with its ticks. */
   let stream: Stream | undefined;
   /** What the last fill did, for the readout. */
@@ -555,7 +559,12 @@ export function create(root: TgpuRoot, land: Land) {
     } else {
       const level = levelOf(target);
       const sheets = new Map<number, readonly [number, number, number]>();
-      for (const { columns } of yield* basinsAt(ox, oz, level)) for (const [key, [cx, cz]] of columns) sheets.set(key, [cx, cz, level]);
+      for (const { columns } of yield* basinsAt(ox, oz, level)) {
+        for (const [key, [cx, cz]] of columns) {
+          sheets.set(key, [cx, cz, level]);
+          if (sheets.size % 1024 === 0) yield;
+        }
+      }
       basin = sheets.size;
       yield* ghost.sheets(sheets, columnKey, ghostOf.Tone.level);
     }
@@ -649,7 +658,7 @@ export function create(root: TgpuRoot, land: Land) {
           if (under < lowest[2]) lowest.splice(0, 3, nx, nz, under);
           if (columns.size > BASIN) open = true;
         }
-        if (++popped % 64 === 0) yield;
+        if (++popped % 16 === 0) yield;
       }
       if (!open) basins.push({ columns, lowest });
     }
@@ -720,6 +729,10 @@ export function create(root: TgpuRoot, land: Land) {
     get ghostFaces() {
       return ghost.count;
     },
+    /** How many fills run. */
+    get filling() {
+      return fills.length;
+    },
     /** Whether a ghost is being laid. */
     get laying() {
       return laying !== undefined;
@@ -763,6 +776,7 @@ export function create(root: TgpuRoot, land: Land) {
       this.lift();
       held = { inverse, applied: 0 };
       due = 1 / TICKS;
+      last = undefined;
     },
 
     /** Ends the stroke, if one runs, and its pour. */
@@ -812,9 +826,10 @@ export function create(root: TgpuRoot, land: Land) {
     },
 
     /**
-     * The tick a held stroke is due after `dt` seconds more, at the cell the view lands on, adding
-     * `kind`: the ticks due folded into one, and none while a land tick before is still going in,
-     * which folds into the next as many as `FOLDED`.
+     * The ticks a held stroke is due after `dt` seconds more, at the cell the view lands on, adding
+     * `kind`: the ticks due folded into one, or for a land stroke that moved far, shared among a
+     * few spaced along the way; and none while a land tick before is still going in, which folds
+     * into the next as many as `FOLDED`.
      */
     ticks(dt: number, kind: number): Tick[] {
       adding = kind;
@@ -829,7 +844,18 @@ export function create(root: TgpuRoot, land: Land) {
       due -= times / TICKS;
       held.applied += times;
       const { x, y, z, nx, ny, nz } = target;
-      return [{ brush, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: held.inverse, kind, ...(times > 1 ? { times } : {}) }];
+      const from = last;
+      last = { x, y, z, nx, ny, nz };
+      const tickAt = (at: Target, share: number): Tick => ({ brush, target: at, radius, strength, inverse: held!.inverse, kind, ...(share !== 1 ? { times: share } : {}) });
+      // A land stroke that moved far since its last tick lays ticks spaced along the way, on the same face, sharing its ticks
+      const along = from && shaping && from.nx === nx && from.ny === ny && from.nz === nz ? Math.hypot(x - from.x, y - from.y, z - from.z) : 0;
+      const steps = Math.min(SPACED, Math.ceil(along / Math.max(1, radius / 2)));
+      if (steps <= 1) return [tickAt(last, times)];
+      return Array.from({ length: steps }, (_, n) => {
+        const t = (n + 1) / steps;
+        const at = (a: number, b: number) => Math.round(a + (b - a) * t);
+        return tickAt({ x: at(from!.x, x), y: at(from!.y, y), z: at(from!.z, z), nx, ny, nz }, times / steps);
+      });
     },
 
     /**
@@ -888,11 +914,16 @@ export function create(root: TgpuRoot, land: Land) {
     describe() {
       const [x, y, z] = openOf(target);
       const named = (kind: number | undefined) => Object.keys(Kind).find((name) => Kind[name as keyof typeof Kind] === kind) ?? '?';
-      const brush = NAMES[chosen] === 'fill' ? `fill to ${levelOf(target)} · ${basin ? `${basin} columns` : 'spills over'}${filled ? ` · last ${filled}` : ''}` : `${NAMES[chosen]!} r ${radius.toFixed(1)} s ${strength.toFixed(2)}`;
+      // Numbers keep their width, so the line holds still as they change
+      const wide = (value: number | string, width: number) => String(value).padStart(width);
+      const brush =
+        NAMES[chosen] === 'fill'
+          ? `fill to ${wide(levelOf(target), 3)} · ${basin ? `${wide(basin, 5)} columns` : 'spills over  '}${filled ? ` · last ${filled}` : ''}`
+          : `${NAMES[chosen]!.padEnd(6)} r ${wide(radius.toFixed(1), 4)} s ${strength.toFixed(2)}`;
       if (!target.found) return `${brush} · no land in reach`;
       const column = meet(x, z, y, UP);
       const water = land.waterAt(x, z);
-      return `${brush} · column ${x}, ${z}: ground ${column?.cells ?? '?'}, ${named(column?.top)}${water ? `, water ${water.toFixed(2)}` : ''}${blocks.holds(x, z) ? '' : ' (maps)'}`;
+      return `${brush} · column ${wide(x, 6)}, ${wide(z, 6)}: ground ${wide(column?.cells ?? '?', 3)}, ${named(column?.top).padEnd(6)}${water ? `, water ${wide(water.toFixed(1), 4)}` : ''}${blocks.holds(x, z) ? '' : ' (maps)'}`;
     },
 
     /** The ring, which a pass over the finished picture draws while brush mode is on. */

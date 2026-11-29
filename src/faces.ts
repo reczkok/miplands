@@ -1,3 +1,5 @@
+import { brackenFaces, brackenTiles } from './bracken.ts';
+import { bracken, drawn as drawnArt, drawnCount, drawnSlots, hewn, strata, reliefArt, printArt, endGrain, faceLayers, layer as artLayer, layerCount, direction as artDirection, painted, texels } from './art.ts';
 import * as foliage from './foliage.ts';
 import {
   bindings,
@@ -171,7 +173,7 @@ export const APART = 0.25;
  */
 const PUSH = 2 ** -14;
 /** How far, in cells, a face's pattern stands out of it up close. */
-const BUMP = 0.05;
+const BUMP = artDirection === 'crisp' ? 0.006 : artDirection === 'smooth' ? 0.0065 : 0.05;
 /** Bedrock's three tones, linear, which even out to its colour far off, and the least light it shows them in. */
 const ROCK = { black: d.vec3f(0.01), charcoal: d.vec3f(0.045), pale: d.vec3f(0.22), least: 0.6 } as const;
 /** Loose grey-brown rock under the bare heights. */
@@ -357,7 +359,7 @@ const leafTileOf = (at: d.v3f, uv: d.v2f, facing: d.v3f) => {
   'use gpu';
   randf.seed4(d.vec4f(std.floor(at - facing * 0.5), std.dot(facing, d.vec3f(1, 2, 3))));
   const turn = d.u32(randf.sample() * 8);
-  const shift = std.floor(d.vec2f(randf.sample(), randf.sample()) * 16) / 16;
+  const shift = std.floor(d.vec2f(randf.sample(), randf.sample()) * texels) / texels;
   const flip = std.select(d.f32(1), d.f32(-1), (turn & 4) !== 0);
   const x = std.select(d.vec2f(1, 0), d.vec2f(0, 1), (turn & 1) !== 0) * std.select(d.f32(1), d.f32(-1), (turn & 2) !== 0);
   const y = d.vec2f(-x.y, x.x) * flip;
@@ -571,7 +573,15 @@ const SIDES = Kind.bark + 1;
  * between stones and dry blades.
  */
 const CRISP = SIDES + 1;
-export const PATTERNS = CRISP + 5;
+export const PATTERNS = bracken ? brackenTiles.length + 1 : painted ? layerCount + (drawnArt ? drawnCount + 1 : reliefArt ? layerCount : strata ? 1 : 0) : CRISP + 5;
+const ART_FACES = tgpu.const(d.arrayOf(d.vec2i, faceLayers.length), faceLayers.map(([top, side]) => d.vec2i(top, side)));
+const BRACKEN_FACES = tgpu.const(d.arrayOf(d.vec3i, brackenFaces.length), brackenFaces.map(([top, side, base]) => d.vec3i(top, side, base)));
+const DRAWN_SLOTS = tgpu.const(d.arrayOf(d.i32, layerCount), drawnSlots);
+const ART_GRASS = artLayer('grass');
+const SOIL_POCKET = artLayer('soil-pocket');
+const STONE_SHELF = artLayer('stone-shelf');
+const CUT_END = d.vec3f(...endGrain);
+const FACE_VARIATION = painted ? 0.22 : 0.3;
 const CRISP_TINTS = tgpu.const(d.arrayOf(d.vec3f, 5), [
   d.vec3f(1.2, 1.12, 0.55),
   d.vec3f(1.45, 1.4, 0.85),
@@ -603,8 +613,8 @@ export function create(
   blocks: readonly images.Picture[] = PLAIN,
 ) {
   // The leaf tile rides as one more layer, after the patterns
-  const LEAF_LAYER = blocks.length;
-  const texture = images.array(root, [...blocks, blocks === PLAIN ? PLAIN[0]! : leafTile()], { color: 'linear', mips: blocks !== PLAIN });
+  const LEAF_LAYER = bracken ? brackenTiles.length : painted ? artLayer('leaf') : blocks.length;
+  const texture = images.array(root, painted ? blocks : [...blocks, blocks === PLAIN ? PLAIN[0]! : leafTile()], { color: 'linear', mips: blocks !== PLAIN });
   const patterns = texture.createView(d.texture2dArray(d.f32));
   const smooth = images.sampler(root, { anisotropy: 8 });
   const pixelated = images.sampler(root, { filter: 'nearest' });
@@ -2657,7 +2667,84 @@ export function create(
     const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.drain || kind === Kind.wood || kind === Kind.bark || barky(kind);
     let pattern = d.vec4f();
     let detail = d.f32(1);
-    if (crisp && (nearMaterial || bumping > 0)) {
+    let chipLight = d.f32(1);
+    const drawnFace = bracken || (drawnArt && (kind === Kind.grass || kind === Kind.soil || kind === Kind.stone || kind === Kind.sand || kind === Kind.gravel || kind === Kind.coarse));
+    let pigment = d.vec3f(1);
+    let reference = d.vec3f(1);
+    if (painted) {
+      layer = std.select(ART_FACES.$[kind].y, ART_FACES.$[kind].x, axis === 1);
+      if (!bracken && kind === Kind.grass && axis === 1 && ((corner.shade >>> DRY_AT) & DRY_MASK) === 0) layer = ART_GRASS;
+      if (bracken) {
+        const face = BRACKEN_FACES.$[kind];
+        layer = std.select(std.select(face.y, face.x, direction === 2), face.z, direction === 3);
+      }
+      if (nearMaterial || bumping > 0 || kind === Kind.lamp || kind === Kind.drain) {
+        let tile = LeafTile({ uv: d.vec2f(uv), x: d.vec2f(1, 0), y: d.vec2f(0, 1) });
+        if (kind !== Kind.lamp && kind !== Kind.drain && !(bracken && kind === Kind.spring) && !(kind === Kind.wood && axis === 1)) {
+          if (axis === 1 || (bracken && leafHere(kind))) tile = leafTileOf(at, uv, facing);
+          else {
+            // Strata stay level, bark stays upright and the turf fringe stays at the top.
+            randf.seed3(std.floor(at - facing * 0.5));
+            if (randf.sample() < 0.4 && !bracken) {
+              if (kind === Kind.soil) layer = SOIL_POCKET;
+              if (kind === Kind.stone) layer = STONE_SHELF;
+            }
+            const flip = std.select(d.f32(1), d.f32(-1), randf.sample() < 0.5);
+            const shift = std.floor(d.vec2f(randf.sample(), randf.sample()) * texels) / texels;
+            const lip = kind === Kind.grass || kind === Kind.moss || kind === Kind.podzol;
+            tile = LeafTile({ uv: d.vec2f(uv.x * flip + shift.x, uv.y + std.select(shift.y, d.f32(0), lip)), x: d.vec2f(flip, 0), y: d.vec2f(0, 1) });
+          }
+        }
+        let sampleAt = d.vec2f(tile.uv);
+        if (reliefArt && !leafHere(kind) && kind !== Kind.glass && kind !== Kind.lamp && kind !== Kind.drain && spread < 0.045 && away < 32) {
+          const visible = (1 - std.smoothstep(0.009, 0.045, spread)) * (1 - std.smoothstep(20, 32, away));
+          const heightLayer = layer + layerCount;
+          const eye = std.normalize(std.neg(corner.near));
+          const sun = shading.towardsSun();
+          const toward = planeOf(eye, axis);
+          const ray = (tile.x * toward.x + tile.y * toward.y) * (0.058 * visible / std.max(0.42, std.dot(eye, facing)));
+          // Intersect three slabs from the high chips down to the base, on a stable local grid.
+          const cap = std.textureSampleLevel(patterns.$, pixelated.$, tile.uv + ray * 0.8, heightLayer, 0).x;
+          const middle = std.textureSampleLevel(patterns.$, pixelated.$, tile.uv + ray * 0.42, heightLayer, 0).x;
+          const rise = std.select(std.select(d.f32(0.1), d.f32(0.42), middle >= 0.4), d.f32(0.8), cap >= 0.79);
+          sampleAt = tile.uv + ray * rise;
+          const slope = planeOf(sun, axis);
+          const lightWay = tile.x * slope.x + tile.y * slope.y;
+          const height = std.textureSampleLevel(patterns.$, pixelated.$, sampleAt, heightLayer, 0).x;
+          const ridge = std.textureSampleLevel(patterns.$, pixelated.$, sampleAt + lightWay * (1.2 / 32), heightLayer, 0).x;
+          const occluded = std.saturate((ridge - height) * 2.2 - std.max(0.0, std.dot(sun, facing)) * 0.28);
+          chipLight = 1 + (0.47 * (height - 0.42) - occluded * 0.55) * visible;
+        }
+        const du = tile.x * across.x + tile.y * across.y;
+        const dv = tile.x * down.x + tile.y * down.y;
+        if (drawnFace) {
+          reference = colorOf(kind);
+          const luma = d.vec3f(0.2126, 0.7152, 0.0722);
+          if (bracken) {
+            const paint = std.textureSampleGrad(patterns.$, smooth.$, sampleAt, layer, du, dv);
+            pigment = d.vec3f(paint.xyz);
+            detail = paint.w * 2;
+            if (kind === Kind.grass && direction !== 2) {
+              pattern.y = std.select(paint.w, d.f32(0), direction === 3);
+              reference = std.mix(colorOf(Kind.soil), reference, pattern.y);
+              if (axis !== 1) detail = std.dot(pigment, luma) / std.dot(reference, luma);
+            }
+            if (kind === Kind.lamp) pattern.y = std.select(paint.w, d.f32(0), direction === 3);
+          } else {
+            const slot = DRAWN_SLOTS.$[layer];
+            pigment = std.textureSampleGrad(patterns.$, smooth.$, sampleAt, layerCount + slot, du, dv).xyz;
+            if (kind === Kind.grass && axis !== 1) {
+              pattern.y = std.textureSampleGrad(patterns.$, smooth.$, sampleAt, layerCount + drawnCount, du, dv).x;
+              reference = std.mix(colorOf(Kind.soil), reference, pattern.y);
+            }
+            detail = std.dot(pigment, luma) / std.max(0.01, std.dot(reference, luma));
+          }
+        } else {
+          pattern = std.textureSampleGrad(patterns.$, smooth.$, sampleAt, layer, du, dv);
+          detail = pattern.x * 2;
+        }
+      }
+    } else if (crisp && (nearMaterial || bumping > 0)) {
       // Each block's face turns, mirrors and shifts its texels its own way, as a leaf block's do
       const tile = leafTileOf(at, uv, facing);
       pattern = std.textureSampleGrad(patterns.$, smooth.$, tile.uv, layer, tile.x * across.x + tile.y * across.y, tile.x * down.x + tile.y * down.y);
@@ -2682,6 +2769,7 @@ export function create(
       if ((corner.shade & GROUND) !== 0) {
         // A snowfield's look holds the ground under it, for the far land to lay its own snow over
         color = std.select(look.color, colorOf(Kind.snow), kind === Kind.snow);
+        if (bracken && kind >= Kind.ash && kind <= Kind.basalt) color = colorOf(kind);
         if (kind === Kind.grass) {
           // Turf near the eye lies bare under the blades, darker in their shade where the lawn is
           // thick; out where they thin away it takes on the colour they gave the lawn
@@ -2695,15 +2783,16 @@ export function create(
       } else if (kind === Kind.grass) {
         // A grass cell's sides show the soil under a fringe of its turf
         color = std.mix(colorOf(Kind.soil), turfOf(dry), pattern.y);
-      } else if (kind === Kind.podzol || kind === Kind.moss) {
+      } else if (!bracken && (kind === Kind.podzol || kind === Kind.moss)) {
         color = std.mix(colorOf(Kind.soil), colorOf(kind), pattern.y);
       }
       // A wood's banks darken with its floor
       if ((corner.shade & GROUND) === 0 && (kind === Kind.grass || kind === Kind.soil || kind === Kind.podzol || kind === Kind.moss)) {
         color = std.mix(color, FLOOR, std.saturate(look.canopy * 2.5) * 0.7);
       }
-      if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
-      if (kind === Kind.drain) {
+      if (!bracken && painted && kind === Kind.wood && axis === 1) color = d.vec3f(CUT_END);
+      if (!bracken && kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
+      if (!bracken && kind === Kind.drain) {
         // Bars across the frame's opening, four a cell each way
         const slot = std.fract(uv * 4);
         const open = std.select(d.f32(0), d.f32(1), slot.x > 0.3 && slot.y > 0.3);
@@ -2720,11 +2809,19 @@ export function create(
       // A crown takes its grain from its painted leaves, not the pattern's
       const calm = std.select(d.f32(1), d.f32(0), leafHere(kind));
       // Crisp texels carry their own contrast and their second colour, both about their mean
-      if (crisp) color *= 1 + (CRISP_TINTS.$[layer - CRISP] - 1) * (pattern.z * 2 - 1);
-      color *= std.max(1 + (detail - 1) * (std.select(std.select(2.8, 2.2, aligned), d.f32(1), crisp) * calm), 0.35);
+      if (!drawnFace && painted && !crisp && (kind === Kind.soil || kind === Kind.stone || kind === Kind.sand)) {
+        const grain = std.select(std.select(d.vec3f(1.10, 1.05, 0.92), d.vec3f(1.15, 1.09, 0.96), kind === Kind.stone), d.vec3f(1.08, 1.14, 1.24), kind === Kind.soil);
+        color *= 1 + (grain - 1) * (pattern.z * 2 - 1);
+      }
+      if (crisp && !drawnFace) {
+        const tint = std.select(d.i32(kind) - Kind.podzol, d.i32(4), kind === Kind.grass);
+        color *= 1 + (CRISP_TINTS.$[tint] - 1) * (pattern.z * 2 - 1);
+      }
+      if (drawnFace) color *= pigment / reference;
+      else color *= std.max(1 + (detail - 1) * (std.select(std.select(2.8, 2.2, aligned), d.f32(1), crisp || painted) * calm), 0.35);
       // Bedrock is charcoal in chunks of black and pale grey, half a cell, a quarter and an eighth
       // across, each size of them evening out before it is finer than a pixel on screen
-      if (kind === Kind.bedrock) {
+      if (!painted && kind === Kind.bedrock) {
         const plane = std.dot(std.floor(at - facing * 0.5), std.abs(facing)) + d.f32(axis) * 1000;
         randf.seed3(d.vec3f(std.floor(uv * 2), plane));
         const coarse = randf.sample();
@@ -2754,7 +2851,83 @@ export function create(
     // shrinks under a few pixels
     if (earthen) {
       randf.seed3(std.floor((at - facing * 0.5) / cell) + 0.37);
-      color *= 1 + (randf.sample() - 0.5) * 0.3 * kept(cell, footprint) * (1 - parent);
+      color *= 1 + (randf.sample() - 0.5) * FACE_VARIATION * kept(cell, footprint) * (1 - parent);
+    }
+
+    if (reliefArt) color *= chipLight;
+    if (hewn && !leafHere(kind) && kind !== Kind.glass && spread < 0.075 && away < 48) {
+      // Both faces of an exposed corner round toward the same normal; touching blocks keep a fine joint.
+      const q = std.fract(planeOf(at, axis));
+      const edge = std.min(q, 1 - q);
+      const dist = std.min(edge.x, edge.y);
+      const sign = std.select(d.vec2f(-1), d.vec2f(1), std.ge(q, d.vec2f(0.5)));
+      const u = std.select(d.vec3f(1, 0, 0), d.vec3f(0, 0, 1), axis === 0);
+      const v = std.select(d.vec3f(0, -1, 0), d.vec3f(0, 0, 1), axis === 1);
+      const side = std.select(v * sign.y, u * sign.x, edge.x < edge.y);
+      const block = std.floor(at - facing * 0.5);
+      randf.seed3(block + 14.5);
+      const stain = randf.sample() - 0.5;
+      const fade = (1 - std.smoothstep(0.025, 0.075, spread)) * (1 - std.smoothstep(31, 48, away));
+      const loose = kind === Kind.sand || kind === Kind.snow;
+      const cut = std.select(d.f32(1), d.f32(0.57), loose);
+      color *= 1 + d.vec3f(0.46, 0.13, -0.30) * stain * fade * cut;
+      const width = 0.060 + 0.022 * std.saturate(detail - 0.55);
+      if (dist < width) {
+        const neighbor = block + side;
+        const shared = solidIn(0, cellUnder(0, neighbor.xz), d.i32(neighbor.y));
+        const bevel = 1 - std.smoothstep(width * 0.48, width, dist);
+        const crease = 1 - std.smoothstep(0.003, 0.017 + spread * 0.20, dist);
+        const sun = shading.towardsSun();
+        const roll = std.dot(side - facing, sun);
+        const lip = std.select(0.19 + 0.70 * roll, 0.06 + 0.30 * roll, shared);
+        color *= 1 + (bevel * lip - crease * std.select(0.12, 0.46, shared)) * fade * cut;
+      }
+    }
+    if (printArt && !leafHere(kind) && spread < 0.035 && away < 45) {
+      const q = std.fract(planeOf(at, axis));
+      const edges = std.min(q, 1 - q);
+      const distance = std.min(edges.x, edges.y);
+      const width = 1 / 32;
+      if (distance < width) {
+        const u = std.select(d.vec3f(1, 0, 0), d.vec3f(0, 0, 1), axis === 0);
+        const v = std.select(d.vec3f(0, -1, 0), d.vec3f(0, 0, 1), axis === 1);
+        const out = std.select(v * std.sign(q.y - 0.5), u * std.sign(q.x - 0.5), edges.x < edges.y);
+        const neighbor = std.floor(at - facing * 0.5) + out;
+        if (!solidIn(0, cellUnder(0, neighbor.xz), d.i32(neighbor.y))) {
+          const coverage = (1 - std.smoothstep(width * 0.46, width, distance)) * (1 - std.smoothstep(0.010, 0.035, spread));
+          color = std.mix(color, color * d.vec3f(0.27, 0.34, 0.53), coverage * (1 - std.smoothstep(30, 45, away)));
+        }
+      }
+    }
+    if (strata && earthen && away < 530) {
+      const ground = kind === Kind.grass || kind === Kind.moss || kind === Kind.podzol;
+      const soil = kind === Kind.soil || kind === Kind.coarse || (ground && axis !== 1);
+      const stone = kind === Kind.stone || kind === Kind.basalt || kind === Kind.clay || kind === Kind.gravel;
+      if (soil || stone || kind === Kind.sand) {
+        const depth = std.max(0, d.f32(heightOf(columnAt(d.u32(level), cellUnder(level, at.xz - facing.xz * 0.5)))) - at.y);
+        // One section plane cuts all three faces. Beds fold and pinch along strike.
+        const strike = std.dot(at.xz, d.vec2f(0.83, 0.55));
+        const dip = std.dot(at.xz, d.vec2f(-0.081, 0.125));
+        const warp = 0.55 * std.sin(strike * 0.23 + dip * 0.92) + 0.24 * std.sin(dip * 1.53);
+        const section = d.vec2f(strike / 9.7, (at.y + dip + warp) / 3.8);
+        const du = d.vec2f(std.dot(dx.xz, d.vec2f(0.83, 0.55)) / 9.7, (dx.y + std.dot(dx.xz, d.vec2f(-0.081, 0.125))) / 3.8);
+        const dv = d.vec2f(std.dot(dy.xz, d.vec2f(0.83, 0.55)) / 9.7, (dy.y + std.dot(dy.xz, d.vec2f(-0.081, 0.125))) / 3.8);
+        const bed = std.textureSampleGrad(patterns.$, smooth.$, section, layerCount, du, dv);
+        let pigment = d.vec3f(1);
+        if (stone) {
+          pigment = std.mix(d.vec3f(0.66, 0.86, 1.02), d.vec3f(1.58, 0.85, 0.53), bed.x);
+          pigment = std.mix(pigment, d.vec3f(1.73, 1.55, 1.23), bed.y) * (1 - 0.58 * bed.z);
+          const broken = std.smoothstep(0.62, 1.21, detail);
+          pigment = std.mix(d.vec3f(0.93, 0.95, 0.98), pigment, 0.41 + 0.59 * broken);
+          if (kind === Kind.gravel) pigment = std.mix(d.vec3f(0.78, 0.87, 0.95), d.vec3f(1.43, 1.17, 0.89), std.saturate((detail - 0.73) * 1.8));
+        } else if (soil) {
+          const subsoil = std.smoothstep(0.32, 2.4, depth + warp * 0.4);
+          pigment = std.mix(d.vec3f(0.72, 0.70, 0.67), d.vec3f(1.52, 0.78, 0.49), subsoil);
+          pigment *= 0.88 + bed.y * 0.39 + bed.x * 0.36;
+        } else pigment = std.mix(d.vec3f(1.03, 0.92, 0.72), d.vec3f(1.22, 1.11, 0.97), bed.y + bed.x * 0.46);
+        if (ground) pigment = std.mix(pigment, d.vec3f(1), pattern.y);
+        color *= std.mix(d.vec3f(1), pigment, 1 - std.smoothstep(260, 530, away));
+      }
     }
 
     // Foliage: clumps of leaves about a cell across that bulge towards the light with hollows
@@ -2774,12 +2947,15 @@ export function create(
       if (crowned) {
         // The leaf tile, its pixels sharp where its holes are cut and its tones blended past, where
         // its closed holes show the crown's depth, deeper still on a face deeper in the crown
-        const tile = leafTileOf(at, uv, facing);
-        const sharp = std.textureSampleLevel(patterns.$, pixelated.$, tile.uv, LEAF_LAYER, 0).x;
-        const blended = std.textureSampleGrad(patterns.$, smooth.$, tile.uv, LEAF_LAYER, tile.x * across.x + tile.y * across.y, tile.x * down.x + tile.y * down.y).x;
-        const closing = std.select(d.f32(1), closingAt(at, spread * shown.$.world), region === 0);
-        const painted = std.mix(sharp, blended, closing) * BRIGHTEST * std.pow(DEEPER, d.f32(depthOf(corner.shape, corner.shade, kind)));
-        color *= painted;
+        let leafTone = std.pow(DEEPER, d.f32(depthOf(corner.shape, corner.shade, kind)));
+        if (!bracken) {
+          const tile = leafTileOf(at, uv, facing);
+          const sharp = std.textureSampleLevel(patterns.$, pixelated.$, tile.uv, LEAF_LAYER, 0).x;
+          const blended = std.textureSampleGrad(patterns.$, smooth.$, tile.uv, LEAF_LAYER, tile.x * across.x + tile.y * across.y, tile.x * down.x + tile.y * down.y).x;
+          const closing = std.select(d.f32(1), closingAt(at, spread * shown.$.world), region === 0);
+          leafTone *= std.mix(sharp, blended, closing) * (painted ? 2 : BRIGHTEST);
+        }
+        color *= leafTone;
 
         // Dark under the crown and deep in it, lit at its cap: the leaves under a face and over
         // it say how high up the crown the pixel lies
@@ -2803,7 +2979,7 @@ export function create(
         if (!fir) {
           // The crown's blocks, painted with the leaf tile and lit as its leaves
           leafing = true;
-          albedo = foliage.leafColorOf(crown, painted) * foliage.BLOCK.share;
+          albedo = foliage.leafColorOf(bracken ? crown * (pigment / reference) : crown, leafTone) * foliage.BLOCK.share;
           leafCell = std.floor(at - facing * 0.5) + 0.5;
           leafTop = (1 - height) * (under + tall + over);
         }
@@ -2826,7 +3002,14 @@ export function create(
     const roofed = flagged(corner.shape, kind, ROOF);
     const baked = roofed && region > 0;
     const shade = std.select(corner.shade, corner.shade | OPEN, baked);
-    const t = std.saturate(corner.across);
+    let t = std.saturate(corner.across);
+    const pixelLight = 1 - std.smoothstep(0.013, 0.050, spread);
+    let lightAt = d.vec3f(at);
+    if (printArt) {
+      t = std.mix(t, (std.floor(t * 32) + 0.5) / 32, pixelLight);
+      const center = (std.floor(at * 32) + 0.5) / 32;
+      lightAt += (center - at) * (1 - std.abs(facing)) * pixelLight;
+    }
     let open =
       std.mix(
         std.mix(d.f32(shade & 3), d.f32((shade >>> 2) & 3), t.x),
@@ -2869,7 +3052,14 @@ export function create(
       leafWay = foliage.crownWayAt(at, corner.trunk, facing, place.x);
       lit = foliage.leafLit(albedo, at, leafWay, foliage.sunOf(at, leafCell, facing, leafTop), place.y);
     } else {
-      lit = shading.shade(material, shading.pointAt(at, shaded));
+      lit = shading.shade(material, shading.pointAt(lightAt, shaded));
+      if (printArt && !leafHere(kind)) {
+        const luma = d.vec3f(0.213, 0.715, 0.072);
+        const gain = std.dot(lit, luma) / std.max(0.001, std.dot(material.color, luma));
+        const root = std.sqrt(std.max(gain, 0.001));
+        const plate = std.max(0.09, std.floor(root * 5 + 0.5) / 5);
+        lit *= std.mix(d.f32(1), plate * plate / std.max(gain, 0.001), pixelLight * 0.73);
+      }
       // Far woods stand as block crowns over their meadow and their raised columns' tops
       const column = leafHere(kind);
       if (region >= CROWNS.from && axis === 1 && facing.y > 0 && smoothing < 1 && (column || (kind === Kind.grass && look.canopy > 0.04))) {

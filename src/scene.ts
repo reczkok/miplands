@@ -1,3 +1,4 @@
+import { printArt } from './art.ts';
 import {
   bindings,
   bloom,
@@ -39,7 +40,7 @@ import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, CEILING, Kind, NEAR, SEA, welling, woody } from './cells.ts';
+import { barky, CEILING, Kind, laidOf, NEAR, SEA, welling, woody } from './cells.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
@@ -238,6 +239,14 @@ const grade = (color: d.v3f, _uv: d.v2f, night: number) => {
   const bluer = std.saturate((graded.z / std.max(graded.y, 1e-4) - 1.5) * 2);
   const moonlit = night * MOONLIT_LOSS * (1 - std.smoothstep(MOONLIT_DIM[0], MOONLIT_DIM[1], grey));
   graded = std.mix(graded, MOONLIT * grey, moonlit * (1 - std.max(lamplit, bluer)));
+  if (printArt) {
+    // Cooler indigo shadows, a eucalyptus middle value and warm light, continuous through the sky.
+    const density = std.sqrt(std.max(grey, 0));
+    const shadeInk = d.vec3f(0.006, 0.010, 0.028) + graded * d.vec3f(0.72, 0.86, 1.13);
+    const sunInk = graded * d.vec3f(1.08, 0.95, 0.78);
+    const green = std.saturate((graded.y - graded.x) * 5);
+    return std.mix(shadeInk, sunInk, std.smoothstep(0.18, 0.85, density)) * std.mix(d.vec3f(1), d.vec3f(0.65, 1.07, 1.46), green);
+  }
   return graded * std.mix(d.vec3f(1), MOSS, shade * 0.35 * (1 - night)) * std.mix(d.vec3f(1), WARM, light * 0.6);
 };
 
@@ -1632,13 +1641,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (aim.found) blasts.place(aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz);
     },
 
-    /** Heaps a mound of the selected kind where the player aims, filling only the air. */
+    /** Heaps a mound of the selected kind where the player aims, filling only the air; of stone for a spring or a drain. */
     raise() {
       if (refused()) return;
       const { aim } = player;
       if (!aim.found) return;
       const at = [aim.x + aim.nx + 0.5, aim.y + aim.ny + 0.5, aim.z + aim.nz + 0.5];
-      const shape = blastsOf.mound(at, MOUND, selected);
+      const shape = blastsOf.mound(at, MOUND, laidOf(selected));
       // The heap leaves the player standing where they are, not inside it
       blocksOf.eachMarked(shape, (x, y, z) => {
         if (player.overlaps(x, y, z)) {

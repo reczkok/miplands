@@ -1,3 +1,4 @@
+import { painted, strata as strataArt } from './art.ts';
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
 import { CEILING, DRAFT, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, TREE_SHIFT, turfy } from './cells.ts';
@@ -93,7 +94,7 @@ export const strewnOf = (kind: number, height: number, rock: number) => {
 export const pebbleOf = (kind: number, ground: d.v3f) => {
   'use gpu';
   const stone = std.select(GRAVEL, colorOf(kind) * 0.8, kind === Kind.clay || kind === Kind.ash);
-  return std.mix(stone, ground, 0.35) * 0.75;
+  return std.mix(stone, ground, painted ? 0.48 : 0.35) * 0.75;
 };
 /**
  * Blades vary between these, and towards the turf's colour where the land is dry: deep and not
@@ -105,7 +106,7 @@ const YOUNG = d.vec3f(0.07, 0.115, 0.022);
 export const bladeOf = (bare: d.v3f, dry: number, shade: number) => {
   'use gpu';
   // Blades take much of the turf's patch, so its tones read through them
-  const own = 0.55;
+  const own = painted ? 0.64 : 0.55;
   return std.mix(std.mix(LUSH, YOUNG, shade), bare, own + dry * (1 - own));
 };
 /** Flowers' petals: cream, yellow and violet. */
@@ -1373,6 +1374,10 @@ export const groundColorOf = (kind: number, dry: number, forest: number, height:
     if (kind !== Kind.stone) color = std.mix(color, LITTER, std.saturate(strewn) * 0.7);
   }
   if (kind === Kind.stone) color = color * alpineToneOf(height, stratumOf(height, xz), spacing);
+  if (strataArt && (kind === Kind.grass || kind === Kind.moss || kind === Kind.podzol)) {
+    const dryPatch = 1 - std.smoothstep(-0.35, 0.34, mossy - 0.46);
+    color *= std.mix(d.vec3f(0.65, 0.92, 1.17), d.vec3f(1.85, 1.19, 0.65), dryPatch);
+  }
   return color * (1 + 0.09 * perlin.sample(p / 37 + 5.5) * kept(37, spacing) + 0.07 * perlin.sample(p / 170 + 8.8));
 };
 

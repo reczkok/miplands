@@ -1,3 +1,4 @@
+import { stripName } from './art.ts';
 /**
  * The loading screen: a little plot to stack the bar's blocks on while the world loads, with the
  * stage the load is at in a few words. Once the world is ready the stages close, a block still
@@ -320,7 +321,7 @@ function enter() {
 }
 
 void (async () => {
-  const strip = await patterns(`${import.meta.env.BASE_URL}blocks.png`);
+  const strip = await patterns(`${import.meta.env.BASE_URL}${stripName}`);
   const light = lightOf([0.45, 0.8, 0.4], 0);
   for (const [n, kind] of KINDS.entries()) {
     const tile = document.createElement('canvas');
