@@ -6,9 +6,9 @@
  */
 import { Kind } from './cells.ts';
 
-/** What keys 1 to 7 place, in order, and their names. */
-export const KINDS = [Kind.soil, Kind.stone, Kind.sand, Kind.grass, Kind.lamp, Kind.wood, Kind.leaf] as const;
-export const NAMES = ['soil', 'stone', 'sand', 'moss', 'lamp', 'wood', 'leaf'] as const;
+/** What keys 1 to 9 place, in order, and their names. */
+export const KINDS = [Kind.soil, Kind.stone, Kind.sand, Kind.grass, Kind.lamp, Kind.wood, Kind.leaf, Kind.spring, Kind.drain] as const;
+export const NAMES = ['soil', 'stone', 'sand', 'moss', 'lamp', 'wood', 'leaf', 'spring', 'drain'] as const;
 
 type Rgb = readonly [number, number, number];
 
@@ -21,9 +21,16 @@ export const TINTS: Readonly<Record<(typeof KINDS)[number], Rgb>> = {
   [Kind.lamp]: [1, 0.55, 0.2],
   [Kind.wood]: [0.07, 0.045, 0.03],
   [Kind.leaf]: [0.035, 0.115, 0.025],
+  [Kind.spring]: [0.38, 0.44, 0.47],
+  [Kind.drain]: [0.09, 0.09, 0.1],
 };
 /** The pattern layers of a kind's top and sides, as the faces read them: a grass side and a trunk's end have their own. */
-const LAYERS: Readonly<Record<number, readonly [top: number, side: number]>> = { [Kind.grass]: [Kind.grass, 0], [Kind.wood]: [13, Kind.wood] };
+const LAYERS: Readonly<Record<number, readonly [top: number, side: number]>> = {
+  [Kind.grass]: [Kind.grass, 0],
+  [Kind.wood]: [13, Kind.wood],
+  [Kind.spring]: [Kind.stone, Kind.stone],
+  [Kind.drain]: [Kind.lamp, Kind.lamp],
+};
 /** Texels along a face's edge, and how much a texel's pattern lifts its colour, more than the faces' as so few texels flatten it. */
 const TEXELS = 8;
 const DETAIL = 4;
@@ -83,6 +90,8 @@ function face(strip: ImageData, kind: (typeof KINDS)[number], top: boolean, ligh
       if (kind === Kind.grass && !top) color = mix(TINTS[Kind.soil], TINTS[Kind.grass], mask);
       const lit = kind === Kind.lamp && mask > 0.5 ? glow : 1;
       if (kind === Kind.lamp) color = mix(TINTS[Kind.wood], TINTS[Kind.lamp], mask);
+      // A drain's opening is barred every other texel
+      if (kind === Kind.drain) color = mix(TINTS[Kind.drain], [0.004, 0.004, 0.004], x % 2 && y % 2 ? mask : 0);
       const shade = Math.max(1 + (detail * 2 - 1) * DETAIL, 0.35) * lift;
       for (let c = 0; c < 3; c++) texels[(y * TEXELS + x) * 3 + c] = encode(color[c]! * shade * Math.max(light[c]!, lit - 1 + light[c]!));
     }

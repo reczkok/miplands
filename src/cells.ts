@@ -24,7 +24,7 @@ export const VOLUME = 128;
 /** The volume's height in cells, up from a floor that follows the eye. */
 export const STOREYS = 128;
 
-/** What a cell is made of. Keys 1 to 7 place the first seven. */
+/** What a cell is made of. Keys 1 to 9 place the hotbar's, as `KINDS` in cubes.ts lists them. */
 export const Kind = {
   air: 0,
   soil: 1,
@@ -65,7 +65,13 @@ export const Kind = {
   coarse: 24,
   /** Loose grey stones, on steeper slopes. */
   gravel: 25,
+  /** A wet pale stone that wells water over it while it stands. */
+  spring: 26,
+  /** A dark grate that draws down the water over it while it stands. */
+  drain: 27,
 } as const;
+/** Whether a kind is a spring or a drain, which pours while it stands. */
+export const welling = (kind: number) => kind === Kind.spring || kind === Kind.drain;
 
 /** Whether a kind is ground that grows turf or trees: grass, and the floors and dirt that vary it. */
 export const turfy = (kind: number) => {

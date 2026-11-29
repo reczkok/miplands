@@ -39,7 +39,7 @@ import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, CEILING, Kind, NEAR, SEA, woody } from './cells.ts';
+import { barky, CEILING, Kind, NEAR, SEA, welling, woody } from './cells.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
@@ -117,6 +117,12 @@ const MOUND = 2.6;
 const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0, -0.2, 0.4], [0, -0.2, -0.4]] as const;
 /** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
 const SPRING = { rate: 6, reach: 1, seconds: 20 };
+/**
+ * Spring and drain blocks: the most that stand at once, the water a second a spring wells on each
+ * column it reaches and a drain draws, how far each reaches, and how often, in seconds, they are
+ * looked over.
+ */
+const WELLS = { most: 8, rate: 4, reach: 0.5, drains: 1.5, every: 0.5 };
 /** Spray off the churn where falls land, as puffs a second from water churned this hard, within this far of the eye. */
 const SPRAY = { rate: 5, full: 3, near: 90 };
 /** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
@@ -819,6 +825,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let relisting = false;
   /** Lamps' lights, by their cell. */
   const lit = new Map<string, table.RowId<typeof lighting.PointLight>>();
+  /** The springs and drains standing, by cell, each with its pour while that runs. */
+  const wells = new Map<string, { readonly at: readonly [number, number, number]; readonly kind: number; stream: ReturnType<typeof fluid.stream> }>();
+  let tended = 0;
   const projection = mat4.create();
   const looking = mat4.create();
   /** The frame's eye, the point it looks at and its up, written in place. */
@@ -1244,7 +1253,38 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
   function put(x: number, y: number, z: number, kind: number) {
     shine(x, y, z, kind);
+    well(x, y, z, kind);
     blocks.set(x, y, z, kind);
+  }
+
+  /** Starts a spring's or a drain's pour in a cell, or ends the one that was there. */
+  function well(x: number, y: number, z: number, kind: number) {
+    const cell = `${x},${y},${z}`;
+    wells.get(cell)?.stream?.stop();
+    wells.delete(cell);
+    if (welling(kind)) wells.set(cell, { at: [x, y, z], kind, stream: undefined });
+    tended = WELLS.every;
+  }
+
+  /**
+   * Keeps each spring and drain pouring while its block stands, near or far: a pour that ended or
+   * was dropped starts again, and a block a dig, a shape or an undo took ends its pour. It looks
+   * over them twice a second.
+   */
+  function tend(dt: number) {
+    if (wells.size === 0 || (tended += dt) < WELLS.every) return;
+    tended = 0;
+    for (const [cell, standing] of wells) {
+      const { at: [x, y, z], kind } = standing;
+      if (blocks.holds(x, z) && blocks.get(x, y, z) !== kind) {
+        standing.stream?.stop();
+        wells.delete(cell);
+        continue;
+      }
+      const spring = kind === Kind.spring;
+      const pour = { seconds: Number.POSITIVE_INFINITY, reach: spring ? WELLS.reach : WELLS.drains, water: spring ? WELLS.rate : -WELLS.rate, y: y + 1.5 };
+      if (!standing.stream?.move(x + 0.5, z + 0.5, pour)) standing.stream = fluid.stream(x + 0.5, z + 0.5, pour);
+    }
   }
 
   /** Lights a lamp's cell, or puts out the lamp that was in it. */
@@ -1374,6 +1414,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     ahead[2] = eye[2] + dz;
     if (brushes.on) brushes.show(eye, direction, surface.width, surface.height);
     brushes.settle(frame.dt);
+    tend(frame.dt);
     const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
     const near = nearFor(clearance);
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
@@ -1542,7 +1583,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     get selected() {
       return selected;
     },
-    /** Chooses the kind that `place` puts down, 1 to 7. */
+    /** The springs and drains standing, and how many of them pour now. */
+    get wells() {
+      return { standing: wells.size, pouring: [...wells.values()].filter(({ stream }) => stream).length };
+    },
+
+    /** Chooses the kind that `place` puts down, one of the hotbar's. */
     select(kind: number) {
       selected = kind;
     },
@@ -1617,6 +1663,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const { aim } = player;
       const [x, y, z] = [aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz];
       if (aim.found && y >= CEILING) return options.tell?.('Too high to build');
+      if (aim.found && welling(selected) && wells.size >= WELLS.most) return options.tell?.(`${WELLS.most} springs and drains at most: dig one up first`);
       if (aim.found && !player.overlaps(x, y, z)) put(x, y, z, selected);
     },
 

@@ -44,6 +44,9 @@ const MATERIALS = [
   [d.vec3f(0.045, 0.085, 0.022), 0.95],
   [d.vec3f(0.15, 0.1, 0.062), 0.9],
   [d.vec3f(0.2, 0.19, 0.17), 0.8],
+  // A spring's wet pale stone and a drain's dark iron
+  [d.vec3f(0.38, 0.44, 0.47), 0.2],
+  [d.vec3f(0.09, 0.09, 0.1), 0.45],
 ] as const;
 
 export const COLORS = MATERIALS.map(([color]) => color);

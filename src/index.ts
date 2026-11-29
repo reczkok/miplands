@@ -110,7 +110,7 @@ let hints = hintsOf.create(
 const used = (verb: hintsOf.Verb) => hints.use(verb);
 /** The keys that do a verb the hints teach. */
 const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'water', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
-/** Choosing a block, which a tapped cube does as keys 1 to 7 do; the scene sets it once attached. */
+/** Choosing a block, which a tapped cube does as keys 1 to 9 do; the scene sets it once attached. */
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
 let resume = () => {};
@@ -320,8 +320,8 @@ web.host(
           }
           if (event.repeat) return;
           press(event.code, event.shiftKey);
-          const kind = Number(event.key);
-          if (kind >= Kind.soil && kind <= Kind.leaf) choose(kind);
+          const digit = Number(event.key);
+          if (digit >= 1 && digit <= KINDS.length) choose(KINDS[digit - 1]!);
         },
         listen,
       );

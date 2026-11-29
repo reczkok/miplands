@@ -2636,6 +2636,9 @@ export function create(
     if (kind === Kind.wood && axis === 1) layer = SIDES;
     if (barky(kind)) layer = std.select(d.i32(Kind.wood), d.i32(Kind.bark), kind === Kind.palmBark);
     if (kind === Kind.frond) layer = Kind.fir;
+    if (kind === Kind.spring) layer = Kind.stone;
+    // A drain is a grate in a lamp's frame
+    if (kind === Kind.drain) layer = Kind.lamp;
     // The ground's tops and its dirt's and gravel's sides are crisp texels; litter and moss show
     // the turf side's fringe over soil
     const crisp = (floored(kind) && (axis === 1 || kind >= Kind.coarse)) || (kind === Kind.grass && axis === 1);
@@ -2651,7 +2654,7 @@ export function create(
     const across = std.dpdx(uv) * (resolved * 0.5);
     const down = std.dpdy(uv) * (resolved * 0.5);
     const spread = spreadOf(uv);
-    const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.wood || kind === Kind.bark || barky(kind);
+    const aligned = layer === 0 || kind === Kind.lamp || kind === Kind.drain || kind === Kind.wood || kind === Kind.bark || barky(kind);
     let pattern = d.vec4f();
     let detail = d.f32(1);
     if (crisp && (nearMaterial || bumping > 0)) {
@@ -2659,7 +2662,7 @@ export function create(
       const tile = leafTileOf(at, uv, facing);
       pattern = std.textureSampleGrad(patterns.$, smooth.$, tile.uv, layer, tile.x * across.x + tile.y * across.y, tile.x * down.x + tile.y * down.y);
       detail = pattern.x * 2;
-    } else if (nearMaterial || bumping > 0 || kind === Kind.lamp) {
+    } else if (nearMaterial || bumping > 0 || kind === Kind.lamp || kind === Kind.drain) {
       pattern = std.textureSampleGrad(patterns.$, smooth.$, uv, layer, across, down);
       const loose =
         std.textureSampleGrad(patterns.$, smooth.$, uv * 0.43 + 0.31, layer, across * 0.43, down * 0.43).x +
@@ -2700,6 +2703,12 @@ export function create(
         color = std.mix(color, FLOOR, std.saturate(look.canopy * 2.5) * 0.7);
       }
       if (kind === Kind.lamp) color = std.mix(colorOf(Kind.wood), color, pattern.y);
+      if (kind === Kind.drain) {
+        // Bars across the frame's opening, four a cell each way
+        const slot = std.fract(uv * 4);
+        const open = std.select(d.f32(0), d.f32(1), slot.x > 0.3 && slot.y > 0.3);
+        color = std.mix(color, d.vec3f(0.004), pattern.y * open);
+      }
       if (kind === Kind.clay || (kind === Kind.stone && axis !== 1)) {
         // Rock lies in bands a few cells thick, each its own shade, red rock's from rust to pale,
         // evening out to their mean before a band is thinner than a few pixels

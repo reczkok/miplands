@@ -1,0 +1,54 @@
+import { expect, it } from 'vitest';
+import type { Tick } from '../src/brushes.ts';
+import { Kind, SEA, VOLUME } from '../src/cells.ts';
+import type { Loam } from '../src/scene.ts';
+import { landed } from './shoot.ts';
+
+/** The water over each column of a box, read from the GPU. */
+async function waterIn(loam: Loam, x0: number, z0: number, x1: number, z1: number) {
+  const cells = (await loam.fluid.cells.read()).columns;
+  const depths: number[] = [];
+  for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) depths.push(cells[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!.water);
+  return depths;
+}
+
+const tickOf = (brush: string, x: number, y: number, z: number, inverse = false): Tick => ({ brush, target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: 2, strength: 1, inverse, kind: Kind.stone });
+
+it('pours with one held pour, stops at the lift, fills a pit to a level and drains it', async () => {
+  const shot = await landed(160, 90);
+  const { loam } = shot;
+  const [x, z] = [Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18];
+  const ground = loam.blocks.ground(x, z);
+  expect(ground).toBeGreaterThan(SEA + 2);
+  const floor = ground - 6;
+  for (let y = floor; y < ground + 4; y++) for (let dz = 0; dz < 8; dz++) for (let dx = 0; dx < 8; dx++) loam.put(x + dx, y, z + dz, Kind.air);
+  await shot.run(4);
+  const { brushes } = loam;
+  // Two seconds of a held stroke: 40 ticks on one pour, then a lift ends it
+  for (let n = 0; n < 40; n++) {
+    brushes.apply(tickOf('water', x + 4, floor - 1, z + 4));
+    await shot.run(3);
+  }
+  brushes.lift();
+  await shot.run(30);
+  const poured = (await waterIn(loam, x, z, x + 8, z + 8)).reduce((a, b) => a + b, 0);
+  await shot.run(120);
+  const later = (await waterIn(loam, x, z, x + 8, z + 8)).reduce((a, b) => a + b, 0);
+  console.log('poured', poured, 'later', later);
+  expect(poured).toBeGreaterThan(20);
+  expect(Math.abs(later - poured)).toBeLessThan(1);
+  // Fill to the top of the wall cell 3 over the floor
+  const level = floor + 3;
+  brushes.apply({ ...tickOf('fill', x - 1, level - 1, z + 4), target: { x: x - 1, y: level - 1, z: z + 4, nx: 1, ny: 0, nz: 0 } });
+  await shot.run(60 * 20);
+  const filled = await waterIn(loam, x, z, x + 8, z + 8);
+  console.log('filled', Math.min(...filled), Math.max(...filled), 'want', level - floor);
+  for (const depth of filled) expect(Math.abs(depth - (level - floor))).toBeLessThan(0.15);
+  // Drain to a cell over the floor
+  brushes.apply({ ...tickOf('fill', x - 1, floor, z + 4), target: { x: x - 1, y: floor, z: z + 4, nx: 1, ny: 0, nz: 0 } });
+  await shot.run(60 * 20);
+  const drained = await waterIn(loam, x, z, x + 8, z + 8);
+  console.log('drained', Math.min(...drained), Math.max(...drained), 'want', 1);
+  for (const depth of drained) expect(Math.abs(depth - 1)).toBeLessThan(0.15);
+  shot.destroy();
+}, 300_000);

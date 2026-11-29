@@ -19,7 +19,7 @@ function turned(frames: readonly (readonly number[])[]) {
 
 it('steps the hotbar a slot a notch, round from either end', () => {
   // A notch down, a quiet frame, another; then up past the first slot to the last
-  expect(turned([[100], [], [100], [], [-100], [], [-100], [], [-100]])).toEqual([Kind.stone, Kind.sand, Kind.stone, Kind.soil, Kind.leaf]);
+  expect(turned([[100], [], [100], [], [-100], [], [-100], [], [-100]])).toEqual([Kind.stone, Kind.sand, Kind.stone, Kind.soil, Kind.drain]);
 });
 
 it('steps a trackpad fling a few slots, not round the hotbar', () => {

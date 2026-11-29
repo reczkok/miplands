@@ -57,10 +57,11 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
   ['Build', [
     { verb: 'dig', icon: 'dig', words: 'Dig', desk: key('click'), thumb: 'Dig button' },
     { verb: 'place', icon: 'place', words: 'Place', desk: key('right click'), thumb: 'Place button' },
-    { icon: 'place', words: 'Pick a block', desk: `${key('1')}–${key('7')} or ${key('wheel')}`, thumb: 'tap a cube' },
+    { icon: 'place', words: 'Pick a block', desk: `${key('1')}–${key('9')} or ${key('wheel')}`, thumb: 'tap a cube' },
     { verb: 'heap', icon: 'heap', words: 'Heap', desk: key('Q'), thumb: more('Heap') },
     { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: key('Tab'), thumb: more('Brush') },
     { verb: 'water', icon: 'water', words: 'Pour, drain; fill to a level', desk: `${key('R')}, again ${key('R')}`, thumb: more('Water') },
+    { icon: 'water', words: 'Spring, drain: blocks that pour', desk: `${key('8')} ${key('9')}`, thumb: 'the last two cubes' },
   ]],
   ['Shape', [
     { verb: 'charge', icon: 'charge', words: 'Throw a charge', desk: key('G'), thumb: more('Throw') },
