@@ -26,10 +26,10 @@ const WAYS: Record<Verb, { icon: string; desk: string; thumb: string }> = {
   speed: { icon: 'fly', desk: `${key('-')}${key('=')} flight speed, hold ${key('Alt')} faster`, thumb: 'slide flight speed, top left' },
   heap: { icon: 'heap', desk: `${key('Q')} heap`, thumb: `${button('more')} heap` },
   brushes: { icon: 'brush', desk: `${key('Tab')} brushes`, thumb: `${button('more')} brushes` },
+  water: { icon: 'water', desk: `${key('R')} water: ${key('click')} pour, ${key('right click')} drain, ${key('R')} again fill`, thumb: `${button('more')} water` },
   charge: { icon: 'charge', desk: `${key('G')} throw a charge`, thumb: `${button('more')} throw a charge` },
   set: { icon: 'set', desk: `${key('B')} set a charge`, thumb: `${button('more')} set a charge` },
   big: { icon: 'big', desk: `${key('M')} big charge`, thumb: `${button('more')} big charge` },
-  spring: { icon: 'spring', desk: `${key('R')} spring`, thumb: `${button('more')} spring` },
   hour: { icon: 'sun', desk: `${key('T')} next hour`, thumb: `${button('more')} next hour` },
 };
 
@@ -60,12 +60,12 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
     { icon: 'place', words: 'Pick a block', desk: `${key('1')}–${key('7')} or ${key('wheel')}`, thumb: 'tap a cube' },
     { verb: 'heap', icon: 'heap', words: 'Heap', desk: key('Q'), thumb: more('Heap') },
     { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: key('Tab'), thumb: more('Brush') },
+    { verb: 'water', icon: 'water', words: 'Pour, drain; fill to a level', desk: `${key('R')}, again ${key('R')}`, thumb: more('Water') },
   ]],
   ['Shape', [
     { verb: 'charge', icon: 'charge', words: 'Throw a charge', desk: key('G'), thumb: more('Throw') },
     { verb: 'set', icon: 'set', words: 'Set a charge', desk: key('B'), thumb: more('Set') },
     { verb: 'big', icon: 'big', words: 'Big charge', desk: key('M'), thumb: more('Big') },
-    { verb: 'spring', icon: 'spring', words: 'Spring', desk: key('R'), thumb: more('Spring') },
     { verb: 'hour', icon: 'sun', words: 'Next hour', desk: key('T'), thumb: more('Hour') },
   ]],
 ];

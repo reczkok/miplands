@@ -373,9 +373,11 @@ export const lightWith = (
   sunDepthOf: (from: d.v3f, sun: d.v3f) => number,
   thinOf: (from: d.v3f, direction: d.v3f, enough: number) => number,
   highOf: (at: d.v3f) => number,
+  sunColorOf: () => d.v3f,
 ) => (at: d.v3f, normal: d.v3f, view: d.v3f) => {
   'use gpu';
   const air = shading.settings();
+  const sunColor = sunColorOf();
   const sun = shading.towardsSun();
   // The sun, through the cloud towards it, its deeper scattered orders letting more through;
   // a high sun's light scatters on into the flanks
@@ -400,7 +402,7 @@ export const lightWith = (
     densityOf(at + d.vec3f(0, reach, 0)) + densityOf(at - d.vec3f(0, reach, 0)) +
     densityOf(at + d.vec3f(0, 0, reach)) + densityOf(at - d.vec3f(0, 0, reach));
   const powder = std.mix(POWDER, 1, std.smoothstep(1.2, 3.2, around));
-  const sunlit = air.sunColor * warmth * (air.sunIntensity * through * phase * powder * ALBEDO * std.mix(1, NOON_LIT, rising));
+  const sunlit = sunColor * warmth * (air.sunIntensity * through * phase * powder * ALBEDO * std.mix(1, NOON_LIT, rising));
   // The sky's light by height in the heap, cool under it, less where the cloud stands over it
   const high = highOf(at);
   const over = densityOf(at + d.vec3f(0, CUBE * 1.2, 0)) + densityOf(at + d.vec3f(0, CUBE * 2.6, 0)) + densityOf(at + d.vec3f(0, CUBE * 4.5, 0));
@@ -412,7 +414,7 @@ export const lightWith = (
   const groundLit = environment.irradiance(d.vec3f(0, -1, 0)) * ((1 - high) * 0.35);
   // Thin edges along the ray let the sun through from behind them
   const thin = std.exp(-thinOf(at, std.neg(view), d.f32(OPAQUE)) * (SEEN / SIGMA));
-  const glow = air.sunColor * (air.sunIntensity * thin * lobe(cosine, 0.7) * 0.12 * std.exp(-toSun * 0.3));
+  const glow = sunColor * (air.sunIntensity * thin * lobe(cosine, 0.7) * 0.12 * std.exp(-toSun * 0.3));
   // The shade fills with the sky's blue where the sun is hidden, less where a high sun's
   // scattered light carries a flank
   const filled = std.mix(std.mix(SKY_SHADE, SKY_LIT, through), SKY_LIT, (lifted / SCATTERED) * carried);
@@ -964,7 +966,13 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   };
   const eyeMarch = marchOf(EYE_STEPS, densityAt);
 
-  const nearLight = lightWith(densityAt, sunDepthAt, eyeMarch, highInHeap);
+  const held = weather.as('uniform');
+  /** The sun's colour on the banks, which see it set after the land. */
+  const heapSun = () => {
+    'use gpu';
+    return d.vec3f(held.$.heapSun);
+  };
+  const nearLight = lightWith(densityAt, sunDepthAt, eyeMarch, highInHeap, heapSun);
   // The sun's depth through the far levels past the near steps, baked as the cubes' is over the
   // fine level's window, four layers to a texel
   const farSunDepths = root.createTexture({ size: [FAR_SUN_TEXELS, FAR_SUN_GROUPS, FAR_SUN_TEXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
@@ -1051,7 +1059,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
     if (out > 0) rest = std.mix(rest, marchedRest(from, sun), out);
     return ((farNearSun(from, sun) + rest) / CUBE) * SIGMA;
   };
-  const farLight = lightWith(farDensityAt, farSun, marchOf(EYE_STEPS, farDensityAt), highInHeap);
+  const farLight = lightWith(farDensityAt, farSun, marchOf(EYE_STEPS, farDensityAt), highInHeap, heapSun);
   /** A light under the air between it and the eye. */
   const hazed = (lit: d.v3f, point: shading.Point) => {
     'use gpu';

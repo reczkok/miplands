@@ -7,7 +7,7 @@
  */
 
 /** The verbs the HUD teaches. */
-export type Verb = 'walk' | 'dig' | 'place' | 'wings' | 'dive' | 'fly' | 'speed' | 'charge' | 'set' | 'big' | 'heap' | 'spring' | 'hour' | 'brushes';
+export type Verb = 'walk' | 'dig' | 'place' | 'wings' | 'dive' | 'fly' | 'speed' | 'charge' | 'set' | 'big' | 'heap' | 'water' | 'hour' | 'brushes';
 
 /** The first visit's path, in order. */
 export const TRAIL: readonly Verb[] = ['dig', 'place', 'wings', 'dive', 'charge'];
@@ -58,7 +58,7 @@ export interface Saved {
 }
 
 /** Every verb the HUD teaches, in the book's order. */
-export const VERBS: readonly Verb[] = ['walk', 'dig', 'place', 'wings', 'dive', 'fly', 'speed', 'heap', 'brushes', 'charge', 'set', 'big', 'spring', 'hour'];
+export const VERBS: readonly Verb[] = ['walk', 'dig', 'place', 'wings', 'dive', 'fly', 'speed', 'heap', 'brushes', 'water', 'charge', 'set', 'big', 'hour'];
 
 /** Creates the hints from what was saved, calling `keep` with what to save whenever it changes. */
 export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: Saved) => void = () => {}) {

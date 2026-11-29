@@ -47,6 +47,7 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
   const all = await read();
   const shaft = all.columns[mod(z + 2) * VOLUME + mod(x + 1)]!;
   shaft.water = 21;
+  shaft.before.x = 21;
   let wetted = 0;
   for (let i = 2; i < 6; i++) {
     for (let k = 1; k < 4; k++) {
@@ -56,7 +57,7 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
         const water = [1, 0.5, 0.3][n]!;
         const space = spaces.find((space) => space.floor === floor + over);
         if (space) space.water = water;
-        else if (cell.water === 0) cell.water = water;
+        else if (cell.water === 0) cell.water = cell.before.x = water;
         else continue;
         wetted++;
       }

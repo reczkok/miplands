@@ -25,9 +25,11 @@ const WEDGES: readonly { code: string; verb: Verb; icon: string; word: string; w
   { code: 'KeyG', verb: 'charge', icon: 'charge', word: 'Throw', words: 'throw a charge' },
   { code: 'KeyB', verb: 'set', icon: 'set', word: 'Set', words: 'set a charge' },
   { code: 'KeyM', verb: 'big', icon: 'big', word: 'Big', words: 'big charge' },
-  { code: 'KeyR', verb: 'spring', icon: 'spring', word: 'Spring', words: 'spring' },
   { code: 'KeyQ', verb: 'heap', icon: 'heap', word: 'Heap', words: 'heap' },
   { code: 'Tab', verb: 'brushes', icon: 'brush', word: 'Brush', words: 'brushes' },
+  { code: 'KeyR', verb: 'water', icon: 'water', word: 'Water', words: 'water, again fill' },
+  { code: 'KeyX', verb: 'brushes', icon: 'brush', word: 'Next', words: 'next brush' },
+  { code: 'KeyZ', verb: 'brushes', icon: 'undo', word: 'Undo', words: 'undo a stroke' },
   { code: 'KeyT', verb: 'hour', icon: 'sun', word: 'Hour', words: 'next hour' },
   { code: 'KeyF', verb: 'fly', icon: 'fly', word: 'Fly', words: 'fly' },
 ];
@@ -231,7 +233,7 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
     listen,
   );
   /**
-   * Two rows of four slots on shared edges beside More, level with its foot and clear of the island,
+   * Two rows of slots on shared edges beside More, level with its foot and clear of the island,
    * More left free to close it, and the picked slot's words over them.
    */
   const open = (box: DOMRect) => {

@@ -109,7 +109,7 @@ let hints = hintsOf.create(
 );
 const used = (verb: hintsOf.Verb) => hints.use(verb);
 /** The keys that do a verb the hints teach. */
-const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'spring', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
+const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'water', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
 /** Choosing a block, which a tapped cube does as keys 1 to 7 do; the scene sets it once attached. */
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
@@ -197,7 +197,6 @@ web.host(
         KeyB: ['setCharge', () => scene.setCharge()],
         KeyM: ['throwBig', () => scene.throwBig()],
         KeyQ: ['raise', () => scene.raise()],
-        KeyR: ['spring', () => scene.spring()],
         KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn ${Math.round(100 / upscale)}%`)],
         KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
         KeyL: ['toggleLevels', () => scene.toggleLevels()],
@@ -249,6 +248,16 @@ web.host(
         }
         const verb = VERBS[code];
         if (verb && (verb !== 'brushes' || brushes.on)) used(verb);
+        // R takes the water brush, and from it the fill
+        if (code === 'KeyR') {
+          lift();
+          if (!brushes.on) {
+            recorder.act('toggleBrushes');
+            brushes.toggle();
+          }
+          ui.tell(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water'));
+          ui.tool(brushes.brush);
+        }
         if (brushes.on && code === 'KeyX') {
           lift();
           ui.tell(brushes.cycle());

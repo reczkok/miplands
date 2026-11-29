@@ -3,7 +3,7 @@ import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot, type TgpuUniform } from 'typegpu';
 
 /** The high sheet's level, far over the peaks, and the radius that bends it down to meet the horizon. */
-const HIGH = 6500;
+export const HIGH = 6500;
 const BENDS = 400000;
 /**
  * The sheet's heaps. Their lengths and drift are set as for a layer `K` times nearer, some 720
@@ -38,6 +38,11 @@ export const Weather = d.struct({
   heaped: d.vec2f,
   /** The sky's light on the sheet from under it and over it, the same along every ray: set where the sky is baked. */
   skyLight: d.vec3f,
+  /** The sun's colour on the low banks and on the sheet, which see it set after the land: the land's by day and at night. */
+  heapSun: d.vec3f,
+  sheetSun: d.vec3f,
+  /** How strongly the light's shafts and shadows show in the air, 1 but where the sun hands over to the moon, from 0 there. */
+  beams: d.f32,
   /** The frame's number, which seeds the air's jitter. */
   frame: d.u32,
   /** A big charge's burst: where its fireball stands, and how hard it lights all around, 0 while none shines. */
@@ -137,7 +142,7 @@ export function create(root: TgpuRoot, time: TgpuUniform<d.F32>) {
     const air = shading.settings();
     const forward = std.pow(std.max(std.dot(direction, sun), 0), 6);
     const high = std.mix(1, NOON_LIT, std.smoothstep(HIGH_SUN[0], HIGH_SUN[1], sun.y));
-    const sunlit = air.sunColor * (air.sunIntensity * high * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
+    const sunlit = held.$.sheetSun * (air.sunIntensity * high * (0.2 - 0.17 * shaded) * (1 + forward * 5 * (1 - thick)));
     const skylit = held.$.skyLight;
     // A burst lights the sheet's bellies from below
     const burst = blastLight(held.$.blast, d.vec3f(at.x, HIGH, at.y), d.vec3f(0, -1, 0)) * 0.12;

@@ -527,6 +527,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     solid,
     kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
     waterAt: fluid.waterAt,
+    stream: fluid.stream,
     clear: (x, y, z) => player.overlaps(x, y, z),
     refused,
     changed: putOutTaken,
@@ -1371,6 +1372,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     ahead[1] = eye[1] + dy;
     ahead[2] = eye[2] + dz;
     if (brushes.on) brushes.show(eye, direction, surface.width, surface.height);
+    brushes.settle(frame.dt);
     const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
     const near = nearFor(clearance);
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
@@ -1601,7 +1603,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       blocks.stamp([shape]);
     },
 
-    /** Opens a spring on the cell the player aims at, welling water for a while. */
+    /** Opens a spring on the cell the player aims at, welling water for a while: no key does now, but recordings of it still replay. */
     spring() {
       if (refused()) return;
       const { aim } = player;

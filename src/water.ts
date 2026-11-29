@@ -976,14 +976,19 @@ export function create(
     // water where it runs fast and along its moving edges, streaks down a fall and the churn
     // where a fall lands
     const lap = std.fract(time.$ * 0.22 - ashore * 0.9 + broken * 0.35);
-    const rim = 1 - std.smoothstep(0.04, 0.3 + broken * 0.3, ashore);
+    // Water running fast foams in thin streaks of the falls', laid along its flow, the bed seen
+    // between them, where still water foams in a broken rim and along its edges
+    const sheeting = std.smoothstep(FRONTS, FRONTS * 4, swift);
+    let strands = d.f32(1);
+    if (sheeting > 0) strands = std.mix(1, 0.85 * fallsOf.runAt(at.xz, drift, d.f32(0), time.$), sheeting);
+    const rim = (1 - std.smoothstep(0.04, 0.3 + broken * 0.3, ashore)) * strands;
     const laps = std.smoothstep(0.82, 0.95, lap) * (1 - std.smoothstep(0.3, 1.8, ashore)) * broken;
-    // Running water whitens in the falls' streaks, laid along its flow, as fast as it runs for
-    // how deep it is: a pool filling deep runs as fast as a stream and stays smooth
+    // Running water whitens as fast as it runs for how deep it is: a pool filling deep runs as fast
+    // as a stream and stays smooth
     const rushes = swift / std.max(bed, 1);
     let white = d.f32(0);
-    if (rushes > RUNS * 0.4) white = std.smoothstep(RUNS * 0.4, RUNS * 2, rushes) * (0.2 + 0.8 * fallsOf.runAt(at.xz, drift, bed, time.$));
-    const fronts = (1 - std.smoothstep(0.2, 1, ashore)) * std.smoothstep(FRONTS, FRONTS * 4, swift) * broken;
+    if (rushes > RUNS * 0.4) white = std.smoothstep(RUNS * 0.4, RUNS * 2, rushes) * strands;
+    const fronts = (1 - std.smoothstep(0.2, 1, ashore)) * sheeting * std.mix(broken, strands, sheeting);
     const steep = std.smoothstep(FALLS.from, FALLS.to, tilt.y);
     let streaks = d.f32(0);
     if (steep > 0) {

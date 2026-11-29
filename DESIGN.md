@@ -80,6 +80,12 @@ fixtures.
   The sea supplies the window at its edge and can feed awake tiles nearer their boundary, so
   finite-time levels have a tolerance. The logged shore crater reached mean heights of 32.427
   in the window and 32.702 in the far case after 30 s.
+- A flow reads the head across its face `TAU` seconds ahead, from how fast the two surfaces
+  part. This damps ripples a few cells across, which deep water over a crater otherwise trapped
+  and rang at about 9 Hz for seconds, and leaves slower waves and the rush into a hole as they
+  were. In the lake-blast probe, `tests/slosh.shot.ts`, the centre's reversals fell from 238
+  to 4 and the water was calm, under 0.1 cells a second, by 2.1 s instead of after 12 s. The
+  hole still refilled to 90% in 0.25 s, and the radius-48 carve filled as fast.
 - During the post-move sea-classification window, classify when the window moves or its map
   changes. Clean frames can reuse the existing result. In the recorded comparison this cut
   classification dispatches from 778 to 267 across 866 frames with identical tile flags,

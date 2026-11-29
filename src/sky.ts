@@ -2,8 +2,9 @@ import { cameras, clock, environment, history, lighting, shading, tone, type Fra
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type StorageFlag, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
 import { Kind, SEA } from './cells.ts';
+import { BASE_Y } from './clouds.ts';
 import { COLORS, SNOW } from './land.ts';
-import { blastLight, frontAt, type Weather } from './sheet.ts';
+import { blastLight, frontAt, HIGH, type Weather } from './sheet.ts';
 
 /** Seconds a whole day takes. */
 export const DAY = 720;
@@ -25,8 +26,27 @@ const MOON_DISC = 2.5;
 /** Hours between the sunlight's colours found exactly, and the sine of the sun's height under which each frame finds its own. */
 const TINT = 1 / 60;
 const SHARP = 0.02;
-/** The sine of the sun's height under the horizon where the moon takes over as the light. */
+/**
+ * The sine of the sun's height where its light on the land has faded out from `SHARP`, so the sun
+ * leaves the land over some seconds rather than in the frame its ray first meets the kit's ground,
+ * at `GRAZING`, under which the colour it has there holds as it fades.
+ */
+const SUNDOWN = -0.02;
+const GRAZING = -0.005;
+/**
+ * Where the sun's light on a layer of cloud some cells up has faded out: as much later than the
+ * land as the horizon dips further there than at the kit's eye, 0.1 km up, a cell a metre.
+ */
+const setFor = (cells: number) => SUNDOWN - (Math.sqrt((2 * cells) / 6.36e6) - Math.sqrt(0.2 / 6360));
+const HEAPS_SET = setFor(BASE_Y);
+const SHEET_SET = setFor(HIGH);
+/**
+ * The sine of the sun's height under the horizon where the moon takes over as the light, and how
+ * far over it the sun fades out first: the sky's last glow at the horizon and the shadows in the
+ * air go over some seconds, and the moon's come in as its light does.
+ */
 const DUSK = -0.14;
+const AFTERGLOW = 0.04;
 
 /**
  * The air's haze: how thick it is at the sea, by colour, per cell, and the height over which it
@@ -299,6 +319,7 @@ export function create(
         const end = view.position + direction * distance;
         lit = reaches(end) * cloudAt(end);
       }
+      lit *= held.$.beams;
       added +=
         std.exp(std.neg(depth.xyz)) *
         (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(scatterOf(direction)) * lit) *
@@ -412,7 +433,7 @@ export function create(
           const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
           const point = ray.origin + ray.direction * std.mix(from, to, std.fract(randf.sample() + step));
           const thick = thickness(point.y);
-          const seen = reaches(point) * airCloudAt(point);
+          const seen = reaches(point) * airCloudAt(point) * held.$.beams;
           // The haze's light only: the mist's adds per pixel, but it still dims the sun's glow
           const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * seen;
           const hazy = std.exp(std.neg(thick.xyz) * (to - from));
@@ -471,12 +492,22 @@ export function create(
   const tints = { step: Number.NaN, from: d.vec3f(), to: d.vec3f(), next: undefined as d.v3f | undefined, tint: d.vec3f() };
   const sunlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(), sunIntensity: SUN };
   const moonlight = { sunDirection: d.vec3f(), sunColor: MOON_COLOR, sunIntensity: 0 };
-  const weathered = { night: 0, mist: 0, frame: 0 };
+  const weathered = { night: 0, mist: 0, frame: 0, heapSun: d.vec3f(), sheetSun: d.vec3f(), beams: 1 };
   /** The direction towards the light as the last update placed it. */
   let lightTowards = d.vec3f(0, 1, 0);
 
-  function sunlightOf(sun: d.v3f) {
-    if (sun.y < SHARP) return environment.sunColor(sun);
+  /**
+   * The sunlight on what sees the sun go at `set`, with the sun at `height` under `SHARP`: the
+   * land's fade from `SHARP` to `SUNDOWN`, drawn out to end at `set`.
+   */
+  function settingOf(height: number, set: number) {
+    const y = SHARP + ((height - SHARP) * (SHARP - SUNDOWN)) / (SHARP - set);
+    if (y <= SUNDOWN) return d.vec3f();
+    const grazing = Math.max(y, GRAZING);
+    return environment.sunColor(d.vec3f(Math.sqrt(1 - grazing * grazing), grazing, 0)).mul(std.smoothstep(SUNDOWN, SHARP, y));
+  }
+
+  function sunlightOf() {
     const along = hour / TINT;
     const step = Math.floor(along);
     if (step !== tints.step) {
@@ -531,9 +562,15 @@ export function create(
       hour = (hour + (frame.dt * 24) / DAY) % 24;
       const sun = sunAt(hour);
       if (sun.y > DUSK) {
+        // The clouds take the land's sunlight, until around sunset each loses it in its own time
+        const day = sun.y >= SHARP;
+        sunlight.sunColor = day ? sunlightOf() : settingOf(sun.y, SUNDOWN);
+        weathered.heapSun = day ? sunlight.sunColor : settingOf(sun.y, HEAPS_SET);
+        weathered.sheetSun = day ? sunlight.sunColor : settingOf(sun.y, SHEET_SET);
         sunlight.sunDirection = sun;
-        sunlight.sunColor = sunlightOf(sun);
+        sunlight.sunIntensity = SUN * std.smoothstep(DUSK, DUSK + AFTERGLOW, sun.y);
         light.settings.patch(sunlight);
+        weathered.beams = sunlight.sunIntensity / SUN;
         lightTowards = sun;
       } else {
         const moon = moonAt(hour);
@@ -541,6 +578,8 @@ export function create(
         moonlight.sunIntensity = MOON * (std.saturate((DUSK - sun.y) * 12) * std.saturate(moon.y * 10));
         light.settings.patch(moonlight);
         lightTowards = moon;
+        weathered.heapSun = weathered.sheetSun = MOON_COLOR;
+        weathered.beams = moonlight.sunIntensity / MOON;
       }
       weathered.night = nightOf(sun);
       weathered.mist = mistAt(hour);

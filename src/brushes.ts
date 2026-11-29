@@ -4,6 +4,7 @@ import { cellNoise } from './blasts.ts';
 import { type Blocks, Mode, type Shape, stampIndex } from './blocks.ts';
 import { type Brick, SIDE } from './bricks.ts';
 import { CEILING, Kind } from './cells.ts';
+import type { Fluid } from './fluid.ts';
 import { aimAlong, type Target } from './player.ts';
 
 /**
@@ -31,6 +32,18 @@ const SETTLE = 6;
 const ROUGH = 3;
 /** Points around each of the ring's two loops: the footprint and the mark at the target. */
 const POINTS = 96;
+/** How fast the water brush pours or drains each column under its ring at full strength, in cells a second. */
+const FLOW = 8;
+/** How long a water stroke's pour runs past its last tick, so a slow frame does not break it and a lost lift ends it. */
+const LINGERS = 3 / TICKS;
+/** The most columns a basin the fill brush fills holds; one that runs on past them is open. */
+const BASIN = 16384;
+/**
+ * How fast the fill brush pours or drains the columns it fills from, in cells a second; the most
+ * seconds it runs; how near its level, in cells, every column of the basin the CPU knows must stand
+ * for it to end; and how often, in seconds, it looks.
+ */
+const FILL = { rate: 40, seconds: 90, near: 0.05, every: 0.5 };
 
 /** One application of a brush: all a replay needs to do it again. */
 export interface Tick {
@@ -60,29 +73,43 @@ export interface Land {
   changed(): void;
   /** Hears that bricks were put back, so the volume's cells must follow them. */
   restored(): void;
+  /** Starts a pour the water brushes move and end. */
+  stream: Fluid['stream'];
 }
 
-/** A column's top as a stroke moves it: in cells, with a fraction; the whole cells it holds; and the kinds of its top and of what lies under it. */
+type Stream = NonNullable<ReturnType<Fluid['stream']>>;
+
+/**
+ * A column's top as a stroke moves it: in cells, with a fraction; the whole cells it holds; the
+ * kinds of its top and of what lies under it; and its top as the stroke met it.
+ */
 interface Column {
   height: number;
   cells: number;
   top: number;
   body: number;
+  readonly met: number;
 }
+
+/** The open cell before the face a tick aims at, which the brushes but carving work from. */
+export const openOf = ({ x, y, z, nx, ny, nz }: Target) => [x + nx, y + ny, z + nz] as const;
 
 /**
  * The columns a stroke moves. `meet` finds each one in the land the first time the stroke reaches
  * it; from then on only the stroke moves its top, a fraction of a cell at a time, and it holds a
  * cell more or less as its top crosses a cell's middle.
  */
-export function columnsOf(meet: (x: number, z: number, y: number) => Column | undefined) {
+export function columnsOf(meet: (x: number, z: number, y: number) => Omit<Column, 'met'> | undefined) {
   const met = new Map<number, Column | null>();
   return {
-    /** The column at `x, z`, met the first time on its stretch by height `y`, the cell the tick aimed at. */
+    /** The column at `x, z`, met the first time on its stretch by height `y`, the open cell the tick aimed at. */
     at(x: number, z: number, y: number) {
       const key = (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
       let column = met.get(key);
-      if (column === undefined) met.set(key, (column = meet(x, z, y) ?? null));
+      if (column === undefined) {
+        const found = meet(x, z, y);
+        met.set(key, (column = found ? { ...found, met: found.height } : null));
+      }
       return column ?? undefined;
     },
     /** Moves a column's top to `height`, and returns the cells it held before. */
@@ -153,8 +180,34 @@ function marker(min: readonly [number, number, number], size: readonly [number, 
   };
 }
 
+/** The level a fill aimed at a face fills to: the top of the cell aimed at, or under a roof its underside. */
+const levelOf = ({ y, ny }: Target) => (ny < 0 ? y : y + 1);
+
+/** The offsets of the columns within `reach` of a column. */
+function* disc(reach: number) {
+  const most = Math.floor(reach);
+  for (let dz = -most; dz <= most; dz++) for (let dx = -most; dx <= most; dx++) if (dx * dx + dz * dz <= reach * reach) yield [dx, dz] as const;
+}
+
 /** How much of a brush reaches a column a share `t` of the radius out: all at the centre, softly to none at the ring. */
 const falloff = (t: number) => (t >= 1 ? 0 : (1 - t * t) ** 2);
+
+/**
+ * The columns a column brush's tick reaches: those of the stretches by the open cell before the
+ * face it aims at, the ground under that cell, and only those whose tops met it within a cell more
+ * than the radius of the centre's, so that a wall or a drop beside the ring stays as it is.
+ */
+function reached({ target, radius }: Tick, stroke: Stroke) {
+  const [cx, cy, cz] = openOf(target);
+  const centre = stroke.columns.at(cx, cz, cy);
+  return {
+    centre: [cx, cz] as const,
+    at(x: number, z: number) {
+      const column = stroke.columns.at(x, z, cy);
+      return column && (!centre || Math.abs(column.met - centre.met) <= radius + 1) ? column : undefined;
+    },
+  };
+}
 
 /**
  * The shapes a column brush's tick lays: each column under the ring moved to where `to` says,
@@ -162,13 +215,15 @@ const falloff = (t: number) => (t >= 1 ? 0 : (1 - t * t) ** 2);
  * keeps its top's kind on top, over cells of the kind that lay under it.
  */
 function reshape(tick: Tick, stroke: Stroke, to: (column: Column, x: number, z: number, share: number) => number): Shape[] {
-  const { target, radius } = tick;
+  const { radius } = tick;
   const reach = Math.ceil(radius);
+  const columns = reached(tick, stroke);
+  const [cx, cz] = columns.centre;
   const goals: [x: number, z: number, column: Column, height: number][] = [];
-  for (let z = target.z - reach; z <= target.z + reach; z++) {
-    for (let x = target.x - reach; x <= target.x + reach; x++) {
-      const share = falloff(Math.hypot(x - target.x, z - target.z) / radius);
-      const column = share > 0 ? stroke.columns.at(x, z, target.y) : undefined;
+  for (let z = cz - reach; z <= cz + reach; z++) {
+    for (let x = cx - reach; x <= cx + reach; x++) {
+      const share = falloff(Math.hypot(x - cx, z - cz) / radius);
+      const column = share > 0 ? columns.at(x, z) : undefined;
       if (column) goals.push([x, z, column, to(column, x, z, share)]);
     }
   }
@@ -183,7 +238,7 @@ function reshape(tick: Tick, stroke: Stroke, to: (column: Column, x: number, z: 
   }
   if (moved.length === 0) return [];
   low = Math.max(0, low);
-  const marks = marker([target.x - reach, low, target.z - reach], [reach * 2 + 1, high - low, reach * 2 + 1]);
+  const marks = marker([cx - reach, low, cz - reach], [reach * 2 + 1, high - low, reach * 2 + 1]);
   for (const [x, z, was, { cells, top, body }] of moved) {
     for (let y = Math.max(low, Math.min(was, cells) - 1); y < Math.max(was, cells); y++) {
       if (y >= cells) marks.mark(x, y, z, Kind.air);
@@ -226,11 +281,12 @@ const smooth: Brush = {
   shapes(tick, stroke) {
     const near = Math.max(1, Math.round(tick.radius / 4));
     const rate = tick.strength / TICKS;
+    const columns = reached(tick, stroke);
     return reshape(tick, stroke, (column, x, z, share) => {
       let [sum, count] = [0, 0];
       for (let dz = -near; dz <= near; dz++) {
         for (let dx = -near; dx <= near; dx++) {
-          const other = stroke.columns.at(x + dx, z + dz, tick.target.y);
+          const other = columns.at(x + dx, z + dz);
           if (!other) continue;
           sum += other.height;
           count++;
@@ -243,8 +299,14 @@ const smooth: Brush = {
   },
 };
 
-/** The brushes, in the order the key cycles through them. */
+/** The brushes that shape the land. */
 export const BRUSHES: readonly Brush[] = [sphere, raise, smooth];
+/**
+ * The brushes in the order the key cycles through them: the land's, then the water's. Water pours
+ * or drains under the ring while held; fill, at a press, fills each closed basin beside the target
+ * up to the target cell's top, or drains it down to there.
+ */
+const NAMES = [...BRUSHES.map((brush) => brush.name), 'water', 'fill'];
 
 const Ring = d.struct({
   /** Each loop's points, `w` 1 where it is shown. */
@@ -271,9 +333,16 @@ export function create(root: TgpuRoot, land: Land) {
   let chosen = 0;
   let radius = RADIUS.start;
   let strength = STRENGTH.start;
-  let held: { inverse: boolean } | undefined;
+  let held: { inverse: boolean; applied: number } | undefined;
   let stroke: Stroke | undefined;
   let due = 0;
+  /** The pour a water stroke moves with its ticks. */
+  let stream: Stream | undefined;
+  /** What the last fill did, for the readout. */
+  let filled = '';
+  /** The fills that run: the basin's columns with their ground, its level, its pours and the seconds it has run. */
+  const fills: { columns: Map<number, readonly [number, number, number]>; level: number; streams: Stream[]; age: number }[] = [];
+  let looked = 0;
 
   /**
    * The top of a column's stretch by height `y`: in the volume, of the stretch that holds `y`, else
@@ -283,7 +352,7 @@ export function create(root: TgpuRoot, land: Land) {
   const topAt = (x: number, z: number, y: number) => (blocks.holds(x, z) ? blocks.groundNear(x, z, y) : blocks.top(x, z));
 
   /** A column as a stroke first meets it by height `y`: its stretch's top and the kinds there, where the volume holds it, else from the maps. */
-  function meet(x: number, z: number, y: number): Column | undefined {
+  function meet(x: number, z: number, y: number): Omit<Column, 'met'> | undefined {
     const height = topAt(x, z, y);
     if (height === undefined) return undefined;
     if (!blocks.holds(x, z)) {
@@ -295,17 +364,25 @@ export function create(root: TgpuRoot, land: Land) {
     return { height, cells: height, top: top === Kind.air ? Kind.soil : top, body: under === Kind.air ? top : under };
   }
 
-  /** Lays a loop of points around a centre: on the ground by height `near` under it, or flat at the centre's height `y`. */
-  function loop(first: number, x: number, y: number | undefined, z: number, reach: number, near: number) {
+  /**
+   * Lays a loop of points about a centre: flat across the plane square to the axis `normal`, a
+   * little off it, or with `drape` on the column tops by its height, shown where it keeps them.
+   */
+  function loop(first: number, [x, y, z]: readonly number[], reach: number, [nx, ny, nz]: readonly number[], drape?: { y: number; kept: (top: number) => boolean }) {
+    // Two axes across the plane
+    const [ux, uy, vy, vz] = nx !== 0 ? [0, 1, 0, 1] : nz !== 0 ? [1, 0, 1, 0] : [1, 0, 0, 1];
     for (let n = 0; n < POINTS; n++) {
       const turn = (n / POINTS) * Math.PI * 2;
-      const [px, pz] = [x + Math.cos(turn) * reach, z + Math.sin(turn) * reach];
-      const py = y ?? topAt(Math.floor(px), Math.floor(pz), near);
+      const [cos, sin] = [Math.cos(turn) * reach, Math.sin(turn) * reach];
       const point = points[first + n]!;
-      point.x = px;
-      point.y = (py ?? 0) + 0.06;
-      point.z = pz;
-      point.w = py === undefined ? 0 : 1;
+      point.x = x + ux * cos + nx * 0.06;
+      point.y = y + uy * cos + vy * sin + ny * 0.06;
+      point.z = z + vz * sin + nz * 0.06;
+      point.w = 1;
+      if (!drape) continue;
+      const top = topAt(Math.floor(point.x), Math.floor(point.z), drape.y);
+      point.y = (top ?? 0) + 0.06;
+      point.w = top !== undefined && drape.kept(top) ? 1 : 0;
     }
   }
 
@@ -334,10 +411,116 @@ export function create(root: TgpuRoot, land: Land) {
     );
   }
 
+  /**
+   * Pours water on the columns under the ring, or drains them with `inverse`, by the column before
+   * the face aimed at, moving the stroke's one pour rather than starting one a tick.
+   */
+  function pourOn({ target, radius, strength, inverse }: Tick) {
+    const [ox, oy, oz] = openOf(target);
+    const [x, z] = [ox + 0.5, oz + 0.5];
+    const at = { seconds: LINGERS, reach: radius, water: (inverse ? -FLOW : FLOW) * strength, y: oy + 0.5, top: 0 };
+    if (!stream?.move(x, z, at)) stream = land.stream(x, z, at);
+  }
+
+  /**
+   * The basins a surface at `level` fills by a column: each run of columns, joined side to side,
+   * whose ground lies under the level, from the column and those beside it. Each gives its columns
+   * and its lowest; one past `BASIN` columns is open and left out, as is one the maps hold no land
+   * for.
+   */
+  function basinsAt(x0: number, z0: number, level: number) {
+    const keyOf = (x: number, z: number) => (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
+    const seen = new Set<number>();
+    const basins: { columns: Map<number, readonly [number, number, number]>; lowest: [number, number, number] }[] = [];
+    for (const [sx, sz] of [[x0, z0], [x0 + 1, z0], [x0 - 1, z0], [x0, z0 + 1], [x0, z0 - 1]] as const) {
+      const ground = topAt(sx, sz, level - 1);
+      if (seen.has(keyOf(sx, sz)) || ground === undefined || ground >= level) continue;
+      const columns = new Map([[keyOf(sx, sz), [sx, sz, ground] as const]]);
+      seen.add(keyOf(sx, sz));
+      const lowest: [number, number, number] = [sx, sz, ground];
+      const queue: [number, number][] = [[sx, sz]];
+      let open = false;
+      while (queue.length && !open) {
+        const [x, z] = queue.pop()!;
+        for (const [nx, nz] of [[x + 1, z], [x - 1, z], [x, z + 1], [x, z - 1]] as const) {
+          const key = keyOf(nx, nz);
+          if (seen.has(key)) continue;
+          const under = topAt(nx, nz, level - 1);
+          if (under === undefined) open = true;
+          if (under === undefined || under >= level) continue;
+          seen.add(key);
+          columns.set(key, [nx, nz, under]);
+          queue.push([nx, nz]);
+          if (under < lowest[2]) lowest.splice(0, 3, nx, nz, under);
+          if (columns.size > BASIN) open = true;
+        }
+      }
+      if (!open) basins.push({ columns, lowest });
+    }
+    return { basins, keyOf };
+  }
+
+  /**
+   * Fills each closed basin beside the column before the face aimed at up to the aimed cell's top,
+   * or drains it down to there where its water stands higher, from its lowest column and those
+   * about it that the basin holds.
+   */
+  function fillTo({ target }: Tick) {
+    const level = levelOf(target);
+    const [ox, , oz] = openOf(target);
+    const { basins, keyOf } = basinsAt(ox, oz, level);
+    if (basins.length === 0) {
+      filled = 'spills over, aim lower';
+      return;
+    }
+    let started = 0;
+    for (const { columns, lowest } of basins) {
+      const [x, z, ground] = lowest;
+      // A new level takes over from the fills running in the basin
+      for (let n = fills.length - 1; n >= 0; n--) if (fills[n]!.columns.has(keyOf(x, z))) end(n);
+      let reach = 0.5;
+      while (reach < 3 && [...disc(reach + 1)].every(([dx, dz]) => columns.has(keyOf(x + dx, z + dz)))) reach++;
+      // One pour fills up to the level and one draws down to it, so the water sloshing past it either way comes back
+      const streams = [FILL.rate, -FILL.rate].flatMap((rate) => land.stream(x + 0.5, z + 0.5, { seconds: FILL.seconds, reach, water: rate, y: ground + 0.5, top: level }) ?? []);
+      if (streams.length) fills.push({ columns, level, streams, age: 0 });
+      started += streams.length;
+    }
+    const size = basins.reduce((sum, { columns }) => sum + columns.size, 0);
+    filled = started ? `${size} columns` : 'too many pours';
+  }
+
+  /** Ends the `n`th fill's pours and forgets it. */
+  function end(n: number) {
+    for (const stream of fills[n]!.streams) stream.stop();
+    fills.splice(n, 1);
+  }
+
   return {
+    /**
+     * Ends each fill whose basin stands at its level in every column the CPU knows the water of,
+     * or that ran its time, looking twice a second while any runs.
+     */
+    settle(dt: number) {
+      if (fills.length === 0) return;
+      for (const fill of fills) fill.age += dt;
+      if ((looked += dt) < FILL.every) return;
+      looked = 0;
+      for (let n = fills.length - 1; n >= 0; n--) {
+        const { columns, level, age } = fills[n]!;
+        let [known, off] = [0, 0];
+        for (const [x, z, ground] of columns.values()) {
+          const water = land.waterAt(x, z);
+          if (water === undefined) continue;
+          known++;
+          off = Math.max(off, Math.abs(ground + water - level));
+        }
+        if (age >= FILL.seconds || (known > 0 && off < FILL.near)) end(n);
+      }
+    },
+
     /** The chosen brush's name. */
     get brush() {
-      return BRUSHES[chosen]!.name;
+      return NAMES[chosen]!;
     },
     get on() {
       return on;
@@ -351,9 +534,14 @@ export function create(root: TgpuRoot, land: Land) {
 
     /** Takes the next brush, and says which. */
     cycle() {
+      return this.choose(NAMES[(chosen + 1) % NAMES.length]!);
+    },
+
+    /** Takes the brush named, and says which. */
+    choose(name: string) {
       this.lift();
-      chosen = (chosen + 1) % BRUSHES.length;
-      return BRUSHES[chosen]!.name;
+      chosen = Math.max(0, NAMES.indexOf(name));
+      return NAMES[chosen]!;
     },
 
     /** Grows or shrinks the radius, or with `strength` the strength, by a wheel's turn. */
@@ -366,14 +554,16 @@ export function create(root: TgpuRoot, land: Land) {
     /** Starts a stroke with a button: the left adds or raises, the right does the inverse. */
     press(inverse: boolean) {
       this.lift();
-      held = { inverse };
+      held = { inverse, applied: 0 };
       due = 1 / TICKS;
     },
 
-    /** Ends the stroke, if one runs. */
+    /** Ends the stroke, if one runs, and its pour. */
     lift() {
       held = undefined;
       stroke = undefined;
+      stream?.stop();
+      stream = undefined;
     },
 
     /** Whether a stroke runs. */
@@ -387,10 +577,21 @@ export function create(root: TgpuRoot, land: Land) {
      */
     show(eye: readonly number[], along: readonly number[], width: number, height: number) {
       aimAlong(eye, along, REACH, land, target, 'last');
-      const [x, y, z] = [target.x + 0.5, target.y + 0.5, target.z + 0.5];
       if (target.found) {
-        loop(0, x, undefined, z, radius, target.y);
-        loop(POINTS, x + target.nx * 0.5, y + target.ny * 0.5, z + target.nz * 0.5, 0.4, target.y);
+        const { nx, ny, nz } = target;
+        const normal = nx || ny || nz ? [nx, ny, nz] : [0, 1, 0];
+        const face = [target.x + 0.5 + nx * 0.5, target.y + 0.5 + ny * 0.5, target.z + 0.5 + nz * 0.5];
+        const [ox, oy, oz] = openOf(target);
+        const brush = NAMES[chosen]!;
+        const centre = topAt(ox, oz, oy);
+        // The ball lies on the face it aims at; a level flat at its height; the columns' brushes on the tops they move
+        if (brush === 'sphere') loop(0, face, radius, normal);
+        else if (brush === 'fill') loop(0, [ox + 0.5, levelOf(target), oz + 0.5], 2, [0, 1, 0]);
+        else {
+          const kept = brush === 'water' ? (top: number) => top <= oy + 1 : (top: number) => centre !== undefined && Math.abs(top - centre) <= radius + 1;
+          loop(0, [ox + 0.5, 0, oz + 0.5], radius, [0, 1, 0], { y: oy, kept });
+        }
+        loop(POINTS, face, 0.4, normal);
       } else for (const point of points) point.w = 0;
       shown.size = d.vec4f(width, height, Math.max(3, width / 640), 0);
       shown.color = held?.inverse ? d.vec4f(1, 0.55, 0.35, 1) : d.vec4f(0.95, 0.97, 1, 1);
@@ -401,10 +602,12 @@ export function create(root: TgpuRoot, land: Land) {
     ticks(dt: number, kind: number): Tick[] {
       if (!held || !target.found) return [];
       due = Math.min(due + dt, CATCH_UP / TICKS);
-      const count = Math.floor(due * TICKS);
+      // A fill is one tick a press
+      const count = NAMES[chosen] !== 'fill' ? Math.floor(due * TICKS) : held.applied === 0 ? Math.min(1, Math.floor(due * TICKS)) : 0;
       due -= count / TICKS;
+      held.applied += count;
       const { x, y, z, nx, ny, nz } = target;
-      const tick: Tick = { brush: BRUSHES[chosen]!.name, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: held.inverse, kind };
+      const tick: Tick = { brush: NAMES[chosen]!, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: held.inverse, kind };
       return Array.from({ length: count }, () => tick);
     },
 
@@ -413,6 +616,8 @@ export function create(root: TgpuRoot, land: Land) {
      * the shapes before them, and the bricks they reach are copied first, for undo.
      */
     apply(tick: Tick) {
+      if (tick.brush === 'water') return pourOn(tick);
+      if (tick.brush === 'fill') return fillTo(tick);
       if (land.refused()) return;
       const brush = BRUSHES.find((each) => each.name === tick.brush);
       if (!brush) return;
@@ -455,11 +660,11 @@ export function create(root: TgpuRoot, land: Land) {
 
     /** The brush, its radius and strength, and the column under the target, for the readout. */
     describe() {
-      const { x, z } = target;
+      const [x, y, z] = openOf(target);
       const named = (kind: number | undefined) => Object.keys(Kind).find((name) => Kind[name as keyof typeof Kind] === kind) ?? '?';
-      const brush = `${BRUSHES[chosen]!.name} r ${radius.toFixed(1)} s ${strength.toFixed(2)}`;
+      const brush = NAMES[chosen] === 'fill' ? `fill to ${levelOf(target)}${filled ? ` · ${filled}` : ''}` : `${NAMES[chosen]!} r ${radius.toFixed(1)} s ${strength.toFixed(2)}`;
       if (!target.found) return `${brush} · no land in reach`;
-      const column = meet(x, z, target.y);
+      const column = meet(x, z, y);
       const water = land.waterAt(x, z);
       return `${brush} · column ${x}, ${z}: ground ${column?.cells ?? '?'}, ${named(column?.top)}${water ? `, water ${water.toFixed(2)}` : ''}${blocks.holds(x, z) ? '' : ' (maps)'}`;
     },

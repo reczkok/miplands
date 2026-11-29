@@ -248,6 +248,10 @@ export function create(root: TgpuRoot, { pool, box }: Boxes) {
       const s = shape.$;
       return std.saturate((at.y + s.low.y - s.origin.y - s.head + s.tube) / (2 * s.tube));
     },
+    () => {
+      'use gpu';
+      return d.vec3f(shading.settings().sunColor);
+    },
   );
   const shade = (_material: shading.Material, point: shading.Point) => {
     'use gpu';
