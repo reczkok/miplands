@@ -1,23 +1,25 @@
 import { expect, it } from 'vitest';
 import * as blocksOf from '../src/blocks.ts';
-import { BRUSHES, columnsOf, historyOf, type Land, type Stroke, type Tick } from '../src/brushes.ts';
+import { BRUSHES, columnsOf, finish, historyOf, type Land, type Stroke, type Tick } from '../src/brushes.ts';
 import { Kind } from '../src/cells.ts';
 import { aimAlong } from '../src/player.ts';
 
-it('raises a column a cell only as its fractional top crosses the cell’s middle', () => {
+it.each([
+  ['up from a top', { x: 0, y: 9, z: 0, nx: 0, ny: 1, nz: 0 }, 1],
+  ['out of a wall', { x: 9, y: 5, z: 0, nx: 1, ny: 0, nz: 0 }, 0],
+] as const)('raises a column %s a cell only as its fractional top crosses the cell’s middle', (_, target, axis) => {
   let met = 0;
   const columns = columnsOf(() => (met++, { height: 10, cells: 10, top: Kind.grass, body: Kind.soil }));
   const stroke: Stroke = { land: { clear: () => false } as unknown as Land, columns, before: new Map(), after: undefined, ticks: 0 };
   const raise = BRUSHES.find((brush) => brush.name === 'raise')!;
   // A quarter of a cell a tick at the ring's centre
-  const tick: Tick = { brush: 'raise', target: { x: 0, y: 9, z: 0, nx: 0, ny: 1, nz: 0 }, radius: 0.5, strength: 0.5, inverse: false, kind: Kind.stone };
+  const tick: Tick = { brush: 'raise', target, radius: 0.5, strength: 0.5, inverse: false, kind: Kind.stone };
   const marked = Array.from({ length: 4 }, () => {
-    const cells: [number, number, number][] = [];
-    for (const shape of raise.shapes(tick, stroke)) blocksOf.eachMarked(shape, (x, y, z) => cells.push([y, shape.kind, x + z]));
-    return cells.sort((a, b) => a[0] - b[0]);
+    const cells: number[][] = [];
+    for (const shape of finish(raise.shapes(tick, stroke))) blocksOf.eachMarked(shape, (...at) => cells.push([at[axis]!, shape.kind, at[2]]));
+    return cells.sort((a, b) => a[0]! - b[0]!);
   });
   expect(marked).toEqual([[], [[9, Kind.soil, 0], [10, Kind.grass, 0]], [], []]);
-  expect(columns.at(0, 0, 9)).toMatchObject({ height: 11, cells: 11 });
   expect(met).toBe(1);
 });
 

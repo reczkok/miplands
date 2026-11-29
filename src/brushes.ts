@@ -5,6 +5,7 @@ import { type Blocks, Mode, type Shape, stampIndex } from './blocks.ts';
 import { type Brick, SIDE } from './bricks.ts';
 import { CEILING, Kind } from './cells.ts';
 import type { Fluid } from './fluid.ts';
+import * as ghostOf from './ghost.ts';
 import { aimAlong, type Target } from './player.ts';
 
 /**
@@ -17,8 +18,13 @@ import { aimAlong, type Target } from './player.ts';
 const REACH = 320;
 /** How many times a second a held stroke applies its brush, whatever the frame rate. */
 export const TICKS = 20;
-/** The most ticks a slow frame applies, past which a stroke loses time rather than catching up. */
+/**
+ * The most ticks a slow frame folds into one, past which a stroke loses time rather than catching
+ * up; and the most a land stroke folds in while its last tick is still going in, which bounds the
+ * work a held stroke asks for to what the frames give the shapes.
+ */
 const CATCH_UP = 4;
+const FOLDED = TICKS;
 /** The strokes undo keeps. */
 const KEPT = 20;
 /** The radii and strengths the wheel moves between, and where they start. */
@@ -30,8 +36,14 @@ const RISE = 10;
 const SETTLE = 6;
 /** How far roughen pushes a column's top at random at full strength, in cells a second. */
 const ROUGH = 3;
-/** Points around each of the ring's two loops: the footprint and the mark at the target. */
-const POINTS = 96;
+/** Points around the ring that marks the face aimed at. */
+const POINTS = 48;
+/** The milliseconds a frame gives a ghost to lay; until it is laid the last one shows. */
+const GHOSTING = 1.5;
+/** How far a column brush's row is followed from the open cell to find the land's face, in cells. */
+const WALK = RADIUS.most + 2;
+/** Rows or cells a brush's or a ghost's work runs between yields. */
+const BATCH = 512;
 /** How fast the water brush pours or drains each column under its ring at full strength, in cells a second. */
 const FLOW = 8;
 /** How long a water stroke's pour runs past its last tick, so a slow frame does not break it and a lost lift ends it. */
@@ -55,6 +67,8 @@ export interface Tick {
   readonly inverse: boolean;
   /** The kind the left button adds. */
   readonly kind: number;
+  /** How many ticks this one does, folded together; one where missing. */
+  readonly times?: number;
 }
 
 /** What the brushes read of the world and tell it. */
@@ -81,7 +95,8 @@ type Stream = NonNullable<ReturnType<Fluid['stream']>>;
 
 /**
  * A column's top as a stroke moves it: in cells, with a fraction; the whole cells it holds; the
- * kinds of its top and of what lies under it; and its top as the stroke met it.
+ * kinds of its top and of what lies under it; and its top as the stroke met it. A column is a row
+ * of cells along a frame's axis, and its top the land's face across it.
  */
 interface Column {
   height: number;
@@ -95,19 +110,49 @@ interface Column {
 export const openOf = ({ x, y, z, nx, ny, nz }: Target) => [x + nx, y + ny, z + nz] as const;
 
 /**
+ * How the column brushes see the land from a face: rows of cells along the face's axis, `sign`
+ * the way out of the land, each row at a place on the other two axes, `across`, its height counted
+ * outwards. Up from a top is the land's own columns; from a wall the rows run sideways and from
+ * under a roof down.
+ */
+export interface Frame {
+  readonly axis: number;
+  readonly sign: number;
+  readonly across: readonly [number, number];
+  /** Which of the six it is, for keys. */
+  readonly index: number;
+}
+const FRAMES: readonly Frame[] = [0, 1, 2].flatMap((axis) =>
+  [1, -1].map((sign) => ({ axis, sign, across: [0, 1, 2].filter((other) => other !== axis) as [number, number], index: axis * 2 + (sign < 0 ? 1 : 0) })),
+);
+/** The frame up from the land's tops. */
+export const UP = FRAMES[2]!;
+/** The frame of the face a target looks out of, up where it names none. */
+export const frameOf = ({ nx, ny, nz }: Target) => FRAMES[nx ? (nx > 0 ? 0 : 1) : nz ? (nz > 0 ? 4 : 5) : ny < 0 ? 3 : 2]!;
+/** The world cell at height `k` in the row at `u, v` of a frame. */
+export function cellIn({ axis, sign, across }: Frame, u: number, v: number, k: number, out = [0, 0, 0]) {
+  out[axis] = sign > 0 ? k : -k - 1;
+  out[across[0]] = u;
+  out[across[1]] = v;
+  return out as [number, number, number];
+}
+/** A world cell's row and height in a frame. */
+const placeIn = ({ axis, sign, across }: Frame, cell: readonly number[]) => [cell[across[0]]!, cell[across[1]]!, sign > 0 ? cell[axis]! : -cell[axis]! - 1] as const;
+
+/**
  * The columns a stroke moves. `meet` finds each one in the land the first time the stroke reaches
  * it; from then on only the stroke moves its top, a fraction of a cell at a time, and it holds a
  * cell more or less as its top crosses a cell's middle.
  */
-export function columnsOf(meet: (x: number, z: number, y: number) => Omit<Column, 'met'> | undefined) {
+export function columnsOf(meet: (u: number, v: number, k: number, frame: Frame) => Omit<Column, 'met'> | undefined) {
   const met = new Map<number, Column | null>();
   return {
-    /** The column at `x, z`, met the first time on its stretch by height `y`, the open cell the tick aimed at. */
-    at(x: number, z: number, y: number) {
-      const key = (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
+    /** The column at `u, v` of a frame, met the first time by height `k`, the open cell the tick aimed at. */
+    at(u: number, v: number, k: number, frame = UP) {
+      const key = ((u + 2 ** 20) * 2 ** 21 + v + 2 ** 20) * 8 + frame.index;
       let column = met.get(key);
       if (column === undefined) {
-        const found = meet(x, z, y);
+        const found = meet(u, v, k, frame);
         met.set(key, (column = found ? { ...found, met: found.height } : null));
       }
       return column ?? undefined;
@@ -115,11 +160,19 @@ export function columnsOf(meet: (x: number, z: number, y: number) => Omit<Column
     /** Moves a column's top to `height`, and returns the cells it held before. */
     move(column: Column, height: number) {
       const was = column.cells;
-      column.height = Math.min(CEILING - 1, Math.max(1, height));
+      column.height = height;
       column.cells = Math.round(column.height);
       return was;
     },
   };
+}
+
+/** Runs a brush's work to its end at once. */
+export function finish<T>(work: Generator<void, T>) {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
 }
 
 type Columns = ReturnType<typeof columnsOf>;
@@ -160,11 +213,14 @@ export interface Stroke {
   ticks: number;
 }
 
-/** A tool for the land: what one tick of a stroke lays. */
+/** A tool for the land: what one tick of a stroke lays, worked out a batch at a time. */
 interface Brush {
   readonly name: string;
-  shapes(tick: Tick, stroke: Stroke): Shape[];
+  shapes(tick: Tick, stroke: Stroke): Generator<void, Shape[]>;
 }
+
+/** How strong a tick is, its folded ticks counted. */
+const strengthOf = (tick: Tick) => tick.strength * (tick.times ?? 1);
 
 /** The cells a tick marks in a box, by the kind each becomes, as shapes of one mode. */
 function marker(min: readonly [number, number, number], size: readonly [number, number, number]) {
@@ -183,6 +239,15 @@ function marker(min: readonly [number, number, number], size: readonly [number, 
 /** The level a fill aimed at a face fills to: the top of the cell aimed at, or under a roof its underside. */
 const levelOf = ({ y, ny }: Target) => (ny < 0 ? y : y + 1);
 
+/** A run of columns a fill fills, with their ground, and its lowest. */
+interface Basin {
+  readonly columns: Map<number, readonly [x: number, z: number, ground: number]>;
+  readonly lowest: readonly [x: number, z: number, ground: number];
+}
+
+/** A column's key in the maps of columns. */
+const columnKey = (x: number, z: number) => (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
+
 /** The offsets of the columns within `reach` of a column. */
 function* disc(reach: number) {
   const most = Math.floor(reach);
@@ -193,57 +258,78 @@ function* disc(reach: number) {
 const falloff = (t: number) => (t >= 1 ? 0 : (1 - t * t) ** 2);
 
 /**
- * The columns a column brush's tick reaches: those of the stretches by the open cell before the
- * face it aims at, the ground under that cell, and only those whose tops met it within a cell more
- * than the radius of the centre's, so that a wall or a drop beside the ring stays as it is.
+ * The columns a column brush's tick reaches: the rows of the frame of the face it aims at, about
+ * the open cell before it, and only those whose tops met it within a cell more than the radius of
+ * the centre's, so that a corner or a drop beside the ring stays as it is.
  */
-function reached({ target, radius }: Tick, stroke: Stroke) {
-  const [cx, cy, cz] = openOf(target);
-  const centre = stroke.columns.at(cx, cz, cy);
+function reached(tick: Tick, stroke: Stroke) {
+  const frame = frameOf(tick.target);
+  const [cu, cv, k] = placeIn(frame, openOf(tick.target));
+  const centre = stroke.columns.at(cu, cv, k, frame);
   return {
-    centre: [cx, cz] as const,
-    at(x: number, z: number) {
-      const column = stroke.columns.at(x, z, cy);
-      return column && (!centre || Math.abs(column.met - centre.met) <= radius + 1) ? column : undefined;
+    frame,
+    centre: [cu, cv] as const,
+    at(u: number, v: number) {
+      const column = stroke.columns.at(u, v, k, frame);
+      return column && (!centre || Math.abs(column.met - centre.met) <= tick.radius + 1) ? column : undefined;
     },
   };
 }
 
 /**
  * The shapes a column brush's tick lays: each column under the ring moved to where `to` says,
- * all of them judged before any moves, and its cells filled or emptied to match. A raised column
- * keeps its top's kind on top, over cells of the kind that lay under it.
+ * all of them judged before any moves, and its cells filled or emptied to match, the bottom of
+ * the world and its ceiling left as they are. A raised column keeps its top's kind on top, over
+ * cells of the kind that lay under it.
  */
-function reshape(tick: Tick, stroke: Stroke, to: (column: Column, x: number, z: number, share: number) => number): Shape[] {
+function* reshape(tick: Tick, stroke: Stroke, to: (column: Column, u: number, v: number, share: number) => number): Generator<void, Shape[]> {
   const { radius } = tick;
   const reach = Math.ceil(radius);
   const columns = reached(tick, stroke);
-  const [cx, cz] = columns.centre;
-  const goals: [x: number, z: number, column: Column, height: number][] = [];
-  for (let z = cz - reach; z <= cz + reach; z++) {
-    for (let x = cx - reach; x <= cx + reach; x++) {
-      const share = falloff(Math.hypot(x - cx, z - cz) / radius);
-      const column = share > 0 ? columns.at(x, z) : undefined;
-      if (column) goals.push([x, z, column, to(column, x, z, share)]);
+  const { frame } = columns;
+  const [cu, cv] = columns.centre;
+  const goals: [u: number, v: number, column: Column, height: number][] = [];
+  for (let v = cv - reach; v <= cv + reach; v++) {
+    for (let u = cu - reach; u <= cu + reach; u++) {
+      const share = falloff(Math.hypot(u - cu, v - cv) / radius);
+      const column = share > 0 ? columns.at(u, v) : undefined;
+      if (column) goals.push([u, v, column, to(column, u, v, share)]);
     }
+    yield;
   }
-  const moved: [x: number, z: number, was: number, column: Column][] = [];
-  let [low, high] = [CEILING, 0];
-  for (const [x, z, column, height] of goals) {
+  const moved: [u: number, v: number, was: number, column: Column][] = [];
+  let [low, high] = [Infinity, -Infinity];
+  for (const [u, v, column, height] of goals) {
     const was = stroke.columns.move(column, height);
     if (was === column.cells) continue;
-    moved.push([x, z, was, column]);
+    moved.push([u, v, was, column]);
     low = Math.min(low, Math.min(was, column.cells) - 1);
     high = Math.max(high, Math.max(was, column.cells));
   }
   if (moved.length === 0) return [];
-  low = Math.max(0, low);
-  const marks = marker([cx - reach, low, cz - reach], [reach * 2 + 1, high - low, reach * 2 + 1]);
-  for (const [x, z, was, { cells, top, body }] of moved) {
-    for (let y = Math.max(low, Math.min(was, cells) - 1); y < Math.max(was, cells); y++) {
-      if (y >= cells) marks.mark(x, y, z, Kind.air);
-      else if (!stroke.land.clear(x, y, z)) marks.mark(x, y, z, y === cells - 1 ? top : body);
+  // The box of the world the rows' changed cells lie in, under the ceiling and over the bottom
+  const min = [0, 0, 0];
+  const size = [0, 0, 0];
+  min[frame.axis] = frame.sign > 0 ? low : -high;
+  size[frame.axis] = high - low;
+  for (const [n, centre] of [cu, cv].entries()) {
+    min[frame.across[n]!] = centre - reach;
+    size[frame.across[n]!] = reach * 2 + 1;
+  }
+  const floor = Math.max(1, min[1]!);
+  size[1] = Math.min(CEILING, min[1]! + size[1]!) - floor;
+  min[1] = floor;
+  if (size[1]! <= 0) return [];
+  const marks = marker(min as [number, number, number], size as [number, number, number]);
+  const cell = [0, 0, 0];
+  for (const [n, [u, v, was, { cells, top, body }]] of moved.entries()) {
+    for (let k = Math.min(was, cells) - 1; k < Math.max(was, cells); k++) {
+      const [x, y, z] = cellIn(frame, u, v, k, cell);
+      if (y < floor || y >= floor + size[1]!) continue;
+      if (k >= cells) marks.mark(x, y, z, Kind.air);
+      else if (!stroke.land.clear(x, y, z)) marks.mark(x, y, z, k === cells - 1 ? top : body);
     }
+    if (n % BATCH === 0) yield;
   }
   return marks.shapes(Mode.all);
 }
@@ -251,50 +337,65 @@ function reshape(tick: Tick, stroke: Stroke, to: (column: Column, x: number, z: 
 /** A ball: the left button adds the kind into the air beside the target, the right carves it out around the target. */
 const sphere: Brush = {
   name: 'sphere',
-  shapes({ target, radius, inverse, kind }, { land }) {
-    const [cx, cy, cz] = inverse ? [target.x, target.y, target.z] : [target.x + target.nx, target.y + target.ny, target.z + target.nz];
+  *shapes({ target, radius, inverse, kind }, { land }) {
+    const [cx, cy, cz] = inverse ? [target.x, target.y, target.z] : openOf(target);
     const reach = Math.ceil(radius);
     const marks = marker([cx - reach, cy - reach, cz - reach], [reach * 2 + 1, reach * 2 + 1, reach * 2 + 1]);
-    for (let y = cy - reach; y <= cy + reach; y++) {
+    for (let y = Math.max(cy - reach, 0); y <= Math.min(cy + reach, CEILING - 1); y++) {
       for (let z = cz - reach; z <= cz + reach; z++) {
-        for (let x = cx - reach; x <= cx + reach; x++) {
-          if (Math.hypot(x - cx, y - cy, z - cz) > radius || y < 0 || y >= CEILING) continue;
-          if (!inverse && land.clear(x, y, z)) continue;
-          marks.mark(x, y, z, inverse ? Kind.air : kind);
-        }
+        // The run of the row inside the ball
+        const left = radius * radius - (y - cy) ** 2 - (z - cz) ** 2;
+        if (left < 0) continue;
+        const span = Math.floor(Math.sqrt(left));
+        for (let x = cx - span; x <= cx + span; x++) if (inverse || !land.clear(x, y, z)) marks.mark(x, y, z, inverse ? Kind.air : kind);
       }
+      yield;
     }
     return marks.shapes(inverse ? Mode.all : Mode.fill);
   },
 };
 
-/** Raises the ground under the ring with a soft edge, or lowers it. */
+/** Raises the land's face under the ring with a soft edge, out of the face aimed at, or lowers it into it. */
 const raise: Brush = {
   name: 'raise',
-  shapes: (tick, stroke) =>
-    reshape(tick, stroke, (column, _x, _z, share) => column.height + (tick.inverse ? -1 : 1) * tick.strength * share * (RISE / TICKS)),
+  shapes: (tick, stroke) => reshape(tick, stroke, (column, _u, _v, share) => column.height + (tick.inverse ? -1 : 1) * strengthOf(tick) * share * (RISE / TICKS)),
 };
 
-/** Moves each column's top towards its neighbours' mean, or away from it and at random. */
+/**
+ * Moves each column's top towards the mean of its neighbours' about it, or away from it and at
+ * random, in the frame of the face aimed at: the means from sums over the square about the ring.
+ */
 const smooth: Brush = {
   name: 'smooth',
-  shapes(tick, stroke) {
+  *shapes(tick, stroke) {
     const near = Math.max(1, Math.round(tick.radius / 4));
-    const rate = tick.strength / TICKS;
+    const rate = strengthOf(tick) / TICKS;
     const columns = reached(tick, stroke);
-    return reshape(tick, stroke, (column, x, z, share) => {
-      let [sum, count] = [0, 0];
-      for (let dz = -near; dz <= near; dz++) {
-        for (let dx = -near; dx <= near; dx++) {
-          const other = columns.at(x + dx, z + dz);
-          if (!other) continue;
-          sum += other.height;
-          count++;
-        }
+    const [cu, cv] = columns.centre;
+    // Sums of the tops and of the columns over each square from the corner, a row and a column more each way
+    const reach = Math.ceil(tick.radius) + near;
+    const side = reach * 2 + 1;
+    const sums = new Float64Array((side + 1) ** 2);
+    const counts = new Uint32Array((side + 1) ** 2);
+    for (let j = 1; j <= side; j++) {
+      for (let i = 1; i <= side; i++) {
+        const column = columns.at(cu - reach + i - 1, cv - reach + j - 1);
+        const at = j * (side + 1) + i;
+        const [up, back, both] = [at - side - 1, at - 1, at - side - 2];
+        sums[at] = (column?.height ?? 0) + sums[up]! + sums[back]! - sums[both]!;
+        counts[at] = (column ? 1 : 0) + counts[up]! + counts[back]! - counts[both]!;
       }
-      const off = sum / count - column.height;
+      yield;
+    }
+    /** The sum over the square of columns from `i0, j0` to `i1, j1` of the grid, inclusive. */
+    const over = (table: Float64Array | Uint32Array, i0: number, j0: number, i1: number, j1: number) =>
+      table[(j1 + 1) * (side + 1) + i1 + 1]! - table[j0 * (side + 1) + i1 + 1]! - table[(j1 + 1) * (side + 1) + i0]! + table[j0 * (side + 1) + i0]!;
+    return yield* reshape(tick, stroke, (column, u, v, share) => {
+      const [i, j] = [u - cu + reach, v - cv + reach];
+      const count = over(counts, i - near, j - near, i + near, j + near);
+      const off = over(sums, i - near, j - near, i + near, j + near) / count - column.height;
       if (!tick.inverse) return column.height + off * Math.min(1, SETTLE * rate * share);
-      return column.height - off * SETTLE * rate * share + (cellNoise(x, stroke.ticks, z, 0x5eed) - 0.5) * 2 * ROUGH * rate * share;
+      return column.height - off * SETTLE * rate * share + (cellNoise(u, stroke.ticks, v, 0x5eed) - 0.5) * 2 * ROUGH * rate * share;
     });
   },
 };
@@ -309,8 +410,8 @@ export const BRUSHES: readonly Brush[] = [sphere, raise, smooth];
 const NAMES = [...BRUSHES.map((brush) => brush.name), 'water', 'fill'];
 
 const Ring = d.struct({
-  /** Each loop's points, `w` 1 where it is shown. */
-  points: d.arrayOf(d.vec4f, POINTS * 2),
+  /** The loop's points, `w` 1 where it is shown. */
+  points: d.arrayOf(d.vec4f, POINTS),
   /** The surface's size in pixels, and the line's width. */
   size: d.vec4f,
   color: d.vec4f,
@@ -325,7 +426,18 @@ const Seen = d.struct({ color: d.vec4f });
 export function create(root: TgpuRoot, land: Land) {
   const { blocks } = land;
   const ring = root.createUniform(Ring);
-  const points = Array.from({ length: POINTS * 2 }, () => d.vec4f());
+  const points = Array.from({ length: POINTS }, () => d.vec4f());
+  const ghost = ghostOf.create(root);
+  /** What the ghost was laid for, or is being laid for. */
+  let ghosted = '';
+  /** The ghost being laid, a slice a frame, while the last one shows. */
+  let laying: Generator<void, void> | undefined;
+  /** How many land ticks are waiting to go in. */
+  let busy = 0;
+  /** The kind the left button adds, as the last frame's ticks were asked for. */
+  let adding: number = Kind.stone;
+  /** How many columns the fill aimed at would fill, as the ghost found, or 0 where it spills. */
+  let basin = 0;
   const shown = { points, size: d.vec4f(), color: d.vec4f() };
   const target: Target & { found: boolean } = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
   const strokes = historyOf<Stroke>(KEPT);
@@ -343,6 +455,8 @@ export function create(root: TgpuRoot, land: Land) {
   /** The fills that run: the basin's columns with their ground, its level, its pours and the seconds it has run. */
   const fills: { columns: Map<number, readonly [number, number, number]>; level: number; streams: Stream[]; age: number }[] = [];
   let looked = 0;
+  /** The basins the ghost last found, by the column and level, for a fill aimed there to take. */
+  let lastBasins: { key: string; basins: Basin[] } | undefined;
 
   /**
    * The top of a column's stretch by height `y`: in the volume, of the stretch that holds `y`, else
@@ -351,49 +465,126 @@ export function create(root: TgpuRoot, land: Land) {
    */
   const topAt = (x: number, z: number, y: number) => (blocks.holds(x, z) ? blocks.groundNear(x, z, y) : blocks.top(x, z));
 
-  /** A column as a stroke first meets it by height `y`: its stretch's top and the kinds there, where the volume holds it, else from the maps. */
-  function meet(x: number, z: number, y: number): Omit<Column, 'met'> | undefined {
-    const height = topAt(x, z, y);
-    if (height === undefined) return undefined;
-    if (!blocks.holds(x, z)) {
-      const kind = land.kindAt(x, z) ?? Kind.soil;
-      return { height, cells: height, top: kind, body: kind };
+  /** A cell's kind where the volume holds it, else the maps' top's. */
+  const kindOf = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.get(x, y, z) : (land.kindAt(x, z) ?? Kind.soil));
+  const cell = [0, 0, 0];
+
+  /**
+   * A column as a stroke first meets it by height `k`: its face's height and the kinds there. Up,
+   * the top of its stretch by `k`, where the volume holds it, else from the maps; in another frame
+   * the face along the row from `k`, out of the land or in to it, as far as `WALK`.
+   */
+  function meet(u: number, v: number, k: number, frame: Frame): Omit<Column, 'met'> | undefined {
+    let height: number | undefined;
+    if (frame === UP) height = topAt(u, v, k);
+    else {
+      const solidAt = (at: number) => land.solid(...cellIn(frame, u, v, at, cell));
+      height = k;
+      if (solidAt(height)) while (height < k + WALK && solidAt(height)) height++;
+      else while (height > k - WALK && !solidAt(height - 1)) height--;
+      if (solidAt(height) || !solidAt(height - 1)) return undefined;
     }
-    const top = blocks.get(x, height - 1, z);
-    const under = blocks.get(x, height - 2, z);
+    if (height === undefined) return undefined;
+    const top = kindOf(...cellIn(frame, u, v, height - 1, cell));
+    const under = kindOf(...cellIn(frame, u, v, height - 2, cell));
     return { height, cells: height, top: top === Kind.air ? Kind.soil : top, body: under === Kind.air ? top : under };
   }
 
-  /**
-   * Lays a loop of points about a centre: flat across the plane square to the axis `normal`, a
-   * little off it, or with `drape` on the column tops by its height, shown where it keeps them.
-   */
-  function loop(first: number, [x, y, z]: readonly number[], reach: number, [nx, ny, nz]: readonly number[], drape?: { y: number; kept: (top: number) => boolean }) {
+  /** Lays the ring's points about a centre, flat across the plane square to the axis `normal`, a little off it. */
+  function loop([x, y, z]: readonly number[], reach: number, [nx, ny, nz]: readonly number[]) {
     // Two axes across the plane
     const [ux, uy, vy, vz] = nx !== 0 ? [0, 1, 0, 1] : nz !== 0 ? [1, 0, 1, 0] : [1, 0, 0, 1];
     for (let n = 0; n < POINTS; n++) {
       const turn = (n / POINTS) * Math.PI * 2;
       const [cos, sin] = [Math.cos(turn) * reach, Math.sin(turn) * reach];
-      const point = points[first + n]!;
+      const point = points[n]!;
       point.x = x + ux * cos + nx * 0.06;
       point.y = y + uy * cos + vy * sin + ny * 0.06;
       point.z = z + vz * sin + nz * 0.06;
       point.w = 1;
-      if (!drape) continue;
-      const top = topAt(Math.floor(point.x), Math.floor(point.z), drape.y);
-      point.y = (top ?? 0) + 0.06;
-      point.w = top !== undefined && drape.kept(top) ? 1 : 0;
+    }
+  }
+
+  /**
+   * Lays the ghost of what the chosen brush would do at the target, with the button held or else
+   * the left, a batch at a time: a land brush's own shapes for one tick, laid nowhere, a raise's as
+   * strong as the ticks its centre takes to cross a cell and a smooth's as a second's ticks; the
+   * water the water brush would pour on the column tops, or the water it would drain; and the
+   * level a fill would lay over its basins.
+   */
+  function* lay(): Generator<void, void> {
+    ghost.clear();
+    basin = 0;
+    const brush = NAMES[chosen]!;
+    const inverse = held?.inverse ?? false;
+    const { x, y, z, nx, ny, nz } = target;
+    const [ox, oy, oz] = openOf(target);
+    const shaping = BRUSHES.find((each) => each.name === brush);
+    if (shaping) {
+      const dry: Stroke = { land, columns: columnsOf(meet), before: new Map(), after: undefined, ticks: 0 };
+      const times = brush === 'sphere' ? 1 : brush === 'raise' ? Math.ceil(TICKS / (RISE * strength)) : TICKS;
+      const tick: Tick = { brush, target: { x, y, z, nx, ny, nz }, radius, strength, inverse, kind: adding, times };
+      const shapes = yield* shaping.shapes(tick, dry);
+      if (shapes.length === 0) return;
+      // A box one cell larger each way than the shapes, toned where a shape changes a cell
+      const low = [0, 1, 2].map((axis) => Math.min(...shapes.map((shape) => shape.min[axis]!)) - 1);
+      const size = [0, 1, 2].map((axis) => Math.max(...shapes.map((shape) => shape.min[axis]! + shape.size[axis]!)) + 1 - low[axis]!);
+      const tones = new Uint8Array(size[0]! * size[1]! * size[2]!);
+      for (const shape of shapes) {
+        for (let cy = 0; cy < shape.size[1]; cy++) {
+          toneLayer(shape, cy, low, size, tones);
+          yield;
+        }
+      }
+      yield* ghost.cells(low, size, tones, land.solid);
+    } else if (brush === 'water') {
+      const sheets = new Map<number, readonly [number, number, number]>();
+      let row = Number.NaN;
+      for (const [dx, dz] of disc(radius)) {
+        if (dz !== row) {
+          row = dz;
+          yield;
+        }
+        const [cx, cz] = [ox + dx, oz + dz];
+        const ground = topAt(cx, cz, oy);
+        if (ground === undefined) continue;
+        const water = land.waterAt(cx, cz) ?? 0;
+        if (inverse ? water > 0.02 : ground <= oy + 1) sheets.set(columnKey(cx, cz), [cx, cz, ground + (inverse ? water : 0)]);
+      }
+      yield* ghost.sheets(sheets, columnKey, inverse ? ghostOf.Tone.drain : ghostOf.Tone.water);
+    } else {
+      const level = levelOf(target);
+      const sheets = new Map<number, readonly [number, number, number]>();
+      for (const { columns } of yield* basinsAt(ox, oz, level)) for (const [key, [cx, cz]] of columns) sheets.set(key, [cx, cz, level]);
+      basin = sheets.size;
+      yield* ghost.sheets(sheets, columnKey, ghostOf.Tone.level);
+    }
+  }
+
+  /** Tones the cells one layer of a shape changes, in a box from `low` across `size`. */
+  function toneLayer({ min, size: [wx, , wz], kind, bits }: Shape, cy: number, low: readonly number[], size: readonly number[], tones: Uint8Array) {
+    const [sx, , sz] = size as [number, number, number];
+    for (let cz = 0; cz < wz; cz++) {
+      for (let cx = 0; cx < wx; cx++) {
+        const bit = stampIndex(cx, cy, cz, wx, wz);
+        if (((bits[bit >> 5]! >>> (bit & 31)) & 1) === 0) continue;
+        const [x, y, z] = [min[0] + cx, min[1] + cy, min[2] + cz];
+        const solid = land.solid(x, y, z);
+        tones[x - low[0]! + sx * (z - low[2]! + sz * (y - low[1]!))] = kind === Kind.air ? (solid ? ghostOf.Tone.remove : 0) : solid ? 0 : ghostOf.Tone.add;
+      }
     }
   }
 
   /** Copies the bricks a stroke's shapes reach into it, each the first time, before they go in. */
-  function keep(into: Stroke, shapes: readonly Shape[]) {
+  function* keep(into: Stroke, shapes: readonly Shape[]) {
     for (const { min, size } of shapes) {
       for (let by = Math.floor(min[1] / SIDE); by * SIDE < min[1] + size[1]; by++) {
         for (let bz = Math.floor(min[2] / SIDE); bz * SIDE < min[2] + size[2]; bz++) {
           for (let bx = Math.floor(min[0] / SIDE); bx * SIDE < min[0] + size[0]; bx++) {
             const key = ((bx + 2 ** 16) * 2 ** 17 + bz + 2 ** 16) * 2 ** 8 + by;
-            if (!into.before.has(key)) into.before.set(key, [bx, by, bz, blocks.brickAt(bx, by, bz)]);
+            if (into.before.has(key)) continue;
+            into.before.set(key, [bx, by, bz, blocks.brickAt(bx, by, bz)]);
+            yield;
           }
         }
       }
@@ -402,6 +593,7 @@ export function create(root: TgpuRoot, land: Land) {
 
   /** Puts back the bricks `kept` gives once the shapes asked for before have gone in. */
   function putBack(kept: () => Iterable<Kept>) {
+    lastBasins = undefined;
     blocks.stamp(
       (function* () {
         blocks.restore(kept());
@@ -428,10 +620,13 @@ export function create(root: TgpuRoot, land: Land) {
    * and its lowest; one past `BASIN` columns is open and left out, as is one the maps hold no land
    * for.
    */
-  function basinsAt(x0: number, z0: number, level: number) {
-    const keyOf = (x: number, z: number) => (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
+  function* basinsAt(x0: number, z0: number, level: number): Generator<void, Basin[]> {
+    const key = `${x0},${z0},${level}`;
+    if (lastBasins?.key === key) return lastBasins.basins;
+    const keyOf = columnKey;
     const seen = new Set<number>();
-    const basins: { columns: Map<number, readonly [number, number, number]>; lowest: [number, number, number] }[] = [];
+    const basins: Basin[] = [];
+    let popped = 0;
     for (const [sx, sz] of [[x0, z0], [x0 + 1, z0], [x0 - 1, z0], [x0, z0 + 1], [x0, z0 - 1]] as const) {
       const ground = topAt(sx, sz, level - 1);
       if (seen.has(keyOf(sx, sz)) || ground === undefined || ground >= level) continue;
@@ -454,10 +649,12 @@ export function create(root: TgpuRoot, land: Land) {
           if (under < lowest[2]) lowest.splice(0, 3, nx, nz, under);
           if (columns.size > BASIN) open = true;
         }
+        if (++popped % 64 === 0) yield;
       }
       if (!open) basins.push({ columns, lowest });
     }
-    return { basins, keyOf };
+    lastBasins = { key, basins };
+    return basins;
   }
 
   /**
@@ -468,7 +665,8 @@ export function create(root: TgpuRoot, land: Land) {
   function fillTo({ target }: Tick) {
     const level = levelOf(target);
     const [ox, , oz] = openOf(target);
-    const { basins, keyOf } = basinsAt(ox, oz, level);
+    const basins = finish(basinsAt(ox, oz, level));
+    const keyOf = columnKey;
     if (basins.length === 0) {
       filled = 'spills over, aim lower';
       return;
@@ -516,6 +714,15 @@ export function create(root: TgpuRoot, land: Land) {
         }
         if (age >= FILL.seconds || (known > 0 && off < FILL.near)) end(n);
       }
+    },
+
+    /** How many faces the ghost shows. */
+    get ghostFaces() {
+      return ghost.count;
+    },
+    /** Whether a ghost is being laid. */
+    get laying() {
+      return laying !== undefined;
     },
 
     /** The chosen brush's name. */
@@ -579,36 +786,50 @@ export function create(root: TgpuRoot, land: Land) {
       aimAlong(eye, along, REACH, land, target, 'last');
       if (target.found) {
         const { nx, ny, nz } = target;
-        const normal = nx || ny || nz ? [nx, ny, nz] : [0, 1, 0];
-        const face = [target.x + 0.5 + nx * 0.5, target.y + 0.5 + ny * 0.5, target.z + 0.5 + nz * 0.5];
-        const [ox, oy, oz] = openOf(target);
-        const brush = NAMES[chosen]!;
-        const centre = topAt(ox, oz, oy);
-        // The ball lies on the face it aims at; a level flat at its height; the columns' brushes on the tops they move
-        if (brush === 'sphere') loop(0, face, radius, normal);
-        else if (brush === 'fill') loop(0, [ox + 0.5, levelOf(target), oz + 0.5], 2, [0, 1, 0]);
-        else {
-          const kept = brush === 'water' ? (top: number) => top <= oy + 1 : (top: number) => centre !== undefined && Math.abs(top - centre) <= radius + 1;
-          loop(0, [ox + 0.5, 0, oz + 0.5], radius, [0, 1, 0], { y: oy, kept });
-        }
-        loop(POINTS, face, 0.4, normal);
+        loop([target.x + 0.5 + nx * 0.5, target.y + 0.5 + ny * 0.5, target.z + 0.5 + nz * 0.5], 0.4, nx || ny || nz ? [nx, ny, nz] : [0, 1, 0]);
       } else for (const point of points) point.w = 0;
+      // The ghost follows the target, the brush and its settings, and a held stroke's land, laid
+      // in slices of a frame's share; the one laid shows until the next is done
+      const { x, y, z, nx, ny, nz, found } = target;
+      const wanted = `${NAMES[chosen]}|${found ? `${x},${y},${z},${nx},${ny},${nz}` : '-'}|${radius}|${strength}|${held?.inverse}|${adding}|${stroke?.ticks ?? 0}`;
+      if (!laying && wanted !== ghosted) {
+        ghosted = wanted;
+        if (found) laying = lay();
+        else {
+          ghost.clear();
+          ghost.send();
+        }
+      }
+      const began = performance.now();
+      while (laying && performance.now() - began < GHOSTING) {
+        if (!laying.next().done) continue;
+        laying = undefined;
+        ghost.send();
+      }
       shown.size = d.vec4f(width, height, Math.max(3, width / 640), 0);
       shown.color = held?.inverse ? d.vec4f(1, 0.55, 0.35, 1) : d.vec4f(0.95, 0.97, 1, 1);
       ring.write(shown);
     },
 
-    /** The ticks a held stroke is due after `dt` seconds more, at the cell the view lands on, adding `kind`. */
+    /**
+     * The tick a held stroke is due after `dt` seconds more, at the cell the view lands on, adding
+     * `kind`: the ticks due folded into one, and none while a land tick before is still going in,
+     * which folds into the next as many as `FOLDED`.
+     */
     ticks(dt: number, kind: number): Tick[] {
+      adding = kind;
       if (!held || !target.found) return [];
-      due = Math.min(due + dt, CATCH_UP / TICKS);
+      const brush = NAMES[chosen]!;
+      const shaping = brush !== 'water' && brush !== 'fill';
+      due = Math.min(due + dt, Math.max(due, (shaping && busy > 0 ? FOLDED : CATCH_UP) / TICKS));
+      if (shaping && busy > 0) return [];
       // A fill is one tick a press
-      const count = NAMES[chosen] !== 'fill' ? Math.floor(due * TICKS) : held.applied === 0 ? Math.min(1, Math.floor(due * TICKS)) : 0;
-      due -= count / TICKS;
-      held.applied += count;
+      const times = brush !== 'fill' ? Math.floor(due * TICKS) : held.applied === 0 ? Math.min(1, Math.floor(due * TICKS)) : 0;
+      if (times === 0) return [];
+      due -= times / TICKS;
+      held.applied += times;
       const { x, y, z, nx, ny, nz } = target;
-      const tick: Tick = { brush: NAMES[chosen]!, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: held.inverse, kind };
-      return Array.from({ length: count }, () => tick);
+      return [{ brush, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: held.inverse, kind, ...(times > 1 ? { times } : {}) }];
     },
 
     /**
@@ -626,14 +847,19 @@ export function create(root: TgpuRoot, land: Land) {
         strokes.push(stroke);
       }
       const into = stroke;
+      busy++;
       blocks.stamp(
         (function* () {
-          const shapes = brush.shapes(tick, into);
+          const shapes = yield* brush.shapes(tick, into);
           into.ticks++;
-          keep(into, shapes);
+          yield* keep(into, shapes);
           return shapes;
         })(),
-        land.changed,
+        () => {
+          busy--;
+          lastBasins = undefined;
+          land.changed();
+        },
       );
     },
 
@@ -662,9 +888,9 @@ export function create(root: TgpuRoot, land: Land) {
     describe() {
       const [x, y, z] = openOf(target);
       const named = (kind: number | undefined) => Object.keys(Kind).find((name) => Kind[name as keyof typeof Kind] === kind) ?? '?';
-      const brush = NAMES[chosen] === 'fill' ? `fill to ${levelOf(target)}${filled ? ` · ${filled}` : ''}` : `${NAMES[chosen]!} r ${radius.toFixed(1)} s ${strength.toFixed(2)}`;
+      const brush = NAMES[chosen] === 'fill' ? `fill to ${levelOf(target)} · ${basin ? `${basin} columns` : 'spills over'}${filled ? ` · last ${filled}` : ''}` : `${NAMES[chosen]!} r ${radius.toFixed(1)} s ${strength.toFixed(2)}`;
       if (!target.found) return `${brush} · no land in reach`;
-      const column = meet(x, z, y);
+      const column = meet(x, z, y, UP);
       const water = land.waterAt(x, z);
       return `${brush} · column ${x}, ${z}: ground ${column?.cells ?? '?'}, ${named(column?.top)}${water ? `, water ${water.toFixed(2)}` : ''}${blocks.holds(x, z) ? '' : ' (maps)'}`;
     },
@@ -701,7 +927,9 @@ export function create(root: TgpuRoot, land: Land) {
       },
       color: passes.shaded,
       translucent: true,
-      draw: (pass) => pass.draw(POINTS * 2 * 6),
+      draw: (pass) => pass.draw(POINTS * 6),
     }),
+    /** The ghost of what the brush would do, which the same pass draws under the ring. */
+    ghost: ghost.drawing,
   };
 }

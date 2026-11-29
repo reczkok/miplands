@@ -779,7 +779,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   mushroom = aloft.add(effects.mushroom.renderer);
   [airborne, heavyAirborne] = sort();
   const ring = overlay.add(brushes.drawing);
-  const ringed = [...rushing, ring];
+  const ghost = overlay.add(brushes.ghost);
+  const ringed = [...rushing, ghost, ring];
   let ringReady = false;
   /** A compile behind the frames that failed, which the next frame throws. */
   let failedLater: unknown;
@@ -788,7 +789,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       Promise.all([
         terrain.later(),
         effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid]),
-        ring.initAsync().then(() => {
+        Promise.all([ring.initAsync(), ghost.initAsync()]).then(() => {
           ringReady = true;
         }),
       ]),
