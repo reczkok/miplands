@@ -315,3 +315,48 @@ it('churns water that falls off a ledge, not a surge running through one pool', 
   expect(await churnIn(x + 4, z + 16, x + 20, z + 19)).toBeGreaterThan(0.3);
   shot.destroy();
 }, 300_000);
+
+it('hands the CPU every cell of lava that sets in the lake at once, past what the event ring holds', async () => {
+  const shot = await landed(160, 90);
+  const { loam } = shot;
+  const [dx, , dz] = facing(loam.player.yaw, 0);
+  const [x0, , z0] = loam.player.position;
+  let ahead = 4;
+  while (ahead < 80 && loam.blocks.ground(Math.floor(x0! + dx * ahead), Math.floor(z0! + dz * ahead)) > SEA - 4) ahead++;
+  const [x, z] = [Math.floor(x0! + dx * (ahead + 60)), Math.floor(z0! + dz * (ahead + 60))];
+  const [reach, apart] = [24, 32];
+  const wide = apart + reach;
+  const hold = async (frames: number, dt?: number) => {
+    for (let n = 0; n < frames; n++) {
+      loam.player.velocity.fill(0);
+      loam.player.position.splice(0, 3, x + 0.5, SEA + 30, z + 0.5);
+      await shot.run(1, dt);
+    }
+  };
+  if (!loam.player.flying) loam.player.toggleFlying();
+  await hold(240);
+  // Each lake column's surface, its ground on the CPU and its water over the GPU's floor
+  const surfaces: [number, number, number][] = [];
+  const surfaceAt = (cx: number, cz: number) => loam.blocks.ground(cx, cz) + loam.fluid.depthsAt(cx, cz)!.water;
+  for (let cz = z - wide; cz <= z + wide; cz++) {
+    for (let cx = x - wide; cx <= x + wide; cx++) {
+      if ((loam.fluid.depthsAt(cx, cz)?.water ?? 0) > 3) surfaces.push([cx, cz, surfaceAt(cx, cz)]);
+    }
+  }
+  // Nine pours at once over the lake, so far more lava sets in a step than the ring holds
+  for (const ox of [-apart, 0, apart]) for (const oz of [-apart, 0, apart]) expect(loam.fluid.pour(x + ox, z + oz, { lava: 3, reach, seconds: 1 })).toBe(true);
+  await hold(3600, 1 / 30);
+  // The lava sets on the lake's bed at once, more of it than the ring holds, so columns waited for room
+  const { heard, waited } = loam.fluid.events;
+  expect(heard).toBeGreaterThan(4096);
+  expect(waited).toBeGreaterThan(0);
+  // And the CPU laid every cell of rock the GPU built: a cell it missed leaves the GPU's floor over
+  // the CPU's ground, and the column's surface under where it stood
+  let sunk = 0;
+  for (const [cx, cz, was] of surfaces) {
+    if (loam.fluid.depthsAt(cx, cz)!.water > 0.5 && surfaceAt(cx, cz) < was - 0.5) sunk++;
+  }
+  expect(surfaces.length).toBeGreaterThan(1000);
+  expect(sunk).toBe(0);
+  shot.destroy();
+}, 300_000);

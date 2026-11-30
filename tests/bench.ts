@@ -1,7 +1,8 @@
 import { Kind } from '../src/cells.ts';
+import canyon from './canyon.json' with { type: 'json' };
 
 type Blocks = { ground(x: number, z: number): number; solid(x: number, y: number, z: number): boolean; set(x: number, y: number, z: number, kind: number): void };
-type Pouring = { pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number }): void };
+type Pouring = { pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; top?: number }): void };
 
 /** The bench's size along x and z, in cells, and how long its pours run. */
 const SIZE = [32, 18] as const;
@@ -213,4 +214,90 @@ export function tallBench(blocks: Blocks, x: number, z: number) {
   fill(2, 9, 16, 24, f + 1, f + 2, Kind.air);
   const at = (dx: number, dy: number, dz: number) => [x + dx, f + dy, z + dz] as [number, number, number];
   return { pour: at(9, 21, 4), view: { at: at(9, 10, 9), eye: at(24, 12, 27) } };
+}
+
+/**
+ * Builds a terraced slope at `x, z`, its corner: grass steps one cell high and one or two deep
+ * whose fronts jog by a cell every few columns, climbing towards +z to a six-cell cliff with a
+ * basin on top. A strong pour in the basin falls off the cliff and spreads down the steps, and
+ * thin pours on three terraces wet narrower runs; returns where to stand, looking up it along +z.
+ */
+export function terracesBench(blocks: Blocks, fluid: Pouring, x: number, z: number) {
+  const size = [44, 40] as const;
+  let floor = 0;
+  for (let dz = 0; dz < size[1]; dz++) for (let dx = 0; dx < size[0]; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+  const f = floor;
+  // A steady jog of each front, a cell or none, in runs four columns wide
+  const jog = (step: number, dx: number) => ((step * 7 + Math.floor(dx / 4) * 13 + ((step * Math.floor(dx / 4)) % 5)) % 3 === 0 ? 1 : 0);
+  const steps = 20;
+  const heightOf = (dx: number, dz: number) => {
+    let h = 1;
+    for (let k = 0; k < steps; k++) if (dz >= 3 + Math.round(1.5 * k) + jog(k, dx)) h++;
+    if (dz >= 34) h += 6;
+    return h;
+  };
+  for (let dz = 0; dz < size[1]; dz++) {
+    for (let dx = 0; dx < size[0]; dx++) {
+      const top = f + heightOf(dx, dz);
+      for (let y = blocks.ground(x + dx, z + dz); y < f; y++) blocks.set(x + dx, y, z + dz, Kind.soil);
+      for (let y = f; y < top; y++) blocks.set(x + dx, y, z + dz, y === top - 1 ? Kind.grass : Kind.soil);
+      for (let y = top; y < f + 24; y++) if (blocks.solid(x + dx, y, z + dz)) blocks.set(x + dx, y, z + dz, Kind.air);
+    }
+  }
+  // The basin on the cliff, walled at its back and sides, open over the cliff's face
+  const cliff = f + heightOf(0, 34);
+  for (let dx = 12; dx < 32; dx++) for (let dz = 34; dz < 40; dz++) if (dx === 12 || dx === 31 || dz === 39) blocks.set(x + dx, cliff, z + dz, Kind.stone);
+  fluid.pour(x + 22, z + 37, { water: 14, reach: 2, seconds: FOREVER });
+  fluid.pour(x + 6.5, z + 22, { water: 2, reach: 0.8, seconds: FOREVER });
+  fluid.pour(x + 37.5, z + 17, { water: 3, reach: 0.8, seconds: FOREVER });
+  fluid.pour(x + 30.5, z + 26, { water: 1, reach: 0.6, seconds: FOREVER });
+  return { stand: [x + size[0] / 2, f, z] as [number, number, number], floor: f, yaw: Math.PI };
+}
+
+/**
+ * The carved stair of the owner's 0:09 canyon, its ground as the replay's columns held it
+ * (`canyon.json`, `base` under the ground's heights): a basin pouring over a rim down a stair of
+ * deep water at about 40 cells a second, into a pool drained to its level. Gives where its pose
+ * stood, the flight's row 540, and the floor.
+ */
+export function canyonBench(blocks: Blocks, fluid: Pouring, x: number, z: number) {
+  const { origin, size, base, ground } = canyon;
+  let floor = 0;
+  for (let dz = 0; dz < size[1]; dz++) for (let dx = 0; dx < size[0]; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+  const f = floor - Math.min(...ground);
+  for (let dz = 0; dz < size[1]; dz++) {
+    for (let dx = 0; dx < size[0]; dx++) {
+      const edge = dx === 0 || dz === 0 || dx === size[0] - 1 || dz === size[1] - 1;
+      const top = f + (edge ? Math.max(...ground) : ground[dz * size[0] + dx]!);
+      for (let y = blocks.ground(x + dx, z + dz); y < top; y++) blocks.set(x + dx, y, z + dz, Kind.stone);
+      for (let y = top; y < f + Math.max(...ground) + 8; y++) if (blocks.solid(x + dx, y, z + dz)) blocks.set(x + dx, y, z + dz, Kind.air);
+    }
+  }
+  fluid.pour(x + 25, z + 46, { water: 35, reach: 1.5, seconds: FOREVER });
+  fluid.pour(x + 25, z + 4, { water: -60, reach: 4, top: f + 6.5, seconds: FOREVER });
+  const at = (wx: number, wy: number, wz: number) => [x + wx - origin[0], f + wy - base, z + wz - origin[1]] as [number, number, number];
+  return { at, floor: f };
+}
+
+/**
+ * Builds the hand-over bench at `x, z`, its corner, walled round: a shelf three cells over a closed
+ * basin, a spring on the shelf, so the basin fills and its top rises through the shelf's ground.
+ * Returns the shelf's and the basin's columns at the step and the floor, the basin's ground.
+ */
+export function handOverBench(blocks: Blocks, fluid: Pouring, x: number, z: number) {
+  const [width, depth, shelf] = [14, 20, 7];
+  let floor = 0;
+  for (let dz = 0; dz < depth; dz++) for (let dx = 0; dx < width; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+  // Over the land about it, so no water standing there fills the basin
+  floor += 4;
+  for (let dz = 0; dz < depth; dz++) {
+    for (let dx = 0; dx < width; dx++) {
+      const wall = dx === 0 || dz === 0 || dx === width - 1 || dz === depth - 1;
+      const top = floor + (wall ? 8 : dz < shelf ? 3 : 0);
+      for (let y = blocks.ground(x + dx, z + dz); y < top; y++) blocks.set(x + dx, y, z + dz, Kind.stone);
+      for (let y = top; y < floor + 16; y++) if (blocks.solid(x + dx, y, z + dz)) blocks.set(x + dx, y, z + dz, Kind.air);
+    }
+  }
+  fluid.pour(x + width / 2, z + 2, { water: 4, reach: 1.5, seconds: FOREVER });
+  return { floor, upper: [x + width / 2, z + shelf - 1] as const, lower: [x + width / 2, z + shelf] as const };
 }

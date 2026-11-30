@@ -4,15 +4,17 @@ import { KINDS } from '../src/cubes.ts';
 import * as playerOf from '../src/player.ts';
 import * as wheelOf from '../src/wheel.ts';
 
-/** Feeds `frames` of wheel input, a list of deltaY each, and walks the hotbar from soil as the game does. */
-function turned(frames: readonly (readonly number[])[]) {
+/** Feeds `frames` of wheel input, a list of deltaY each, from a mouse with `wheelDeltaY` -1.2 × deltaY, and walks the hotbar from soil as the game does. */
+function turned(frames: readonly (readonly number[])[], mouse = false) {
   const turns = wheelOf.create();
   let kind: (typeof KINDS)[number] = Kind.soil;
   const picked: number[] = [];
   for (const events of frames) {
-    for (const deltaY of events) turns.scroll(deltaY);
-    const step = turns.step();
-    if (step) picked.push((kind = wheelOf.along(KINDS, kind, step)));
+    for (const deltaY of events) {
+      const step = turns.scroll(deltaY, mouse ? wheelOf.notchesOf(deltaY, -1.2 * deltaY, 0) : wheelOf.notchesOf(deltaY, -3 * deltaY, 0));
+      if (step) picked.push((kind = wheelOf.along(KINDS, kind, step)));
+    }
+    turns.tick();
   }
   return picked;
 }
@@ -26,6 +28,13 @@ it('steps a trackpad fling a few slots, not round the hotbar', () => {
   // A second of a fling, frame after frame, then a quiet frame and a turn back, which steps at once
   const fling = Array.from({ length: 60 }, () => [40]);
   expect(turned([...fling, [], [-30]])).toEqual([Kind.stone, Kind.sand, Kind.grass, Kind.lamp, Kind.grass]);
+});
+
+it('steps a mouse a slot a notch however fast the frames come, a trackpad as before', () => {
+  // A notch in every frame, as a quick roll at a low frame rate; two in one frame step twice
+  expect(turned([[100], [100], [100], [200]], true)).toEqual([Kind.stone, Kind.sand, Kind.grass, Kind.wood]);
+  expect(turned([[100], [100], [100], [200]])).toEqual([Kind.stone]);
+  expect([wheelOf.notchesOf(4.5, -13, 0), wheelOf.notchesOf(40, -120, 0), wheelOf.notchesOf(100, -120, 0), wheelOf.notchesOf(-3, 0, 1)]).toEqual([0, 0, 1, -1]);
 });
 
 it('picks a pace from where a thumb is along the slider', () => {

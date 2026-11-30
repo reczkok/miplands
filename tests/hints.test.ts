@@ -45,3 +45,28 @@ it('walks the trail in the first visit only, and ends it once most steps are tak
   expect(run(next, still, 4).step).toBeUndefined();
   expect(next.untried()).toContain('dig');
 });
+
+it('names only keys the page binds, and binds no key it never names', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { KINDS } = await import('../src/cubes.ts');
+  const { deskLines } = await import('../src/ui.ts');
+  const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  const page = read('src/index.ts');
+  const bound = page + read('src/player.ts');
+  const shown = new Set(
+    [...deskLines().join(' ').matchAll(/<b class="key"(?: data-key="([^"]+)")?>([^<]*)/g), ...read('index.html').matchAll(/<b class="key desk">()([^<]+)<\/b>/g)].flatMap(([, drawn, label]) => drawn || label || []),
+  );
+  const CODES: Record<string, string> = { '-': 'Minus', '=': 'Equal', ',': 'Comma', '.': 'Period', '[': 'BracketLeft', ']': 'BracketRight', Esc: 'Escape', Shift: 'ShiftLeft', Alt: 'AltLeft', Space: 'Space', Tab: 'Tab' };
+  const BUTTONS: Record<string, string> = { click: 'event.button === 0', 'right click': 'event.button === 2', wheel: "'wheel'" };
+  // A label's key code, or the line of the page that binds it
+  const codeOf = (label: string) => (/^[A-Z]$/.test(label) ? `Key${label}` : (CODES[label] ?? label));
+  const binds = (code: string) => new RegExp(`'${code}'|\\b${code}:`).test(bound);
+  for (const label of shown) {
+    const message = `the HUD names ${label}, which nothing binds`;
+    if (/^\d$/.test(label)) expect(Number(label), message).toBeLessThanOrEqual(KINDS.length);
+    else if (BUTTONS[label]) expect(bound, message).toContain(BUTTONS[label]);
+    else expect(binds(codeOf(label)), message).toBe(true);
+  }
+  const named = new Set([...shown].map(codeOf));
+  for (const [, code] of page.matchAll(/'?\b(Key[A-Z]|Tab|Escape|Minus|Equal|Comma|Period|BracketLeft|BracketRight)\b'?(?=[:,\]\s)]|')/g)) expect(named, `${code} is bound but never named`).toContain(code);
+});

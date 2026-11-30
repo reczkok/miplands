@@ -118,6 +118,13 @@
         width: calc(var(--u) * 9);
         height: calc(var(--u) * 9);
       }
+      /* A letter the font draws like a digit, redrawn as the font's glyph would sit: an em's half wide, on its baseline */
+      .key svg {
+        width: 0.5em;
+        height: 0.625em;
+        translate: 0 0.0625em;
+        fill: currentColor;
+      }
       #readout {
         top: calc(var(--et) + var(--chip) + var(--g));
         left: var(--el);
@@ -388,6 +395,33 @@
       }
       #hotbar.idle {
         opacity: 0.8;
+      }
+      /* While brushes are on, a numbered tile for each brush in place of the cubes */
+      #hotbar.brushing .cube,
+      #hotbar:not(.brushing) .tile {
+        display: none;
+      }
+      .tile {
+        position: relative;
+        display: grid;
+        place-items: center;
+        width: calc(var(--u) * 32);
+        height: calc(var(--u) * 32);
+        border: 2px solid var(--rim);
+        background: var(--plate);
+        box-shadow: var(--bevel);
+        opacity: 0.7;
+      }
+      .tile.chosen {
+        opacity: 1;
+        scale: 1.15;
+        transform-origin: 50% 100%;
+      }
+      .tile span {
+        position: absolute;
+        right: 2px;
+        bottom: 0;
+        font-size: max(10px, calc(var(--u) * 9));
       }
       /* Pixel cubes on whole cells: the chosen one lifted and bobbing, the rest sunk a little */
       .cube {
@@ -1305,7 +1339,7 @@
         <div id="stages" class="ink" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       </div>
       <canvas id="plot" aria-label="A plot to stack blocks on while the world loads"></canvas>
-      <p id="stack-teach" class="ink"><span class="desk">click to stack, right click to dig</span><span class="thumb">tap to stack, hold to dig</span></p>
+      <p id="stack-teach" class="ink"><span class="desk">right click to stack, click to dig</span><span class="thumb">tap to stack, hold to dig</span></p>
       <div id="stack-bar" class="ink"></div>
     </div>
     <script type="module" src="/src/loading.ts"></script>

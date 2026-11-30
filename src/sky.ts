@@ -119,8 +119,9 @@ const NARROW = 8;
 /** How much of the air's glow the open sky shows, where the air the volume holds lies before it. */
 const SKY_GLOW = 0.6;
 
-/** The hours `skip` goes through: dawn, noon, golden hour and night. */
+/** The hours `skip` goes through: dawn, noon, golden hour and night, and their names. */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
+const TIMES = ['Dawn', 'Noon', 'Evening', 'Night'] as const;
 
 /** How thick the low mist lies at an hour: thickest at dawn, burnt off by late morning, back a little at dusk. */
 const mistAt = (hour: number) => {
@@ -552,9 +553,11 @@ export function create(
       baked = Number.NaN;
     },
 
-    /** Jumps to the next of dawn, noon, golden hour and night. */
+    /** Jumps to the next of dawn, noon, golden hour and night, and names it. */
     skip() {
-      this.hour = HOURS.find((next) => next > hour + 0.01) ?? HOURS[0];
+      const next = Math.max(0, HOURS.findIndex((at) => at > hour + 0.01));
+      this.hour = HOURS[next]!;
+      return TIMES[next]!;
     },
 
     /** Moves the day on by the frame's time, and bakes the sky again when its light has moved. */

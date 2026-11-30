@@ -22,7 +22,7 @@ const KEPT_UNDER_CROWN = ~(HEIGHT_MASK | (KIND_MASK << KIND_SHIFT)) >>> 0;
  * pools' store: its header, then a word a column, its first record, how many it has and the
  * ceiling of its ground's space, then the records, `RECORD` words each.
  */
-const RECORDED = { blocks: [0, 0, 0, 0, 0, 0, 0, 1024, 512, 256, 128, 96, 64], freeable: POOLS };
+const RECORDED = { blocks: [0, 0, 0, 0, 0, 0, 0, 1024, 512, 256, 128, 96, 64] };
 export const RECORD = 12;
 /** The most spaces over its ground's a column's records hold, and so the most a map cell's wet list holds. */
 export const SHELVES = 0x3f;
@@ -51,11 +51,13 @@ export const STRIP = 16 * VIEW;
 /** Where the maps buffer holds each map cell's water word, as `land.waterWord` packs it, after the levels' words. */
 export const WATERS = LEVELS * SPAN * SPAN;
 /**
- * Where the maps buffer holds each map cell's handle to the list of the water in its spaces over
- * its ground's, after the water words: two words a space, its floor and its surface's bits, from
- * the lowest up.
+ * Where the maps buffer holds each map cell's handle to the list of the water in its spaces other
+ * than its ground's, after the water words: two words a space, its floor and its surface's bits,
+ * from the lowest up.
  */
 export const WETS = WATERS + LEVELS * SPAN * SPAN;
+/** The bit of a wet list's floor word that marks a band of caves, spaces under their columns' grounds. */
+export const UNDER_BAND = 0x80000000;
 /** Where the maps buffer holds each map cell's handle to its run list, after the wet lists' handles. */
 export const HANDLES = WETS + LEVELS * SPAN * SPAN;
 /** Cells of level 0 on each side of the volume. */
@@ -474,7 +476,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       },
     },
     heap: RECORDS_AT,
-    words: RECORDS_AT + (RECORDED.blocks.length + 3) * 4,
+    words: RECORDS_AT + (RECORDED.blocks.length + 2) * 4,
   });
 
   const recorded = recordsOver(pool, records);

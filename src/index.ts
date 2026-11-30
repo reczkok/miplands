@@ -10,6 +10,7 @@ import { loading, type Stacked } from './loading.ts';
 import { paced } from './pace.ts';
 import { createScene, QUALITY } from './scene.ts';
 import * as sessionOf from './session.ts';
+import { BRUSH_NAMES, inverseOf, toolOf } from './tools.ts';
 import * as touchOf from './touch.ts';
 import * as wheelOf from './wheel.ts';
 import * as uiOf from './ui.ts';
@@ -38,6 +39,8 @@ const named = query.get('quality');
 const preset = named !== null && Object.hasOwn(QUALITY, named) ? (named as keyof typeof QUALITY) : undefined;
 const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
 const stats = profiling || query.has('stats');
+/** `?wheel` shows the last wheel event in the readout: whether it read as a mouse or a trackpad, and its deltas. */
+const wheelShown = query.has('wheel');
 /** With `?resolve=85`, a world drawn smaller resolves to 85% of the screen per side, which the finish scales up. */
 const resolvedPercent = Number(query.get('resolve'));
 const resolved = resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent / 100 : undefined;
@@ -112,10 +115,14 @@ let resume = () => {};
 let release = () => {};
 /** Names the tool in hand over the bar, once attached. */
 let held = () => {};
+/** Takes a brush, by its key or its tile, once attached. */
+let pick = (_brush: string) => {};
 /** Whether the phone stands upright, which the prompt to turn it covers, once attached. */
 let upright = () => false;
 /** Sets flight's pace, which a thumb slides; the scene sets it once attached. */
 let pace = (_pace: number) => {};
+/** The last wheel event, as `?wheel` tells it in the readout. */
+let wheeled = '';
 /** Writes the frames a second the game draws on the settings' pages, once they are made. */
 let rate = (_fps: number) => {};
 /** The frame times since the rate was last written. */
@@ -124,6 +131,7 @@ let timed = { frames: 0, seconds: 0 };
 const lately: number[] = [];
 const ui = uiOf.create(patterned, {
   choose: (kind) => choose(kind),
+  pick: (brush) => pick(brush),
   pace: (to) => pace(to),
   opened: () => release(),
   // A click, a tap or H that closes the book is a gesture that may take the pointer back; Esc is not one
@@ -150,8 +158,10 @@ let wisps = 0;
 /** The session's record, which `O` starts and stops, and what the readout says of it until when. */
 let session: ReturnType<typeof sessionOf.create> | undefined;
 let said = { words: '', until: 0 };
-/** The wheel's turns, which pick the hotbar's blocks. */
+/** The wheel's turns, which pick the hotbar's blocks, or size a brush, or with Shift set its strength. */
 const turns = wheelOf.create();
+const sizings = wheelOf.create();
+const strengths = wheelOf.create();
 
 web.host(
   createScene,
@@ -195,18 +205,26 @@ web.host(
       };
       // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
       scene.pace = Number(query.get('speed') ?? 1) || 1;
+      /** A brush's name as the HUD says it. */
+      const named = (brush: string) => `${toolOf(brush).name} brush`;
       /** Names the tool in hand over the bar. */
       held = () => ui.tool(brushes.on ? brushes.brush : undefined, brushes.on ? resultOf() : '');
-      /** What the fill would do where the eye lands, in words; nothing for the other brushes. */
+      pick = (brush) => {
+        if (!brushes.on || brushes.brush === brush) return;
+        lift();
+        ui.tell(named(brushes.choose(brush)));
+        held();
+      };
+      /** What the fill would do where the eye lands, in words; for the other brushes their size, and the strength of those it changes. */
       const resultOf = () => {
-        if (brushes.brush !== 'fill') return '';
+        if (brushes.brush !== 'fill') return `size ${Math.round(brushes.radius)} · strength ${Math.round(brushes.strength * 100)}%`;
         const { found, level, columns } = brushes.aimed;
         if (!found) return 'No land in reach';
         return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : 'Water spills here. Aim lower.';
       };
       const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
         KeyF: ['toggleFlying', () => player.toggleFlying()],
-        KeyT: ['skip', () => scene.day.skip()],
+        KeyT: ['skip', () => ui.tell(scene.day.skip())],
         KeyG: ['throwCharge', () => scene.throwCharge()],
         KeyB: ['setCharge', () => scene.setCharge()],
         KeyM: ['throwBig', () => scene.throwBig()],
@@ -218,7 +236,7 @@ web.host(
         KeyJ: ['freezeHour', () => ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs')],
         Tab: ['toggleBrushes', () => {
           lift();
-          ui.tell(brushes.toggle() ? 'Brushes' : 'Blocks');
+          ui.tell(brushes.toggle() ? named(brushes.brush) : 'Blocks');
           held();
         }],
       };
@@ -231,11 +249,11 @@ web.host(
         scene.select(kind);
         ui.select(kind);
       };
-      /** Digs, or places with `inverse`, or starts a brush stroke; false for a stroke, which a held press does not repeat. */
+      /** Digs, or places with `inverse`, or starts a brush stroke, the brush's second with `inverse`; false for a stroke, which a held press does not repeat. */
       const use = (inverse: boolean) => {
         if (brushes.on) {
           gpu.did('brush');
-          brushes.press(inverse);
+          brushes.press(inverseOf(brushes.brush, inverse));
           return false;
         }
         gpu.did(inverse ? 'place' : 'dig');
@@ -271,12 +289,17 @@ web.host(
             recorder.act('toggleBrushes');
             brushes.toggle();
           }
-          ui.tell(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water'));
+          ui.tell(named(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water')));
+          held();
+        }
+        // Comma and Period size the brush; with Shift they set its strength, Comma going round from the weakest to full
+        if (brushes.on && (code === 'Comma' || code === 'Period')) {
+          brushes.turn(code === 'Period' ? 1 : -1, shift ? 'strength' : 'radius', shift && code === 'Comma');
           held();
         }
         if (brushes.on && code === 'KeyX') {
           lift();
-          ui.tell(brushes.cycle());
+          ui.tell(named(brushes.cycle()));
           held();
         }
         // Undo takes back land strokes only, and says so, never a pour
@@ -307,18 +330,32 @@ web.host(
         },
         listen,
       );
+      /** A wheel event's mouse notches, as `wheelOf.notchesOf` reads them, told in the readout under `?wheel`. */
+      const notchesOfEvent = (event: WheelEvent) => {
+        // wheelDeltaY is not in the standard, but Chrome, Safari and Firefox give it
+        const { wheelDeltaY, wheelDeltaX } = event as WheelEvent & { wheelDeltaY?: number; wheelDeltaX?: number };
+        const sideways = event.deltaY === 0;
+        const notches = wheelOf.notchesOf(sideways ? event.deltaX : event.deltaY, sideways ? wheelDeltaX : wheelDeltaY, event.deltaMode);
+        if (wheelShown) wheeled = `wheel: ${notches ? 'mouse' : 'trackpad'}, deltaY ${event.deltaY}, deltaX ${event.deltaX}, wheelDeltaY ${wheelDeltaY}, wheelDeltaX ${wheelDeltaX}, mode ${event.deltaMode} · `;
+        return notches;
+      };
       canvas.addEventListener(
         'wheel',
         (event) => {
           if (brushes.on) {
             event.preventDefault();
-            // Shift turns the wheel sideways on some systems
-            brushes.turn(event.deltaY || event.deltaX, event.shiftKey ? 'strength' : 'radius');
+            // Shift turns the wheel sideways on some systems; up grows a brush, down shrinks it
+            const step = (event.shiftKey ? strengths : sizings).scroll(event.deltaY || event.deltaX, notchesOfEvent(event));
+            if (step) {
+              brushes.turn(-step, event.shiftKey ? 'strength' : 'radius');
+              held();
+            }
             return;
           }
           // Down picks the next block in the hotbar, up the one before, as the number keys do
           event.preventDefault();
-          if (live()) turns.scroll(event.deltaY);
+          const step = live() ? turns.scroll(event.deltaY, notchesOfEvent(event)) : 0;
+          if (step) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], step));
         },
         { ...listen, passive: false },
       );
@@ -346,8 +383,10 @@ web.host(
           }
           if (event.repeat) return;
           press(event.code, event.shiftKey);
+          // The number keys pick a brush while brushes are on, else a block
           const digit = Number(event.key);
-          if (digit >= 1 && digit <= KINDS.length) choose(KINDS[digit - 1]!);
+          if (brushes.on && digit >= 1 && digit <= BRUSH_NAMES.length) pick(BRUSH_NAMES[digit - 1]!);
+          else if (!brushes.on && digit >= 1 && digit <= KINDS.length) choose(KINDS[digit - 1]!);
         },
         listen,
       );
@@ -496,8 +535,7 @@ web.host(
     onFrame({ scene, root }, frame) {
       lately.push(Math.round(frame.dt * 1000));
       if (lately.length > 12) lately.shift();
-      const turned = turns.step();
-      if (turned) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], turned));
+      for (const wheel of [turns, sizings, strengths]) wheel.tick();
       ui.pace(scene.player.flying ? scene.player.pace : undefined);
       // The rate the settings show, over half a second while they are open
       timed = ui.reading ? { frames: timed.frames + 1, seconds: timed.seconds + frame.dt } : { frames: 0, seconds: 0 };
@@ -542,7 +580,7 @@ web.host(
         const { towards } = scene.day;
         ui.light([towards.x, towards.y, towards.z], body.yaw, scene.day.night);
         const { brushes } = scene;
-        thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable }, untried);
+        thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable, radius: brushes.radius, strength: brushes.strength }, untried);
         held();
       }
 
@@ -578,7 +616,7 @@ web.host(
       const note = performance.now() < said.until ? `${said.words} · ` : '';
       const { frozen } = scene;
       // The tool and what it does stand over the bar; the readout gives the brush's numbers for diagnostics only
-      const editing = `${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
+      const editing = `${wheeled}${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
       readout.hidden = !stats && !recording && !note && !editing && !flight;
       if (!load) {
         readout.textContent = `${recording}${note}${flight}${editing}`.slice(0, -3);

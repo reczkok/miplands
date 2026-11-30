@@ -123,8 +123,11 @@ const SPRING = { rate: 6, reach: 1, seconds: 20 };
  * looked over.
  */
 const WELLS = { most: 8, rate: 4, reach: 0.5, drains: 1.5, every: 0.5 };
-/** Spray off the churn where falls land, as puffs a second from water churned this hard, within this far of the eye. */
-const SPRAY = { rate: 5, full: 3, near: 90 };
+/**
+ * Spray off the churn where falls land, as puffs a second from water churned this hard, within
+ * this far of the eye; columns this many cells apart share their puffs.
+ */
+const SPRAY = { rate: 5, full: 3, near: 90, crowd: 2 };
 /** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
 /**
  * Big charges live at once, from the throw until the fireball's light goes out. Each holds a lamp
@@ -168,7 +171,10 @@ export type Preset = Pick<Options, 'upscale' | 'share' | 'reactive' | 'sharpen' 
 
 /** The cells of noise the drawn noise repeats over. */
 const GRADIENTS = 256;
-/** The milliseconds a frame gives the shapes waiting to go in, so a large crater takes a few frames, not one long one. */
+/**
+ * The milliseconds a frame gives the shapes waiting to go in, so a large crater takes a few frames,
+ * not one long one; a held brush stroke gets a big charge's share, so its ticks keep up.
+ */
 const STAMPING = 1.5;
 /** A burning tree's cells reach this far from where the lava touched it, its height counting a third. */
 const FELLED = 5;
@@ -1111,15 +1117,22 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return [Math.cos(turn), Math.sin(turn)];
   }
 
-  /** Throws up spray where falls land near the eye, more where the water churns harder. */
+  /**
+   * Throws up spray where falls land near the eye, more where the water churns harder. Columns
+   * churning within `SPRAY.crowd` cells of each other share one column's puffs, so a wide fall's
+   * foot mists as thickly as a narrow one's instead of stacking into a solid cloud.
+   */
   function sprayOverFalls(dt: number, eye: readonly number[]) {
-    for (const { x, z, churn } of fluid.churning()) {
+    const churning = fluid.churning();
+    for (const { x, z, churn } of churning) {
       if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
       const strength = Math.min(1, churn / SPRAY.full);
       const [cx, cz] = [Math.floor(x), Math.floor(z)];
       const foot = [x, blocks.ground(cx, cz) + (fluid.waterAt(x, z) ?? 0), z];
       motes.fall(foot, strength, dt, awayFrom(cx, Math.floor(foot[1]!) + 2, cz));
-      if (Math.random() < dt * SPRAY.rate * strength) effects.spray(foot, strength);
+      let crowd = 0;
+      for (const other of churning) if (Math.abs(other.x - x) <= SPRAY.crowd && Math.abs(other.z - z) <= SPRAY.crowd) crowd++;
+      if (Math.random() < (dt * SPRAY.rate * strength) / crowd) effects.spray(foot, strength);
     }
   }
 
@@ -1462,7 +1475,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     sprayOverFalls(frame.dt, eye);
     lamps.flush();
-    blocks.work(carving > 0 ? BIG.carving : STAMPING);
+    blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, frame.dt * 100)));
     // A volume that moved holds more of the big craters, whose trees are swept again
     if (blocks.adopted !== adopted) {
       adopted = blocks.adopted;

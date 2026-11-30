@@ -417,7 +417,7 @@ async function one(scene: string, distance: number) {
     }
     note(line);
   }
-  note(`${name}: target ${target.map((v) => v.toFixed(1)).join(',')} at px ${px.toFixed(0)},${py.toFixed(0)}; ${loam.doing().streaming}; lost ${(await loam.sea.lost()).reduce((s, n) => s + n, 0)}; ${JSON.stringify(loam.stats().faces ?? {})}`);
+  note(`${name}: target ${target.map((v) => v.toFixed(1)).join(',')} at px ${px.toFixed(0)},${py.toFixed(0)}; ${loam.doing().streaming}; lost ${(await loam.sea.runs()).lost}; ${JSON.stringify(loam.stats().faces ?? {})}`);
   shot.destroy();
 }
 

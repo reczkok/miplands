@@ -25,6 +25,9 @@ export interface Hand {
   /** Whether a land stroke can be undone, or redone. */
   undo: boolean;
   redo: boolean;
+  /** The brush's radius in cells and its strength from 0 to 1. */
+  radius: number;
+  strength: number;
 }
 
 /** What the body is doing, which the buttons follow. */
@@ -36,14 +39,27 @@ interface Shown {
   word: string;
   words: string;
   can: boolean;
+  /** The key it presses in place of its own, as a brush in hand makes it size or strengthen the brush. */
+  code?: string;
+  shift?: boolean;
 }
+
+/** A brush slot: sizing or strengthening the brush in hand, which fill has neither of. */
+const sizing = (brush: string, can: boolean, shown: Omit<Shown, 'can'>): Shown => (brush === 'fill' ? { ...shown, words: 'fill has no size or strength', can: false } : { ...shown, can });
 
 /** The rarer verbs, in two rows from the top left, each shown as the moment and the tool in hand say. */
 const WEDGES: readonly { code: string; shift?: boolean; verb: Verb; show: (hand: Hand, flying: boolean) => Shown }[] = [
   { code: 'KeyG', verb: 'charge', show: () => ({ icon: 'charge', word: 'Throw', words: 'throw a charge', can: true }) },
   { code: 'KeyB', verb: 'set', show: () => ({ icon: 'set', word: 'Set', words: 'set a charge', can: true }) },
   { code: 'KeyM', verb: 'big', show: () => ({ icon: 'big', word: 'Big', words: 'big charge', can: true }) },
-  { code: 'KeyQ', verb: 'heap', show: () => ({ icon: 'heap', word: 'Heap', words: 'heap', can: true }) },
+  {
+    code: 'KeyQ',
+    verb: 'heap',
+    show: ({ brush, strength }) =>
+      brush
+        ? sizing(brush, true, { icon: 'gauge', word: 'Strength', words: `strength ${Math.round(strength * 100)}%, ${strength > 0.1 ? 'weaker' : 'back to full'}`, code: 'Comma', shift: true })
+        : { icon: 'heap', word: 'Heap', words: 'heap', can: true },
+  },
   {
     code: 'Tab',
     verb: 'brushes',
@@ -52,9 +68,15 @@ const WEDGES: readonly { code: string; shift?: boolean; verb: Verb; show: (hand:
   {
     code: 'KeyR',
     verb: 'water',
-    show: ({ brush }) => (brush === 'water' ? { icon: 'water', word: 'Fill', words: 'fill a basin to a level', can: true } : { icon: 'water', word: 'Water', words: 'pour and drain water', can: true }),
+    show: ({ brush, radius }) =>
+      brush ? sizing(brush, radius > 1, { icon: 'dig', word: 'Smaller', words: `size ${Math.round(radius)}, smaller`, code: 'Comma' }) : { icon: 'water', word: 'Water', words: 'pour and drain water', can: true },
   },
-  { code: 'KeyX', verb: 'brushes', show: ({ brush }) => ({ icon: 'brush', word: 'Next', words: brush ? 'next brush' : 'brushes are off', can: brush !== undefined }) },
+  {
+    code: 'KeyX',
+    verb: 'brushes',
+    show: ({ brush, radius }) =>
+      brush ? sizing(brush, radius < 48, { icon: 'place', word: 'Bigger', words: `size ${Math.round(radius)}, bigger`, code: 'Period' }) : { icon: 'brush', word: 'Next', words: 'brushes are off', can: false },
+  },
   {
     code: 'KeyZ',
     verb: 'brushes',
@@ -66,7 +88,7 @@ const WEDGES: readonly { code: string; shift?: boolean; verb: Verb; show: (hand:
     verb: 'brushes',
     show: ({ brush, redo }) => ({ icon: 'redo', word: 'Redo', words: redo ? 'redo a land stroke' : 'no land stroke to redo', can: shapesLand(brush) && redo }),
   },
-  { code: 'KeyT', verb: 'hour', show: () => ({ icon: 'sun', word: 'Hour', words: 'next hour', can: true }) },
+  { code: 'KeyT', verb: 'hour', show: () => ({ icon: 'sun', word: 'Skip', words: 'skip to the next time of day', can: true }) },
   { code: 'KeyF', verb: 'fly', show: (_, flying) => (flying ? { icon: 'fly', word: 'Land', words: 'stop flying', can: true } : { icon: 'fly', word: 'Fly', words: 'fly', can: true }) },
 ];
 /** Pixels past a slot's edge a thumb still picks it. */
@@ -113,7 +135,7 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
   const abort = new AbortController();
   const listen = { signal: abort.signal };
   let moment: Moment = 'foot';
-  let hand: Hand = { brush: undefined, undo: false, redo: false };
+  let hand: Hand = { brush: undefined, undo: false, redo: false, radius: 0, strength: 0 };
   /** What the buttons and the slots show, as last drawn. */
   let drawn = '';
   /** Each slot as last drawn, which picking reads. */
@@ -253,7 +275,8 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
     wedges.forEach((wedge, n) => wedge.classList.toggle('hot', n === hot));
     named.textContent = over >= 0 ? shown[over]!.words : '';
     if (!done) return;
-    if (hot >= 0) controls.run(WEDGES[hot]!.code, WEDGES[hot]!.shift);
+    const slot = shown[hot];
+    if (slot) controls.run(slot.code ?? WEDGES[hot]!.code, slot.code ? slot.shift : WEDGES[hot]!.shift);
     close();
   };
   const close = () => {

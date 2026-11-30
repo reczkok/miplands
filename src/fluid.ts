@@ -2,12 +2,13 @@ import { bindings, cameras, clock, materials, passes, readback, shading, type Fr
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { sequence } from './blasts.ts';
-import { FALL } from './falls.ts';
+import { Edge, edgeOf, FILM, riseOf, WET } from './edges.ts';
 import { placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tileKey } from './bricks.ts';
 import { Kind, LEVEL, SEA, STOREYS, VOLUME, woody } from './cells.ts';
 import { heightOf, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
+import { topOf } from './runs.ts';
 import { WATER } from './reach.ts';
-import { AWAKE, MARGIN, RECORD, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
+import { AWAKE, HANDLES, MARGIN, RECORD, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
 /**
  * The step the sim's constants are given for, how hard a difference of surfaces drives a flow, and
  * how much of a flow lasts such a step. The Water setting splits each into `steps` finer ones, each
@@ -24,6 +25,21 @@ const KEEPS = 0.985;
  * seconds, while films, falls and streams a cell deep run as they did.
  */
 const DEEPEST = 16;
+
+/** The share of its flow water `deep` across a face keeps over a `STEP`, as the module's comments above say. */
+const keepsOf = (deep: number) => {
+  'use gpu';
+  return 1 - std.inverseSqrt(std.max(std.clamp(deep, 1, DEEPEST) - 1, 1)) * (1 - KEEPS);
+};
+
+/**
+ * The height water `deep` running at `drift`, in cells a second, loses to its bed over a cell: the
+ * difference of surfaces that keeps such a flow running against what it loses each second.
+ */
+export const frictionOf = (deep: number, drift: number) => {
+  'use gpu';
+  return (((1 - keepsOf(deep)) / STEP) * drift) / PULL;
+};
 /**
  * How far ahead, in seconds, a flow reads the head across its face from how fast the two surfaces
  * part. A ripple a few cells across settles in a fraction of a second, while waves, surges and the
@@ -44,8 +60,8 @@ const STIFF = { pull: 0.02, holds: 0.5, film: 0.4 };
 const COOLS = { base: 0.006, thin: 0.004 };
 /** Rock lava just set into keeps glowing on what stands by it at this share of molten lava's, fading over this many seconds. */
 const EMBERS = { glow: 0.35, seconds: 40 };
-/** Depths under this hold no water or lava to draw, meet or burn; water this thin dries away this fast. */
-export const WET = 0.02;
+export { WET };
+/** Water thinner than `WET` dries away this fast. */
 const DRIES = 0.05;
 /**
  * A crater's floor, this near its volcano's centre in its radii, holds a lake of lava this deep
@@ -77,7 +93,15 @@ const BURNS = { deep: 0.1, hot: 0.3 };
  * and a cell of rock lava cooled into, a new cell over the ground or the ground's top turned.
  */
 export const Event = { glass: 0, burn: 1, cool: 2 } as const;
+/**
+ * The events the GPU holds for the CPU at once: a column with more to tell than the CPU has room
+ * for waits a step, so none is lost.
+ */
 const RING = 4096;
+/** What `reserve` returns where the ring has no room. */
+const NO_ROOM = 0xffffffff;
+/** The times a column tries for room in the ring in one step before it waits. */
+const TRIES = 16;
 /** The side of the tiles lava's pools are counted in, in columns. */
 const TILE = 16;
 /** The side of the square of columns about the player read back every frame, in columns. */
@@ -203,7 +227,10 @@ const Cell = d.struct({
   heat: d.f32,
   /** The column's other spaces, as `shelvesOf` reads them: the first's index, then how many. */
   shelves: d.u32,
-  /** How fast its water moves, in cells a second along x and z. */
+  /**
+   * How fast its surface runs, in cells a second along x and z: what it sends across its sides
+   * over its depth, less what leaves over an open side, which its fall carries.
+   */
   drift: d.vec2f,
   /**
    * The top of the column's fluids as the last flows were set, for its neighbours to know how far
@@ -258,7 +285,8 @@ const ShelfDraw = d.struct({
   listed: d.atomic(d.u32),
   toward: d.u32,
 });
-const Events = d.struct({ written: d.atomic(d.u32), items: d.arrayOf(d.vec4i, RING) });
+/** The events told so far, the times a column waited for room, and the ring the events go round. */
+const Events = d.struct({ written: d.atomic(d.u32), waited: d.atomic(d.u32), items: d.arrayOf(d.vec4i, RING) });
 /**
  * Water or lava poured on the columns within `reach` of a column, in cells a second each; lava
  * only on hot rock when `hot`. The water goes into the space of each column at height `y`, or
@@ -525,7 +553,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** The flows of a column's ground space from the last step's, the falls across its sides and their depths. */
   const pulled = (kept: d.v4f, falls: d.v4f, deep: d.v4f, open: d.v4f) => {
     'use gpu';
-    const keeps = std.pow(d.vec4f(1) - std.inverseSqrt(std.max(deep - 1, d.vec4f(1))) * (1 - KEEPS), d.vec4f(paced.$.share));
+    const keeps = std.pow(d.vec4f(keepsOf(deep.x), keepsOf(deep.y), keepsOf(deep.z), keepsOf(deep.w)), d.vec4f(paced.$.share));
     return (kept * keeps + falls * deep * (paced.$.step * PULL)) * open;
   };
   const limitedFlow = (out: d.v4f, water: number) => {
@@ -547,6 +575,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const shelfCount = shelfDraws.as('mutable');
   let raised = -1;
   const events = root.createBuffer(Events).$usage('storage');
+  /** How many events the CPU has heard of: the ring holds `RING` past them. */
+  const heard = root.createUniform(d.u32);
   const pours = root.createBuffer(Pours).$usage('storage');
   // Water, lava, heat and churn by slot, followed by the shelf overflow flag in z.
   const depths = root.createBuffer(d.arrayOf(d.vec4f, VOLUME * VOLUME + 1)).$usage('storage');
@@ -1155,6 +1185,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }),
   });
 
+  /** How fast all of a column's water moves, in cells a second along x and z, falls and all, as what carries a swimmer. */
+  const currentOf = (slot: number) => {
+    'use gpu';
+    return (held.$.columns[slot].kept.xz - held.$.columns[slot].kept.yw) / std.max(held.$.columns[slot].water, FILM);
+  };
   /** Copies the depths and grounds of the columns about the probed column for the CPU to read back. */
   const probe = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [PROBED, PROBED], in: { id: d.builtin.localInvocationId } })(({ id }) => {
@@ -1168,8 +1203,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       else probed.$[at] = d.vec4f(-1, 0, 0, 0);
       if (id.x < d.u32(PROBED / 2)) {
         const pair = corner + d.vec2i(d.i32(id.x * 2), d.i32(id.y));
-        const first = std.select(d.vec2f(), held.$.columns[slotOf(pair)].drift, within(pair - cornerOf()));
-        const second = std.select(d.vec2f(), held.$.columns[slotOf(pair + d.vec2i(1, 0))].drift, within(pair + d.vec2i(1, 0) - cornerOf()));
+        const first = std.select(d.vec2f(), currentOf(slotOf(pair)), within(pair - cornerOf()));
+        const second = std.select(d.vec2f(), currentOf(slotOf(pair + d.vec2i(1, 0))), within(pair + d.vec2i(1, 0) - cornerOf()));
         probed.$[d.u32(1 + PROBED * PROBED) + id.y * d.u32(PROBED / 2) + id.x] = d.vec4f(first, second);
       }
       if (id.x < SHELVED && id.y < SHELVED) {
@@ -1323,10 +1358,25 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }),
   });
 
-  /** Tells the CPU of a cell of glass or rock, or a burned column. */
-  const tell = (at: d.v3i, kind: number) => {
+  /**
+   * Takes `count` slots in a row of the ring the CPU reads, the first's number, or `NO_ROOM` where
+   * they would reach an event the CPU has not heard of yet.
+   */
+  const reserve = (count: number) => {
     'use gpu';
-    const n = std.atomicAdd(told.$.written, 1);
+    let first = std.atomicLoad(told.$.written);
+    for (let tries = 0; tries < TRIES; tries++) {
+      if (first + count - heard.$ > RING) break;
+      const taken = std.atomicCompareExchangeWeak(told.$.written, first, first + count);
+      if (taken.exchanged) return first;
+      first = taken.old_value;
+    }
+    std.atomicAdd(told.$.waited, 1);
+    return d.u32(NO_ROOM);
+  };
+  /** Tells the CPU, in slot `n` of the ring, of a cell of glass or rock, or a burned column. */
+  const tell = (n: number, at: d.v3i, kind: number) => {
+    'use gpu';
     told.$.items[n % RING] = d.vec4i(at, kind);
   };
 
@@ -1344,10 +1394,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const ground = groundAt(thread.zw);
       // What crosses each side as the spaces past it take it; past the window's edge, all of it
       let sent = d.vec4f(here.waterOut);
+      // and the share of it that leaves over an open side, falling from the column's ground
+      let leaves = d.vec4f();
+      const own = d.vec2f(ground + here.lava, ground + here.lava + here.water);
       for (let side = 0; side < 4; side++) {
         const next = thread.zw + SIDES.$[side];
         if (!within(next)) continue;
-        sent = std.select(sent, d.vec4f(sentOf(slot, ground, 0, side, slotOf(thread.xy + SIDES.$[side]), groundAt(next))), sideOf(side));
+        const there = slotOf(thread.xy + SIDES.$[side]);
+        sent = std.select(sent, d.vec4f(sentOf(slot, ground, 0, side, there, groundAt(next))), sideOf(side));
+        const beside = d.vec2f(groundAt(next), cell.$.columns[there].top);
+        if (beside.y < own.y) leaves = std.select(leaves, d.vec4f(1 - edgeOf(own, beside).joined), sideOf(side));
       }
       let water = here.water - paced.$.step * std.dot(sent, d.vec4f(1));
       let lava = here.lava - paced.$.step * std.dot(here.lavaOut, d.vec4f(1));
@@ -1404,24 +1460,32 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         rock += set;
         water = std.max(water - set * BOILS, 0);
       }
-      if (rock >= 1) {
-        tell(d.vec3i(thread.x, d.i32(ground + built), thread.y), Event.glass);
+      // A whole cell of rock sets to glass; lava cooled to set turns to rock, a cell for each whole
+      // cell of it, a thin sheet the ground's top; hot lava burns the column. Each is told of, so
+      // the column takes room for all it tells first, or waits a step for it
+      const glass = rock >= 1;
+      const cools = lava > WET && melt < SOLID;
+      const cells = d.i32(lava + 0.5);
+      const burns = !cools && lava > BURNS.deep && melt > BURNS.hot && (flags & BURNT) === 0;
+      const tells = std.select(d.u32(0), d.u32(1), glass) + std.select(d.u32(0), std.select(d.u32(std.min(cells, 4)), d.u32(1), cells === 0), cools) + std.select(d.u32(0), d.u32(1), burns);
+      let n = d.u32(0);
+      if (tells > 0) n = reserve(tells);
+      if (n !== NO_ROOM && glass) {
+        tell(n, d.vec3i(thread.x, d.i32(ground + built), thread.y), Event.glass);
+        n++;
         rock -= 1;
         built += 1;
       }
-      // Lava cooled to set turns to rock: a cell for each whole cell of it, a thin sheet the
-      // ground's top
-      if (lava > WET && melt < SOLID) {
-        const cells = d.i32(lava + 0.5);
-        if (cells === 0) tell(d.vec3i(thread.x, d.i32(ground + built) - 1, thread.y), Event.cool);
-        for (let up = d.i32(0); up < std.min(cells, 4); up++) tell(d.vec3i(thread.x, d.i32(ground + built) + up, thread.y), Event.cool);
+      if (n !== NO_ROOM && cools) {
+        if (cells === 0) tell(n, d.vec3i(thread.x, d.i32(ground + built) - 1, thread.y), Event.cool);
+        for (let up = d.i32(0); up < std.min(cells, 4); up++) tell(n + d.u32(up), d.vec3i(thread.x, d.i32(ground + built) + up, thread.y), Event.cool);
         built += d.f32(cells);
         lava = 0;
         melt = 0;
         embers = 1;
       }
-      if (lava > BURNS.deep && melt > BURNS.hot && (flags & BURNT) === 0) {
-        tell(d.vec3i(thread.x, d.i32(ground), thread.y), Event.burn);
+      if (n !== NO_ROOM && burns) {
+        tell(n, d.vec3i(thread.x, d.i32(ground), thread.y), Event.burn);
         flags |= BURNT;
       }
       cell.$.columns[slot].water = water;
@@ -1434,7 +1498,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       cell.$.columns[slot].melt = melt;
       cell.$.columns[slot].embers = embers;
       std.textureStore(warming.$, id.xy, d.vec4f(here.glow, ground + lava, 0, 1));
-      cell.$.columns[slot].drift = (sent.xz - sent.yw) / std.max(water, 0.25);
+      const runs = sent * (d.vec4f(1) - leaves);
+      cell.$.columns[slot].drift = (runs.xz - runs.yw) / std.max(water, FILM);
       cell.$.columns[slot].churn = std.mix(here.churn, falling, 1 - lasting(1 - CHURNS.follows));
       cell.$.columns[slot].kept = d.vec4f(sent);
       cell.$.columns[slot].before = d.vec2f(here.water, here.lava);
@@ -1834,8 +1899,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const gap = farGapOf(there, beside.y, j, true);
       if (gap.x <= floor && gap.y > floor) landing = d.vec2f(gap.z, gap.y);
     }
-    if (landing.y <= floor || floor - landing.x <= FALL || std.min(records.ceilingOf(record), landing.y) <= lip) return d.vec4f();
-    return d.vec4f(lip, landing.x, flux, std.select(d.f32(-1), d.f32(1), side === 0 || side === 2));
+    const edge = edgeOf(d.vec2f(floor, lip), d.vec2f(landing.x));
+    if (landing.y <= floor || edge.kind !== Edge.open || std.min(records.ceilingOf(record), landing.y) <= lip) return d.vec4f();
+    return d.vec4f(edge.lip, edge.foot, flux, std.select(d.f32(-1), d.f32(1), side === 0 || side === 2));
   };
 
   /**
@@ -1914,71 +1980,89 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
 
   /**
-   * Whether fluid standing at `surface` over `ground` joins a quad whose own surface stands a
-   * fall's height under `under`: it stands no higher, or, for water, the quad's own surface stands
-   * over that ground, so the quad is a fall's lip over it. A slope down one body is not a lip.
+   * The ground a wet cell of the levels' maps holds its water on: the highest top of its runs at or
+   * under `surface`, not a roof over it, or its column's height.
    */
-  const joins = (surface: number, ground: number, under: number, lava: boolean) => {
+  const groundUnder = (cell: number, surface: number) => {
     'use gpu';
-    return surface <= under || (!lava && under - FALL > ground);
+    let ground = d.f32(heightOf(map.$[cell]));
+    const block = map.$[HANDLES + cell];
+    if (block === 0) return ground;
+    const count = map.$[block] & 0xffff;
+    for (let i = d.u32(0); i < count; i++) {
+      const top = d.f32(topOf(map.$[block + 1 + i]));
+      if (top <= surface) ground = top;
+    }
+    return ground;
   };
 
   /**
-   * About a corner where four columns meet, the highest surface of the fluid over those that hold
-   * it, so water spills over a step's lip rather than dipping under it, their mean depth, water's
-   * drift and churn or lava's heat, and how many hold it. Water joins as `joins` says, and water
-   * that joins the water joined joins too, so every quad of one body of water meets the corner at
-   * one height, also where the ground steps under it. Past the window's edge the far water, as
-   * level 0 lays it, counts towards the highest and how many, so the window's edge meets the far
-   * water's tops.
+   * About a corner where four columns meet, the height a quad over a column whose water stands on
+   * `own.x` up to `own.y` meets it at, the mean depth, water's drift and churn or lava's heat of
+   * the fluid it joins there, and how much of it it joins. Lava's quads all meet at the highest
+   * lava. Water rises to each column's as the side between them is, by `edgeOf`: wholly to a lower
+   * top or up a submerged side, partly over the hand-over, not at all up an open side, where a fall
+   * carries the water down instead. It rises in turn to what those columns' water rises to, so
+   * every quad of one body of water meets the corner at one height, also where the ground steps
+   * under it. Past the window's edge the far water, as level 0 lays it, joins by the same rule,
+   * so the window's edge meets the far water's tops.
    */
-  const aroundCorner = (corner: d.v2i, lava: boolean, under: number) => {
+  const aroundCorner = (corner: d.v2i, lava: boolean, own: d.v2f) => {
     'use gpu';
     let top = d.f32(-1e9);
     let sums = d.vec4f();
     let melt = d.f32(0);
     let wet = d.f32(0);
     let past = d.f32(0);
-    // A column without the fluid stands infinitely high, so it never joins
-    let surfaces = d.vec4f(1e9);
-    let grounds = d.vec4f(1e9);
-    let joined = d.vec4u();
+    // Each column's ground and top, how high its fluid raises the corner and how much of it joins;
+    // a column without the fluid joins none
+    let grounds = d.vec4f();
+    let surfaces = d.vec4f();
+    let heights = d.vec4f(-1e9);
+    let joined = d.vec4f();
     for (let n = 0; n < 4; n++) {
       const column = corner - d.vec2i(n & 1, n >> 1);
       const local = column - cornerOf();
       if (!within(local)) {
         const word = map.$[WATERS + mapped(local)];
-        if (!lava && wetOf(word) && surfaceOf(word) <= under) {
-          top = std.max(top, surfaceOf(word));
-          past += 1;
-        }
+        if (lava || !wetOf(word)) continue;
+        const surface = surfaceOf(word);
+        const rise = riseOf(d.vec2f(groundUnder(mapped(local), surface), surface), own);
+        if (rise.y > 0) top = std.max(top, rise.x);
+        past += rise.y;
         continue;
       }
       const shown = shownAt(slotOf(column));
       if (std.select(shown.x, shown.y, lava) <= WET) continue;
       grounds[n] = groundAt(local) + shown.y;
       surfaces[n] = grounds[n] + std.select(shown.x, d.f32(0), lava);
-      joined[n] = std.select(d.u32(0), d.u32(1), joins(surfaces[n], grounds[n], under, lava));
+      const rise = std.select(riseOf(d.vec2f(grounds[n], surfaces[n]), own), d.vec2f(surfaces[n], 1), lava);
+      heights[n] = rise.x;
+      joined[n] = rise.y;
     }
-    // A chain through four columns is at most three joins long
+    // A chain through four columns is at most three sides long
     for (let link = 0; link < 3 && !lava; link++) {
       for (let n = 0; n < 4; n++) {
         for (let m = 0; m < 4; m++) {
-          if (joined[m] === 1 && joins(surfaces[n], grounds[n], surfaces[m] + FALL, lava)) joined[n] = 1;
+          if (joined[m] <= 0 || joined[n] >= 1 || surfaces[n] <= surfaces[m]) continue;
+          const edge = edgeOf(d.vec2f(grounds[n], surfaces[n]), d.vec2f(grounds[m], surfaces[m]));
+          // As far up as the side lets it, and no further than the column it rises through is joined
+          heights[n] = std.max(heights[n], std.mix(heights[m], surfaces[n], joined[m] * edge.joined));
+          joined[n] = std.max(joined[n], joined[m] * edge.joined);
         }
       }
     }
     for (let n = 0; n < 4; n++) {
-      if (joined[n] === 0) continue;
+      if (joined[n] <= 0) continue;
       const slot = slotOf(corner - d.vec2i(n & 1, n >> 1));
       const there = held.$.columns[slot];
       const shown = shownAt(slot);
-      top = std.max(top, surfaces[n]);
-      sums += d.vec4f(std.select(shown.x, shown.y, lava), there.churn, there.drift);
-      melt += there.melt;
-      wet += 1;
+      top = std.max(top, heights[n]);
+      sums += d.vec4f(std.select(shown.x, shown.y, lava), there.churn, there.drift) * joined[n];
+      melt += there.melt * joined[n];
+      wet += joined[n];
     }
-    const mean = 1 / std.max(wet, 1);
+    const mean = 1 / std.max(wet, 1e-4);
     return Around({ top, deep: sums.x * mean, churn: sums.y * mean, drift: sums.zw * mean, melt: melt * mean, wet: wet + past });
   };
 
@@ -1997,14 +2081,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     'use gpu';
     const corner = quadOf(vertexIndex, false);
     if (corner.z === 0) return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0 });
-    const own = columnAt(corner.xy - QUAD.$[vertexIndex % 6]);
-    // Surfaces a fall's height over this column's are a fall's foot or lip: the water does not join them
-    const under = own.x + own.y + own.z + FALL;
-    const here = aroundCorner(corner.xy, false, under);
+    const column = columnAt(corner.xy - QUAD.$[vertexIndex % 6]);
+    const own = d.vec2f(column.x + column.z, column.x + column.y + column.z);
+    const here = aroundCorner(corner.xy, false, own);
     let heights = d.vec4f();
     for (let side = 0; side < 4; side++) {
-      const there = aroundCorner(corner.xy + SIDES.$[side], false, under);
-      heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.select(here.top, there.top, there.wet > 0);
+      const there = aroundCorner(corner.xy + SIDES.$[side], false, own);
+      heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.mix(here.top, there.top, std.min(there.wet, 1));
     }
     const world = d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y));
     const view = cameras.current.$;
@@ -2031,11 +2114,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     const column = d.vec2i(std.floor(xz));
     const own = columnAt(column);
     if (own.x < 0 || own.y <= WET) return d.f32(-1e9);
-    const under = own.x + own.y + own.z + FALL;
-    const low = aroundCorner(column, false, under).top;
-    const across = aroundCorner(column + d.vec2i(1, 0), false, under).top;
-    const along = aroundCorner(column + d.vec2i(0, 1), false, under).top;
-    const high = aroundCorner(column + d.vec2i(1, 1), false, under).top;
+    const water = d.vec2f(own.x + own.z, own.x + own.y + own.z);
+    const low = aroundCorner(column, false, water).top;
+    const across = aroundCorner(column + d.vec2i(1, 0), false, water).top;
+    const along = aroundCorner(column + d.vec2i(0, 1), false, water).top;
+    const high = aroundCorner(column + d.vec2i(1, 1), false, water).top;
     // The quad's two triangles meet along the diagonal from its +x corner to its +z corner
     const f = xz - d.vec2f(column);
     if (f.x + f.y < 1) return low + (across - low) * f.x + (along - low) * f.y;
@@ -2058,16 +2141,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
 
   /**
-   * About a corner where four columns meet, the highest surface of the water in the spaces open to
-   * a space on `floor` with its surface at `surface`, the ground's and the others', their mean depth
-   * and drift, and how many hold water. A space is open to it where its ceiling lies over `floor`.
-   * As `aroundCorner` joins the water over the ground, water standing a fall's height over
-   * `surface` is left out unless `surface` stands over that water's floor, so water stepping down
-   * from space to space meets at the steps rather than lying flat in each column.
+   * About a corner where four columns meet, the height a quad over the space on `floor` with its
+   * surface at `surface` meets it at, of the water in the spaces open to it, the ground's and the
+   * others', their mean depth and drift, and how much of them it joins. A space is open to it where
+   * its ceiling lies over `floor`, and it joins their water as `aroundCorner` joins the window's,
+   * by the side between them, so water stepping down from space to space meets at the steps
+   * rather than lying flat in each column.
    */
   const aroundShelf = (corner: d.v2i, floor: number, surface: number) => {
     'use gpu';
-    const under = surface + FALL;
+    const own = d.vec2f(floor, surface);
     let top = d.f32(-1e9);
     let sums = d.vec3f();
     let wet = d.f32(0);
@@ -2078,21 +2161,23 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const there = held.$.columns[slotOf(column)];
       const shown = shownAt(slotOf(column));
       const ground = groundAt(local) + shown.y;
-      if (shown.x > WET && there.ceiling > floor && (ground + shown.x <= under || surface > ground)) {
-        top = std.max(top, ground + shown.x);
-        sums += d.vec3f(shown.x, there.drift);
-        wet += 1;
+      if (shown.x > WET && there.ceiling > floor) {
+        const rise = riseOf(d.vec2f(ground, ground + shown.x), own);
+        if (rise.y > 0) top = std.max(top, rise.x);
+        sums += d.vec3f(shown.x, there.drift) * rise.y;
+        wet += rise.y;
       }
       const shelves = shelvesOf(column);
       for (let k = d.u32(0); k < shelves.y; k++) {
         const space = shelfAt(shelves.x + k);
-        if (space.water <= WET || space.ceiling <= floor || (space.floor + space.water > under && surface <= space.floor)) continue;
-        top = std.max(top, space.floor + space.water);
-        sums += d.vec3f(space.water, (space.kept.xz - space.kept.yw) / std.max(space.water, 0.25));
-        wet += 1;
+        if (space.water <= WET || space.ceiling <= floor) continue;
+        const rise = riseOf(d.vec2f(space.floor, space.floor + space.water), own);
+        if (rise.y > 0) top = std.max(top, rise.x);
+        sums += d.vec3f(space.water, (space.kept.xz - space.kept.yw) / std.max(space.water, FILM)) * rise.y;
+        wet += rise.y;
       }
     }
-    const mean = 1 / std.max(wet, 1);
+    const mean = 1 / std.max(wet, 1e-4);
     return Around({ top, deep: sums.x * mean, churn: 0, drift: sums.yz * mean, melt: 0, wet });
   };
 
@@ -2107,7 +2192,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     let heights = d.vec4f();
     for (let side = 0; side < 4; side++) {
       const there = aroundShelf(corner + SIDES.$[side], space.floor, surface);
-      heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.select(here.top, there.top, there.wet > 0);
+      heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.mix(here.top, there.top, std.min(there.wet, 1));
     }
     const world = d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y));
     const view = cameras.current.$;
@@ -2126,7 +2211,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     'use gpu';
     const corner = quadOf(vertexIndex, true);
     if (corner.z === 0) return Flow({ position: NOWHERE, world: d.vec3f(), near: d.vec3f(), melt: 0 });
-    const around = aroundCorner(corner.xy, true, d.f32(1e9));
+    const around = aroundCorner(corner.xy, true, d.vec2f(1e9));
     const world = d.vec3f(d.f32(corner.x), around.top, d.f32(corner.y));
     const view = cameras.current.$;
     return Flow({ position: view.viewProjection * d.vec4f(world, 1), world, near: world - view.position, melt: around.melt });
@@ -2160,8 +2245,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return Seen({ color: d.vec4f(shading.shade(material, shading.pointAt(flow.world, std.faceForward(normal, std.neg(normal), flow.near))), 1) });
   };
 
-  /** The events read so far and the last depths and probe the CPU adopted. */
+  /** The events read so far, the times a column waited for room in their ring, and the last depths and probe the CPU adopted. */
   let seen = 0;
+  let waited = 0;
   let read: Float32Array | undefined;
   let near: Float32Array | undefined;
   const eventCopies = Array.from({ length: 2 }, () => new Int32Array(d.sizeOf(events.dataType) / 4));
@@ -2544,6 +2630,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     placeAt,
     placeBeside,
     groundOf,
+    groundUnder,
     sentFrom,
     /** How many steps the water takes in each 60th of a second, from the next frame: more move it in smaller strides, at the same pace. */
     get steps() {
@@ -2581,7 +2668,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }),
     /**
      * The surface of the water a world column of the window holds about height `y`, in its highest
-     * space whose floor lies within half a cell under `y`, the ground's under all; -1e9 where that
+     * space whose floor lies within half a cell under `y`, the ground's among them; -1e9 where that
      * space is dry, closes under `y` or the column lies past the window.
      */
     waterBy: (column: d.v2i, y: number) => {
@@ -2591,7 +2678,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const there = held.$.columns[slotOf(column)];
       const shown = shownAt(slotOf(column));
       const ground = groundAt(local) + shown.y;
-      let found = d.vec3f(ground, there.ceiling, shown.x);
+      // A space under the ground's, a cave under a lake's bed, holds water the ground's never reaches
+      let found = d.vec3f(-1e9, 0, 0);
+      if (ground - 0.5 <= y) found = d.vec3f(ground, there.ceiling, shown.x);
       const shelves = shelvesOf(column);
       for (let k = d.u32(0); k < shelves.y; k++) {
         const space = shelfAt(shelves.x + k);
@@ -2681,6 +2770,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      * The tiles given their own water so far and those refused it with the pools full; those woken,
      * put to sleep and whose slots went back; those awake and stepping now, and waiting.
      */
+    /** The events handed to the CPU so far, and the times a column waited a step for room to tell of its own, as last read. */
+    get events() {
+      return { heard: seen, waited };
+    },
     get pooled() {
       return { ...stats, waiting: queue.size };
     },
@@ -2772,12 +2865,15 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     record(frame: Frame, told: (kind: number, x: number, y: number, z: number) => void, x: number, z: number, mapChanged: boolean) {
       const bytes = eventReader.take();
       if (bytes) {
-        const written = bytes[0]!;
-        for (let n = Math.max(seen, written - RING); n < written; n++) {
+        // The ring never runs past the events heard of, so every one since is still in it
+        const written = bytes[0]! >>> 0;
+        for (let n = seen; n < written; n++) {
           const at = 4 + (n % RING) * 4;
           told(bytes[at + 3]!, bytes[at]!, bytes[at + 1]!, bytes[at + 2]!);
         }
+        if (written !== seen) heard.write(written);
         seen = written;
+        waited = bytes[1]! >>> 0;
       }
       const taken = depthReader.take();
       if (taken) {

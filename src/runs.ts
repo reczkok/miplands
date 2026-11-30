@@ -28,37 +28,33 @@ export const underKindOf = (run: number) => {
 /**
  * A list of runs lives in a block of the arena: a header, its count in 16 bits and its block's
  * class over them, then its runs from the lowest up. A block of class `c` holds `4 << c` words.
- * Each class has its own blocks and a stack of the free ones.
+ * Each class has its own blocks and a stack of the free ones. The blocks given back wait for the
+ * next recycle in a list with room for every block, so however many go back none is lost.
  */
 const BLOCKS = [1 << 19, 1 << 18, 1 << 16, 1 << 14, 1 << 12, 1 << 10, 1 << 9, 1 << 8, 1 << 7, 1 << 6];
-/** Blocks given back, at most, between two recycles. */
-const FREEABLE = 1 << 18;
 
-/** How a store's arena is cut: how many blocks of each class, and how many may be given back between two recycles. */
+/** How a store's arena is cut: how many blocks of each class. */
 interface Shape {
   readonly blocks?: readonly number[];
-  readonly freeable?: number;
 }
-const sizesOf = ({ blocks = BLOCKS, freeable = FREEABLE }: Shape) => ({
+const sizesOf = ({ blocks = BLOCKS }: Shape) => ({
   blocks,
-  freeable,
   stacked: blocks.reduce((sum, n) => sum + n, 0),
   arena: blocks.reduce((sum, n, c) => sum + n * (4 << c), 0),
 });
 
-/** The words a store whose `count` handles start at word `at` reaches to in its buffer. */
+/** The words a store whose `count` handles start at word `at` reaches to in its buffer: the handles, the stacks, the blocks given back and the arena. */
 export const wordsFor = (at: number, count: number, shape: Shape = {}) => {
-  const { freeable, stacked, arena } = sizesOf(shape);
-  return at + count + stacked + freeable + arena;
+  const { stacked, arena } = sizesOf(shape);
+  return at + count + 2 * stacked + arena;
 };
 
-/** The tops of the classes' stacks, then blocks given back to recycle, lists that found no block, and blocks given back past the freeable. */
+/** The tops of the classes' stacks, then the blocks given back to recycle, and the lists that found no block. */
 export const heapOf = (classes: number) =>
   d.struct({
     tops: d.arrayOf(d.atomic(d.i32), classes),
     freed: d.atomic(d.u32),
     failed: d.atomic(d.u32),
-    lost: d.atomic(d.u32),
   });
 
 type Words = { $: number[] } | TgpuMutable<d.WgslArray<d.U32>>;
@@ -100,12 +96,12 @@ export function create(
   count: number,
   { counters, heap: heapAt = 0, words: wordsAt = 0, ...shape }: Shape & Partial<Within> = {},
 ): Runs | Store {
-  const { blocks, freeable, stacked } = sizesOf(shape);
+  const { blocks, stacked } = sizesOf(shape);
   const CLASSES = blocks.length;
   const FREED = at + count + stacked;
   const stackAt: number[] = [];
   const firsts: number[] = [];
-  let words = FREED + freeable;
+  let words = FREED + stacked;
   let stacks = at + count;
   for (let c = 0; c < CLASSES; c++) {
     stackAt.push(stacks);
@@ -120,13 +116,13 @@ export function create(
   let heap: Store['heap'] | undefined;
   let tally: Counters;
   if (counters) {
-    const first = new Int32Array(CLASSES + 3);
+    const first = new Int32Array(CLASSES + 2);
     first.set(blocks);
     root.device.queue.writeBuffer(raw, heapAt, first);
     tally = counters;
   } else {
     heap = root.createBuffer(heapOf(CLASSES)).$usage('storage');
-    heap.write({ tops: [...blocks], freed: 0, failed: 0, lost: 0 });
+    heap.write({ tops: [...blocks], freed: 0, failed: 0 });
     tally = heap.as('mutable');
   }
   const STACK_AT = tgpu.const(d.arrayOf(d.u32, CLASSES), stackAt);
@@ -152,13 +148,11 @@ export function create(
     std.atomicAdd(tally.$.failed, 1);
     return d.u32(0);
   };
-  /** Gives a block back, for the next `recycle` to free; 0 is none. */
+  /** Gives a block back, for the next `recycle` to free; 0 is none. A block goes back once, so the list has room. */
   const give = (block: number) => {
     'use gpu';
     if (block === 0) return;
-    const at = std.atomicAdd(tally.$.freed, 1);
-    if (at < freeable) runs.$[FREED + at] = block;
-    else std.atomicAdd(tally.$.lost, 1);
+    runs.$[FREED + std.atomicAdd(tally.$.freed, 1)] = block;
   };
 
   /** Puts the blocks given back on their classes' stacks, in one workgroup. */
@@ -168,7 +162,7 @@ export function create(
       in: { lid: d.builtin.localInvocationIndex },
     })(({ lid }) => {
       'use gpu';
-      const given = std.min(std.atomicLoad(tally.$.freed), freeable);
+      const given = std.atomicLoad(tally.$.freed);
       for (let i = lid; i < given; i += 256) {
         const block = runs.$[FREED + i];
         const c = runs.$[block] >>> 16;

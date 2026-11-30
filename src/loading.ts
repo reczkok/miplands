@@ -268,8 +268,9 @@ let pressed = -1;
 plot.addEventListener('pointerdown', (event) => {
   event.preventDefault();
   const n = pointAt(event);
-  if (event.button === 2) return dig(n);
-  if (event.pointerType !== 'touch') return stack(n);
+  // A click digs and a right click stacks, as in the world
+  if (event.button === 2) return stack(n);
+  if (event.pointerType !== 'touch') return dig(n);
   // By touch a tap stacks and a hold digs
   pressed = n;
   held = setTimeout(() => {

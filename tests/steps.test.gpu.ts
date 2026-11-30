@@ -1,6 +1,6 @@
 import { d, std, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
-import { FALL } from '../src/falls.ts';
+import { Edge, edgeOf } from '../src/edges.ts';
 import { WET } from '../src/fluid.ts';
 import { SPAWN } from '../src/scene.ts';
 import { cornersBench } from './bench.ts';
@@ -10,8 +10,8 @@ const SIDES = tgpu.const(d.arrayOf(d.vec2f, 2), [d.vec2f(1, 0), d.vec2f(0, 1)]);
 
 /**
  * Over the corners bench's rough stone steps, where water runs down ground of three heights
- * about a corner, two neighbouring columns of one body, their surfaces within a fall's height,
- * draw their quads to one height along the edge they share, so no wedge opens between them.
+ * about a corner, two neighbouring columns of one body, the side between them submerged, draw
+ * their quads to one height along the edge they share, so no wedge opens between them.
  */
 it('meets the quads of water over uneven steps at one height on their shared edges', async () => {
   const shot = await stage(320, 180, { upscale: 1, smooth: false, seeded: true });
@@ -40,7 +40,7 @@ it('meets the quads of water over uneven steps at one height on their shared edg
           const side = SIDES.$[s];
           const there = fluid.columnAt(column + d.vec2i(side));
           if (there.x < 0 || there.y <= WET || there.z > 0) continue;
-          if (std.abs(here.x + here.y - there.x - there.y) > FALL) continue;
+          if (edgeOf(d.vec2f(here.x, here.x + here.y), d.vec2f(there.x, there.x + there.y)).kind !== Edge.submerged) continue;
           std.atomicAdd(counts.$[0], 1);
           let gap = d.f32(0);
           for (let t = 0; t < 2; t++) {

@@ -4,29 +4,25 @@ import { d, std, tgpu, type TgpuBuffer, type TgpuRoot, type TgpuUniform, type Un
 import type { Weather } from './sheet.ts';
 import { heightOf, seaOf, surfaceOf, wetOf } from './land.ts';
 import { VIEW } from './reach.ts';
-import { HANDLES, LEVELS, levelReach, MARGIN, octaveOf, SHELVES, SPAN, STRIP, WATERS, WETS, type Terrain } from './terrain.ts';
-import { topOf } from './runs.ts';
+import { LEVELS, levelReach, MARGIN, octaveOf, SHELVES, SPAN, STRIP, UNDER_BAND, WATERS, WETS, type Terrain } from './terrain.ts';
 import { LEVEL, NEAR, STOREYS, VOLUME } from './cells.ts';
-import { beds, boxCorners, DEEP, FROTH, lineOf, SHALLOW, Wave, WET, waterline, waveOf, type Fluid } from './fluid.ts';
+import { beds, boxCorners, DEEP, frictionOf, FROTH, lineOf, SHALLOW, Wave, WET, waterline, waveOf, type Fluid } from './fluid.ts';
 import type { Caustics } from './caustics.ts';
 import { cornerOf, FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, smoothedIn, TURNS, turnedIn, type Shown } from './faces.ts';
 import * as fallsOf from './falls.ts';
-import { FALL } from './falls.ts';
-/** Water running this fast, in cells a second, starts to whiten, and its edges foam from this fast. */
-const RUNS = 3;
+import { aerationOf, FILM, riseOf } from './edges.ts';
+/** Running water's edges foam from this fast, in cells a second. */
 const FRONTS = 0.5;
 /**
  * Running water carries its ripples along in two layers half this many seconds apart, each
  * fading out as it drifts too far and back in where it started.
  */
 const CARRIES = 1.2;
-/** A surface this steep falls, white in streaks this many cells across that run down this fast. */
-const FALLS = { from: 0.8, to: 0.5, across: 0.45, runs: 1.6 };
 /**
- * Far water past level 0 joins a higher neighbour as one body only while the neighbour stands less
- * than this many cells a cell over it: a coarser level's ground under a cell that straddles a cliff
- * lies at the cliff's foot, so the test against that ground alone would join water across the
- * cliff. A cell of level 0 is one column, its ground its own, so it joins as the window's do.
+ * Far water past level 0 joins a higher neighbour only while the neighbour stands less than this
+ * many cells a cell over it: a coarser level's ground under a cell that straddles a cliff lies at
+ * the cliff's foot, so the side's edge, taken against that ground alone, would join water across
+ * the cliff. A cell of level 0 is one column, its ground its own, so it joins as the window's do.
  */
 const JOINS = 2;
 
@@ -116,24 +112,41 @@ const seen = (color: d.v3f, moving: number) => {
   return Seen({ color: d.vec4f(std.select(d.vec3f(), std.clamp(color, d.vec3f(), d.vec3f(BRIGHTEST)), kept), moving) });
 };
 const Surface = d.struct({ position: d.vec4f, world: d.vec3f });
-/** Runs of cells listed per level, each a top over at most `RUN` cells whose corners meet as one along x. */
-const TOPS = (1 << 14) * VIEW * VIEW;
-/** Runs listed per level over the water in spaces over the cells' grounds', after the grounds' runs. */
-const SHELF_TOPS = (1 << 12) * VIEW * VIEW;
+/**
+ * The runs the list holds, of every run level, tops and shelves together, in each of its two
+ * halves: three times the most 085101 ever listed at once, about 11 000.
+ */
+const POOL = (1 << 15) * VIEW * VIEW;
+/** The most cells a run covers, a top whose corners meet as one along x or a shelf's. */
 const RUN = 32 * VIEW;
 /**
- * A run of cells along x that hold water, from its first cell's corner: how many cells, the lowest
- * ground under it, and the heights its top's corners meet the tops beside it at, at its low then
- * high x, along its low z then its high z.
+ * A run of cells along x that hold water, from its first cell's corner: its `kind`, as `kindOf`
+ * reads it, the lowest ground under it, and the heights its top's corners meet the tops beside it
+ * at, at its low then high x, along its low z then its high z. A shelf's bed is its floor and its
+ * corners its surface.
  */
-const Run = d.struct({ x: d.i32, z: d.i32, length: d.u32, bed: d.f32, corners: d.vec4f });
+const Run = d.struct({ x: d.i32, z: d.i32, kind: d.u32, bed: d.f32, corners: d.vec4f });
+/** The fields of a run's `kind` word: its cells in the low bits, its level from bit `levelAt`, and the `shelf` bit. */
+export const RUN_FIELDS = { cells: 0xffff, levelAt: 16, levels: 0xff, shelf: 1 << 24 } as const;
+/** What a run's `kind` word holds: how many cells it covers, its level, and whether it stands on a space other than its cells' grounds'. */
+export const RunKind = d.struct({ cells: d.u32, level: d.u32, shelf: d.bool });
+/** A run's `kind` word, of `cells` cells at `level`, a shelf's or a ground's. */
+export const kindWord = (cells: number, level: number, shelf: boolean) => {
+  'use gpu';
+  return d.u32(cells) | (d.u32(level) << RUN_FIELDS.levelAt) | std.select(d.u32(0), d.u32(RUN_FIELDS.shelf), shelf);
+};
+/** What a run's `kind` word holds. */
+export const kindOf = (word: number) => {
+  'use gpu';
+  return RunKind({ cells: word & RUN_FIELDS.cells, level: (word >>> RUN_FIELDS.levelAt) & RUN_FIELDS.levels, shelf: (word & RUN_FIELDS.shelf) !== 0 });
+};
 /** What a level's cell holds: whether it is wet and whether with the sea, its surface, and the ground the land draws there. */
 const Held = d.struct({ wet: d.bool, sea: d.bool, surface: d.f32, ground: d.f32 });
 /** The four cells beside one. */
 const BESIDE = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(-1, 0), d.vec2i(1, 0), d.vec2i(0, -1), d.vec2i(0, 1)]);
 /** A run's top and the four sides that stand from it, six vertices each. */
 const FACES = 5;
-/** A level's draw of its runs, `FACES` quads each, and how many runs it has had no room to list. */
+/** A draw of chunks or of runs, `FACES` quads each, and how many runs it has had no room to list. */
 const Draw = d.struct({ vertexCount: d.atomic(d.u32), instanceCount: d.u32, firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32) });
 const DRAW = d.sizeOf(Draw);
 /**
@@ -147,25 +160,20 @@ const CHUNKS = (SPAN / CHUNK) ** 2;
 /** A cell's top and its two sides that may face the eye, six vertices each. */
 const CELL = 18;
 const CHUNK_VERTICES = CHUNK * CHUNK * CELL;
-/** The vertices of a chunked level's draw, and where the runs' start. */
+/** The vertices of a chunked level's draw, and where the runs' start, a run's `FACES` quads each. */
 const CHUNKED_VERTICES = CHUNKS * CHUNK_VERTICES;
 const RUNS_FROM = CHUNKED * CHUNKED_VERTICES;
-const SHELVES_FROM = RUNS_FROM + LEVELS * TOPS * FACES * 6;
+const RUN_VERTICES = FACES * 6;
 /** A chunk of a level's map that holds boxed cells, by its first cell, with a bit for each of its cells that is boxed. */
 const Chunk = d.struct({ cell: d.vec2i, boxed: d.arrayOf(d.u32, (CHUNK * CHUNK) / 32) });
 /**
- * A strip of a level's map, the rows whose changes the terrain reports together and a chunk's,
- * keeps its runs apart, in room for twice its share of the level's, so a change lists again only
- * the strips it reaches.
+ * The strips of a level's map, the rows whose changes the terrain reports together and a chunk's:
+ * a change lists again only the strips it reaches, and the rest of the list carries over.
  */
 const STRIPS = SPAN / STRIP;
 /** Chunks along a level's map, and the words of a chunk's bits. */
 const CHUNKS_ALONG = SPAN / CHUNK;
 const CHUNK_WORDS = (CHUNK * CHUNK) / 32;
-const STRIP_TOPS = (2 * TOPS) / STRIPS;
-const STRIP_SHELVES = (2 * SHELF_TOPS) / STRIPS;
-/** Where the strips' shelves start after the run levels' tops. */
-const STRIP_SHELVES_FROM = (LEVELS - CHUNKED) * STRIPS * STRIP_TOPS;
 /**
  * A corner of a box, from the eye, with its level, its normal, how deep the water stands under it
  * as the window's corners say it, or -1 where the land's depth says it, and, on a side, the way it faces.
@@ -277,10 +285,12 @@ export function create(
 ) {
   const map = terrain.maps.as('readonly');
   const { where } = terrain;
-  const runs = root.createBuffer(d.arrayOf(Run, LEVELS * (TOPS + SHELF_TOPS))).$usage('storage');
+  /** The run list's two halves: the draw reads one while a listing fills the other from it. */
+  const runs = root.createBuffer(d.arrayOf(Run, 2 * POOL)).$usage('storage');
   const listed = runs.as('readonly');
   const listing = runs.as('mutable');
-  const draws = root.createBuffer(d.arrayOf(Draw, 2 * LEVELS)).$usage('storage', 'indirect');
+  /** Each chunked level's draw, then a draw of each half of the run list. */
+  const draws = root.createBuffer(d.arrayOf(Draw, CHUNKED + 2)).$usage('storage', 'indirect');
   const counts = draws.as('mutable');
   const chunks = root.createBuffer(d.arrayOf(Chunk, CHUNKED * CHUNKS)).$usage('storage');
   const chunked = chunks.as('readonly');
@@ -288,26 +298,41 @@ export function create(
   const stale = root.createUniform(d.u32);
   /** The strips each listing level lists again, `STRIPS` bits a level, two levels a word. */
   const strips = root.createUniform(d.vec4u);
-  /** Each strip's runs, its shelves' and its chunks', kept between listings, and how many runs and shelves it holds. */
-  const stripRuns = root.createBuffer(d.arrayOf(Run, STRIP_SHELVES_FROM + LEVELS * STRIPS * STRIP_SHELVES)).$usage('storage');
+  /** The half of the run list a listing fills. */
+  const filling = root.createUniform(d.u32);
+  /** Each chunk of the chunked levels, in its own place, kept between listings. */
   const stripChunks = root.createBuffer(d.arrayOf(Chunk, CHUNKED * CHUNKS)).$usage('storage');
-  const stripCounts = root.createBuffer(d.arrayOf(d.atomic(d.u32), 2 * LEVELS * STRIPS)).$usage('storage');
-  const stripped = stripRuns.as('mutable');
   const stripping = stripChunks.as('mutable');
-  const stripCount = stripCounts.as('mutable');
   /** Whether a level lists its strip again. */
   const listsStrip = (level: number, strip: number) => {
     'use gpu';
     return ((strips.$[level >>> 1] >>> ((level & 1) * STRIPS + strip)) & 1) !== 0;
   };
+  /**
+   * Puts a run into the half of the list a listing fills, or, where that half is full, counts it
+   * lost: the list's room is the one budget every level's runs share.
+   */
+  const append = (x: number, z: number, kind: number, bed: number, corners: d.v4f) => {
+    'use gpu';
+    const draw = CHUNKED + filling.$;
+    const slot = std.intdiv(std.atomicAdd(counts.$[draw].vertexCount, RUN_VERTICES), RUN_VERTICES);
+    if (slot >= POOL) {
+      std.atomicSub(counts.$[draw].vertexCount, RUN_VERTICES);
+      std.atomicAdd(counts.$[draw].lost, 1);
+      return;
+    }
+    listing.$[filling.$ * POOL + slot] = Run({ x, z, kind, bed, corners });
+  };
   /** How many times the window has stepped, and how many it had when each level was last listed. */
   let stepped = 0;
   const listedAt = Array.from({ length: LEVELS }, () => -1);
+  /** The half of the run list the draws read. */
+  let half = 0;
   draws.write(
-    Array.from({ length: 2 * LEVELS }, (_, level) => ({
+    Array.from({ length: CHUNKED + 2 }, (_, draw) => ({
       vertexCount: 0,
       instanceCount: 1,
-      firstVertex: level >= LEVELS ? SHELVES_FROM + (level - LEVELS) * SHELF_TOPS * FACES * 6 : level < CHUNKED ? level * CHUNKED_VERTICES : RUNS_FROM + level * TOPS * FACES * 6,
+      firstVertex: draw < CHUNKED ? draw * CHUNKED_VERTICES : RUNS_FROM + (draw - CHUNKED) * POOL * RUN_VERTICES,
       firstInstance: 0,
       lost: 0,
     })),
@@ -329,15 +354,7 @@ export function create(
     const word = map.$[WATERS + cell];
     const wet = wetOf(word);
     const surface = surfaceOf(word);
-    let ground = d.f32(heightOf(map.$[cell]));
-    const block = map.$[HANDLES + cell];
-    if (wet && block !== 0) {
-      const count = map.$[block] & 0xffff;
-      for (let i = d.u32(0); i < count; i++) {
-        const top = d.f32(topOf(map.$[block + 1 + i]));
-        if (top <= surface) ground = top;
-      }
-    }
+    const ground = std.select(d.f32(heightOf(map.$[cell])), fluid.groundUnder(cell, surface), wet);
     return Held({ wet, sea: seaOf(word), surface, ground });
   };
   /** How many spaces the wet list at `block` of the maps lists, none where `block` is 0. */
@@ -345,14 +362,20 @@ export function create(
     'use gpu';
     return std.select(std.min((map.$[block] & 0xffff) >>> 1, SHELVES), d.u32(0), block === 0);
   };
+  /** Whether the `i`th space the wet list at `block` lists is a band of caves, under the grounds. */
+  const caveIn = (block: number, i: number) => {
+    'use gpu';
+    return (map.$[block + 1 + i * 2] & UNDER_BAND) !== 0;
+  };
   /** The floor and surface of the `i`th space the wet list at `block` lists. */
   const wetIn = (block: number, i: number) => {
     'use gpu';
-    return d.vec2f(d.f32(map.$[block + 1 + i * 2]), std.bitcastU32toF32(map.$[block + 2 + i * 2]));
+    return d.vec2f(d.f32(map.$[block + 1 + i * 2] & ~d.u32(UNDER_BAND)), std.bitcastU32toF32(map.$[block + 2 + i * 2]));
   };
   /**
-   * The floor and surface of the water in the highest space over the ground's of the cell at an
-   * index of the levels' maps whose floor lies under height `y`, a surface of -1e9 where none does.
+   * The floor and surface of the water in the highest space other than the ground's of the cell at
+   * an index of the levels' maps whose floor lies under height `y`, a surface of -1e9 where none
+   * does. A cave counts only for a `y` under the cell's ground, so what stands over a lake reads the lake.
    */
   const shelfIn = (cell: number, y: number) => {
     'use gpu';
@@ -360,13 +383,13 @@ export function create(
     let shelf = d.vec2f(0, -1e9);
     for (let i = d.u32(0); i < wetsIn(block); i++) {
       const wet = wetIn(block, i);
-      if (wet.x - 0.5 <= y) shelf = d.vec2f(wet);
+      if (wet.x - 0.5 <= y && (!caveIn(block, i) || y < d.f32(heightOf(map.$[cell])) - 0.5)) shelf = d.vec2f(wet);
     }
     return shelf;
   };
   /**
-   * What the cell at an index of the levels' maps holds about height `y`: the water in a space over
-   * its ground's where `y` stands in or over that space, else what `heldIn` gives.
+   * What the cell at an index of the levels' maps holds about height `y`: the water in a space other
+   * than its ground's where `y` stands in or over that space, else what `heldIn` gives.
    */
   const withShelf = (cell: number, shelf: d.v2f) => {
     'use gpu';
@@ -454,45 +477,43 @@ export function create(
     'use gpu';
     return waterIn(level, cell).x;
   };
-  const joinsWater = (held: d.v2f, own: number, under: number, spacing: number, level: number) => {
+  /**
+   * How high a level's corner of a cell whose top is `own` rises towards the water of a cell about
+   * it, its surface and depth, and how much of it it joins, as the window's corners do.
+   */
+  const riseIn = (held: d.v2f, own: number, spacing: number, level: number) => {
     'use gpu';
-    return held.x <= under || (own > held.x - held.y && (level === 0 || held.x - own < JOINS * spacing));
+    if (held.x < -1e8 || (level > 0 && held.x - own >= JOINS * spacing)) return d.vec2f(own, 0);
+    return riseOf(d.vec2f(held.x - held.y, held.x), d.vec2f(own));
   };
   /**
-   * About a corner of a level's cells, as the window's corners take it: the highest surface of the
-   * cells about it that hold water no higher than `under`, or that are one body with the water a
-   * fall's height under it, standing over their ground, their mean depth, and how many they are.
+   * About a corner of a level's cells, as the window's corners take it: the height a cell whose top
+   * is `own` meets it at, the mean depth of the water about it it joins, and how much of it.
    */
-  const aroundAt = (level: number, corner: d.v2i, under: number) => {
+  const aroundAt = (level: number, corner: d.v2i, own: number) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
-    const own = under - FALL * spacing;
     let top = d.f32(-1e9);
     let deep = d.f32(0);
     let wet = d.f32(0);
     for (let n = 0; n < 4; n++) {
       const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
-      if (held.x > -1e8 && joinsWater(held, own, under, spacing, level)) {
-        top = std.max(top, held.x);
-        deep += held.y;
-        wet += 1;
-      }
+      const rise = riseIn(held, own, spacing, level);
+      if (rise.y <= 0) continue;
+      top = std.max(top, rise.x);
+      deep += held.y * rise.y;
+      wet += rise.y;
     }
-    return d.vec3f(top, deep / std.max(wet, 1), wet);
+    return d.vec3f(top, deep / std.max(wet, 1e-4), wet);
   };
-  /**
-   * The height the tops about a corner of a level's cells meet at, as the window's corners do: the
-   * highest surface about it but those a fall's height over `own` whose ground `own` does not
-   * stand over, which a fall joins instead.
-   */
+  /** The height the tops about a corner of a level's cells meet a cell whose top is `own` at, as the window's corners do. */
   const cornerAt = (level: number, corner: d.v2i, own: number) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
-    const under = own + FALL * spacing;
     let top = own;
     for (let n = 0; n < 4; n++) {
-      const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
-      if (joinsWater(held, own, under, spacing, level)) top = std.max(top, held.x);
+      const rise = riseIn(waterIn(level, corner - d.vec2i(n & 1, n >> 1)), own, spacing, level);
+      if (rise.y > 0) top = std.max(top, rise.x);
     }
     return top;
   };
@@ -719,8 +740,8 @@ export function create(
 
   /**
    * The surface over the eye's column: the water the window's column holds, else level 0's word's,
-   * or that of the space over its ground's the eye stands in; none where the eye is under the
-   * column's ground, in a cave under the water.
+   * or that of the space other than its ground's the eye stands in, a cave's under the column's
+   * ground.
    */
   const surfaceOver = (eye: d.v3f) => {
     'use gpu';
@@ -972,35 +993,32 @@ export function create(
       ripples = std.mix(ripples, carried, running);
       broken = std.mix(broken, std.saturate(carried.x * 0.8 + 0.5), running);
     }
-    const slope = ripples * (0.16 * calm);
-    const normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
-    // Foam: a broken rim where the water meets the land, laps that run up the shallows, white
-    // water where it runs fast and along its moving edges, streaks down a fall and the churn
-    // where a fall lands
-    const lap = std.fract(time.$ * 0.22 - ashore * 0.9 + broken * 0.35);
+    // Water whitens with air by the power it spends against its bed, the flux it carries times
+    // the height it loses to friction over a cell
+    const aired = aerationOf(swift * std.max(wave.deep, FILM), frictionOf(wave.deep, swift));
     // Water running fast foams in thin streaks of the falls', laid along its flow, the bed seen
-    // between them, where still water foams in a broken rim and along its edges
+    // between them, where still water foams in a broken rim and along its edges. Its air whitens
+    // that share of it in strands, full white and round as a fall's, that close as it fills
     const sheeting = std.smoothstep(FRONTS, FRONTS * 4, swift);
     let strands = d.f32(1);
-    if (sheeting > 0) strands = std.mix(1, 0.85 * fallsOf.runAt(at.xz, drift, d.f32(0), time.$), sheeting);
+    let white = aired;
+    let ridges = d.vec2f();
+    if (sheeting > 0) {
+      const runs = fallsOf.runAt(at.xz, drift, aired, time.$);
+      strands = std.mix(1, 0.85 * runs.x, sheeting);
+      white = std.mix(aired, runs.y, sheeting);
+      ridges = (d.vec2f(-drift.y, drift.x) / std.max(swift, 1e-3)) * (runs.z * aired * sheeting);
+    }
+    const slope = ripples * (0.16 * calm) + ridges;
+    const normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
+    // Foam: a broken rim where the water meets the land, laps that run up the shallows, white
+    // water where it spends its power and along its moving edges, and the churn where a fall lands
+    const lap = std.fract(time.$ * 0.22 - ashore * 0.9 + broken * 0.35);
     const rim = (1 - std.smoothstep(0.04, 0.3 + broken * 0.3, ashore)) * strands;
     const laps = std.smoothstep(0.82, 0.95, lap) * (1 - std.smoothstep(0.3, 1.8, ashore)) * broken;
-    // Running water whitens as fast as it runs for how deep it is: a pool filling deep runs as fast
-    // as a stream and stays smooth
-    const rushes = swift / std.max(bed, 1);
-    let white = d.f32(0);
-    if (rushes > RUNS * 0.4) white = std.smoothstep(RUNS * 0.4, RUNS * 2, rushes) * strands;
     const fronts = (1 - std.smoothstep(0.2, 1, ashore)) * sheeting * std.mix(broken, strands, sheeting);
-    const steep = std.smoothstep(FALLS.from, FALLS.to, tilt.y);
-    let streaks = d.f32(0);
-    if (steep > 0) {
-      const down = tilt.xz / std.max(std.length(tilt.xz), 1e-4);
-      const streak = perlin2d.sample(d.vec2f(std.dot(at.xz, d.vec2f(-down.y, down.x)) / FALLS.across, at.y * 0.35 + time.$ * FALLS.runs));
-      streaks = steep * (0.3 + 0.7 * std.smoothstep(-0.3, 0.3, streak));
-    }
     const churned = std.smoothstep(CHURNING[0], CHURNING[1], churn) * (0.45 + 0.55 * broken);
-    // A fall's edges are not a shore's: its streaks alone whiten it
-    const shore = std.max(std.saturate(rim + laps + white + fronts + churned) * (1 - steep), streaks) * calm;
+    const shore = std.saturate(rim + laps + white + fronts + churned) * calm;
 
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(bed / 5)), FROTH, shore);
     // Ripples smaller than a pixel would glint on one frame and not the next: they roughen instead,
@@ -1010,8 +1028,8 @@ export function create(
     const smooth = std.mix(0.3, 0.09, calm);
     const rough = std.min(std.sqrt(smooth * smooth + spread * spread), 0.4);
     const material = materials.glossy(body, std.mix(rough, d.f32(0.8), shore));
-    // Falling water is thick with air, too pale to see through far
-    const opacity = std.max(1 - std.exp(-sunk * 0.45), std.max(shore * 0.9, steep * 0.6));
+    // Foam and water thick with air are too pale to see through far
+    const opacity = std.max(1 - std.exp(-sunk * 0.45), shore * 0.9);
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
     const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
     const shaded = std.mix(land, water, covered);
@@ -1095,15 +1113,8 @@ export function create(
           }
           const corners = d.vec4f(first.x, first.y + slope.y * d.f32(length - 1), first.z, first.w + slope.w * d.f32(length - 1));
           const bed = lowestOver(d.i32(level), cell, d.vec2i(d.i32(x + length) - 1, d.i32(id.y)));
-          const at = level * STRIPS + strip;
-          const slot = std.atomicAdd(stripCount.$[at], 1);
-          if (slot >= STRIP_TOPS) {
-            std.atomicSub(stripCount.$[at], 1);
-            std.atomicAdd(counts.$[level].lost, 1);
-            return;
-          }
           const corner = where.$.levels[level].xy + d.vec2i(d.i32(x), d.i32(id.y)) * spacing;
-          stripped.$[(at - CHUNKED * STRIPS) * STRIP_TOPS + slot] = Run({ x: corner.x, z: corner.y, length, bed, corners });
+          append(corner.x, corner.y, kindWord(length, level, false), bed, corners);
         }
         x += length;
       }
@@ -1120,22 +1131,23 @@ export function create(
   };
   /**
    * The space the wet list at `block` lists on the floor of `wet`, a floor and surface, with its
-   * surface within 2/256 of the surface of `wet`; a surface of -1e9 where it lists none.
+   * surface within 2/256 of the surface of `wet`; a surface of -1e9 where it lists none. For a
+   * `cave`, any band of caves with that surface: rock hides the floors, which change cell to cell.
    */
-  const matchIn = (block: number, wet: d.v2f) => {
+  const matchIn = (block: number, wet: d.v2f, cave: boolean) => {
     'use gpu';
     let found = d.vec2f(0, -1e9);
     for (let i = d.u32(0); i < wetsIn(block); i++) {
       const other = wetIn(block, i);
-      if (other.x === wet.x && std.abs(other.y - wet.y) <= 2 / 256) found = d.vec2f(other);
+      if (caveIn(block, i) === cave && (cave || other.x === wet.x) && std.abs(other.y - wet.y) <= 2 / 256) found = d.vec2f(other);
     }
     return found;
   };
   /**
    * Lists, on the levels whose bit `stale` has past the volume's, the runs of cells past the window
-   * that hold water in a space over their grounds', one for each space, each from its first cell to
+   * that hold water in a space other than their grounds', one for each space, each from its first cell to
    * where the floor changes, the surface strays 2/256 from the cell before's or a `RUN`-cell
-   * segment ends.
+   * segment ends; a run of caves keeps on over floors that change, on its first cell's.
    */
   const listShelves = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
@@ -1152,24 +1164,18 @@ export function create(
         const block = shelvesOf(d.i32(level), cell);
         for (let i = d.u32(0); i < wetsIn(block); i++) {
           const first = wetIn(block, i);
-          if (x > start && matchIn(shelvesOf(d.i32(level), cell - d.vec2i(1, 0)), first).y > -1e8) continue;
+          const cave = caveIn(block, i);
+          if (x > start && matchIn(shelvesOf(d.i32(level), cell - d.vec2i(1, 0)), first, cave).y > -1e8) continue;
           let length = d.u32(1);
           let wet = d.vec2f(first);
           while (x + length < end) {
-            const next = matchIn(shelvesOf(d.i32(level), cell + d.vec2i(d.i32(length), 0)), wet);
+            const next = matchIn(shelvesOf(d.i32(level), cell + d.vec2i(d.i32(length), 0)), wet, cave);
             if (next.y < -1e8) break;
             wet = d.vec2f(next);
             length++;
           }
-          const at = (LEVELS + level) * STRIPS + strip;
-          const slot = std.atomicAdd(stripCount.$[at], 1);
-          if (slot >= STRIP_SHELVES) {
-            std.atomicSub(stripCount.$[at], 1);
-            std.atomicAdd(counts.$[LEVELS + level].lost, 1);
-            return;
-          }
           const corner = where.$.levels[level].xy + cell * spacing;
-          stripped.$[STRIP_SHELVES_FROM + (level * STRIPS + strip) * STRIP_SHELVES + slot] = Run({ x: corner.x, z: corner.y, length, bed: first.x, corners: d.vec4f(first.y) });
+          append(corner.x, corner.y, kindWord(length, level, true), first.x, d.vec4f(first.y));
         }
       }
     }),
@@ -1194,54 +1200,40 @@ export function create(
     }),
   });
 
-  /** Empties the strips a listing level lists again, before they list. */
-  const clearStrips = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [2 * LEVELS * STRIPS], in: { lid: d.builtin.localInvocationIndex } })(({ lid }) => {
+  /**
+   * Carries into the half of the run list a listing fills each run of the other half whose strip
+   * its level does not list again. A run whose row lies off its level's map no longer draws.
+   */
+  const carry = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      const level = std.intdiv(lid, STRIPS) % LEVELS;
-      if (((stale.$ >>> (level + 1)) & 1) !== 0 && listsStrip(level, lid % STRIPS)) std.atomicStore(stripCount.$[lid], 0);
+      const from = 1 - filling.$;
+      if (id.x >= std.intdiv(std.atomicLoad(counts.$[CHUNKED + from].vertexCount), RUN_VERTICES)) return;
+      const run = Run(listing.$[from * POOL + id.x]);
+      const kind = kindOf(run.kind);
+      const row = (run.z - where.$.levels[kind.level].y) >> kind.level;
+      if (row < 0 || row >= SPAN) return;
+      if (((stale.$ >>> (kind.level + 1)) & 1) !== 0 && listsStrip(kind.level, std.intdiv(d.u32(row), STRIP))) return;
+      append(run.x, run.z, run.kind, run.bed, run.corners);
     }),
   });
 
   /**
-   * Gathers a listing level's strips, a workgroup to a strip of a draw, into the lists its draws
-   * read, each strip's runs after the strips before it, and its chunks that hold boxed cells.
+   * Gathers a listing chunked level's chunks that hold boxed cells, a workgroup to a strip of
+   * them, into the list its draw reads. Every chunk has its place, so none goes unlisted.
    */
-  const gather = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [64], in: { group: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ group, lid }) => {
+  const gatherChunks = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [CHUNKS_ALONG], in: { group: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ group, lid }) => {
       'use gpu';
       const strip = group.x;
-      const draw = group.y;
-      const level = draw % LEVELS;
+      const level = group.y;
       if (((stale.$ >>> (level + 1)) & 1) === 0) return;
-      if (draw < CHUNKED) {
-        if (lid >= CHUNKS_ALONG) return;
-        const chunk = stripping.$[level * CHUNKS + strip * CHUNKS_ALONG + lid];
-        let any = false;
-        for (let n = 0; n < CHUNK_WORDS; n++) if (chunk.boxed[n] !== 0) any = true;
-        if (!any) return;
-        const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, CHUNK_VERTICES), CHUNK_VERTICES);
-        if (slot >= CHUNKS) {
-          std.atomicSub(counts.$[level].vertexCount, CHUNK_VERTICES);
-          return;
-        }
-        chunking.$[level * CHUNKS + slot] = Chunk(chunk);
-        return;
-      }
-      const shelves = draw >= LEVELS;
-      const room = std.select(d.u32(STRIP_TOPS), d.u32(STRIP_SHELVES), shelves);
-      const first = draw * STRIPS;
-      let before = d.u32(0);
-      for (let n = d.u32(0); n < strip; n++) before += std.min(std.atomicLoad(stripCount.$[first + n]), room);
-      const count = std.min(std.atomicLoad(stripCount.$[first + strip]), room);
-      const from = std.select((first + strip - CHUNKED * STRIPS) * STRIP_TOPS, STRIP_SHELVES_FROM + (first + strip - LEVELS * STRIPS) * STRIP_SHELVES, shelves);
-      const listed = std.select(d.u32(TOPS), d.u32(SHELF_TOPS), shelves);
-      const to = std.select(level * TOPS, LEVELS * TOPS + level * SHELF_TOPS, shelves);
-      for (let n = lid; n < count && before + n < listed; n += 64) listing.$[to + before + n] = Run(stripped.$[from + n]);
-      if (lid !== 0) return;
-      const kept = std.min(count, listed - std.min(before, listed));
-      std.atomicAdd(counts.$[draw].vertexCount, kept * FACES * 6);
-      if (kept < count) std.atomicAdd(counts.$[draw].lost, count - kept);
+      const chunk = stripping.$[level * CHUNKS + strip * CHUNKS_ALONG + lid];
+      let any = false;
+      for (let n = 0; n < CHUNK_WORDS; n++) if (chunk.boxed[n] !== 0) any = true;
+      if (!any) return;
+      const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, CHUNK_VERTICES), CHUNK_VERTICES);
+      chunking.$[level * CHUNKS + slot] = Chunk(chunk);
     }),
   });
 
@@ -1274,14 +1266,13 @@ export function create(
     const off = std.max(std.max(low - view.position.xz, view.position.xz - low - spacing), d.vec2f());
     const above = std.max(std.max(own.x - own.y - spacing - view.position.y, view.position.y - own.x), 0);
     if (levelReach(d.vec3f(off.x, above, off.y)) >= (FADE + FADING) * spacing) return nowhere;
-    const under = own.x + FALL * spacing;
     if (face === 0) {
       const corner = cell + d.vec2i(quad);
-      const here = aroundAt(d.i32(level), corner, under);
+      const here = aroundAt(d.i32(level), corner, own.x);
       let heights = d.vec4f();
       for (let side = 0; side < 4; side++) {
-        const there = aroundAt(d.i32(level), corner + BESIDE.$[side], under);
-        heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.select(here.x, there.x, there.z > 0);
+        const there = aroundAt(d.i32(level), corner + BESIDE.$[side], own.x);
+        heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.mix(here.x, there.x, std.min(there.z, 1));
       }
       const world = d.vec3f(origin.x + d.f32(corner.x) * spacing, here.x, origin.y + d.f32(corner.y) * spacing);
       return Top({
@@ -1299,7 +1290,7 @@ export function create(
     const way = std.select(d.vec2i(0, toward), d.vec2i(toward, 0), face === 1);
     const first = cell + std.max(way, d.vec2i());
     const last = first + std.select(d.vec2i(1, 0), d.vec2i(0, 1), face === 1);
-    const tops = d.vec2f(aroundAt(d.i32(level), first, under).x, aroundAt(d.i32(level), last, under).x);
+    const tops = d.vec2f(aroundAt(d.i32(level), first, own.x).x, aroundAt(d.i32(level), last, own.x).x);
     const bottoms = d.vec2f(lowestOver(d.i32(level), cell, cell) - spacing);
     const facing = d.vec2f(way);
     const edge = origin + d.vec2f(std.select(first, last, quad.x > 0.5)) * spacing;
@@ -1322,16 +1313,15 @@ export function create(
    */
   const runAt = (vertexIndex: number) => {
     'use gpu';
-    const shelved = vertexIndex >= SHELVES_FROM - RUNS_FROM;
-    const inRuns = std.select(vertexIndex, vertexIndex - (SHELVES_FROM - RUNS_FROM), shelved);
-    const index = std.intdiv(inRuns, FACES * 6);
-    const face = d.i32(std.intdiv(vertexIndex % (FACES * 6), 6));
+    const run = listed.$[std.intdiv(vertexIndex, RUN_VERTICES)];
+    const face = d.i32(std.intdiv(vertexIndex % RUN_VERTICES, 6));
     const quad = boxCorners.$[vertexIndex % 6];
-    const level = std.select(std.intdiv(index, TOPS), std.intdiv(index, SHELF_TOPS), shelved);
-    const run = listed.$[std.select(index, LEVELS * TOPS + index, shelved)];
+    const kind = kindOf(run.kind);
+    const level = kind.level;
+    const shelved = kind.shelf;
     const spacing = d.f32(d.i32(1) << level);
     const low = d.vec2f(d.f32(run.x), d.f32(run.z));
-    const length = run.length;
+    const length = kind.cells;
     const size = d.vec2f(d.f32(length) * spacing, spacing);
     const cell = cellIn(d.i32(level), low + spacing * 0.5);
     let surface = d.f32(-1e9);
@@ -1389,7 +1379,8 @@ export function create(
     return !wetOf(map.$[WATERS + cell]);
   };
   const drawTops = (pass: Parameters<NonNullable<Parameters<typeof passes.drawing>[0]['draw']>>[0]) => {
-    for (let level = 0; level < 2 * LEVELS; level++) pass.drawIndirect(draws, level * DRAW);
+    for (let level = 0; level < CHUNKED; level++) pass.drawIndirect(draws, level * DRAW);
+    pass.drawIndirect(draws, (CHUNKED + half) * DRAW);
   };
 
   return {
@@ -1441,6 +1432,7 @@ export function create(
         const direction = std.normalize(top.near);
         const land = cameras.distanceOf(view, std.textureLoad(beds.$.depth, d.vec2i(top.position.xy), 0)) / std.dot(direction, cameras.forwardOf(view));
         const deep = std.select(std.max(top.near.y - direction.y * land, 0), top.deep, top.deep >= 0);
+        // Far water carries no flux, so it neither runs nor whitens with air: a known limit
         return lineOf(Wave({ position: top.position, near: top.near, normal: top.normal, deep, drift: d.vec2f(), churn: 0 }));
       },
       color: waterline,
@@ -1487,9 +1479,13 @@ export function create(
       }
       if (wet >> 1 === 0) return;
       stale.write(wet);
-      for (let level = 0; level < LEVELS; level++) {
-        if ((wet >> (level + 1)) & 1) draws.patch({ [level]: { vertexCount: 0 }, [LEVELS + level]: { vertexCount: 0 } });
+      for (let level = 0; level < CHUNKED; level++) {
+        if ((wet >> (level + 1)) & 1) draws.patch({ [level]: { vertexCount: 0 } });
       }
+      // The listing fills the half the draws don't read from the one they do, and the draws read it from then on
+      half = 1 - half;
+      filling.write(half);
+      draws.patch({ [CHUNKED + half]: { vertexCount: 0 } });
       // A level that followed the eye or may reach the window lists again whole
       const listed = new Uint32Array(4);
       for (let level = 0; level < LEVELS; level++) {
@@ -1498,23 +1494,31 @@ export function create(
       }
       strips.write(d.vec4u(listed[0]!, listed[1]!, listed[2]!, listed[3]!));
       const pass = frame.encoder.beginComputePass();
-      clearStrips.with(pass).dispatchWorkgroups(1);
-      if (wet & ((1 << (CHUNKED + 1)) - 2)) listChunks.with(pass).dispatchWorkgroups(SPAN / CHUNK / 8, SPAN / CHUNK / 8, CHUNKED);
+      if (wet & ((1 << (CHUNKED + 1)) - 2)) {
+        listChunks.with(pass).dispatchWorkgroups(SPAN / CHUNK / 8, SPAN / CHUNK / 8, CHUNKED);
+        gatherChunks.with(pass).dispatchWorkgroups(STRIPS, CHUNKED);
+      }
       if (wet >> (CHUNKED + 1)) listTops.with(pass).dispatchWorkgroups(SPAN / RUN / 8, SPAN / 8, LEVELS - CHUNKED);
       listShelves.with(pass).dispatchWorkgroups(SPAN / RUN / 8, SPAN / 8, LEVELS);
-      gather.with(pass).dispatchWorkgroups(STRIPS, 2 * LEVELS);
+      carry.with(pass).dispatchWorkgroups(POOL / 64);
       pass.end();
     },
 
-    /** How many runs each level has had no room to list since the sea was made, read back: none, or its water may break. */
-    lost: async () => (await draws.read()).map((draw) => draw.lost),
+    /**
+     * The run list, read back: how many runs the draws read, the room it has, and how many runs
+     * found no room since the sea was made, none, or its water may break.
+     */
+    runs: async () => {
+      const read = await draws.read();
+      return { listed: read[CHUNKED + half]!.vertexCount / RUN_VERTICES, room: POOL, lost: read[CHUNKED]!.lost + read[CHUNKED + 1]!.lost };
+    },
     /** What the cell at an index of the levels' maps holds, its ground the stretch its water lies on. */
     heldIn,
 
-    initAsync: () => Promise.all([listTops, listChunks, listShelves, clearStrips, gather].map((kernel) => kernel.initAsync())).then(() => undefined),
+    initAsync: () => Promise.all([listTops, listChunks, listShelves, carry, gatherChunks].map((kernel) => kernel.initAsync())).then(() => undefined),
 
     destroy() {
-      for (const made of [runs, chunks, draws, stripRuns, stripChunks, stripCounts]) made.destroy();
+      for (const made of [runs, chunks, draws, stripChunks]) made.destroy();
     },
     drawing: passes.drawing({
       ...passes.fullScreen,

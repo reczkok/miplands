@@ -4,10 +4,9 @@ import { d, std, tgpu, type TgpuRenderPass, type TgpuRoot, type TgpuUniform } fr
 import { SIDE } from './bricks.ts';
 import { VOLUME } from './cells.ts';
 import { cornerOf } from './faces.ts';
+import { aerationOf, Edge, edgeOf } from './edges.ts';
 import { DEEP, FROTH, SHALLOW, WET, type Fluid } from './fluid.ts';
 
-/** A surface this much over its neighbour's falls to it as an upright sheet; nearer, the two join. */
-export const FALL = 0.5;
 /** How fast falling water gathers speed, in cells a second each second, and how fast it leaves the lip. */
 const PULL = 25;
 const LEAVES = 1.2;
@@ -24,6 +23,13 @@ const NOWHERE = d.vec4f(0, 0, 2, 1);
 const LAUNCH = [1, 3.2] as const;
 const SHORT = [1.2, 1.8] as const;
 const HUG = 0.3;
+/**
+ * Out of a short drop, water whitens with air as `aerationOf` says; clear, it slips over the lip
+ * as a film covering `glass` of what lies behind, its streaks still `alive` white and a bright
+ * line where it breaks over the lip. A short drop's open ends fray out along its strands over
+ * `fray` of a cell, whatever its flux.
+ */
+const SLIPS = { glass: [0.14, 0.36], alive: 0.22, fray: 0.45 } as const;
 /**
  * Of a face's bits: its fall is a cascade's step, one whose foot falls on over another lip. Its
  * sheet runs a cell out onto that lip as it falls, closed and without the foam where a fall lands,
@@ -60,16 +66,10 @@ const GROWS = { soft: 0.5, ragged: 0.35, grace: 0.3, dry: 1 } as const;
 const WHOLE = 1e4;
 
 /**
- * Running water's streaks: strands `STRAND` cells across whatever the drop, `across` in cells,
- * running with `ran`, the seconds the water has run to here, so they stretch as it speeds up.
- * Thin water (`thick` 0) shows broken strands, thick water (1) a closed sheet. From 0 to 1.
+ * How far running water's strands stand out at `across`, from about -1 to 1: strands `STRAND` cells
+ * across whatever the drop, `across` in cells, running with `ran`, the seconds the water has run to
+ * here, so they stretch as it speeds up.
  */
-const streakAt = (across: number, ran: number, thick: number, time: number) => {
-  'use gpu';
-  return coverOf(strandAt(across, ran, time), thick);
-};
-
-/** How far the strands at `across` stand out, from about -1 to 1, as `streakAt` reads them. */
 const strandAt = (across: number, ran: number, time: number) => {
   'use gpu';
   const lane = across / STRAND;
@@ -93,9 +93,20 @@ const turnedAt = (across: number, turn: d.v2f, ran: number, time: number) => {
 /** How much strands standing out `strand` cover, thin water (`thick` 0) to thick (1). */
 const coverOf = (strand: number, thick: number) => {
   'use gpu';
-  const cut = std.mix(0.3, -0.55, thick);
+  return aboveOf(strand, std.mix(0.3, -0.55, thick));
+};
+
+/** How much a strand standing out `strand` shows over `cut`, softened over a fifth of a strand's height. */
+const aboveOf = (strand: number, cut: number) => {
+  'use gpu';
   return std.smoothstep(cut - 0.1, cut + 0.1, strand);
 };
+
+/**
+ * Strands stand out about as a logistic of this scale spreads, so the cut a share of them stands
+ * over is this times the log of the odds against it.
+ */
+const SPREAD = 0.1;
 
 /** The seconds water has fallen to `dropped` cells under a lip. */
 const ranOf = (dropped: number) => {
@@ -129,6 +140,30 @@ const leavingOf = (flux: number, fallen: number) => {
 };
 
 /**
+ * How calm a fall `drop` cells tall with `flux` crossing it is, from 0 to 1: thin water over a
+ * short drop slips over its lip clear and lands without foam.
+ */
+const calmOf = (flux: number, drop: number) => {
+  'use gpu';
+  return shortOf(drop) * (1 - aerationOf(flux, drop));
+};
+
+/** How short a drop of `drop` cells is, from 0 at `SHORT[1]` and over to 1 under `SHORT[0]`. */
+const shortOf = (drop: number) => {
+  'use gpu';
+  return 1 - std.smoothstep(SHORT[0], SHORT[1], drop);
+};
+
+/**
+ * The force of the foam where a fall `drop` cells tall with `flux` crossing it lands: its flux
+ * times its drop squared, none out of a short drop, which slips into the water under it.
+ */
+const forceOf = (flux: number, drop: number) => {
+  'use gpu';
+  return flux * drop * drop * (1 - shortOf(drop));
+};
+
+/**
  * A point of a fall's sheet: its normal, how much it covers what lies behind, how white and how
  * rough it is, and how much of it is there at all, reflections included.
  */
@@ -146,14 +181,17 @@ const strengthOf = (force: number) => {
  * cells along its lip, from its lip to its foot with `flux` crossing it, in cells a second: strands
  * round in section that catch the light on their own, a core that whitens as it falls and a foot
  * that breaks up. A `closed` sheet, a cascade's step, runs whole to its foot, where the next step
- * takes it on.
+ * takes it on. `end` runs from 0 at an open end of its lip to 1 a cell in, or past it.
  */
-const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, turn: d.v2f, lip: number, foot: number, flux: number, closed: number, time: number) => {
+const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, turn: d.v2f, lip: number, foot: number, flux: number, closed: number, end: number, time: number) => {
   'use gpu';
   const along = d.vec3f(-out.z, 0, out.x);
   const dropped = lip - world.y;
   const ran = ranOf(dropped);
-  const thick = std.max(thickOf(flux), closed);
+  // Over a short drop thin water slips over the lip clear, a tall cascade's step closes whatever its flux
+  const short = shortOf(lip - foot);
+  const calm = calmOf(flux, lip - foot);
+  const thick = std.max(thickOf(flux), closed * (1 - short));
   const strand = turnedAt(across, turn, ran, time);
   const fine = turnedAt(across * 2.3 + 11.3, d.vec2f(turn.x * 2.3, turn.y), ran * 1.6, time);
   // Strands are round: their slope across tilts the surface
@@ -171,16 +209,22 @@ const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, turn: d
   const inner = world + ray * (std.mix(0.05, 0.25, thick) / std.max(-std.dot(ray, normal), 0.25));
   const core = coverOf(turnedAt((across + std.dot(inner - world, along)) * 0.55 + 23.7, d.vec2f(turn.x * 0.55, turn.y), ranOf(lip - inner.y), time * 0.7), std.mix(0.25, 0.75, thick)) * std.mix(0.45, 0.85, thick);
   // A fall too weak to foam where it lands sinks into the pool over its last stretch, strand by strand
-  const foamless = (1 - std.saturate(strengthOf(flux * (lip - foot) * (lip - foot)) * 4)) * (1 - closed);
+  const foamless = (1 - std.saturate(strengthOf(forceOf(flux, lip - foot)) * 4)) * (1 - closed);
   const sinks = std.mix(1, std.smoothstep(0, 0.35, world.y - foot - 0.2 * std.saturate(strand * 0.5 + 0.5)), foamless);
-  const cover = std.max(std.mix(strands, sheet, breaking), core * breaking) * sinks;
+  const fray = std.mix(1, std.smoothstep(0.05, 0.75, end + 0.3 * strand), short);
+  // Calm water stays alive: a bright line where it breaks over the lip, faint streaks running down
+  const breaks = 1 - std.smoothstep(0.03, 0.14, dropped);
+  const glass = std.max(std.mix(SLIPS.glass[0], SLIPS.glass[1], strands), breaks * 0.75);
+  const cover = std.mix(std.max(std.mix(strands, sheet, breaking), core * breaking), glass, calm) * sinks * fray;
   // It whitens as it falls and gathers air, brightest along a strand's crest, and where it lands
   const aired = std.smoothstep(0, 2.5, dropped);
   const crest = std.saturate(strand * 0.6 + 0.6);
-  const landing = 1 - breaking;
+  const landing = (1 - breaking) * (1 - 0.6 * short);
   const white = std.saturate(std.max(strands * std.mix(0.55, 1, aired) * crest, core * 0.5 * (0.4 + 0.6 * aired)) + thick * aired * 0.3 * crest + landing * 0.7);
+  const alive = SLIPS.alive + 0.3 * strands * crest + 0.6 * breaks;
+  const whiter = std.mix(white, alive, calm);
   // Between strands lies wet rock under a film, not a pane of water
-  return Sheet({ normal: tilted, cover, white, rough: std.mix(0.12, 0.75, white), shown: std.smoothstep(0, 0.35, cover) });
+  return Sheet({ normal: tilted, cover, white: whiter, rough: std.mix(std.mix(0.12, 0.75, whiter), 0.06, calm), shown: std.smoothstep(0, 0.35, cover) });
 };
 
 /** The boiling foam where a fall `force` strong lands, at `world`: from about -1 to 1, there above 0. */
@@ -209,7 +253,11 @@ const moundAt = (world: d.v3f, normal: d.v3f, force: number, time: number) => {
 
 /**
  * Streaks on water running over a slope, `drift` its speed in cells a second, laid along the flow
- * with the falls' strands so the two read as the same water: from 0 to 1.
+ * with the falls' strands so the two read as the same water: how much thin water's broken strands
+ * cover, how much of the surface strands white with `air` cover, about `air` of it, broken into
+ * flecks and short streaks while it is sparse, and how far
+ * their round sections tilt the surface across the flow, towards `(-drift.y, drift.x)`, as a
+ * fall's do.
  *
  * The strands turn with the flow about a pivot at most `PIVOTS` × 0.45 cells away, never the
  * world's origin: turned about a far one, the least turn of the drift from one pixel to the next,
@@ -217,15 +265,19 @@ const moundAt = (world: d.v3f, normal: d.v3f, force: number, time: number) => {
  * lattices of pivots `PIVOTS` apart, offset half that, each lay the strands over a patch about
  * their pivots, from a phase of their own, and hand over across bands an eighth of it wide.
  */
-export const runAt = (xz: d.v2f, drift: d.v2f, deep: number, time: number) => {
+export const runAt = (xz: d.v2f, drift: d.v2f, air: number, time: number) => {
   'use gpu';
   const swift = std.max(std.length(drift), 0.3);
   const way = drift / swift;
-  const thick = std.smoothstep(0.1, 1, deep);
+  const shown = std.clamp(air, 1e-3, 1 - 1e-3);
+  const cut = SPREAD * std.log((1 - shown) / shown);
   const cell = xz / PIVOTS;
   // The first lattice's share along x and z: none at its seams, all across the middle of its patches
   const first = std.saturate((0.5 - std.abs(std.fract(cell) * 2 - 1)) * 4 + 0.5);
-  let streak = d.f32(0);
+  const step = STRAND * 0.25;
+  let broken = d.f32(0);
+  let white = d.f32(0);
+  let slope = d.f32(0);
   for (let x = 0; x < 2; x++) {
     for (let z = 0; z < 2; z++) {
       const share = std.select(1 - first.x, first.x, x === 0) * std.select(1 - first.y, first.y, z === 0);
@@ -235,11 +287,19 @@ export const runAt = (xz: d.v2f, drift: d.v2f, deep: number, time: number) => {
         randf.seed2(pivot);
         const phase = d.vec2f(randf.sample(), randf.sample()) * 64;
         const from = xz - pivot;
-        streak += share * streakAt(std.dot(from, d.vec2f(-way.y, way.x)) + phase.x, std.dot(from, way) / swift + phase.y, thick, time);
+        const across = std.dot(from, d.vec2f(-way.y, way.x)) + phase.x;
+        const ran = std.dot(from, way) / swift + phase.y;
+        const strand = strandAt(across, ran, time);
+        broken += share * coverOf(strand, d.f32(0));
+        // White strands break along their length where a second, shorter pattern dips, so sparse
+        // air shows flecks and short tapering streaks; the two summed spread as one does
+        const flecked = (strand + strandAt(across + 7.7, ran * 3, time * 3)) * std.sqrt(0.5);
+        white += share * aboveOf(flecked, cut);
+        slope += (share * (strandAt(across + step, ran, time) - strand)) / step;
       }
     }
   }
-  return streak;
+  return d.vec3f(broken, white, slope * STRAND * ROUND);
 };
 
 const Seen = d.struct({ color: d.vec4f });
@@ -249,7 +309,7 @@ const Seen = d.struct({ color: d.vec4f });
  * and how much that one's strands show. Where its lip turns an inner corner, `clip` is how far it
  * lies on its own side of the corner's diagonal, left and right, under 0 in the other fall's.
  */
-const Sheeted = d.struct({ position: d.vec4f, near: d.vec3f, normal: d.vec3f, deep: d.f32, drift: d.vec2f, tag: d.f32, across: d.f32, turn: d.vec2f, clip: d.vec2f, span: d.vec2f });
+const Sheeted = d.struct({ position: d.vec4f, near: d.vec3f, normal: d.vec3f, deep: d.f32, drift: d.vec2f, tag: d.f32, across: d.f32, turn: d.vec2f, clip: d.vec2f, span: d.vec2f, end: d.f32 });
 
 /**
  * The face bits hold the axis, direction, open sides and whether it is a cascade's step. Each end
@@ -287,12 +347,12 @@ const outOf = (code: number) => {
 };
 
 // Sheets encode directions as -1 to -4, foam as -5 to -8, a cascade's steps as -9 to -12.
-const fallAt = (world: d.v3f, normal: d.v3f, tag: number, across: number, turn: d.v2f, lip: number, foot: number, flux: number, time: number) => {
+const fallAt = (world: d.v3f, normal: d.v3f, tag: number, across: number, turn: d.v2f, lip: number, foot: number, flux: number, end: number, time: number) => {
   'use gpu';
   const code = d.u32(-tag - 0.5);
-  if (code >= 8) return bodyAt(world, normal, outOf(code - 8), across, turn, lip, foot, flux, d.f32(1), time);
+  if (code >= 8) return bodyAt(world, normal, outOf(code - 8), across, turn, lip, foot, flux, d.f32(1), end, time);
   if (code >= 4) return moundAt(world, normal, -flux, time);
-  return bodyAt(world, normal, outOf(code), across, turn, lip, foot, flux, d.f32(0), time);
+  return bodyAt(world, normal, outOf(code), across, turn, lip, foot, flux, d.f32(0), end, time);
 };
 
 /**
@@ -348,9 +408,9 @@ const GROUND = tgpu.const(d.f32, -1);
 const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32) });
 
 /**
- * Creates the falls: on each face between two columns of the window where the lower's surface
- * stands more than `FALL` under the higher's ground and the water crosses to it, a sheet from its
- * lip to the lower surface, arcing out with body, and the foam where it lands, over what lies behind.
+ * Creates the falls: on each open side between two columns of the window, as `edgeOf` finds it,
+ * where the water crosses, a sheet from its lip to its foot, arcing out with body, and the foam
+ * where it lands, over what lies behind.
  */
 export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
   const faces = root.createBuffer(d.arrayOf(Face, FACES)).$usage('storage');
@@ -373,14 +433,14 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const here = fluid.groundOf(place);
     const there = fluid.groundOf(fluid.placeBeside(place, side));
     if (here.x < 0 || there.x < 0 || here.y <= there.y) return d.vec4f();
-    // A thin fall drains its lip to a film, so what crosses tells a fall rather than what stands there;
-    // water lands more than `FALL` under the higher's ground, or the two are one body, sloping
-    if (here.x - there.y <= FALL) return d.vec4f();
+    // A thin fall drains its lip to a film, so what crosses tells a fall rather than what stands there
+    const edge = edgeOf(here.xy, there.xy);
+    if (edge.kind !== Edge.open) return d.vec4f();
     // A fall's lip and the drop under it lie in air, under both columns' ceilings
     if (std.min(here.z, there.z) <= here.y) return d.vec4f();
     const flux = fluid.sentFrom(place)[side];
     if (flux <= 0.05) return d.vec4f();
-    return d.vec4f(here.y, there.y, flux, std.select(d.f32(-1), d.f32(1), (side & 1) === 0));
+    return d.vec4f(edge.lip, edge.foot, flux, std.select(d.f32(-1), d.f32(1), (side & 1) === 0));
   };
 
   /**
@@ -410,10 +470,10 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
         if (there.floor <= floor && there.ceiling > floor) landing = d.vec2f(there.floor + there.water, there.ceiling);
       }
       const lip = space.floor + space.water;
-      // It lands more than `FALL` under its floor, or the two are one body; and a fall's lip and the
-      // drop under it lie in air, under both spaces' ceilings
-      if (landing.y <= floor || floor - landing.x <= FALL || std.min(space.ceiling, landing.y) <= lip) return d.vec4f();
-      return d.vec4f(lip, landing.x, flux, way);
+      // The side is open, and a fall's lip and the drop under it lie in air, under both spaces' ceilings
+      const edge = edgeOf(d.vec2f(floor, lip), d.vec2f(landing.x));
+      if (landing.y <= floor || edge.kind !== Edge.open || std.min(space.ceiling, landing.y) <= lip) return d.vec4f();
+      return d.vec4f(edge.lip, edge.foot, flux, way);
     }
     return d.vec4f();
   };
@@ -617,7 +677,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
    */
   const bodyCorner = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    const nothing = Sheeted({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), tag: 0, across: 0, turn: d.vec2f(), clip: d.vec2f(), span: d.vec2f() });
+    const nothing = Sheeted({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), tag: 0, across: 0, turn: d.vec2f(), clip: d.vec2f(), span: d.vec2f(), end: 1 });
     const face = listed.$[instanceIndex];
     const part = std.intdiv(vertexIndex, PART);
     const local = vertexIndex % PART;
@@ -643,7 +703,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       // The foam where it lands: a ridge along the foot, six steps around and six across, that
       // runs on into the foam of a fall beside it the same way and ends only where none stands
       // It churns once the fall's front lands
-      if (cascade || strengthOf(face.flux * (face.lip - face.foot) * (face.lip - face.foot)) === 0 || face.span.y < face.lip - face.foot) return nothing;
+      if (cascade || strengthOf(forceOf(face.flux, face.lip - face.foot)) === 0 || face.span.y < face.lip - face.foot) return nothing;
       const across = std.intdiv(quad, 6) + d.u32(corner.x);
       const leftJoins = !leftOpen;
       const rightJoins = !rightOpen;
@@ -655,7 +715,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       const rightward = lateral > 0;
       const meets = std.select(d.f32(0), 0.5 * std.smoothstep(0, 0.5, std.min(std.abs(lateral), 0.5)), std.select(leftJoins, rightJoins, rightward));
       const there = std.mix(d.vec3f(face.lip, face.foot, face.flux), std.select(face.left.xyz, face.right.xyz, rightward), meets);
-      const force = there.z * (there.x - there.y) * (there.x - there.y);
+      const force = forceOf(there.z, there.x - there.y);
       const drops = std.max(there.x - THICKNESS[1] * 0.5 - there.y, 0.01);
       const lands = std.sqrt((2 * drops) / PULL);
       // and turns as its sheet does towards the way a fall round a corner runs out
@@ -680,6 +740,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
         turn: d.vec2f(),
         clip: clipOf(world - edge, out, leftTurned, rightTurned),
         span: SPANNED,
+        end: 1,
       });
     }
     const k = (d.f32(quad % SEGMENTS) + corner.y) / SEGMENTS;
@@ -687,12 +748,16 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const front = part === 0;
     const step = std.intdiv(quad, SEGMENTS) + d.u32(corner.x);
     const at = std.select(3 - step, step, front);
-    const spans = d.vec4f(-0.5, std.select(d.f32(-1 / 6), -0.5 + EDGE, leftOpen), std.select(d.f32(1 / 6), 0.5 - EDGE, rightOpen), 0.5);
+    // A short drop's open side frays over more of its width
+    const edging = std.mix(EDGE, SLIPS.fray, shortOf(face.lip - face.foot));
+    const spans = d.vec4f(-0.5, std.select(d.f32(-1 / 6), -0.5 + edging, leftOpen), std.select(d.f32(1 / 6), 0.5 - edging, rightOpen), 0.5);
     // Across its width the fall turns into the falls it joins, halfway at each side, so a run of
     // them is one curtain with one arc and one edge
     const lateral = spans[at];
     const beside = std.select(face.left, face.right, lateral > 0);
-    const fall = std.mix(d.vec3f(face.lip, face.foot, face.flux), beside.xyz, std.abs(lateral));
+    let fall = std.mix(d.vec3f(face.lip, face.foot, face.flux), beside.xyz, std.abs(lateral));
+    // but its top rises to meet the higher lip at a side, so where the lips step no stone shows over it
+    fall.x = std.mix(face.lip, std.max(face.lip, beside.x), 2 * std.abs(lateral));
     // and towards the way the fall it joins runs out, so the two turn a corner of the lip together
     const turned = outOf(d.u32(beside.w));
     const outward = std.normalize(std.mix(out, turned, std.abs(lateral)));
@@ -700,8 +765,9 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const halfway = std.mix(THICKNESS[0], THICKNESS[1], thick) * 0.5 * std.mix(1, 0.7, k);
     const fallen = std.max(fall.x - THICKNESS[1] * 0.5 - fall.y, 0.01);
     const ending = std.sqrt((2 * fallen) / PULL);
-    // A cascade's step runs a cell out as it falls, onto the next step's lip
-    const speed = std.select(leavingOf(fall.z, fallen), 1 / ending, cascade);
+    // A cascade's step runs a cell out as it falls, onto the next step's lip, but down a short riser it hugs it
+    const leaving = leavingOf(fall.z, fallen);
+    const speed = std.select(leaving, std.mix(1 / ending, leaving, shortOf(fall.x - fall.y)), cascade);
     const flight = k * (ending + LEAD);
     const t = flight - LEAD;
     const middle = outward * (speed * t) + d.vec3f(0, fall.x - halfway - 0.5 * PULL * std.max(t, 0) * t, 0);
@@ -733,17 +799,18 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       turn,
       clip: clipOf(world - edge, out, leftTurned, rightTurned),
       span: face.span,
+      end: std.select(d.f32(1), d.f32(0), (at === 0 && leftEnds) || (at === 3 && rightEnds)),
     });
   };
 
   /**
-   * How much of a fall shows at a pixel, its lip and foot riding about the point in its drift and
-   * its flux in its depth: a thin or short fall fades in, so one its water crosses only now and then
-   * does not blink.
+   * How much of a fall shows at a pixel, its flux riding in its depth: a thin fall fades in, so one
+   * its water crosses only now and then does not blink. A short one needs no fade: its sheet
+   * shortens to nothing as its side hands over to a submerged one.
    */
   const fadedOf = (wave: d.Infer<typeof Sheeted>) => {
     'use gpu';
-    return std.select(std.smoothstep(0.05, 0.5, wave.deep) * std.smoothstep(FALL, FALL * 2, wave.drift.x + wave.drift.y), d.f32(1), foamOf(wave.tag));
+    return std.select(std.smoothstep(0.05, 0.5, wave.deep), d.f32(1), foamOf(wave.tag));
   };
 
   /** A pixel of a fall, premultiplied by how much of what lies behind it it covers. */
@@ -752,7 +819,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const at = wave.near + cameras.current.$.position;
     const lip = at.y + wave.drift.x;
     const foot = at.y - wave.drift.y;
-    const sheet = fallAt(at, wave.normal, wave.tag, wave.across, wave.turn, lip, foot, wave.deep, time.$);
+    const sheet = fallAt(at, wave.normal, wave.tag, wave.across, wave.turn, lip, foot, wave.deep, wave.end, time.$);
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(wave.deep / 5)), FROTH, sheet.white);
     const color = shading.shadeClear(materials.glossy(body, sheet.rough), shading.pointAt(at, sheet.normal), sheet.cover);
     return Seen({ color: color * (sheet.shown * fadedOf(wave) * spannedOf(wave)) });

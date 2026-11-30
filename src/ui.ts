@@ -4,12 +4,29 @@ import { draw, KINDS, lightOf, NAMES, type Light } from './cubes.ts';
 import { TRAIL, type Verb } from './hints.ts';
 import { paint, signed } from './icons.ts';
 import { PACES, paceAt, paceWords } from './player.ts';
-import { TOOLS, toolOf } from './tools.ts';
+import { BRUSH_NAMES, shapesLand, toolOf } from './tools.ts';
 
 /** The dots on the hour's arc. */
 const DOTS = 9;
 
-const key = (label: string) => `<b class="key">${label}</b>`;
+/**
+ * The letters the HUD's font draws like others, Z like 2, S like 5, O like 0 or D, X like H and Q
+ * like O, redrawn for key caps on the font's own grid of half pixels, 8 by 10, each row's runs one
+ * rectangle of a path.
+ */
+const GLYPHS: Record<string, string> = Object.fromEntries(
+  Object.entries({
+    Z: '########/########/.....###/....###./...###../..###.../.###..../###...../########/########',
+    S: '.######./########/##....##/###...../.######./.######./.....###/##....##/########/.######.',
+    O: '..####../.######./###..###/##....##/##....##/##....##/##....##/###..###/.######./..####..',
+    X: '##....##/###..###/.##..##./..####../...##.../...##.../..####../.##..##./###..###/##....##',
+    Q: '..####../.######./###..###/##....##/##....##/##....##/##.##.##/###.####/.######./..####.#',
+  }).map(([letter, rows]) => {
+    const runs = rows.split('/').flatMap((row, y) => [...row.matchAll(/#+/g)].map((run) => `M${run.index} ${y}h${run[0].length}v1h-${run[0].length}z`));
+    return [letter, `<svg viewBox="0 0 8 10" aria-hidden="true"><path d="${runs.join('')}"/></svg>`];
+  }),
+);
+const key = (label: string) => (GLYPHS[label] ? `<b class="key" data-key="${label}">${GLYPHS[label]}</b>` : `<b class="key">${label}</b>`);
 const button = (icon: string) => `<b class="key"><i data-i="${icon}"></i></b>`;
 
 /** The book's pages, by their tabs: the ways, then the settings' groups. */
@@ -30,18 +47,18 @@ const WAYS: Record<Verb, { icon: string; desk: string; thumb: string | ((side: S
   speed: { icon: 'fly', desk: `${key('-')}${key('=')} flight speed, hold ${key('Alt')} faster`, thumb: 'slide flight speed, top left' },
   heap: { icon: 'heap', desk: `${key('Q')} heap`, thumb: `${button('more')} heap` },
   brushes: { icon: 'brush', desk: `${key('Tab')} brushes`, thumb: `${button('more')} brushes` },
-  water: { icon: 'water', desk: `${key('R')} water: ${key('click')} pour, ${key('right click')} drain, ${key('R')} again fill`, thumb: `${button('more')} water` },
+  water: { icon: 'water', desk: `${key('R')} water: ${key('click')} drain, ${key('right click')} pour, ${key('R')} again fill`, thumb: `${button('more')} water` },
   charge: { icon: 'charge', desk: `${key('G')} throw a charge`, thumb: `${button('more')} throw a charge` },
   set: { icon: 'set', desk: `${key('B')} set a charge`, thumb: `${button('more')} set a charge` },
   big: { icon: 'big', desk: `${key('M')} big charge`, thumb: `${button('more')} big charge` },
-  hour: { icon: 'sun', desk: `${key('T')} next hour`, thumb: `${button('more')} next hour` },
+  hour: { icon: 'sun', desk: `${key('T')} skip to the next time of day`, thumb: `${button('more')} skip to the next time of day` },
 };
 
 /** The first minute's steps, in words. */
 const STEPS: Partial<Record<Verb, { desk: string; thumb: string }>> = {
   dig: { desk: `dig a block ${key('click')}`, thumb: `dig a block ${button('dig')}` },
   place: { desk: `place one ${key('right click')}`, thumb: `place one ${button('place')}` },
-  wings: { desk: `jump off a height, ${key('Space')} in the fall`, thumb: `jump off a height, ${button('jump')} in the fall` },
+  wings: { desk: `jump off a height, ${key('Space')} in the fall`, thumb: `jump off a height, ${button('wings')} in the fall` },
   dive: { desk: `on wings, hold ${key('Shift')} to dive`, thumb: `on wings, hold ${button('dive')} to dive` },
   charge: { desk: `throw a charge ${key('G')}`, thumb: `throw a charge from ${button('more')}` },
 };
@@ -49,7 +66,7 @@ const STEPS: Partial<Record<Verb, { desk: string; thumb: string }>> = {
 /** More, then a slot of its wheel: how a thumb does the rarer verbs. */
 const more = (word: string) => `More → ${word}`;
 /** A tool's two strokes, as its buttons name them. */
-const strokes = (name: string) => [TOOLS[name]!.first, TOOLS[name]!.second].flatMap((stroke) => stroke?.word ?? []).join(' / ');
+const strokes = (name: string) => [toolOf(name).first, toolOf(name).second].flatMap((stroke) => stroke?.word ?? []).join(' / ');
 /** The book's ways: under each heading a line each, its picture, its name and how it is done. */
 const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: string; desk: string; thumb: string }[]][] = [
   ['Move', [
@@ -65,20 +82,42 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
     { verb: 'place', icon: 'place', words: 'Place', desk: key('right click'), thumb: 'Place button' },
     { icon: 'place', words: 'Pick a block', desk: `${key('1')}–${key('9')} or ${key('wheel')}`, thumb: 'tap a cube' },
     { verb: 'heap', icon: 'heap', words: 'Heap', desk: key('Q'), thumb: more('Heap') },
-    { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: `${key('Tab')}, next ${key('X')}`, thumb: `${more('Brush')}: ${strokes('sphere')}` },
-    { verb: 'water', icon: 'water', words: 'Pour, drain; fill to a level', desk: `${key('R')}, again ${key('R')}`, thumb: `${more('Water')}: ${strokes('water')}, again ${strokes('fill')}` },
+    { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: `${key('Tab')}, then ${key('1')}–${key(String(BRUSH_NAMES.length))}`, thumb: `${more('Brush')}: ${strokes('sphere')}; tap a brush; More → Smaller, Bigger, Strength` },
+    { verb: 'water', icon: 'water', words: 'Pour, drain; fill to a level', desk: `${key('R')}, again ${key('R')}`, thumb: `${more('Water')}: ${strokes('water')}; ${more('Fill')}: ${strokes('fill')}` },
     { icon: 'water', words: 'Spring, drain: blocks that pour', desk: `${key('8')} ${key('9')}`, thumb: 'the last two cubes' },
   ]],
   ['Shape', [
     { verb: 'charge', icon: 'charge', words: 'Throw a charge', desk: key('G'), thumb: more('Throw') },
     { verb: 'set', icon: 'set', words: 'Set a charge', desk: key('B'), thumb: more('Set') },
     { verb: 'big', icon: 'big', words: 'Big charge', desk: key('M'), thumb: more('Big') },
-    { verb: 'hour', icon: 'sun', words: 'Next hour', desk: key('T'), thumb: more('Hour') },
+    { verb: 'hour', icon: 'sun', words: 'Skip to dawn, noon, evening, night', desk: key('T'), thumb: more('Skip') },
   ]],
 ];
 const EXTRAS =
-  `${key('[')}${key(']')} pace · ${key('J')} still hour · ${key('N')} still water · ${key('U')} full size · ${key('V')} TAA · ${key('L')} levels · ` +
-  `${key('O')} record · ${key('P')} hide all · brushes: ${key('X')} next, ${key('Z')} undo, ${key('Shift')}${key('Z')} redo, wheel size, ${key('Shift')} wheel strength`;
+  `${key('[')}${key(']')} time speed · ${key('J')} still hour · ${key('N')} still water · ${key('U')} full size · ${key('V')} TAA · ${key('L')} levels · ` +
+  `${key('O')} record · ${key('P')} hide all · brushes: ${key('X')} next, ${key('Z')} undo, ${key('Shift')}${key('Z')} redo, wheel or ${key(',')}${key('.')} size, ${key('Shift')} with them strength`;
+
+/**
+ * How a brush's strokes are done, the block a sphere's adding lays, and how to pick another brush
+ * or leave them, at a desk or by thumb, as the tool line under its name says.
+ */
+const howOf = (named: string, touch: boolean, laid = 'the block picked') => {
+  const tool = toolOf(named);
+  const lays = named === 'sphere' ? ` ${laid.toLowerCase()}` : '';
+  if (touch) return [...(lays ? [`Add lays${lays}`] : []), 'tap a brush', named === 'fill' ? 'More → Blocks' : 'More → Smaller, Bigger, Strength, Blocks'].join(' · ');
+  const strokes = [tool.first, tool.second].flatMap((stroke, n) => (stroke ? `${key(n ? 'right click' : 'click')} ${stroke.word.toLowerCase()}${n ? lays : ''}` : []));
+  const undo = shapesLand(named) ? [`${key('Z')} undo`] : [];
+  return [...strokes, ...undo, `${key('1')}–${key(String(BRUSH_NAMES.length))} brush`, `${key('Tab')} blocks`].join(' · ');
+};
+
+/** Every line a desk shows of how to do a thing: the prompts, the trail, the book and each brush's tool line, which a test holds to the keys the page binds. */
+export const deskLines = () => [
+  ...Object.values(WAYS).map((way) => way.desk),
+  ...Object.values(STEPS).map((step) => step!.desk),
+  ...BOOK.flatMap(([, cards]) => cards.map((card) => card.desk)),
+  EXTRAS,
+  ...BRUSH_NAMES.map((named) => howOf(named, false)),
+];
 
 /** Where on the hour's arc a share of the day or night stands, in percent of the box. */
 const arc = (t: number) => [50 - Math.cos(Math.PI * t) * 44, 74 - Math.sin(Math.PI * t) * 58] as const;
@@ -86,6 +125,8 @@ const arc = (t: number) => [50 - Math.cos(Math.PI * t) * 44, 74 - Math.sin(Math.
 /** What the HUD tells the game of: a tapped cube, a slid pace, and the book opening and closing. */
 export interface Heard {
   choose(kind: number): void;
+  /** A brush's tile picked, while brushes are on. */
+  pick(brush: string): void;
   pace(pace: number): void;
   /** The book opened, and the game should let go of what it holds. */
   opened(): void;
@@ -100,7 +141,7 @@ export interface Heard {
  * there is to do, and the settings. The book opens and closes one way, which `heard` hears.
  */
 export function create(strip: ImageData, heard: Heard) {
-  const { choose, pace } = heard;
+  const { choose, pick, pace } = heard;
   const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
   const bar = $('#hotbar');
   const start = $('#start');
@@ -122,6 +163,16 @@ export function create(strip: ImageData, heard: Heard) {
     cube.addEventListener('pointerdown', () => choose(kind));
     bar.append(cube);
     return cube;
+  });
+  // While brushes are on the bar holds a tile for each brush in place of the cubes, numbered for its key
+  const tiles = BRUSH_NAMES.map((named, n) => {
+    const tile = document.createElement('b');
+    tile.className = 'tile';
+    tile.title = toolOf(named).name;
+    tile.innerHTML = `<i data-i="${toolOf(named).icon}"></i><span>${n + 1}</span>`;
+    tile.addEventListener('pointerdown', () => pick(named));
+    bar.append(tile);
+    return tile;
   });
   /** The light the cubes were last drawn in, rounded so they redraw only when it changes enough to see. */
   let lit = '';
@@ -282,14 +333,10 @@ export function create(strip: ImageData, heard: Heard) {
      */
     tool(named: string | undefined, result = '') {
       const tool = named ? toolOf(named) : undefined;
-      const strokes = tool ? [tool.first, tool.second].flatMap((stroke, n) => (stroke ? `${key(n ? 'right click' : 'click')} ${stroke.word.toLowerCase()}` : [])) : [];
-      const how = tool
-        ? touch
-          ? `More → ${named === 'water' ? 'Fill' : named === 'fill' ? 'Water' : 'Next'}, Blocks`
-          : [...strokes, named === 'water' ? `${key('R')} fill` : named === 'fill' ? `${key('R')} water` : `${key('X')} next`, `${key('Tab')} blocks`].join(' · ')
-        : '';
-      const html = tool ? `<span class="tool">${tool.name} brush${result ? ` · <span class="result">${result}</span>` : ''}</span><span class="how">${how}</span>` : '';
+      const html = tool ? `<span class="tool">${tool.name} brush${result ? ` · <span class="result">${result}</span>` : ''}</span><span class="how">${howOf(named!, touch, block)}</span>` : '';
       if (named === brush && html === held) return;
+      bar.classList.toggle('brushing', named !== undefined);
+      tiles.forEach((tile, n) => tile.classList.toggle('chosen', BRUSH_NAMES[n] === named));
       brush = named;
       held = html;
       name();
@@ -369,7 +416,10 @@ export function create(strip: ImageData, heard: Heard) {
       touch = true;
       document.body.classList.add('touch');
       start.textContent = 'Touch to play';
+      // The prompt, the trail and the book drawn for a desk are drawn again by thumb
       drawn = '-';
+      said = '';
+      walked = '';
     },
     /**
      * Lights the cubes as the sky lights the world: `towards` the light, in the world, `yaw` the

@@ -6,7 +6,7 @@ import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STO
 import { WET } from './fluid.ts';
 import { columnAt, GROVE, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
-import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
+import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
 
 /** Words of voxels the cells set in a frame can patch at once. */
 const EDITS = 1 << 17;
@@ -140,7 +140,7 @@ export function create(
   blocks: Blocks,
   editing: Editing,
   { size = CACHE, pooled = POOL }: EditorOptions = {},
-): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused' | 'lost', number>> } {
+): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused', number>> } {
   const { where, cells, map, looks, pools, records, volume, blastedAt, landAt, beds, rims, seas: seaTiles, store, recipes } = editing;
   // The map's own fills read whether it grows recipe trees
   const edits = root.createBuffer(d.arrayOf(Edit, EDITS)).$usage('storage');
@@ -567,12 +567,17 @@ export function create(
   };
   /** The most columns a side of a map cell whose wet spaces a lay job reads, evenly apart. */
   const SAMPLED = 8;
+  /** A space under its column's ground counts this much in `wetScan`'s count, over the one every space counts. */
+  const UNDER = 128;
+  /** A cave whose water stands this near its roof is full. */
+  const FULL = 0.05;
   /**
-   * Of the water standing in spaces over the grounds' of the columns of a lay job's square from
-   * `corner`, `side` a side, as the records of their tiles' water slots hold it, `SAMPLED` columns
-   * a side at most, evenly apart: the lowest floor at or over `low` and the lowest ceiling of the
-   * spaces from there, `SKY` where none is; and the summed surfaces and the count of the spaces
-   * whose floors lie in `band`, from its first up to its second.
+   * Of the water standing in spaces other than the grounds' of the columns of a lay job's square
+   * from `corner`, `side` a side, as the records of their tiles' water slots hold it, `SAMPLED`
+   * columns a side at most, evenly apart: the lowest floor at or over `low` and the lowest ceiling
+   * of the spaces from there, `SKY` where none is; and the summed surfaces and the count of the
+   * spaces whose floors lie in `band`, from its first up to its second, each under its column's
+   * ground counting `UNDER` more. A cave full to its roof counts nowhere.
    */
   const wetScan = (list: number, n: number, corner: d.v2u, side: number, low: number, band: d.v2f) => {
     'use gpu';
@@ -587,15 +592,16 @@ export function create(
       const block = records.blockOf(pool);
       if (block === 0) continue;
       const entry = records.entryOf(block, (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1)));
-      // A space under the ground's, such as a cave under a lake's bed, has its ceiling under the roof
+      // A space under the ground's, such as a cave under a lake's bed, has its floor under the roof
       const roof = records.roofIn(entry);
       for (let k = d.u32(0); k < records.countIn(entry); k++) {
         const record = records.firstIn(block, entry) + k * RECORD;
         const water = records.valueOf(record, 1);
         const floor = records.floorOf(record);
-        if (water <= WET || floor < roof) continue;
+        // A cave its water fills to the roof shows no surface: it stays unlisted
+        if (water <= WET || (floor < roof && floor + water >= records.ceilingOf(record) - FULL)) continue;
         if (floor >= low) found = d.vec4f(std.min(found.x, floor), std.min(found.y, records.ceilingOf(record)), found.z, found.w);
-        if (floor >= band.x && floor < band.y) found = d.vec4f(found.x, found.y, found.z + floor + water, found.w + 1);
+        if (floor >= band.x && floor < band.y) found = d.vec4f(found.x, found.y, found.z + floor + water, found.w + 1 + std.select(d.f32(0), UNDER, floor < roof));
       }
     }
     return found;
@@ -604,23 +610,27 @@ export function create(
   const BANDS = 8;
   /**
    * Lists the water a map cell over a lay job's square from `corner`, `side` a side, holds in spaces
-   * over its ground's, giving back the list it held. Its columns' wet spaces go in bands from the
+   * other than its ground's, giving back the list it held. Its columns' wet spaces go in bands from the
    * lowest up, each from the lowest floor over the band below to the lowest ceiling over that floor,
    * listed where half the columns `wetScan` reads hold water in the band, at their mean surface. The last of the
    * `BANDS` it lists runs to the sky, taking every space over the bands under it. Each scan of the
-   * square finds the next band and sums the one before it.
+   * square finds the next band and sums the one before it. A band most of whose spaces lie under
+   * their columns' grounds, caves, is listed with `UNDER_BAND` set in its floor's word.
    */
   const layWets = (at: number, list: number, n: number, corner: d.v2u, side: number) => {
     'use gpu';
     const bands = d.arrayOf(d.vec2f, BANDS)();
+    const under = d.arrayOf(d.bool, BANDS)();
     let listed = d.u32(0);
     let above = d.f32(-1);
     let band = d.vec2f(SKY, SKY);
     for (let scan = 0; scan < SHELVES; scan++) {
       const found = wetScan(list, n, corner, side, above, band);
       const sampled = std.min(side, d.u32(SAMPLED));
-      if (band.x < SKY && found.w * 2 >= d.f32(sampled * sampled)) {
-        bands[listed] = d.vec2f(band.x, found.z / found.w);
+      const count = found.w % UNDER;
+      if (band.x < SKY && count * 2 >= d.f32(sampled * sampled)) {
+        bands[listed] = d.vec2f(band.x, found.z / count);
+        under[listed] = (found.w - count) / UNDER * 2 > count;
         listed++;
       }
       if (found.x >= SKY || listed >= BANDS) break;
@@ -630,8 +640,10 @@ export function create(
     }
     let block = d.u32(0);
     if (listed > 0) block = store.take(listed * 2);
-    for (let i = d.u32(0); i < std.select(d.u32(0), listed, block !== 0); i++) {
-      map.$[block + 1 + i * 2] = d.u32(bands[i].x);
+    // A list that finds no block keeps the cell's last, counted as the store's refused
+    if (listed > 0 && block === 0) return;
+    for (let i = d.u32(0); i < listed; i++) {
+      map.$[block + 1 + i * 2] = d.u32(bands[i].x) | std.select(d.u32(0), UNDER_BAND, under[i]);
       map.$[block + 2 + i * 2] = std.bitcastF32toU32(bands[i].y);
     }
     store.give(map.$[WETS + at]);
@@ -1369,7 +1381,7 @@ export function create(
     }),
   });
 
-  /** The store's counters: run lists that found no block, which keep their last state, and blocks given back past what one recycle frees. */
+  /** The store's counters: run lists that found no block, which keep their last state. */
   const heaped = readback.create(root, store.heap, { bytes: true, hz: 2, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
   type Mirror = { corner: Int32Array; voxels: Uint8Array };
   // The adopted volume and the newest completed copy may be different. A late copy can replace neither
@@ -1974,11 +1986,11 @@ export function create(
     /**
      * The cache's lives so far, the bricks and openings copied into it and their words, the words
      * in use, the tiles derived and places laid, the tiles holding their own water, and the run
-     * lists the store had no room for and the blocks it lost, as last read.
+     * lists the store had no room for, which kept their last, as last read.
      */
     get cached() {
       const counters = heaped.latest;
-      return { ...stats, used, pooled: waterSlots.size, refused: counters?.[11] ?? 0, lost: counters?.[12] ?? 0 };
+      return { ...stats, used, pooled: waterSlots.size, refused: counters?.[11] ?? 0 };
     },
 
     initAsync: () => pipelines.compile([applyBricks, applyEdits]),

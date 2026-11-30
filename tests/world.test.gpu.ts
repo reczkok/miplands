@@ -931,8 +931,8 @@ it('lays the brush on the stretch it aims at: the floor under a deck or the deck
   await settle();
   expect(blocks.groundNear(x - 2, z, floor(x - 2, z) - 1), 'the floor under the deck rose').toBeGreaterThan(floor(x - 2, z));
   expect(square(x, z, 4).map(([cx, cz]) => blocks.groundNear(cx, cz, deck)), 'the deck stayed').toEqual(square(x, z, 4).map(() => deck + 1));
-  // Two cells' growth, short of the floor three or more under the deck
-  for (let n = 0; n < 4; n++) loam.brushes.apply(raise(x + 2, deck, z, -1));
+  // Two cells' growth, short of the floor three or more under the deck: the first tick's whole cell, then half a cell each
+  for (let n = 0; n < 3; n++) loam.brushes.apply(raise(x + 2, deck, z, -1));
   loam.brushes.lift();
   await settle();
   expect(blocks.solid(x + 2, deck - 1, z), 'the deck grew down from its underside').toBe(true);

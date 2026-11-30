@@ -40,6 +40,9 @@ const sidesOn = (direction: number) => {
 export function create(root: TgpuRoot) {
   const faces = root.createBuffer(d.arrayOf(d.vec4f, FACES)).$usage('storage');
   const read = faces.as('readonly');
+  /** How far the faces sent are drawn from where they were laid, as the aim moved since. */
+  const offset = root.createUniform(d.vec3f);
+  const shifted = [0, 0, 0];
   /** Each face's cell, and its direction, tone and outlined sides packed in `w`. */
   const records = new Float32Array(FACES * 4);
   /** The faces laid so far, and those sent, which a frame draws. */
@@ -123,6 +126,13 @@ export function create(root: TgpuRoot) {
       }
     },
 
+    /** Draws the faces sent moved by cells along each axis, until the next shift. */
+    shift(x: number, y: number, z: number) {
+      if (x === shifted[0] && y === shifted[1] && z === shifted[2]) return;
+      shifted.splice(0, 3, x, y, z);
+      offset.write(d.vec3f(x, y, z));
+    },
+
     /** Sends the faces laid to the GPU, which frames draw from then on. */
     send() {
       if (count > 0) root.device.queue.writeBuffer(root.unwrap(faces), 0, records, 0, count * 4);
@@ -144,7 +154,7 @@ export function create(root: TgpuRoot) {
         const normal = d.vec3f(towards(direction));
         const out = (normal + 1) * 0.5 * d.vec3f(AXES.$[direction >>> 1]) + d.vec3f(AXES.$[along.x]) * across.x + d.vec3f(AXES.$[along.y]) * across.y;
         // Sheets stand up off their plane whichever way they face
-        const world = record.xyz + out + std.select(normal, d.vec3f(0, 1, 0), tone >= Tone.water) * LIFTS.$[tone];
+        const world = record.xyz + offset.$ + out + std.select(normal, d.vec3f(0, 1, 0), tone >= Tone.water) * LIFTS.$[tone];
         return Face({
           position: cameras.current.$.viewProjection * d.vec4f(world, 1),
           across,

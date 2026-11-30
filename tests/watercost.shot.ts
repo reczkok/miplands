@@ -38,7 +38,7 @@ it('times the water tools', async () => {
   rows.push(`off: ${summary(await frames(180))}`);
   brushes.toggle();
   brushes.choose('sphere');
-  brushes.turn(Math.log(5 / 16) / 0.002, 'radius');
+  brushes.setRadius(5);
   await frames(60);
   rows.push(`ghost: ${summary(await frames(180))}, ${brushes.ghostFaces} faces`);
   brushes.choose('water');

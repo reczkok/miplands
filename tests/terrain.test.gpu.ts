@@ -397,7 +397,7 @@ it("lays a tile whose runs found no room in a slot just given to it as generated
   eye[0] = bx;
   await at.settle(30);
   const before = await at.maps();
-  at.store().heap.write({ tops: Array.from({ length: 10 }, (_, c) => (c === 0 ? 4 : 0)), freed: 0, failed: 0, lost: 0 });
+  at.store().heap.write({ tops: Array.from({ length: 10 }, (_, c) => (c === 0 ? 4 : 0)), freed: 0, failed: 0 });
   const own = gaps.map(([dx, dz]) => [dx + 2, dz + 2] as const);
   for (const [dx, dz] of own) at.blocks.set(bx + dx, at.blocks.ground(bx + dx, z + dz) + 4, z + dz, Kind.stone);
   await at.settle();

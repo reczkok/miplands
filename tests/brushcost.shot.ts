@@ -57,8 +57,7 @@ it('times brush ticks and ghosts', async () => {
   for (const [round, radius] of [5, 5, 16, 48].entries()) {
     for (const brush of ['sphere', 'raise', 'smooth', 'water', 'fill']) {
       brushes.choose(brush);
-      brushes.turn(-1e5, 'radius');
-      brushes.turn(Math.log(48 / radius) / 0.002, 'radius');
+      brushes.setRadius(radius);
       const shows: number[] = [];
       const idle: number[] = [];
       for (let n = 0; n < 4; n++) {
