@@ -1,117 +1,29 @@
 import { readFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { expect, it } from 'vitest';
-import layers from '../art/layers.json';
-import drawings from '../art/drawn.json';
-import { drawnSlots, faceLayers } from '../src/art.ts';
-import brackenManifest from '../art/bracken-faces.json';
-import { brackenFaces, brackenTiles, unpackBracken } from '../src/bracken.ts';
-import { KINDS } from '../src/cubes.ts';
+import manifest from '../art/bracken/faces.json';
+import { brackenFaces, brackenPictures, brackenTiles, brackenWidths, flowerLayer, unpackBracken } from '../src/bracken.ts';
 import { Kind } from '../src/cells.ts';
 
-it('routes every kind to a painted top and side', () => {
-  for (const kind of Object.values(Kind)) {
-    for (const id of faceLayers[kind]!) expect(layers[id]).toBeDefined();
-  }
-  expect(faceLayers[Kind.grass]!.map((id) => layers[id])).toEqual(['turf', 'grass-side']);
-  expect(faceLayers[Kind.wood]!.map((id) => layers[id])).toEqual(['end', 'bark']);
-});
+const read = (path: string) => PNG.sync.read(readFileSync(new URL(path, import.meta.url)));
 
-it.each(['crisp', 'smooth'])('keeps the composed mean of each %s face at the land colour', (direction) => {
-  const strip = PNG.sync.read(readFileSync(new URL(`../public/blocks-${direction}.png`, import.meta.url)));
-  expect(strip.height).toBe(strip.width * layers.length);
-  const area = strip.width ** 2;
-  for (const [layer, name] of layers.entries()) {
-    let brightness = 0;
-    let pigment = 0;
-    let coverage = 0;
-    for (let n = 0; n < area; n++) {
-      const i = 4 * (layer * area + n);
-      const light = strip.data[i]! / 127.5;
-      brightness += light;
-      pigment += light * (strip.data[i + 2]! / 127.5 - 1);
-      coverage += Number(strip.data[i + 1]! > 0);
+it('routes each visible kind to contiguous variants on its top, side and bottom', () => {
+  expect(Object.keys(manifest.faces).sort()).toEqual(Object.keys(Kind).filter(key => key !== 'air').sort());
+  for (const [kind, face] of Object.entries(manifest.faces)) {
+    const names = typeof face === 'string' ? [face, face, face] : face;
+    for (const [side, key] of names.entries()) {
+      const first = brackenFaces[Kind[kind as keyof typeof Kind]]![side]!;
+      const family = key as keyof typeof manifest.families;
+      expect(brackenTiles.slice(first, first + brackenWidths[first]!)).toEqual(manifest.families[family] ?? [key]);
     }
-    expect(Math.abs(brightness / area - 1), name).toBeLessThan(0.005);
-    expect(Math.abs(pigment / area), name).toBeLessThan(0.005);
-    if (name === 'grass-side' || name === 'lamp' || name === 'leaf') {
-      expect(coverage, name).toBeGreaterThan(0);
-      expect(coverage, name).toBeLessThan(area);
-    } else expect(coverage, name).toBe(0);
   }
 });
 
-it.each(['strata', 'relief'])('stores the %s field behind the original Crisp material layers', (name) => {
-  const read = (strip: string) => PNG.sync.read(readFileSync(new URL(`../public/blocks-${strip}.png`, import.meta.url)));
-  const base = read('crisp');
-  const study = read(name);
-  expect(study.width).toBe(base.width);
-  expect(study.height).toBe(base.height + (name === 'strata' ? 1 : layers.length) * study.width);
-  expect(study.data.subarray(0, base.data.length).equals(base.data)).toBe(true);
-  const field = study.data.subarray(base.data.length);
-  const rises = new Set<number>();
-  for (let i = 0; i < field.length; i += 4) {
-    if (field[i + 3] !== 255) throw new Error('A canvas-decoded data layer must be opaque');
-    rises.add(field[i]!);
-  }
-  if (name === 'relief') expect([...rises].sort((a, b) => a - b)).toEqual([0, 51, 102, 153, 204, 255]);
-  else expect(rises.size).toBeGreaterThan(6);
-});
-
-it('preserves every RGB texel in the Tarn drawings', () => {
-  const name = 'tarn';
-  const read = (path: string) => PNG.sync.read(readFileSync(new URL(path, import.meta.url)));
-  const crisp = read('../public/blocks-crisp.png');
-  const strip = read(`../public/blocks-${name}.png`);
-  const width = strip.width;
-  expect(width).toBe(crisp.width);
-  expect(strip.height).toBe(width * (layers.length + drawings.length + 1));
-  expect(strip.data.subarray(0, crisp.data.length).equals(crisp.data)).toBe(true);
-  const linear = Array.from({ length: 256 }, (_, i) => {
-    const s = i / 255;
-    return Math.round(255 * (s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4));
-  });
-  for (const [index, material] of drawings.entries()) {
-    expect(drawnSlots[layers.indexOf(material)]).toBe(index);
-    const sprite = read(`../art/${name}/${material}.png`);
-    expect([sprite.width, sprite.height]).toEqual([32, 32]);
-    const slot = layers.length + index;
-    let exact = true;
-    for (let y = 0; y < width; y++) {
-      for (let x = 0; x < width; x++) {
-        const pixel = 4 * ((slot * width + y) * width + x);
-        const src = 4 * (Math.floor(y * 32 / width) * 32 + Math.floor(x * 32 / width));
-        for (let c = 0; c < 3; c++) exact &&= strip.data[pixel + c] === linear[sprite.data[src + c]!];
-        exact &&= strip.data[pixel + 3] === 255;
-      }
-    }
-    expect(exact, material).toBe(true);
-  }
-  expect(faceLayers[Kind.grass]!.map(id => drawings[drawnSlots[id]!])).toEqual(['grass', 'grass-side']);
-  const mask = strip.data.subarray((layers.length + drawings.length) * width * width * 4);
-  const cap = Array.from({ length: width * width }, (_, i) => mask[i * 4]);
-  expect(new Set(cap)).toEqual(new Set([0, 255]));
-  expect(cap.slice(0, width)).toEqual(Array(width).fill(255));
-  expect(cap.slice(-width)).toEqual(Array(width).fill(0));
-});
-
-it('routes every visible Bracken kind and every hotbar item to its authored faces', () => {
-  const visible = Object.keys(Kind).filter(key => key !== 'air');
-  expect(Object.keys(brackenManifest).sort()).toEqual(visible.sort());
-  for (const [kind, face] of Object.entries(brackenManifest)) {
-    const slots = brackenFaces[Kind[kind as keyof typeof Kind]]!;
-    expect(slots.map(i => brackenTiles[i])).toEqual(typeof face === 'string' ? [face, face, face] : face);
-  }
-  expect(KINDS.map(kind => brackenTiles[brackenFaces[kind]![0]])).toEqual(
-    ['soil', 'stone', 'sand', 'grass', 'lamp-cap', 'end', 'leaf', 'spring', 'drain']);
-});
-
-it('uploads the native Bracken pigment, its per-face masks and the original leaf cut-out', () => {
-  const read = (path: string) => PNG.sync.read(readFileSync(new URL(path, import.meta.url)));
-  const disk = read('../public/blocks-bracken.png');
+it('uploads the native Bracken pigment, every relief byte and its per-face masks', () => {
+  const disk = read('../public/blocks.png');
   const world = unpackBracken(disk);
   const width = world.width;
-  expect([disk.width, disk.height]).toEqual([64, (brackenTiles.length + 1) * 32]);
+  expect([disk.width, disk.height]).toEqual([64, brackenTiles.length * 32]);
   expect(world.height).toBe((brackenTiles.length + 1) * width);
   const linear = Array.from({ length: 256 }, (_, v) => {
     const s = v / 255;
@@ -138,12 +50,44 @@ it('uploads the native Bracken pigment, its per-face masks and the original leaf
     else if (tile === 'lamp-base') expect(alpha).toEqual(new Set([0]));
     else expect(alpha.size, tile).toBeGreaterThan(1);
   }
-  const crisp = read('../public/blocks-crisp.png');
-  const mask = layers.indexOf('leaf') * width * width * 4;
-  let same = true;
-  for (let i = 0; i < width * width; i++) {
-    const dst = 4 * (brackenTiles.length * width * width + i);
-    same &&= world.data[dst + 1] === crisp.data[mask + 4*i + 1];
+});
+
+it('packs blades, crown openings and stone relief in the shared prop layer', () => {
+  const after = unpackBracken(read('../public/blocks.png'));
+  const start = brackenTiles.length * 128 * 128 * 4;
+  const leaf = read('../art/bracken/props/crown.png');
+  const grass = read('../art/bracken/props/blades.png');
+  let masks = true;
+  const levels = Array.from({ length: 4 }, () => new Set<number>());
+  for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) {
+    const at = start + (y * 128 + x) * 4;
+    masks &&= (after.data[at + 1] === 0) === (leaf.data[((y >> 1) * 64 + (x >> 1)) * 4 + 3] === 255);
+    masks &&= (after.data[at + 2] !== 0) === (grass.data[((y >> 2) * 32 + (x >> 2)) * 4 + 3] === 255);
+    levels.forEach((seen, c) => seen.add(after.data[at + c]!));
   }
-  expect(same).toBe(true);
+  expect(masks).toBe(true);
+  expect(levels.every(seen => seen.size >= 4)).toBe(true);
+});
+
+it('puts the flower silhouette only in the unused broadleaf alpha at upload', () => {
+  const sprite = read('../art/bracken/props/flower.png');
+  const strip = unpackBracken(read('../public/blocks.png'));
+  const side = strip.width;
+  const pictures = brackenPictures(strip);
+  expect(flowerLayer).toBe(brackenFaces[Kind.leaf]![0]);
+  for (const [layer, picture] of pictures.entries()) {
+    if (layer !== flowerLayer) {
+      expect(picture.pixels.buffer).toBe(strip.data.buffer);
+      continue;
+    }
+    const base = layer * side * side * 4;
+    let matches = true;
+    for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+      const dst = 4 * (y * side + x);
+      const src = 4 * (Math.floor(y * sprite.height / side) * sprite.width + Math.floor(x * sprite.width / side));
+      matches &&= (picture.pixels[dst + 3] !== 0) === (sprite.data[src + 3] !== 0);
+      for (let c = 0; c < 3; c++) matches &&= picture.pixels[dst + c] === strip.data[base + dst + c];
+    }
+    expect(matches).toBe(true);
+  }
 });

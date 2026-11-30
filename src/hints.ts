@@ -28,6 +28,8 @@ export interface Moment {
   playing: boolean;
   /** Whether a cell is in reach at the crosshair. */
   aiming: boolean;
+  /** Whether a brush is in hand, whose strokes are not digging and placing. */
+  editing: boolean;
   /** Falling fast enough for wings to open. */
   falling: boolean;
   gliding: boolean;
@@ -36,16 +38,21 @@ export interface Moment {
   dusk: boolean;
 }
 
-/** The prompt a moment calls for, most pressing first. */
-const MOMENTS: readonly [Verb, (moment: Moment) => boolean][] = [
+/** Whether digging or placing a block can be done now: blocks in hand, a cell in reach. */
+const building = (moment: Moment) => moment.aiming && !moment.editing;
+
+/** The prompt a moment calls for, most pressing first; place only once a dig has gone through. */
+const MOMENTS: readonly [Verb, (moment: Moment, tried: (verb: Verb) => boolean) => boolean][] = [
   ['dive', (moment) => moment.gliding],
   ['wings', (moment) => moment.falling],
   ['walk', (moment) => !moment.gliding && !moment.flying],
   ['speed', (moment) => moment.flying],
   ['hour', (moment) => moment.dusk],
-  ['dig', (moment) => moment.aiming],
-  ['place', (moment) => moment.aiming],
+  ['dig', building],
+  ['place', (moment, tried) => building(moment) && tried('dig')],
 ];
+/** The trail's steps that wait for their moment, hidden and their time held until it comes. */
+const WAITS: Partial<Record<Verb, (moment: Moment) => boolean>> = { dig: building, place: building };
 
 /** What a page saves of the hints. */
 export interface Saved {
@@ -79,7 +86,8 @@ export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: S
   const count = (verb: Verb) => uses[verb] ?? 0;
   const taught = (verb: Verb) => count(verb) > 0 || told.has(verb);
   const learned = () => TRAIL.filter((verb) => count(verb) > 0).length >= LEARNED;
-  const step = () => (walking && !learned() ? TRAIL.find((verb) => count(verb) === 0 && !skipped.has(verb)) : undefined);
+  // Place follows a dig, so a dig left untried takes its place step with it
+  const step = () => (walking && !learned() ? TRAIL.find((verb) => count(verb) === 0 && !skipped.has(verb) && (verb !== 'place' || count('dig') > 0)) : undefined);
   const saving = (): Saved => ({ uses: { ...uses }, skipped: [...skipped], told: [...told], visits });
 
   return {
@@ -115,7 +123,7 @@ export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: S
     update(dt: number, moment: Moment) {
       calm += dt;
       if (!moment.playing) return { prompt: undefined, step: undefined };
-      const wanted = MOMENTS.find(([verb, now]) => !taught(verb) && now(moment))?.[0];
+      const wanted = MOMENTS.find(([verb, now]) => !taught(verb) && now(moment, (tried) => count(tried) > 0))?.[0];
       // A prompt already up stays through the action; a new one waits for a calm moment
       if (wanted && (wanted === prompt || calm > CALM)) {
         prompt = wanted;
@@ -134,6 +142,9 @@ export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: S
         }
       }
       let current = prompt === undefined && quiet > LINGER * 2 ? step() : undefined;
+      // A step waiting for its moment hides and keeps the time it was shown
+      const waits = (verb: Verb | undefined) => verb !== undefined && !(WAITS[verb]?.(moment) ?? true);
+      if (waits(current)) return { prompt, step: undefined };
       if (current !== showing) shown = 0;
       showing = current;
       if (current) {
@@ -143,6 +154,7 @@ export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: S
           keep(saving());
           shown = 0;
           current = step();
+          if (waits(current)) current = undefined;
         }
       }
       return { prompt, step: current };

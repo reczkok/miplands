@@ -55,7 +55,7 @@ and a tag. Pass an empty capture list for playback alone. The sink is supplied b
 
 ## Assets and history
 
-- The CC0 block strip is made from Kenney's Voxel Pack by `tools/blocks.py`. [Voxel Pack](https://kenney.nl/assets/voxel-pack)
+- The 32×32 block faces in `art/bracken/` bake into `public/blocks.png` with `python3 tools/art.py`. To redraw the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py` and `tools/bracken-props.py` in that order with Python, Pillow and NumPy. `python3 tools/bracken-proofs.py <directory>` writes a native and 4× contact sheet.
 - The CC0 font is Kenney Future Narrow. [Kenney Fonts](https://kenney.nl/assets/kenney-fonts)
 
 The design notes explain the current game. [Current design](DESIGN.md)

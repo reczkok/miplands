@@ -4,6 +4,7 @@ import { draw, KINDS, lightOf, NAMES, type Light } from './cubes.ts';
 import { TRAIL, type Verb } from './hints.ts';
 import { paint, signed } from './icons.ts';
 import { PACES, paceAt, paceWords } from './player.ts';
+import { TOOLS, toolOf } from './tools.ts';
 
 /** The dots on the hour's arc. */
 const DOTS = 9;
@@ -15,9 +16,12 @@ const button = (icon: string) => `<b class="key"><i data-i="${icon}"></i></b>`;
 const PAGES = ['ways', 'graphics', 'controls', 'other'] as const;
 type Page = (typeof PAGES)[number];
 
+/** Which side the stick stands on, which the thumb's words name. */
+type Side = 'left' | 'right';
+
 /** How each verb is done, at a desk and by thumb, and the picture for it. */
-const WAYS: Record<Verb, { icon: string; desk: string; thumb: string }> = {
-  walk: { icon: 'jump', desk: `${key('W')}${key('A')}${key('S')}${key('D')} walk ${key('W')}${key('W')} run ${key('Space')} jump`, thumb: 'left thumb walks, to the rim runs' },
+const WAYS: Record<Verb, { icon: string; desk: string; thumb: string | ((side: Side) => string) }> = {
+  walk: { icon: 'jump', desk: `${key('W')}${key('A')}${key('S')}${key('D')} walk ${key('W')}${key('W')} run ${key('Space')} jump`, thumb: (side) => `${side} thumb walks, to the rim runs` },
   dig: { icon: 'dig', desk: `${key('click')} dig`, thumb: `${button('dig')} dig` },
   place: { icon: 'place', desk: `${key('right click')} place`, thumb: `${button('place')} place` },
   wings: { icon: 'wings', desk: `${key('Space')} open wings`, thumb: `${button('wings')} open wings` },
@@ -44,6 +48,8 @@ const STEPS: Partial<Record<Verb, { desk: string; thumb: string }>> = {
 
 /** More, then a slot of its wheel: how a thumb does the rarer verbs. */
 const more = (word: string) => `More → ${word}`;
+/** A tool's two strokes, as its buttons name them. */
+const strokes = (name: string) => [TOOLS[name]!.first, TOOLS[name]!.second].flatMap((stroke) => stroke?.word ?? []).join(' / ');
 /** The book's ways: under each heading a line each, its picture, its name and how it is done. */
 const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: string; desk: string; thumb: string }[]][] = [
   ['Move', [
@@ -59,8 +65,8 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
     { verb: 'place', icon: 'place', words: 'Place', desk: key('right click'), thumb: 'Place button' },
     { icon: 'place', words: 'Pick a block', desk: `${key('1')}–${key('9')} or ${key('wheel')}`, thumb: 'tap a cube' },
     { verb: 'heap', icon: 'heap', words: 'Heap', desk: key('Q'), thumb: more('Heap') },
-    { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: key('Tab'), thumb: more('Brush') },
-    { verb: 'water', icon: 'water', words: 'Pour, drain; fill to a level', desk: `${key('R')}, again ${key('R')}`, thumb: more('Water') },
+    { verb: 'brushes', icon: 'brush', words: 'Brushes', desk: `${key('Tab')}, next ${key('X')}`, thumb: `${more('Brush')}: ${strokes('sphere')}` },
+    { verb: 'water', icon: 'water', words: 'Pour, drain; fill to a level', desk: `${key('R')}, again ${key('R')}`, thumb: `${more('Water')}: ${strokes('water')}, again ${strokes('fill')}` },
     { icon: 'water', words: 'Spring, drain: blocks that pour', desk: `${key('8')} ${key('9')}`, thumb: 'the last two cubes' },
   ]],
   ['Shape', [
@@ -70,21 +76,31 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
     { verb: 'hour', icon: 'sun', words: 'Next hour', desk: key('T'), thumb: more('Hour') },
   ]],
 ];
-const TOOLS =
+const EXTRAS =
   `${key('[')}${key(']')} pace · ${key('J')} still hour · ${key('N')} still water · ${key('U')} full size · ${key('V')} TAA · ${key('L')} levels · ` +
   `${key('O')} record · ${key('P')} hide all · brushes: ${key('X')} next, ${key('Z')} undo, ${key('Shift')}${key('Z')} redo, wheel size, ${key('Shift')} wheel strength`;
 
 /** Where on the hour's arc a share of the day or night stands, in percent of the box. */
 const arc = (t: number) => [50 - Math.cos(Math.PI * t) * 44, 74 - Math.sin(Math.PI * t) * 58] as const;
 
+/** What the HUD tells the game of: a tapped cube, a slid pace, and the book opening and closing. */
+export interface Heard {
+  choose(kind: number): void;
+  pace(pace: number): void;
+  /** The book opened, and the game should let go of what it holds. */
+  opened(): void;
+  /** The book closed, by a gesture that may take the pointer back into play if `gesture`. */
+  closed(gesture: boolean): void;
+}
+
 /**
  * Creates the game's few words and marks over the picture, each in a one-cell black outline: the
- * blocks as pixel cubes lit by the sky, the hour on an arc, a prompt under the
- * crosshair, the first minute's trail, flight's pace, and the book: everything there is to do, and
- * the settings. `choose` is called when a cube is tapped, `closed` when a click or a tap beside the
- * book closes it, and `pace` when a thumb slides flight's pace.
+ * blocks as pixel cubes lit by the sky, the hour on an arc, a prompt under the crosshair, the
+ * first minute's trail, flight's pace, the tool in hand and what it does, and the book: everything
+ * there is to do, and the settings. The book opens and closes one way, which `heard` hears.
  */
-export function create(strip: ImageData, choose: (kind: number) => void, closed: () => void, pace: (pace: number) => void) {
+export function create(strip: ImageData, heard: Heard) {
+  const { choose, pace } = heard;
   const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
   const bar = $('#hotbar');
   const start = $('#start');
@@ -142,16 +158,19 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
   paces.addEventListener('pointermove', (event) => paces.hasPointerCapture(event.pointerId) && slide(event));
 
   let touch = false;
-  /** The book's pages, the ways and the settings' groups, and the tabs between them, on one board. */
+  let side: Side = 'left';
+  /** The book's pages, the ways and the settings' groups, the tabs between them and Close, on one board. */
   // Each part in the outline, not the book, whose shade the outline would darken to black
   book.innerHTML =
-    '<div class="board"><nav class="ink">' +
+    '<div class="board"><nav class="ink"><span></span><div class="tabs">' +
     PAGES.map((page) => `<button type="button" data-page="${page}">${page}</button>`).join('') +
-    '</nav><div class="ways"></div><div class="options"></div></div><p class="beside ink desk">click beside the book to play</p>';
+    '</div><button type="button" class="shut"><i data-i="cancel"></i>close</button></nav><div class="ways"></div><div class="options"></div></div><p class="beside ink desk">click beside the book to play</p>';
   const ways = book.querySelector<HTMLElement>('.ways')!;
   const options = book.querySelector<HTMLElement>('.options')!;
-  const tabs = [...book.querySelectorAll<HTMLButtonElement>('nav button')];
+  const tabs = [...book.querySelectorAll<HTMLButtonElement>('nav .tabs button')];
+  let page: Page = 'ways';
   const turn = (to: Page) => {
+    page = to;
     ways.hidden = to !== 'ways';
     options.hidden = to === 'ways';
     for (const group of options.querySelectorAll<HTMLElement>('[data-group]')) group.hidden = group.dataset.group !== to;
@@ -159,6 +178,7 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
     options.dispatchEvent(new Event('turn'));
   };
   tabs.forEach((tab) => tab.addEventListener('click', () => turn(tab.dataset.page as Page)));
+  const tabOf = (at: Page) => tabs[PAGES.indexOf(at)]!;
   // The settings' cell grows with the screen past the HUD's, and their blocks' texels land on whole pixels
   const fit = () => {
     const vmin = Math.min(innerWidth, innerHeight);
@@ -172,40 +192,59 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
   turn('ways');
   /** The untried verbs the book shows, as last drawn. */
   let drawn = '';
-  const drawBook = (untried: readonly Verb[]) => {
+  const drawBook = (untried: readonly Verb[], counted: boolean) => {
+    const tries = counted && untried.length ? `<p class="tries">${untried.length === 1 ? '1 move' : `${untried.length} moves`} to try</p>` : '';
     ways.innerHTML =
+      tries +
       BOOK.map(
         ([title, cards]) =>
           `<section><h3>${title}</h3><ul>${cards
             .map((card) => `<li class="${card.verb && untried.includes(card.verb) ? 'untried' : ''}"><i data-i="${card.icon}"></i><b>${card.words}</b><span>${touch ? card.thumb : card.desk}</span></li>`)
             .join('')}</ul></section>`,
-      ).join('') + `<footer>${TOOLS}</footer>`;
+      ).join('') + `<footer>${EXTRAS}</footer>`;
     paint(ways);
   };
-  const extend = (open: boolean, page?: Page) => {
-    if (page) turn(page);
-    book.hidden = !open;
+  /**
+   * The book's one way open and shut: open, on `to` or the page it shows, it tells the game to let
+   * go of what it holds, then shows the page, so its foot can tell of a line it can see, and
+   * focuses its tab; shut, it gives the focus back and tells the game, which a `gesture` may take
+   * back into play.
+   */
+  const extend = (open: boolean, to?: Page, gesture = false) => {
+    const was = !book.hidden;
+    if (open) {
+      if (!was) heard.opened();
+      book.hidden = false;
+      turn(to ?? page);
+      tabOf(page).focus({ preventScroll: true });
+    } else {
+      if (book.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
+      book.hidden = true;
+    }
     tab.setAttribute('aria-expanded', String(open));
-    tab.querySelector('.word')!.textContent = open ? 'close' : 'help';
+    if (was && !open) heard.closed(gesture);
   };
-  const toggle = () => extend(book.hidden !== false, 'ways');
   tab.addEventListener('click', () => {
-    toggle();
+    extend(book.hidden !== false, 'ways', true);
     // The tab keeps no focus, or Space would press it in play
-    tab.blur();
+    if (book.hidden) tab.blur();
   });
   const esc = $<HTMLButtonElement>('#esc');
-  esc.addEventListener('click', () => {
-    extend(true, 'graphics');
-    esc.blur();
-  });
-  // A press beside the pages closes the book, or anywhere on the ways
+  esc.addEventListener('click', () => extend(true, 'graphics'));
+  book.querySelector('.shut')!.addEventListener('click', () => extend(false, undefined, true));
+  // A completed tap beside the board closes the book; a drag, or a press that starts on a page, does not
+  let downAt: readonly [number, number] | undefined;
   book.addEventListener('pointerdown', (event) => {
-    const target = event.target as Element;
-    if (target !== book && (ways.hidden || !ways.contains(target))) return;
-    extend(false);
-    closed();
+    downAt = event.target === book ? [event.clientX, event.clientY] : undefined;
   });
+  book.addEventListener('click', (event) => {
+    const from = downAt;
+    downAt = undefined;
+    if (event.target !== book || !from || Math.hypot(event.clientX - from[0], event.clientY - from[1]) > 12) return;
+    extend(false, undefined, true);
+  });
+  /** The book's focusable controls in order, those shown, a radio group's chosen alone as the browser's Tab would. */
+  const focusable = () => [...book.querySelectorAll<HTMLElement>('button, a[href]')].filter((element) => element.tabIndex >= 0 && element.offsetParent !== null && !(element as HTMLButtonElement).disabled);
 
   let quiet: ReturnType<typeof setTimeout> | undefined;
   let rested: ReturnType<typeof setTimeout> | undefined;
@@ -213,14 +252,17 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
   let block = '';
   let brush: string | undefined;
   const name = () => {
-    label.textContent = brush ? `${brush} brush` : block;
+    if (brush) label.innerHTML = held;
+    else label.textContent = block;
   };
   /** What the prompt and the trail show, as last drawn. */
   let said = '';
   let walked = '';
   let hour = Number.NaN;
+  /** The tool line as last drawn. */
+  let held = '';
   paint(document);
-  drawBook([]);
+  drawBook([], false);
 
   return {
     /** Marks the cube of the kind that placing puts down, and names it under the bar. */
@@ -233,9 +275,23 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
       clearTimeout(rested);
       rested = setTimeout(() => bar.classList.add('idle'), 2500);
     },
-    /** Names the brush in hand under the bar while brushes are on, or the block again with `undefined`. */
-    tool(named: string | undefined) {
+    /**
+     * Names the brush in hand over the bar while brushes are on, with `result`, what it would do
+     * where the eye lands, beside it, and under them its two strokes and the way back to blocks;
+     * or the block again with `undefined`.
+     */
+    tool(named: string | undefined, result = '') {
+      const tool = named ? toolOf(named) : undefined;
+      const strokes = tool ? [tool.first, tool.second].flatMap((stroke, n) => (stroke ? `${key(n ? 'right click' : 'click')} ${stroke.word.toLowerCase()}` : [])) : [];
+      const how = tool
+        ? touch
+          ? `More → ${named === 'water' ? 'Fill' : named === 'fill' ? 'Water' : 'Next'}, Blocks`
+          : [...strokes, named === 'water' ? `${key('R')} fill` : named === 'fill' ? `${key('R')} water` : `${key('X')} next`, `${key('Tab')} blocks`].join(' · ')
+        : '';
+      const html = tool ? `<span class="tool">${tool.name} brush${result ? ` · <span class="result">${result}</span>` : ''}</span><span class="how">${how}</span>` : '';
+      if (named === brush && html === held) return;
       brush = named;
+      held = html;
       name();
     },
     /** Shows a few words in the middle of the screen for a moment, as a day begins or a wisp is caught. */
@@ -249,12 +305,44 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
     bare() {
       marks.hidden = !marks.hidden;
     },
-    /** Opens the book on the ways, or closes it. */
-    keys: toggle,
     /** The book's settings pages, for `options.create` to fill. */
     settings: options,
-    /** Opens the book on a page, or closes it. */
+    /** Opens the book on a page, or on the one it shows, or closes it, by a gesture if `gesture`. */
     book: extend,
+    /**
+     * A key while the book is open, which goes to the book alone: Esc closes it, H too and back into
+     * play, Tab steps round its controls and never out of them, and Left and Right turn its tabs.
+     */
+    key(event: KeyboardEvent) {
+      if (event.repeat && (event.code === 'Escape' || event.code === 'KeyH')) return;
+      if (event.code === 'Escape') return extend(false);
+      if (event.code === 'KeyH') return extend(false, undefined, true);
+      const at = document.activeElement as HTMLElement | null;
+      if (event.code === 'Tab') {
+        event.preventDefault();
+        const all = focusable();
+        const n = all.indexOf(at!);
+        const next = n < 0 ? tabOf(page) : all[(n + (event.shiftKey ? -1 : 1) + all.length) % all.length]!;
+        next.focus();
+        return;
+      }
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.code];
+      if (step && at && tabs.includes(at as HTMLButtonElement)) {
+        event.preventDefault();
+        const to = PAGES[(PAGES.indexOf(page) + step + PAGES.length) % PAGES.length]!;
+        turn(to);
+        tabOf(to).focus();
+        return;
+      }
+      // Any other key with the focus outside the book brings it to the page's tab
+      if (!book.contains(at)) tabOf(page).focus({ preventScroll: true });
+    },
+    /** Names the stick's side in the thumbs' words. */
+    hand(to: Side) {
+      if (to === side) return;
+      side = to;
+      said = '';
+    },
     /** Whether the book is open. */
     get reading() {
       return !book.hidden;
@@ -319,7 +407,8 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
      */
     hint(prompt: Verb | undefined, step: Verb | undefined, untried: readonly Verb[], finished: boolean) {
       // By thumb the button's own picture says it already
-      const words = prompt ? (touch ? WAYS[prompt].thumb : `<i data-i="${WAYS[prompt].icon}"></i>${WAYS[prompt].desk}`) : '';
+      const way = prompt && WAYS[prompt];
+      const words = way ? (touch ? (typeof way.thumb === 'function' ? way.thumb(side) : way.thumb) : `<i data-i="${way.icon}"></i>${way.desk}`) : '';
       if (prompt && words !== said) {
         cue.innerHTML = words;
         paint(cue);
@@ -339,12 +428,12 @@ export function create(strip: ImageData, choose: (kind: number) => void, closed:
         paint(trail);
       }
       trail.classList.toggle('gone', !step);
-      const listed = untried.join();
+      // Once the trail is done, the book counts the moves not tried yet
+      const listed = `${finished}:${untried.join()}`;
       if (listed !== drawn) {
         drawn = listed;
-        drawBook(untried);
+        drawBook(untried, finished);
       }
-      tab.querySelector('.count')!.textContent = finished && untried.length ? String(untried.length) : '';
     },
   };
 }

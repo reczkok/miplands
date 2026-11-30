@@ -1,8 +1,8 @@
-import { direction, printArt, reliefArt } from './art.ts';
 import { cameras, liveLists, materials, passes, shading, type Frame, type Inject } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { Kind, TREE_SHIFT } from './cells.ts';
+import { pigment } from './leaftile.ts';
 import type { Shown } from './faces.ts';
 import { bladeOf, BLOOMING, bloomOf, clumpOf, dryOf, heightOf, kindOf, LAWN, unpackLook } from './land.ts';
 import { SPAN, type Terrain } from './terrain.ts';
@@ -57,22 +57,18 @@ const keeps = (wide: number, away: number) => {
 
 /** A blade's vertices as a strip, across it from -1 to 1 and along it from 0 to 1: five triangles narrowing to a tip. */
 const SHAPE = tgpu.const(d.arrayOf(d.vec2f, 7), [
-  d.vec2f(-1, 0),
-  d.vec2f(1, 0),
-  d.vec2f(-0.85, 0.35),
-  d.vec2f(0.85, 0.38),
-  d.vec2f(reliefArt ? -0.68 : -0.55, reliefArt ? 0.81 : 0.7),
-  d.vec2f(reliefArt ? 0.60 : 0.5, reliefArt ? 0.82 : 0.72),
-  d.vec2f(reliefArt ? -0.48 : 0.05, 1),
+  d.vec2f(-0.73, 0), d.vec2f(0.73, 0), d.vec2f(-1, 0.37), d.vec2f(1, 0.37),
+  d.vec2f(-0.91, 0.76), d.vec2f(0.91, 0.76), d.vec2f(0, 1),
 ]);
-/** The eye of a flower's head. */
-const EYE = d.vec3f(0.22, 0.14, 0.03);
 /** The share of a lawn under crowns over which its flowers thin out and are gone: a wood's floor has none. */
 const SHADY = [0.1, 0.3] as const;
 /** How far a blade's normal turns across it, so it reads as folded along its middle rather than flat. */
-const FOLD = direction === 'crisp' ? 0.34 : 0.45;
-const WIDTH = reliefArt ? 1.52 : direction === 'crisp' ? 1.12 : 1;
-const HEIGHT = reliefArt ? 0.76 : direction === 'crisp' ? 0.83 : direction === 'smooth' ? 0.93 : 1;
+const FOLD = 0.34;
+const SUN = pigment('sun');
+const DISK = pigment('earth');
+const POLLEN = pigment('ochre');
+const WIDTH = 1.73;
+const HEIGHT = 0.56;
 const Blade = d.struct({
   position: d.vec4f,
   world: d.vec3f,
@@ -149,6 +145,7 @@ export function create(
   drawnBy: Inject,
   time: TgpuUniform<d.F32>,
   shown: TgpuUniform<typeof Shown>,
+  lawnInk: (uv: d.v2f, flower: boolean) => number,
 ) {
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
@@ -292,15 +289,17 @@ export function create(
     // A blade is dark where the others hide its foot, the more so in a thick clump, and glows
     // when the sun shines through it
     const open = std.pow(std.saturate(blade.up), 0.7);
-    // A light midrib and darker edges, so a blade seen from above reads as a leaf, not a shard
-    const rib = 1 - 0.3 * blade.side * blade.side + 0.12 * std.saturate(1 - std.abs(blade.side) * 5);
     const darkened = std.mix(std.mix(0.4, 0.16, blade.deep), 1.05, open);
-    const tone = printArt ? std.floor(darkened * 7 + 0.5) / 7 : darkened;
-    let color = blade.color * tone * rib;
-    if (blade.petal.x > 0 && blade.up > 0.7) {
-      // A flower's head: a dark eye ringed by petals, deeper towards their tips, shaded as its blade
-      const ring = std.length(d.vec2f(blade.side * 1.4, (blade.up - 0.83) * 7));
-      color = std.mix(EYE, blade.petal * (1.1 - 0.35 * std.saturate(ring - 0.5)), std.smoothstep(0.25, 0.4, ring)) * darkened;
+    const flower = blade.petal.x > 0;
+    const ink = lawnInk(d.vec2f(blade.side * 0.5 + 0.5, 1 - blade.up), flower);
+    if (ink < std.select(d.f32(0.12), d.f32(0.22), flower)) std.discard();
+    let color = std.mix(blade.color * (0.58 + ink * 0.8), SUN, std.saturate((ink - 0.55) * 1.1));
+    color *= 0.75 + 0.25 * open;
+    if (flower && blade.up > 1 - 14 / 32) {
+      // The eye uses the highest ink codes, so filtering the edge of a petal never plants a dark eye there.
+      const petal = blade.petal * (0.5 + std.saturate((ink - 0.38) * 2.8) * 0.62);
+      const eye = std.mix(DISK, POLLEN, std.smoothstep(0.89, 0.99, ink));
+      color = std.mix(petal, eye, std.smoothstep(0.77, 0.86, ink)) * darkened;
     }
     const sun = shading.towardsSun();
     // A blade is thin enough that the sun lights both its sides: it shades as its side towards the

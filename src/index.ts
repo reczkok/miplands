@@ -1,5 +1,4 @@
 import { brackenPictures } from './bracken.ts';
-import { bracken, stripName } from './art.ts';
 import * as web from '@typegpu/kit/web';
 import { Kind, laidOf } from './cells.ts';
 import * as hintsOf from './hints.ts';
@@ -9,7 +8,6 @@ import { VIEW, VIEWS, WATER, WATER_STEPS } from './reach.ts';
 import { KINDS, patterns } from './cubes.ts';
 import { loading, type Stacked } from './loading.ts';
 import { paced } from './pace.ts';
-import { PATTERNS } from './faces.ts';
 import { createScene, QUALITY } from './scene.ts';
 import * as sessionOf from './session.ts';
 import * as touchOf from './touch.ts';
@@ -81,19 +79,8 @@ const timing = profiling ? await import('./measure.ts') : undefined;
 const clockOf = (hour: number) =>
   `${String(Math.floor(hour)).padStart(2, '0')}:${String(Math.floor((hour % 1) * 60)).padStart(2, '0')}`;
 
-/** The blocks' patterns: a strip of square layers, cut apart. */
-const patternUrl = `${import.meta.env.BASE_URL}${stripName}`;
-async function blockPictures() {
-  if (bracken) return brackenPictures(await patterns(patternUrl));
-  const strip = await (await fetch(patternUrl)).blob();
-  const image = await createImageBitmap(strip);
-  const side = image.width;
-  image.close();
-  return Promise.all(Array.from({ length: PATTERNS }, (_, layer) =>
-    createImageBitmap(strip, 0, layer * side, side, side, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' }),
-  ));
-}
-const blocks = await blockPictures();
+const patterned = await patterns();
+const blocks = brackenPictures(patterned);
 
 /** What the hints taught so far, kept between visits. */
 const SAVED = 'loam.hints';
@@ -121,6 +108,12 @@ const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM:
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
 let resume = () => {};
+/** Lets go of everything held, a stroke, keys, the stick and the pointer, as the book opens. */
+let release = () => {};
+/** Names the tool in hand over the bar, once attached. */
+let held = () => {};
+/** Whether the phone stands upright, which the prompt to turn it covers, once attached. */
+let upright = () => false;
 /** Sets flight's pace, which a thumb slides; the scene sets it once attached. */
 let pace = (_pace: number) => {};
 /** Writes the frames a second the game draws on the settings' pages, once they are made. */
@@ -129,8 +122,13 @@ let rate = (_fps: number) => {};
 let timed = { frames: 0, seconds: 0 };
 /** The last frames' times in milliseconds, for a record of a lost device. */
 const lately: number[] = [];
-const patterned = await patterns(patternUrl);
-const ui = uiOf.create(patterned, (kind) => choose(kind), () => resume(), (to) => pace(to));
+const ui = uiOf.create(patterned, {
+  choose: (kind) => choose(kind),
+  pace: (to) => pace(to),
+  opened: () => release(),
+  // A click, a tap or H that closes the book is a gesture that may take the pointer back; Esc is not one
+  closed: (gesture) => gesture && resume(),
+});
 ui.select(Kind.soil);
 /** The hours of the evening, when skipping to the morning is offered. */
 const DUSK = [18, 20.5] as const;
@@ -197,6 +195,15 @@ web.host(
       };
       // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
       scene.pace = Number(query.get('speed') ?? 1) || 1;
+      /** Names the tool in hand over the bar. */
+      held = () => ui.tool(brushes.on ? brushes.brush : undefined, brushes.on ? resultOf() : '');
+      /** What the fill would do where the eye lands, in words; nothing for the other brushes. */
+      const resultOf = () => {
+        if (brushes.brush !== 'fill') return '';
+        const { found, level, columns } = brushes.aimed;
+        if (!found) return 'No land in reach';
+        return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : 'Water spills here. Aim lower.';
+      };
       const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
         KeyF: ['toggleFlying', () => player.toggleFlying()],
         KeyT: ['skip', () => scene.day.skip()],
@@ -211,8 +218,8 @@ web.host(
         KeyJ: ['freezeHour', () => ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs')],
         Tab: ['toggleBrushes', () => {
           lift();
-          ui.tell(brushes.toggle() ? 'Brushes' : 'Brushes off');
-          ui.tool(brushes.on ? brushes.brush : undefined);
+          ui.tell(brushes.toggle() ? 'Brushes' : 'Blocks');
+          held();
         }],
       };
       pace = (to) => {
@@ -233,9 +240,11 @@ web.host(
         }
         gpu.did(inverse ? 'place' : 'dig');
         recorder.act(inverse ? 'place' : 'dig');
+        // Only a dig or a place at a cell in reach counts as tried
+        const reached = player.aim.found;
         if (inverse) scene.place();
         else scene.dig();
-        used(inverse ? 'place' : 'dig');
+        if (reached) used(inverse ? 'place' : 'dig');
         return true;
       };
       /** What a key does as it goes down, from the keyboard or a thumb. */
@@ -263,24 +272,26 @@ web.host(
             brushes.toggle();
           }
           ui.tell(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water'));
-          ui.tool(brushes.brush);
+          held();
         }
         if (brushes.on && code === 'KeyX') {
           lift();
           ui.tell(brushes.cycle());
-          ui.tool(brushes.brush);
+          held();
         }
+        // Undo takes back land strokes only, and says so, never a pour
         if (brushes.on && code === 'KeyZ') {
           lift();
           recorder.act(shift ? 'redo' : 'undo');
-          if (!(shift ? brushes.redo() : brushes.undo())) ui.tell(shift ? 'Nothing to redo' : 'Nothing to undo');
+          const done = shift ? brushes.redo() : brushes.undo();
+          ui.tell(done ? (shift ? 'Land stroke redone' : 'Land stroke undone') : shift ? 'No land stroke to redo' : 'No land stroke to undo');
         }
       };
       canvas.addEventListener(
         'mousedown',
         (event) => {
           if (touching) return;
-          if (!locked()) void canvas.requestPointerLock();
+          if (!locked()) resume();
           else if (event.button === 0 || event.button === 2) use(event.button === 2);
         },
         listen,
@@ -311,13 +322,21 @@ web.host(
         },
         { ...listen, passive: false },
       );
+      /** When the pointer last left play, whose Esc may still arrive as a key after the book opened for it. */
+      let unlocked = -Infinity;
       document.addEventListener(
         'keydown',
         (event) => {
-          if (event.code === 'KeyH' && !event.repeat) ui.keys();
+          // The book owns the keys while it is open: none reaches the world
+          if (ui.reading) {
+            if (!(event.code === 'Escape' && performance.now() - unlocked < 300)) ui.key(event);
+            return;
+          }
+          if (event.code === 'KeyH' && !event.repeat) return ui.book(true, 'ways');
+          // Esc opens the settings, from the start screen too; in play the browser also lets go of the pointer
+          if (event.code === 'Escape' && !event.repeat) return ui.book(true, 'graphics');
           if (event.code === 'KeyP' && !event.repeat) ui.bare();
           if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
-          if (event.code === 'Escape' && ui.reading && !locked()) ui.book(false);
           if (!live()) return;
           if (event.code === 'Tab') event.preventDefault();
           if (MOVES.includes(event.code)) {
@@ -333,22 +352,28 @@ web.host(
         listen,
       );
       document.addEventListener('keyup', (event) => player.keys.delete(event.code), listen);
-      window.addEventListener(
-        'blur',
-        () => {
-          lift();
-          player.keys.clear();
-          player.stick.fill(0);
-        },
-        listen,
-      );
+      /** Ends a stroke and lets go of the keys, the stick and every thumb held. */
+      const letGo = () => {
+        lift();
+        player.keys.clear();
+        player.stick.fill(0);
+        thumbs?.cancel();
+      };
+      window.addEventListener('blur', letGo, listen);
+      release = () => {
+        letGo();
+        if (locked()) document.exitPointerLock();
+      };
       document.addEventListener(
         'pointerlockchange',
         () => {
-          lift();
-          player.keys.clear();
-          // Leaving play at a desk, as Esc does, opens the settings; going back in closes them
-          if (playing && !locked()) ui.book(true, 'graphics');
+          letGo();
+          // Leaving play at a desk, as Esc does, opens the settings, unless the book opened first and
+          // let go of the pointer, whose page it keeps; going back in closes the book
+          if (playing && !locked() && !ui.reading) {
+            unlocked = performance.now();
+            ui.book(true, 'graphics');
+          }
           if (locked()) ui.book(false);
           playing = locked();
           if (playing) hints.begin();
@@ -356,6 +381,11 @@ web.host(
         },
         listen,
       );
+      // Turning the phone lets go of every thumb and stroke; the block, the tool and the hand stay
+      const portrait = matchMedia('(orientation: portrait)');
+      portrait.addEventListener('change', () => touching && letGo(), listen);
+      /** Whether the phone stands upright, which the prompt to turn it covers. */
+      upright = () => touching && portrait.matches;
 
       // Thumbs: on a phone or a tablet from the start, or anywhere from the first touch
       const layer = document.querySelector<HTMLElement>('#touch')!;
@@ -373,7 +403,7 @@ web.host(
           hold: (code, down) => (down ? player.keys.add(code) : player.keys.delete(code)),
           use,
           lift,
-          run: (code) => press(code),
+          run: (code, shift) => press(code, shift),
         }, [document.querySelector<HTMLElement>('#corner')!]);
         layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
         fit();
@@ -382,9 +412,11 @@ web.host(
       const fit = () => {
         layer.style.setProperty('--s', String(settings.buttons));
         thumbs?.setStickSide(settings.stick);
+        ui.hand(settings.stick);
       };
+      /** Asks for the pointer from the gesture that called, which a browser may refuse. */
       resume = () => {
-        if (!touching) void canvas.requestPointerLock();
+        if (!touching) Promise.resolve(canvas.requestPointerLock() as Promise<void> | undefined).catch(() => {});
       };
       ({ rate } = optionsOf.create(
         ui.settings,
@@ -492,9 +524,11 @@ web.host(
       if (dived && !was.dived) used('dive');
       was = { gliding: body.gliding, flying: body.flying, dived };
       const falling = !body.grounded && !body.gliding && !body.flying && !body.swimming && sinking > 5;
+      // Nothing is taught, and no teaching time passes, while the book or the prompt to turn the phone covers the cue
       const { prompt, step } = hints.update(frame.dt, {
-        playing: playing && settings.hints,
+        playing: playing && settings.hints && !ui.reading && !upright(),
         aiming: body.aim.found,
+        editing: scene.brushes.on,
         falling,
         gliding: body.gliding,
         flying: body.flying,
@@ -507,7 +541,9 @@ web.host(
         ui.hour(hour, days);
         const { towards } = scene.day;
         ui.light([towards.x, towards.y, towards.z], body.yaw, scene.day.night);
-        thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', untried);
+        const { brushes } = scene;
+        thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable }, untried);
+        held();
       }
 
       if (!readied && scene.blocks.ready && enter) {
@@ -541,16 +577,15 @@ web.host(
       const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
       const note = performance.now() < said.until ? `${said.words} · ` : '';
       const { frozen } = scene;
-      const editing = brushes.on
-        ? `${brushes.describe()}${frozen.water ? ' · ❄ water' : ''}${frozen.hour ? ' · ❄ hour' : ''} · `
-        : `${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
+      // The tool and what it does stand over the bar; the readout gives the brush's numbers for diagnostics only
+      const editing = `${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
       readout.hidden = !stats && !recording && !note && !editing && !flight;
       if (!load) {
         readout.textContent = `${recording}${note}${flight}${editing}`.slice(0, -3);
         return;
       }
 
-      const { compiled, cpu, faces, lost, cache, budgeted } = scene.stats();
+      const { compiled, cpu, faces, lost, cache, budgeted, falls } = scene.stats();
       const [x, y, z] = player.position.map((along) => along.toFixed(0));
       const total = faces.reduce((sum, count) => sum + count, 0);
       const dropped = lost.reduce((sum, count) => sum + count, 0);
@@ -564,6 +599,7 @@ web.host(
         `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn ${Math.round(100 / upscale)}%`}${budgeted === undefined ? '' : `, ${Math.round(budgeted * 100)}% for the budget`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
         `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
         `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
+        `${falls.listed.toLocaleString('en')} falls${falls.lost > 0 ? `, ${falls.lost.toLocaleString('en')} left out` : ''}, ${falls.awake} water tiles awake · ` +
         `${cpu.toFixed(2)} ms CPU · kit ${import.meta.env.KIT_VERSION}${loaded}`;
     },
 

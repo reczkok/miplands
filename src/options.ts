@@ -164,7 +164,10 @@ export function create(
     const value = document.createElement('span');
     value.className = 'value';
     line.append(choices, value);
-    /** The choice the pointer is over, which the foot tells of before the chosen. */
+    /**
+     * The choice the foot tells of before the chosen, from the input that last moved: the one a
+     * mouse is over, else the one the keyboard focused; a touch tells of the chosen.
+     */
     let pointed = -1;
     const of = (n: number) => `<b>${setting.words[n]}:</b> ${setting.tells[n]}`;
     told(line, () => (pointed >= 0 ? of(pointed) : chosen() >= 0 ? of(chosen()) : `<b>${setting.label}:</b> set by the address`));
@@ -176,14 +179,18 @@ export function create(
       slot.setAttribute('aria-label', setting.words[n]!);
       // Both looks drawn once, the one that shows chosen by the slot's state
       slot.append(pictureOf(strip, stacks ? n + 1 : 0, true), pictureOf(strip, stacks ? n + 1 : 0, false));
-      slot.addEventListener('pointerenter', () => {
+      slot.addEventListener('pointerenter', (event) => {
+        if (event.pointerType !== 'mouse') return;
         pointed = n;
         say(line);
       });
-      slot.addEventListener('pointerleave', () => {
+      slot.addEventListener('pointerleave', (event) => {
+        if (event.pointerType !== 'mouse') return;
         pointed = -1;
         say(line);
       });
+      // Before the line hears the focus come in, so the foot tells of the slot focused, not a hover left over
+      slot.addEventListener('focusin', () => (pointed = n));
       choices.append(slot);
       return slot;
     });

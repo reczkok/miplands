@@ -682,14 +682,16 @@ export function create(
   /**
    * The light the sea mirrors, in place of the sky's alone: the land the screen holds along the
    * reflected ray, else the clouds and the sky. Ripples bend the ray; the clouds see them softened,
-   * since the deck's edges would glint pixel by pixel, and the land past `CALMED`.
+   * since the deck's edges would glint pixel by pixel, and the land past `CALMED`. Under rock the
+   * water sees as little of the sky, and takes as little of its light, as the land there does.
    */
   const mirror = (material: shading.Material, point: shading.Point) => {
     'use gpu';
     const direction = shading.reflectionOf(point, material.roughness);
     const soft = std.reflect(std.neg(point.view), std.normalize(std.mix(d.vec3f(0, 1, 0), point.normal, 0.3)));
     const mirrored = clouds.mirrored(point.position, soft);
-    let reflection = std.mix(environment.reflection(direction, material.roughness), mirrored.xyz, mirrored.w);
+    const sky = terrain.shelterAt(point.position + d.vec3f(0, 0.5, 0), d.f32(1));
+    let reflection = std.mix(environment.reflection(direction, material.roughness), mirrored.xyz, mirrored.w) * sky;
     // Looking down into the water the mirror is too faint to be worth the trace
     const glancing = std.pow(1 - std.saturate(std.dot(point.normal, point.view)), 5);
     const away = std.distance(point.position, cameras.current.$.position);
@@ -698,7 +700,7 @@ export function create(
       const land = traced(point.position + d.vec3f(0, 0.02, 0), std.normalize(std.mix(direction, soft, std.smoothstep(CALMED[0], CALMED[1], away))));
       reflection = std.mix(reflection, land.xyz, land.w * near);
     }
-    return shading.surrounded(material, point, environment.irradiance(point.normal), reflection);
+    return shading.surrounded(material, point, environment.irradiance(point.normal) * sky, reflection);
   };
 
   const weather = clouds.weather.as('uniform');
@@ -1427,7 +1429,9 @@ export function create(
         if (top.position.z <= land) return true;
         const kept = keptOf(std.textureLoad(beds.$.land, pixel, 0).w);
         if (kept >= 0) return kept !== d.i32(top.level % LEVELS) || unowned(top);
-        const levels = faces.levelsAt(top.position.xy, land, std.textureLoad(beds.$.nearest, pixel, 0));
+        // Over the sky no land says a level, and a coarse box near the eye would hang in it: each
+        // keeps to its own band there, as in depth
+        const levels = std.select(faces.levelsAt(top.position.xy, land, std.textureLoad(beds.$.nearest, pixel, 0)), bandOf(top.near + cameras.current.$.position), land === cameras.farDepth());
         return (levels.x !== d.i32(top.level % LEVELS) && levels.y !== d.i32(top.level % LEVELS)) || unowned(top);
       },
       // As deep as the land drawn behind it lies under it, with a side's own normal

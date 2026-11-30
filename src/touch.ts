@@ -1,5 +1,6 @@
 import type { Verb } from './hints.ts';
 import { paint } from './icons.ts';
+import { shapesLand, type Stroke, toolOf } from './tools.ts';
 
 /** What the thumbs drive, which the page wires to the same acts as the keys and the mouse. */
 export interface Controls {
@@ -13,25 +14,60 @@ export interface Controls {
   use(inverse: boolean): boolean;
   /** Ends what a held press started, as a brush stroke. */
   lift(): void;
-  /** Does what a key does when pressed. */
-  run(code: string): void;
+  /** Does what a key does when pressed, with Shift held if `shift`. */
+  run(code: string, shift?: boolean): void;
+}
+
+/** The tool in hand, which the buttons and More's brush slots follow. */
+export interface Hand {
+  /** The brush while brushes are on, else undefined for blocks. */
+  brush: string | undefined;
+  /** Whether a land stroke can be undone, or redone. */
+  undo: boolean;
+  redo: boolean;
 }
 
 /** What the body is doing, which the buttons follow. */
 export type Moment = 'foot' | 'fall' | 'wings' | 'flight';
 
-/** The rarer verbs, round the wheel from the top, each with its word under it and its words while picked. */
-const WEDGES: readonly { code: string; verb: Verb; icon: string; word: string; words: string }[] = [
-  { code: 'KeyG', verb: 'charge', icon: 'charge', word: 'Throw', words: 'throw a charge' },
-  { code: 'KeyB', verb: 'set', icon: 'set', word: 'Set', words: 'set a charge' },
-  { code: 'KeyM', verb: 'big', icon: 'big', word: 'Big', words: 'big charge' },
-  { code: 'KeyQ', verb: 'heap', icon: 'heap', word: 'Heap', words: 'heap' },
-  { code: 'Tab', verb: 'brushes', icon: 'brush', word: 'Brush', words: 'brushes' },
-  { code: 'KeyR', verb: 'water', icon: 'water', word: 'Water', words: 'water, again fill' },
-  { code: 'KeyX', verb: 'brushes', icon: 'brush', word: 'Next', words: 'next brush' },
-  { code: 'KeyZ', verb: 'brushes', icon: 'undo', word: 'Undo', words: 'undo a stroke' },
-  { code: 'KeyT', verb: 'hour', icon: 'sun', word: 'Hour', words: 'next hour' },
-  { code: 'KeyF', verb: 'fly', icon: 'fly', word: 'Fly', words: 'fly' },
+/** A slot of More's wheel as the moment and the tool in hand show it: its picture, its word under it, its words while picked, and whether it does anything now. */
+interface Shown {
+  icon: string;
+  word: string;
+  words: string;
+  can: boolean;
+}
+
+/** The rarer verbs, in two rows from the top left, each shown as the moment and the tool in hand say. */
+const WEDGES: readonly { code: string; shift?: boolean; verb: Verb; show: (hand: Hand, flying: boolean) => Shown }[] = [
+  { code: 'KeyG', verb: 'charge', show: () => ({ icon: 'charge', word: 'Throw', words: 'throw a charge', can: true }) },
+  { code: 'KeyB', verb: 'set', show: () => ({ icon: 'set', word: 'Set', words: 'set a charge', can: true }) },
+  { code: 'KeyM', verb: 'big', show: () => ({ icon: 'big', word: 'Big', words: 'big charge', can: true }) },
+  { code: 'KeyQ', verb: 'heap', show: () => ({ icon: 'heap', word: 'Heap', words: 'heap', can: true }) },
+  {
+    code: 'Tab',
+    verb: 'brushes',
+    show: ({ brush }) => (brush ? { icon: 'place', word: 'Blocks', words: 'back to blocks', can: true } : { icon: 'brush', word: 'Brush', words: 'brushes', can: true }),
+  },
+  {
+    code: 'KeyR',
+    verb: 'water',
+    show: ({ brush }) => (brush === 'water' ? { icon: 'water', word: 'Fill', words: 'fill a basin to a level', can: true } : { icon: 'water', word: 'Water', words: 'pour and drain water', can: true }),
+  },
+  { code: 'KeyX', verb: 'brushes', show: ({ brush }) => ({ icon: 'brush', word: 'Next', words: brush ? 'next brush' : 'brushes are off', can: brush !== undefined }) },
+  {
+    code: 'KeyZ',
+    verb: 'brushes',
+    show: ({ brush, undo }) => ({ icon: 'undo', word: 'Undo', words: undo ? 'undo a land stroke' : 'no land stroke to undo', can: shapesLand(brush) && undo }),
+  },
+  {
+    code: 'KeyZ',
+    shift: true,
+    verb: 'brushes',
+    show: ({ brush, redo }) => ({ icon: 'redo', word: 'Redo', words: redo ? 'redo a land stroke' : 'no land stroke to redo', can: shapesLand(brush) && redo }),
+  },
+  { code: 'KeyT', verb: 'hour', show: () => ({ icon: 'sun', word: 'Hour', words: 'next hour', can: true }) },
+  { code: 'KeyF', verb: 'fly', show: (_, flying) => (flying ? { icon: 'fly', word: 'Land', words: 'stop flying', can: true } : { icon: 'fly', word: 'Fly', words: 'fly', can: true }) },
 ];
 /** Pixels past a slot's edge a thumb still picks it. */
 const SLACK = 6;
@@ -50,23 +86,20 @@ const EVERY = 220;
 /** A wheel let go this soon after opening stays open for a tap. */
 const TAP = 350;
 
-/** The icon and the word each button shows in each moment, and the moments it is the verb that just became possible. */
-const ICONS: Record<string, Record<Moment, string>> = {
-  jump: { foot: 'jump', fall: 'wings', wings: 'fold', flight: 'fly' },
-  dig: { foot: 'dig', fall: 'dig', wings: 'dive', flight: 'dive' },
-};
-const WORDS: Record<string, Record<Moment, string>> = {
-  jump: { foot: 'Jump', fall: 'Wings', wings: 'Fold', flight: 'Up' },
-  dig: { foot: 'Dig', fall: 'Dig', wings: 'Dive', flight: 'Down' },
-};
+/** The icon and the word Jump shows in each moment. */
+const JUMP: Record<Moment, Stroke> = { foot: { word: 'Jump', icon: 'jump' }, fall: { word: 'Wings', icon: 'wings' }, wings: { word: 'Fold', icon: 'fold' }, flight: { word: 'Up', icon: 'fly' } };
+/** The buttons lit as the verb that just became possible, by the moment. */
 const MOMENTS: Record<string, readonly Moment[]> = { jump: ['fall'], dig: ['wings'] };
 
 /**
  * Creates the thumbs' controls over `layer`: a stick that appears under the left thumb, clear of
  * `above`, the HUD's chips on the screen's edge; a drag anywhere else to look; buttons by the right
- * thumb that change with the moment; and a wheel of the rarer verbs beside More, held and slid to a
- * slot to pick one, or tapped open. `setStickSide` swaps the thumbs for the left-handed, the layer's
- * `.lefty` class mirroring the buttons.
+ * thumb that change with the moment and say what the tool in hand does; and a wheel of the rarer
+ * verbs beside More, held and slid to a slot to pick one, or tapped open. In flight Up and Down
+ * stand as their own pair beside the tool's two strokes, the layer's `.flying` class placing them.
+ * `setStickSide` swaps the thumbs for the left-handed, the layer's `.lefty` class mirroring the
+ * buttons. `cancel` lets go of every stick, look, button and wheel at once, as a turn of the phone
+ * asks.
  */
 export function create(layer: HTMLElement, controls: Controls, above: readonly HTMLElement[] = []) {
   const stick = layer.querySelector<HTMLElement>('#stick')!;
@@ -80,15 +113,19 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
   const abort = new AbortController();
   const listen = { signal: abort.signal };
   let moment: Moment = 'foot';
+  let hand: Hand = { brush: undefined, undo: false, redo: false };
+  /** What the buttons and the slots show, as last drawn. */
+  let drawn = '';
+  /** Each slot as last drawn, which picking reads. */
+  let shown: Shown[] = [];
 
-  const wedges = WEDGES.map((wedge) => {
+  const wedges = WEDGES.map(() => {
     const element = document.createElement('div');
     element.className = 'wedge';
-    element.innerHTML = `<i data-i="${wedge.icon}"></i><span>${wedge.word}</span>`;
+    element.innerHTML = '<i></i><span></span>';
     wheel.append(element);
     return element;
   });
-  paint(wheel);
 
   // The stick and the look, each followed by its own pointer
   let stickId: number | undefined;
@@ -150,6 +187,8 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
   };
   layer.addEventListener('pointerup', up, listen);
   layer.addEventListener('pointercancel', up, listen);
+  /** Lets go of the buttons held, each as its own let-go would. */
+  const letGo: (() => void)[] = [];
 
   /** Runs `press` while a button is held, and `release` as it is let go, whatever the moment does meanwhile. */
   const hold = (name: string, press: () => (() => void) | void) => {
@@ -169,15 +208,18 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
       },
       listen,
     );
-    const end = (event: PointerEvent) => {
-      if (event.pointerId !== pointer) return;
+    const end = () => {
+      if (pointer === undefined) return;
+      if (button.hasPointerCapture(pointer)) button.releasePointerCapture(pointer);
       pointer = undefined;
       button.classList.remove('held');
       release?.();
       release = undefined;
     };
-    button.addEventListener('pointerup', end, listen);
-    button.addEventListener('pointercancel', end, listen);
+    const ended = (event: PointerEvent) => event.pointerId === pointer && end();
+    button.addEventListener('pointerup', ended, listen);
+    button.addEventListener('pointercancel', ended, listen);
+    letGo.push(end);
   };
   const key = (code: string) => {
     controls.hold(code, true);
@@ -193,7 +235,8 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
     return () => clearTimeout(timer);
   };
   hold('jump', () => key('Space'));
-  hold('dig', () => (moment === 'wings' || moment === 'flight' ? key('ShiftLeft') : repeated(false)));
+  hold('down', () => key('ShiftLeft'));
+  hold('dig', () => (moment === 'wings' ? key('ShiftLeft') : repeated(false)));
   hold('place', () => repeated(true));
 
   // The wheel: held and slid to a wedge, let go to do it; let go at once, it stays for a tap
@@ -204,11 +247,13 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
   const spots = WEDGES.map(() => [0, 0] as [number, number]);
   const pickAt = (x: number, y: number, done: boolean) => {
     const reach = wedges[0]!.offsetWidth / 2 + SLACK;
-    hot = spots.findIndex(([sx, sy]) => Math.abs(x - sx) < reach && Math.abs(y - sy) < reach);
+    const over = spots.findIndex(([sx, sy]) => Math.abs(x - sx) < reach && Math.abs(y - sy) < reach);
+    // A slot that does nothing now names why, and is not picked
+    hot = shown[over]?.can ? over : -1;
     wedges.forEach((wedge, n) => wedge.classList.toggle('hot', n === hot));
-    named.textContent = hot >= 0 ? WEDGES[hot]!.words : '';
+    named.textContent = over >= 0 ? shown[over]!.words : '';
     if (!done) return;
-    if (hot >= 0) controls.run(WEDGES[hot]!.code);
+    if (hot >= 0) controls.run(WEDGES[hot]!.code, WEDGES[hot]!.shift);
     close();
   };
   const close = () => {
@@ -239,7 +284,7 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
   const open = (box: DOMRect) => {
     const tile = wedges[0]!.offsetWidth;
     const step = tile - EDGE;
-    const columns = WEDGES.length / 2;
+    const columns = Math.ceil(WEDGES.length / 2);
     const left = side === 'left' ? box.left - GAP - columns * step - EDGE : box.right + GAP;
     const top = Math.max(safe().top, box.bottom - 2 * step - EDGE);
     spots.forEach((spot, n) => {
@@ -267,22 +312,52 @@ export function create(layer: HTMLElement, controls: Controls, above: readonly H
       side = to;
       layer.classList.toggle('lefty', to === 'right');
     },
-    /** Turns the buttons to the moment, and lights the wedges not tried yet. */
-    update(now: Moment, untried: readonly Verb[]) {
-      if (now !== moment) {
-        moment = now;
-        for (const [name, icons] of Object.entries(ICONS)) {
-          const button = buttons.get(name)!;
-          const glyph = button.querySelector<HTMLElement>('i')!;
-          if (glyph.dataset.i !== icons[now]) {
-            glyph.dataset.i = icons[now];
-            paint(button);
-          }
-          button.querySelector('span')!.textContent = WORDS[name]![now];
-          button.classList.toggle('moment', MOMENTS[name]!.includes(now));
-        }
+    /**
+     * Turns the buttons to the moment and to what the tool in hand does: Dig and Place name its two
+     * strokes, Dig dives on wings, and in flight Up and Down stand beside them; More's slots show
+     * what each does now, and light those not tried yet.
+     */
+    update(now: Moment, held: Hand, untried: readonly Verb[]) {
+      moment = now;
+      hand = held;
+      const flying = now === 'flight';
+      const tool = toolOf(hand.brush);
+      const looks: Record<string, Stroke | undefined> = {
+        jump: JUMP[now],
+        down: flying ? { word: 'Down', icon: 'dive' } : undefined,
+        dig: now === 'wings' ? { word: 'Dive', icon: 'dive' } : tool.first,
+        place: tool.second,
+      };
+      const slots = WEDGES.map((wedge) => wedge.show(hand, flying));
+      const key = JSON.stringify([looks, slots, untried]);
+      if (key === drawn) return;
+      drawn = key;
+      shown = slots;
+      layer.classList.toggle('flying', flying);
+      for (const [name, look] of Object.entries(looks)) {
+        const button = buttons.get(name)!;
+        button.hidden = look === undefined;
+        if (!look) continue;
+        button.innerHTML = `<i data-i="${look.icon}"></i><span>${look.word}</span>`;
+        button.classList.toggle('moment', MOMENTS[name]?.includes(now) ?? false);
       }
-      WEDGES.forEach((wedge, n) => wedges[n]!.classList.toggle('untried', untried.includes(wedge.verb)));
+      slots.forEach((slot, n) => {
+        const wedge = wedges[n]!;
+        wedge.innerHTML = `<i data-i="${slot.icon}"></i><span>${slot.word}</span>`;
+        wedge.classList.toggle('off', !slot.can);
+        wedge.classList.toggle('untried', slot.can && untried.includes(WEDGES[n]!.verb));
+      });
+      paint(layer);
+    },
+    /** Lets go of the stick, the look, every button held and the wheel, as if each finger had lifted. */
+    cancel() {
+      for (const end of letGo) end();
+      for (const id of [stickId, lookId]) if (id !== undefined && layer.hasPointerCapture(id)) layer.releasePointerCapture(id);
+      if (stickId !== undefined) controls.move(0, 0);
+      stickId = undefined;
+      lookId = undefined;
+      stick.hidden = true;
+      close();
     },
     destroy() {
       abort.abort();

@@ -1914,13 +1914,23 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
 
   /**
+   * Whether fluid standing at `surface` over `ground` joins a quad whose own surface stands a
+   * fall's height under `under`: it stands no higher, or, for water, the quad's own surface stands
+   * over that ground, so the quad is a fall's lip over it. A slope down one body is not a lip.
+   */
+  const joins = (surface: number, ground: number, under: number, lava: boolean) => {
+    'use gpu';
+    return surface <= under || (!lava && under - FALL > ground);
+  };
+
+  /**
    * About a corner where four columns meet, the highest surface of the fluid over those that hold
    * it, so water spills over a step's lip rather than dipping under it, their mean depth, water's
-   * drift and churn or lava's heat, and how many hold it. Water standing over `under` is left
-   * out unless `under` less a fall's height, the water about the corner's own surface, stands over
-   * its ground: water over a ledge is a fall's lip, a slope down one body of water is not.
-   * Past the window's edge the far water, as level 0 lays it, counts towards the highest and how
-   * many, so the window's edge meets the far water's tops.
+   * drift and churn or lava's heat, and how many hold it. Water joins as `joins` says, and water
+   * that joins the water joined joins too, so every quad of one body of water meets the corner at
+   * one height, also where the ground steps under it. Past the window's edge the far water, as
+   * level 0 lays it, counts towards the highest and how many, so the window's edge meets the far
+   * water's tops.
    */
   const aroundCorner = (corner: d.v2i, lava: boolean, under: number) => {
     'use gpu';
@@ -1929,6 +1939,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     let melt = d.f32(0);
     let wet = d.f32(0);
     let past = d.f32(0);
+    // A column without the fluid stands infinitely high, so it never joins
+    let surfaces = d.vec4f(1e9);
+    let grounds = d.vec4f(1e9);
+    let joined = d.vec4u();
     for (let n = 0; n < 4; n++) {
       const column = corner - d.vec2i(n & 1, n >> 1);
       const local = column - cornerOf();
@@ -1940,16 +1954,29 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         }
         continue;
       }
-      const there = held.$.columns[slotOf(column)];
       const shown = shownAt(slotOf(column));
-      const amount = std.select(shown.x, shown.y, lava);
-      const surface = groundAt(local) + shown.y + std.select(shown.x, d.f32(0), lava);
-      if (amount > WET && (surface <= under || (!lava && under - FALL > groundAt(local) + shown.y))) {
-        top = std.max(top, surface);
-        sums += d.vec4f(amount, there.churn, there.drift);
-        melt += there.melt;
-        wet += 1;
+      if (std.select(shown.x, shown.y, lava) <= WET) continue;
+      grounds[n] = groundAt(local) + shown.y;
+      surfaces[n] = grounds[n] + std.select(shown.x, d.f32(0), lava);
+      joined[n] = std.select(d.u32(0), d.u32(1), joins(surfaces[n], grounds[n], under, lava));
+    }
+    // A chain through four columns is at most three joins long
+    for (let link = 0; link < 3 && !lava; link++) {
+      for (let n = 0; n < 4; n++) {
+        for (let m = 0; m < 4; m++) {
+          if (joined[m] === 1 && joins(surfaces[n], grounds[n], surfaces[m] + FALL, lava)) joined[n] = 1;
+        }
       }
+    }
+    for (let n = 0; n < 4; n++) {
+      if (joined[n] === 0) continue;
+      const slot = slotOf(corner - d.vec2i(n & 1, n >> 1));
+      const there = held.$.columns[slot];
+      const shown = shownAt(slot);
+      top = std.max(top, surfaces[n]);
+      sums += d.vec4f(std.select(shown.x, shown.y, lava), there.churn, there.drift);
+      melt += there.melt;
+      wet += 1;
     }
     const mean = 1 / std.max(wet, 1);
     return Around({ top, deep: sums.x * mean, churn: sums.y * mean, drift: sums.zw * mean, melt: melt * mean, wet: wet + past });
@@ -2514,6 +2541,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     farSpacesOf,
     farFloorOf,
     farFallOver,
+    placeAt,
     placeBeside,
     groundOf,
     sentFrom,

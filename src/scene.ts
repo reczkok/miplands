@@ -1,4 +1,3 @@
-import { printArt } from './art.ts';
 import {
   bindings,
   bloom,
@@ -153,15 +152,15 @@ const DETAIL = ['twigs', 'leaves'] as const;
 /**
  * The graphics presets, each the same world in less detail. `max` draws everything at three
  * quarters per side; `high` draws it `UPSCALE` times smaller per side, as without a preset;
- * `medium` does so without `DETAIL`; each of them TAA resolves to full size, sharpened, taking
- * history from moving water and translucent drawings. `low` draws it half the size per side,
- * without the low cloud either.
+ * `medium` does so without `DETAIL`; each of them TAA resolves to full size, taking history from
+ * moving water and translucent drawings, unsharpened: sharpening speckles the ground's crisp
+ * texels. `low` draws it half the size per side, without the low cloud either.
  */
 export const QUALITY = {
   low: { upscale: 2, without: DETAIL, clouds: false },
-  medium: { upscale: UPSCALE, reactive: 0.3, sharpen: 0.4, without: DETAIL, fastFlightScale: true, clouds: true },
-  high: { upscale: UPSCALE, reactive: 0.3, sharpen: 0.4, without: [], clouds: true },
-  max: { upscale: 1, share: 0.75, reactive: 0.3, sharpen: 0.4, without: [], clouds: true },
+  medium: { upscale: UPSCALE, reactive: 0.3, without: DETAIL, fastFlightScale: true, clouds: true },
+  high: { upscale: UPSCALE, reactive: 0.3, without: [], clouds: true },
+  max: { upscale: 1, share: 0.75, reactive: 0.3, without: [], clouds: true },
 } as const satisfies Record<string, Preset & Pick<Options, 'clouds'>>;
 
 /** What a graphics preset sets, which `setQuality` changes. */
@@ -239,14 +238,6 @@ const grade = (color: d.v3f, _uv: d.v2f, night: number) => {
   const bluer = std.saturate((graded.z / std.max(graded.y, 1e-4) - 1.5) * 2);
   const moonlit = night * MOONLIT_LOSS * (1 - std.smoothstep(MOONLIT_DIM[0], MOONLIT_DIM[1], grey));
   graded = std.mix(graded, MOONLIT * grey, moonlit * (1 - std.max(lamplit, bluer)));
-  if (printArt) {
-    // Cooler indigo shadows, a eucalyptus middle value and warm light, continuous through the sky.
-    const density = std.sqrt(std.max(grey, 0));
-    const shadeInk = d.vec3f(0.006, 0.010, 0.028) + graded * d.vec3f(0.72, 0.86, 1.13);
-    const sunInk = graded * d.vec3f(1.08, 0.95, 0.78);
-    const green = std.saturate((graded.y - graded.x) * 5);
-    return std.mix(shadeInk, sunInk, std.smoothstep(0.18, 0.85, density)) * std.mix(d.vec3f(1), d.vec3f(0.65, 1.07, 1.46), green);
-  }
   return graded * std.mix(d.vec3f(1), MOSS, shade * 0.35 * (1 - night)) * std.mix(d.vec3f(1), WARM, light * 0.6);
 };
 
@@ -513,8 +504,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const air = airOf.create(terrain, () => 1 - day.night);
   // What the main pass fills, for the grass's kernel to read alike
   const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).pipe(gradients.inject());
-  const grass = grassOf.create(root, terrain, drawnBy, time, shown);
-  const pebbles = pebblesOf.create(terrain);
+  const grass = grassOf.create(root, terrain, drawnBy, time, shown, faces.lawnInk);
+  const pebbles = pebblesOf.create(terrain, faces.propInk);
   const effects = effectsOf.create(root, view, boxes);
   const motes = motesOf.create(root, view);
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
@@ -1768,7 +1759,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       streaming: `moved ${streamed.moved.toString(2)}, stale ${streamed.stale.toString(2)}, scrolled ${streamed.scrolled} ${((performance.now() - streamed.at) / 1000).toFixed(1)} s ago`,
       busy: `blasts ${blasted}, carving ${carving}, stamping ${blocks.working ? 'on' : 'off'}, bursts ${bursts.length}, water awake ${fluid.pooled.awake}`,
     }),
-    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached, budgeted: budget ? budgeted?.scale : undefined }),
+    stats: () => ({ compiled, cpu, faces: faces.counts, lost: faces.lost, cache: editor?.cached, budgeted: budget ? budgeted?.scale : undefined, falls: { ...falls.counts, awake: fluid.pooled.awake } }),
 
     /** The names of the main pass's parts, in drawing order. */
     parts: parts.map((part) => part.name),

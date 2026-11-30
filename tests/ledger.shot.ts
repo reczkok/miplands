@@ -9,6 +9,7 @@ import { facing } from '../src/player.ts';
 import { QUALITY, SPAWN } from '../src/scene.ts';
 import { PNG } from 'pngjs';
 import { globals } from 'webgpu';
+import { cornersBench } from './bench.ts';
 import { paceDawnPolls, place, stage } from './shoot.ts';
 
 /**
@@ -22,14 +23,15 @@ import { paceDawnPolls, place, stage } from './shoot.ts';
  * - `charge`: a big charge thrown onto the start from 45 cells over it, watched from 450 cells off
  *   near the ground, 30 s at 30 frames a second;
  * - `lake`: a charge on the bank of a raised pond, its water let out, 15 s;
- * - `sea`: a heavy crater 48 across in the sea's bed by the shore, 15 s.
+ * - `sea`: a heavy crater 48 across in the sea's bed by the shore, 15 s;
+ * - `falls`: the corners bench's rough stone steps, falls round every kind of corner, seen close, held.
  * QUALITY picks the preset, BENCHES some benches, LABEL names the run, CLOUDS=0 leaves the clouds
  * out (builds without them ignore it), OUT is the directory for the ledger lines and the JSON.
  * FACES=1 notes the most faces each region lost to its capacity in each bench.
  * SEEDED=1 seeds the stage, as for stills a candidate's are compared with.
  */
 const [WIDTH, HEIGHT] = (process.env.SIZE ?? '2560x1440').split('x').map(Number) as [number, number];
-const ALL = ['spawn', 'cruise', 'dive', 'top', 'charge', 'lake', 'sea'] as const;
+const ALL = ['spawn', 'cruise', 'dive', 'top', 'charge', 'lake', 'sea', 'falls'] as const;
 type Bench = (typeof ALL)[number];
 const CRUISE = { from: [3700, -2600], towards: [2600, -6200], speed: 250, seconds: 10, lift: 30, pitch: -0.12 } as const;
 const TOP = { ...CRUISE, speed: 58 * 2 ** 5, seconds: 6, lift: 60, pitch: -0.08 } as const;
@@ -454,6 +456,17 @@ it('records the perf ledger benches', async () => {
       s.loam.blocks.stamp(blastsOf.crater([Math.floor(spot[0]) + 0.5, y, Math.floor(spot[1]) + 0.5], 48, 1, blastsOf.HEAVY));
       const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
       report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
+      s.destroy();
+      shot = undefined;
+    } else if (bench === 'falls') {
+      const s = await fresh();
+      await place(s, { name: 'falls', hour: 12 });
+      s.loam.freezeHour();
+      const [sx, , sz] = SPAWN.position.map(Math.floor) as [number, number, number];
+      const { at: target, eye } = cornersBench(s.loam.blocks, s.loam.fluid, sx - 22, sz - 40).views.rough;
+      for (let n = 0; n < 40; n++) await s.run(30);
+      await standAt(s, eye, target, 1);
+      report(bench, await sample(s, HELD, () => pin(s, eye)));
       s.destroy();
       shot = undefined;
     }

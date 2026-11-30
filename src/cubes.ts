@@ -1,11 +1,10 @@
 /**
  * The blocks the HUD shows, as pixel-art cubes drawn from the faces' own patterns, lit by the sky:
  * a 2:1 cube of `TEXELS` texels a face, every texel on whole cells so it scales up crisp. It reads
- * the selected block strip, so the loading screen draws them before the world
+ * the block strip, so the loading screen draws them before the world
  * is up.
  */
 import { brackenFaces, unpackBracken } from './bracken.ts';
-import { bracken, drawn, drawnSlots, layerCount, endGrain, faceLayers, painted } from './art.ts';
 import { Kind } from './cells.ts';
 
 /** What keys 1 to 9 place, in order, and their names. */
@@ -14,28 +13,8 @@ export const NAMES = ['soil', 'stone', 'sand', 'moss', 'lamp', 'wood', 'leaf', '
 
 type Rgb = readonly [number, number, number];
 
-/** The kinds' linear colours, as `COLORS` in land.ts has them, which a test holds them to. */
-export const TINTS: Readonly<Record<(typeof KINDS)[number], Rgb>> = {
-  [Kind.soil]: [0.2, 0.115, 0.065],
-  [Kind.stone]: [0.22, 0.2, 0.175],
-  [Kind.sand]: [0.46, 0.37, 0.23],
-  [Kind.grass]: [0.06, 0.135, 0.03],
-  [Kind.lamp]: [1, 0.55, 0.2],
-  [Kind.wood]: [0.07, 0.045, 0.03],
-  [Kind.leaf]: [0.035, 0.115, 0.025],
-  [Kind.spring]: [0.38, 0.44, 0.47],
-  [Kind.drain]: [0.09, 0.09, 0.1],
-};
-/** The pattern layers of a kind's top and sides, as the faces read them: a grass side and a trunk's end have their own. */
-const LAYERS: Readonly<Record<number, readonly [top: number, side: number]>> = {
-  [Kind.grass]: [Kind.grass, 0],
-  [Kind.wood]: [13, Kind.wood],
-  [Kind.spring]: [Kind.stone, Kind.stone],
-  [Kind.drain]: [Kind.lamp, Kind.lamp],
-};
-/** Texels along a face's edge, and how much a texel's pattern lifts its colour, more than the faces' as so few texels flatten it. */
-const TEXELS = bracken ? 16 : 8;
-const DETAIL = painted ? 1 : 4;
+/** Drawn texels along a HUD face. */
+const TEXELS = 16;
 /** A cube's size in texels: twice its edge across, and its top's height and its side's. */
 export const WIDE = TEXELS * 2;
 export const TALL = TEXELS * 2 + TEXELS / 4;
@@ -51,18 +30,15 @@ export interface Light {
 
 /** The patterns' strip, decoded once for every caller. */
 let strip: Promise<ImageData> | undefined;
-export function patterns(url: string) {
+export function patterns() {
   strip ??= (async () => {
-    const image = await createImageBitmap(await (await fetch(url)).blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const image = await createImageBitmap(await (await fetch(`${import.meta.env.BASE_URL}blocks.png`)).blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
     const context = new OffscreenCanvas(image.width, image.height).getContext('2d', { willReadFrequently: true })!;
     context.drawImage(image, 0, 0);
     const pixels = context.getImageData(0, 0, image.width, image.height);
     image.close();
-    if (bracken) {
-      const strip = unpackBracken(pixels);
-      return new ImageData(strip.data, strip.width, strip.height);
-    }
-    return pixels;
+    const strip = unpackBracken(pixels);
+    return new ImageData(strip.data, strip.width, strip.height);
   })();
   return strip;
 }
@@ -99,7 +75,7 @@ function swatch(strip: Strip, layer: number) {
   return result;
 }
 
-function litPaint(strip: Strip, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
+function face(strip: Strip, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
   const paint = swatch(strip, brackenFaces[kind]![top ? 0 : 1]);
   const pixels = new Uint8ClampedArray(TEXELS * TEXELS * 3);
   for (let n = 0; n < TEXELS * TEXELS; n++) {
@@ -109,50 +85,6 @@ function litPaint(strip: Strip, kind: (typeof KINDS)[number], top: boolean, ligh
   return pixels;
 }
 
-/**
- * One face's texels: the kind's colour, its pattern's detail lifted, under `light`, each kind
- * brought to the same brightness on a fully lit face, as an icon wants and the world does not.
- * A grass side turns to turf and a lamp to glass where the pattern's mask says, as the faces do.
- */
-function face(strip: Strip, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
-  if (bracken) return litPaint(strip, kind, top, light, glow);
-  const side = strip.width;
-  const layer = (painted ? faceLayers[kind]! : LAYERS[kind] ?? [kind, kind])[top ? 0 : 1];
-  const source = drawn && (kind === Kind.grass || kind === Kind.soil || kind === Kind.stone || kind === Kind.sand) ? drawnSlots[layer]! : -1;
-  const sourceLayer = source >= 0 ? layerCount + source : layer;
-  const step = side / TEXELS;
-  const base = painted && kind === Kind.wood && top ? endGrain : TINTS[kind];
-  const lift = Math.min(3.5, 0.8 / Math.max(...TINTS[kind]));
-  const texels = new Uint8ClampedArray(TEXELS * TEXELS * 3);
-  for (let y = 0; y < TEXELS; y++) {
-    for (let x = 0; x < TEXELS; x++) {
-      let [detail, mask, blue] = [0, 0, 0];
-      for (let sy = y * step; sy < (y + 1) * step; sy++) {
-        for (let sx = x * step; sx < (x + 1) * step; sx++) {
-          const at = ((sourceLayer * side + sy) * side + sx) * 4;
-          detail += strip.data[at]!;
-          mask += strip.data[at + 1]!;
-          if (source >= 0) blue += strip.data[at + 2]!;
-        }
-      }
-      [detail, mask] = [detail / (step * step * 255), mask / (step * step * 255)];
-      if (source >= 0) {
-        const rgb = [detail, mask, blue / (step * step * 255)];
-        for (let c = 0; c < 3; c++) texels[(y * TEXELS + x) * 3 + c] = encode(rgb[c]! * light[c]! * lift);
-        continue;
-      }
-      let color = base;
-      if (kind === Kind.grass && !top) color = mix(TINTS[Kind.soil], TINTS[Kind.grass], mask);
-      const lit = kind === Kind.lamp && mask > 0.5 ? glow : 1;
-      if (kind === Kind.lamp) color = mix(TINTS[Kind.wood], TINTS[Kind.lamp], mask);
-      // A drain's opening is barred every other texel
-      if (kind === Kind.drain) color = mix(TINTS[Kind.drain], [0.004, 0.004, 0.004], x % 2 && y % 2 ? mask : 0);
-      const shade = Math.max(1 + (detail * 2 - 1) * DETAIL, 0.35) * lift;
-      for (let c = 0; c < 3; c++) texels[(y * TEXELS + x) * 3 + c] = encode(color[c]! * shade * Math.max(light[c]!, lit - 1 + light[c]!));
-    }
-  }
-  return texels;
-}
 const mix = (a: Rgb, b: Rgb, t: number): Rgb => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
 
 /**

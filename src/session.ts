@@ -23,6 +23,9 @@ const FIELDS = [
   'playerPitch',
   'flying',
   'hour',
+  'falls',
+  'fallsLost',
+  'awake',
 ] as const;
 /** The longest recording, in seconds, and the most frames it keeps, at up to 240 a second. */
 const LONGEST = 600;
@@ -175,6 +178,11 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
       row[base + 9] = pitch;
       row[base + 10] = Number(player.flying);
       row[base + 11] = day.hour;
+      // What the falls drew, so a recording shows where they went missing
+      const { falls } = scene.stats();
+      row[base + 12] = falls.listed;
+      row[base + 13] = falls.lost;
+      row[base + 14] = falls.awake;
       frames++;
       if (frames < ROOM && frame.time - started!.time < LONGEST) return;
       this.on = false;

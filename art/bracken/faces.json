@@ -1,0 +1,197 @@
+{
+  "families": {
+    "soil-top": [
+      "soil-top-1",
+      "soil-top-2",
+      "soil-top-3",
+      "soil-top-4"
+    ],
+    "basalt-top": [
+      "basalt-top-1",
+      "basalt-top-2",
+      "basalt-top-3",
+      "basalt-top-4"
+    ],
+    "grass": [
+      "grass-1",
+      "grass-2",
+      "grass-3",
+      "grass-4"
+    ],
+    "coarse": [
+      "coarse-1",
+      "coarse-2",
+      "coarse-3"
+    ],
+    "stone": [
+      "stone-1",
+      "stone-2",
+      "stone-3"
+    ],
+    "gravel": [
+      "gravel-1",
+      "gravel-2",
+      "gravel-3"
+    ],
+    "ash": [
+      "ash-1",
+      "ash-2",
+      "ash-3"
+    ],
+    "bedrock": [
+      "bedrock-1",
+      "bedrock-2"
+    ],
+    "sand": [
+      "sand-1",
+      "sand-2",
+      "sand-3"
+    ],
+    "snow": [
+      "snow-1",
+      "snow-2"
+    ],
+    "moss": [
+      "moss-1",
+      "moss-2",
+      "moss-3"
+    ],
+    "podzol": [
+      "podzol-1",
+      "podzol-2",
+      "podzol-3"
+    ],
+    "clay": [
+      "clay-1",
+      "clay-2",
+      "clay-3"
+    ],
+    "clay-top": [
+      "clay-top-1",
+      "clay-top-2",
+      "clay-top-3"
+    ],
+    "leaf": [
+      "leaf-1",
+      "leaf-2",
+      "leaf-3"
+    ],
+    "fir": [
+      "fir-1",
+      "fir-2"
+    ],
+    "birch": [
+      "birch-1",
+      "birch-2"
+    ],
+    "rust": [
+      "rust-1",
+      "rust-2"
+    ],
+    "frond": [
+      "frond-1",
+      "frond-2"
+    ],
+    "glass": [
+      "glass-1",
+      "glass-2"
+    ],
+    "wood": [
+      "wood",
+      "wood-2"
+    ],
+    "birch-bark": [
+      "birch-bark",
+      "birch-bark-2"
+    ],
+    "oak-bark": [
+      "oak-bark",
+      "oak-bark-2"
+    ],
+    "giant-bark": [
+      "giant-bark",
+      "giant-bark-2"
+    ],
+    "palm-bark": [
+      "palm-bark",
+      "palm-bark-2"
+    ],
+    "basalt": [
+      "basalt",
+      "basalt-2"
+    ]
+  },
+  "faces": {
+    "soil": [
+      "soil-top",
+      "soil",
+      "soil"
+    ],
+    "stone": "stone",
+    "sand": "sand",
+    "grass": [
+      "grass",
+      "grass-side",
+      "soil"
+    ],
+    "lamp": [
+      "lamp-cap",
+      "lamp",
+      "lamp-base"
+    ],
+    "wood": [
+      "end",
+      "wood",
+      "end"
+    ],
+    "leaf": "leaf",
+    "snow": [
+      "snow",
+      "snow-side",
+      "snow"
+    ],
+    "fir": "fir",
+    "birch": "birch",
+    "rust": "rust",
+    "bark": "birch-bark",
+    "ash": "ash",
+    "clay": [
+      "clay-top",
+      "clay",
+      "clay-top"
+    ],
+    "glass": "glass",
+    "basalt": [
+      "basalt-top",
+      "basalt",
+      "basalt-top"
+    ],
+    "oakBark": "oak-bark",
+    "giantBark": "giant-bark",
+    "palmBark": "palm-bark",
+    "frond": "frond",
+    "bedrock": "bedrock",
+    "podzol": [
+      "podzol",
+      "podzol-side",
+      "soil"
+    ],
+    "moss": [
+      "moss",
+      "moss-side",
+      "soil"
+    ],
+    "coarse": "coarse",
+    "gravel": "gravel",
+    "spring": [
+      "spring",
+      "spring-side",
+      "spring-base"
+    ],
+    "drain": [
+      "drain",
+      "drain-side",
+      "drain-base"
+    ]
+  }
+}

@@ -199,6 +199,13 @@ export function historyOf<T>(most: number) {
       if (item !== undefined) done.push(item);
       return item;
     },
+    /** Whether there is a thing to undo, or to redo. */
+    get undoable() {
+      return done.length > 0;
+    },
+    get redoable() {
+      return undone.length > 0;
+    },
   };
 }
 
@@ -438,8 +445,9 @@ export function create(root: TgpuRoot, land: Land) {
   let busy = 0;
   /** The kind the left button adds, as the last frame's ticks were asked for. */
   let adding: number = Kind.stone;
-  /** How many columns the fill aimed at would fill, as the ghost found, or 0 where it spills. */
+  /** How many columns the fill aimed at would fill, as the ghost last found, or 0 where it spills, and the level it found them under. */
   let basin = 0;
+  let basinLevel = 0;
   const shown = { points, size: d.vec4f(), color: d.vec4f() };
   const target: Target & { found: boolean } = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
   const strokes = historyOf<Stroke>(KEPT);
@@ -518,7 +526,6 @@ export function create(root: TgpuRoot, land: Land) {
    */
   function* lay(): Generator<void, void> {
     ghost.clear();
-    basin = 0;
     const brush = NAMES[chosen]!;
     const inverse = held?.inverse ?? false;
     const { x, y, z, nx, ny, nz } = target;
@@ -566,6 +573,7 @@ export function create(root: TgpuRoot, land: Land) {
         }
       }
       basin = sheets.size;
+      basinLevel = level;
       yield* ghost.sheets(sheets, columnKey, ghostOf.Tone.level);
     }
   }
@@ -899,6 +907,22 @@ export function create(root: TgpuRoot, land: Land) {
         return undone.before.values();
       });
       return true;
+    },
+
+    /** Whether a land stroke can be taken back, or done again. */
+    get undoable() {
+      return strokes.undoable;
+    },
+    get redoable() {
+      return strokes.redoable;
+    },
+
+    /**
+     * What the fill would do where the eye lands, as the ghost last found: the level and the
+     * columns of the basins it would fill, none where the water would spill; or nothing in reach.
+     */
+    get aimed() {
+      return { found: target.found, level: basinLevel, columns: basin };
     },
 
     /** Does the last stroke undone again, if any, and says whether there was one. */

@@ -8,12 +8,14 @@ import { place, stage } from './shoot.ts';
 /**
  * A radius-48 sphere carve, the right button, at the spawn lake's waterline, seen from above in
  * daylight: stills at 0, 1, 2, 4, 8 and 15 s after it, under `shots/carve/<LABEL>/`. EYE, as
- * `dx,dy,dz`, moves the eye from the carve's centre; AT, as `x,y,z`, moves the carve.
+ * `dx,dy,dz`, moves the eye from the carve's centre and LOOK, the same way, what it looks at; AT,
+ * as `x,y,z`, moves the carve.
  */
 const LABEL = process.env.LABEL ?? 'base';
 const [WIDTH, HEIGHT] = [Number(process.env.WIDTH ?? 1600), Number(process.env.HEIGHT ?? 900)];
 const AT = (process.env.AT ?? '3840,39,-2762').split(',').map(Number) as [number, number, number];
 const EYE = (process.env.EYE ?? '0,75,62').split(',').map(Number) as [number, number, number];
+const LOOK = (process.env.LOOK ?? '0,0,0').split(',').map(Number) as [number, number, number];
 const TIMES = (process.env.TIMES ?? '0,1,2,4,8,15').split(',').map(Number);
 const RADIUS = Number(process.env.RADIUS ?? 48);
 /** Seconds between frames, as 0.0017 for a fast desk's. */
@@ -42,7 +44,7 @@ it('carves a lake shore', async () => {
       if (player.flying) player.toggleFlying();
       eye[1] = blocks.ground(Math.floor(eye[0]!), Math.floor(eye[2]!)) + (player.eye[1] - player.position[1]!) + 0.05;
     }
-    const [dx, dy, dz] = [eye[0]! - x - 0.5, eye[1]! - y, eye[2]! - z - 0.5];
+    const [dx, dy, dz] = [eye[0]! - x - 0.5 - LOOK[0], eye[1]! - y - LOOK[1], eye[2]! - z - 0.5 - LOOK[2]];
     player.velocity.fill(0);
     player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
     player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]!), eye[2]!);

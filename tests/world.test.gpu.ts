@@ -924,17 +924,19 @@ it('lays the brush on the stretch it aims at: the floor under a deck or the deck
   expect(ring.map(([cx, cz]) => blocks.groundNear(cx, cz, floor(x + 2, z) - 1)), 'aimed at the floor under it').toEqual(ring.map((at) => floor(...at)));
 
   // Raised from the floor under the deck, the floor rises and the deck stays; raised from the
-  // deck's underside, the deck's top grows, as from above, and the floor under it stays
+  // deck's underside, the deck grows down along that face while its top and the floor under it stay
   const raise = (tx: number, ty: number, tz: number, ny: number): Tick => ({ brush: 'raise', target: { x: tx, y: ty, z: tz, nx: 0, ny, nz: 0 }, radius: 1.5, strength: 1, inverse: false, kind: Kind.stone });
   for (let n = 0; n < 6; n++) loam.brushes.apply(raise(x - 2, floor(x - 2, z) - 1, z, 1));
   loam.brushes.lift();
   await settle();
   expect(blocks.groundNear(x - 2, z, floor(x - 2, z) - 1), 'the floor under the deck rose').toBeGreaterThan(floor(x - 2, z));
   expect(square(x, z, 4).map(([cx, cz]) => blocks.groundNear(cx, cz, deck)), 'the deck stayed').toEqual(square(x, z, 4).map(() => deck + 1));
-  for (let n = 0; n < 6; n++) loam.brushes.apply(raise(x + 2, deck, z, -1));
+  // Two cells' growth, short of the floor three or more under the deck
+  for (let n = 0; n < 4; n++) loam.brushes.apply(raise(x + 2, deck, z, -1));
   loam.brushes.lift();
   await settle();
-  expect(blocks.groundNear(x + 2, z, deck), 'the deck grew from its underside').toBeGreaterThan(deck + 1);
+  expect(blocks.solid(x + 2, deck - 1, z), 'the deck grew down from its underside').toBe(true);
+  expect(blocks.groundNear(x + 2, z, deck), 'the deck kept its top').toBe(deck + 1);
   expect(blocks.groundNear(x + 2, z, floor(x + 2, z) - 1), 'the floor under it stayed').toBe(floor(x + 2, z));
   shot.destroy();
 }, 300_000);

@@ -1,7 +1,18 @@
 import { expect, test } from 'vitest';
-import { KINDS, TINTS } from '../src/cubes.ts';
-import { COLORS } from '../src/land.ts';
+import { brackenFaces, brackenTiles } from '../src/bracken.ts';
+import { cubePixels, KINDS, TALL, WIDE } from '../src/cubes.ts';
 
-test("the HUD's cubes take the world's colours", () => {
-  for (const kind of KINDS) expect(TINTS[kind].map((c) => c.toFixed(3))).toEqual([COLORS[kind]!.x, COLORS[kind]!.y, COLORS[kind]!.z].map((c) => c.toFixed(3)));
+test('the HUD samples the world atlas for every held block', () => {
+  const width = 16;
+  for (const kind of KINDS) {
+    const data = new Uint8ClampedArray(brackenTiles.length * width * width * 4);
+    const [top, side] = brackenFaces[kind]!;
+    for (const layer of [top, side]) {
+      for (let i = 0; i < width * width; i++) data[(layer * width * width + i) * 4] = 255;
+    }
+    const pixels = cubePixels({ width, data }, kind, { top: [1, 1, 1], left: [1, 1, 1], right: [1, 1, 1], glow: 1 });
+    expect(pixels.length).toBe(WIDE * TALL * 4);
+    expect(pixels.some((value, i) => i % 4 === 0 && value > 0)).toBe(true);
+    expect(pixels.every((value, i) => i % 4 === 0 || i % 4 === 3 || value === 0)).toBe(true);
+  }
 });

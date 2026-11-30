@@ -1,5 +1,4 @@
-import { unpackBracken } from '../src/bracken.ts';
-import { bracken, stripName } from '../src/art.ts';
+import { brackenPictures, unpackBracken } from '../src/bracken.ts';
 import { frames } from '@typegpu/kit';
 import { offscreenSurface } from '@typegpu/kit/testing';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
@@ -11,7 +10,6 @@ import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
 import { VOLUME } from '../src/cells.ts';
 import { STORAGE_BUFFERS } from '../src/fluid.ts';
-import { PATTERNS } from '../src/faces.ts';
 import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
 import { SPAN } from '../src/terrain.ts';
 import { hover, type View } from '../src/views.ts';
@@ -166,14 +164,8 @@ export async function badPixels(root: TgpuRoot, texture: GPUTexture, hot = 1000,
 
 /** The blocks' patterns, cut from the strip in `public/`. */
 function readPatterns() {
-  const png = PNG.sync.read(readFileSync(new URL(`../public/${stripName}`, import.meta.url)));
-  const strip = bracken ? unpackBracken(png) : png;
-  const side = strip.width;
-  return Array.from({ length: PATTERNS }, (_, layer) => ({
-    width: side,
-    height: side,
-    pixels: new Uint8Array(strip.data.subarray(layer * side * side * 4, (layer + 1) * side * side * 4)),
-  }));
+  const png = PNG.sync.read(readFileSync(new URL('../public/blocks.png', import.meta.url)));
+  return brackenPictures(unpackBracken(png));
 }
 
 let patterns: ReturnType<typeof readPatterns> | undefined;
