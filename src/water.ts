@@ -183,6 +183,10 @@ const NOWHERE = d.vec4f(0, 0, 2, 1);
 /** A quad's corners as two triangles, from 0 to 1 along x and z. */
 /** How far the surface's plane reaches from the eye, past the farthest level. */
 const REACH = 36000;
+/** The cells past the window's edge over which a drained lake's plane eases from the window's level to its own. */
+const EASED = 16;
+/** How far over the window's water at its edge a far box's side may stand and still not show. */
+const SLIVER = 0.1;
 /**
  * The plane's eight quads around the window, as which side of the window each corner takes on x
  * and z: 0 the far side, 1 the window's near edge, 2 its far edge, 3 the far side beyond. They
@@ -414,7 +418,8 @@ export function create(
     if (wetOf(map.$[WATERS + own]) || d.f32(heightOf(map.$[own])) < LEVEL) return false;
     for (let n = 0; n < 9; n++) {
       const there = cell + d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
-      if (seaOf(map.$[WATERS + d.u32((level * SPAN + there.y) * SPAN + there.x)])) return true;
+      const word = map.$[WATERS + d.u32((level * SPAN + there.y) * SPAN + there.x)];
+      if (seaOf(word) && surfaceOf(word) > LEVEL - 0.05) return true;
     }
     return false;
   };
@@ -455,6 +460,25 @@ export function create(
   const waterWordAt = (level: number, xz: d.v2f) => {
     'use gpu';
     return map.$[WATERS + cellIn(level, xz)];
+  };
+  /**
+   * The level of a lake drained under the sea's surface at a point of a level's map, blended
+   * between the cells' middles as the land's heights are, so a lake that slopes as it drains draws
+   * as one surface rather than a flat step a cell; a cell that holds no such lake takes `own`.
+   */
+  const drainedAt = (level: number, xz: d.v2f, own: number) => {
+    'use gpu';
+    const spacing = d.f32(d.i32(1) << d.u32(level));
+    const local = (xz - d.vec2f(where.$.levels[level].xy)) / spacing - 0.5;
+    const cell = d.vec2i(std.floor(local));
+    const t = local - d.vec2f(cell);
+    let levels = d.vec4f(own);
+    for (let n = 0; n < 4; n++) {
+      const at = std.clamp(cell + d.vec2i(n & 1, n >> 1), d.vec2i(), d.vec2i(SPAN - 1));
+      const word = map.$[WATERS + d.u32((level * SPAN + at.y) * SPAN + at.x)];
+      if (seaOf(word) && surfaceOf(word) < LEVEL - 0.05) levels[n] = surfaceOf(word);
+    }
+    return std.mix(std.mix(levels.x, levels.y, t.x), std.mix(levels.z, levels.w, t.x), t.y);
   };
   /**
    * The surface of the water over a cell of a level's map and how deep it stands over the stretch
@@ -898,7 +922,7 @@ export function create(
     // Over the water from an eye just under it: the ray rose through the surface before the near plane
     if (view.position.y < over) return d.vec3f(land);
     const down = -ray.direction.y;
-    const meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
+    let meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
     const wave = waveOf(std.textureLoad(scenery.$.waterline, pixel, 0));
     // How far the land's depth may be off along the ray, from one step of the depth buffer there,
     // and as far as it may be at the nearest near plane, which no move of the eye changes
@@ -927,13 +951,53 @@ export function create(
     // Where the ray meets the sea's plane, which holds beyond the window where either level whose
     // land the pixel may draw holds the sea, or over the sky either level about the crossing, or
     // the cell it crosses lies beside the sea, and the window's water and the far boxes
-    const crossing = ray.origin + ray.direction * meets;
+    let crossing = ray.origin + ray.direction * meets;
     const band = bandOf(crossing);
     let shows = d.vec2i(band);
     if (held > 0) {
       const kept = keptOf(landed.w);
       shows = d.vec2i(kept, kept);
       if (kept < 0) shows = faces.levelsAt(corner.position.xy, held, std.textureLoad(scenery.$.nearest, pixel, 0));
+    }
+    // A sea-level lake drained under the sea's surface draws as the sea at its own level. A ray
+    // that meets the sea's surface over the window and leaves the window before meeting its water
+    // finds that level where it leaves, and across the `EASED` cells past the window's edge the
+    // plane eases from the window's level there to its own, so the two meet without a gap or step
+    let flat = d.f32(LEVEL);
+    let probe = crossing.xz;
+    let leaves = d.f32(0);
+    let exits = d.f32(-1);
+    let across = d.f32(0);
+    if (down > 1e-4 && fluid.inside(d.vec2i(std.floor(ray.origin.xz)))) {
+      const low = d.vec2f(fluid.cornerOf());
+      const side = std.select(low, low + VOLUME, std.gt(ray.direction.xz, d.vec2f()));
+      const toward = std.select((side - ray.origin.xz) / ray.direction.xz, d.vec2f(1e9), std.lt(std.abs(ray.direction.xz), d.vec2f(1e-6)));
+      exits = std.min(toward.x, toward.y);
+      across = std.select(std.abs(ray.direction.x), std.abs(ray.direction.z), toward.y < toward.x);
+      if (fluid.inside(d.vec2i(std.floor(crossing.xz))) && wave.distance >= exits + 0.01) {
+        leaves = exits + 0.01;
+        probe = ray.origin.xz + ray.direction.xz * leaves;
+      }
+    }
+    const finest = seaOf(waterWordAt(shows.x, probe));
+    const met = std.select(waterWordAt(shows.y, probe), waterWordAt(shows.x, probe), finest);
+    if (seaOf(met) && surfaceOf(met) < LEVEL - 0.05 && down > 1e-4) {
+      // Where the ray meets the level blended about where it meets the word's
+      flat = surfaceOf(met);
+      flat = drainedAt(std.select(shows.y, shows.x, finest), (ray.origin + ray.direction * ((view.position.y - flat) / down)).xz, flat);
+      meets = std.max((view.position.y - flat) / down, leaves);
+      // A ray that meets the plane past the ramp's end meets no part of it
+      const span = EASED / std.max(across, 1e-3);
+      if (exits > 0 && meets > exits && meets <= exits + span) {
+        const edge = fluid.columnAt(d.vec2i(std.floor(ray.origin.xz + ray.direction.xz * (exits - 0.01))));
+        const inner = std.select(flat, edge.x + edge.y + edge.z, edge.y > WET);
+        const height = view.position.y - down * exits;
+        const falls = down + (flat - inner) / span;
+        const ramp = std.select(exits + (height - inner) / falls, exits, height <= inner);
+        if (height <= inner || (falls > 0 && ramp <= exits + span)) meets = std.max(ramp, leaves);
+        flat = view.position.y - down * meets;
+      }
+      crossing = ray.origin + ray.direction * meets;
     }
     const finer = seaOf(waterWordAt(shows.x, crossing.xz));
     const crossed = std.select(shows.y, shows.x, finer);
@@ -943,7 +1007,7 @@ export function create(
     // A box's top at the sea's height ties the plane where it holds, and the jitter would choose
     // between them a cell at a time: the plane shades it, a side still in front of it
     const boxed = ray.origin.y + ray.direction.y * wave.distance;
-    const tied = wave.normal.y > 0.99 && std.abs(boxed - LEVEL) < 0.1;
+    const tied = wave.normal.y > 0.99 && std.abs(boxed - flat) < 0.1;
     const onPlane = plane && (meets < wave.distance || tied);
     // So does a far lake's box top its lake's plane, so a far lake shades as one surface
     const lakeTied = wave.normal.y > 0.99 && std.abs(boxed - lake) < 0.1;
@@ -957,9 +1021,9 @@ export function create(
     const at = ray.origin + ray.direction * distance;
     // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
     let bed = wave.deep;
-    const under = shoreAt(at, exact, std.select(std.select(servedAt(at), std.select(shows.y, shows.x, wetOf(waterWordAt(shows.x, at.xz))), held > 0), crossed, onPlane), std.select(d.f32(-1e9), LEVEL, onPlane && reaching));
+    const under = shoreAt(at, exact, std.select(std.select(servedAt(at), std.select(shows.y, shows.x, wetOf(waterWordAt(shows.x, at.xz))), held > 0), crossed, onPlane), std.select(d.f32(-1e9), flat, onPlane && reaching));
     // Beside the sea, land whose blended heights stand over the surface stands in front of it
-    if (onPlane && reaching && under.x >= LEVEL) return d.vec3f(land);
+    if (onPlane && reaching && under.x >= flat) return d.vec3f(land);
     let ashore = under.y;
     let tilt = d.vec3f(wave.normal);
     let drift = d.vec2f(wave.drift);
@@ -972,7 +1036,7 @@ export function create(
       churn = 0;
     }
     if (onPlane && !onLake) {
-      bed = std.select(LEVEL - under.x, std.max(reach - distance, 0) * down, under.x < 0);
+      bed = std.select(flat - under.x, std.max(reach - distance, 0) * down, under.x < 0);
       tilt = d.vec3f(0, 1, 0);
       drift = d.vec2f();
       churn = 0;
@@ -1379,6 +1443,13 @@ export function create(
       return fluid.ownsShelves(column) || !(shelfIn(cell, top.near.y + cameras.current.$.position.y).y > -1e8);
     }
     if (fluid.inside(column)) return true;
+    // A side the window's water stands against shows only where it stands over that water, so
+    // the two meet without a sliver of side where their levels differ by a little
+    const across = d.vec2i(std.floor(owned + top.facing * (d.f32(d.i32(1) << (top.level % LEVELS)) * 0.02)));
+    if (std.any(std.ne(top.facing, d.vec2f())) && fluid.inside(across)) {
+      const held = fluid.columnAt(across);
+      if (held.y > WET && top.near.y + cameras.current.$.position.y < held.x + held.y + held.z + SLIVER) return true;
+    }
     return !wetOf(map.$[WATERS + cell]);
   };
   const drawTops = (pass: Parameters<NonNullable<Parameters<typeof passes.drawing>[0]['draw']>>[0]) => {

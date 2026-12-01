@@ -267,6 +267,13 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         const live = () => locked() || touching;
 
         const { brushes, player } = scene;
+        // ?at=x,y,z,yaw,pitch starts the first visit there, flying; a world built again keeps its own place
+        const at = (query.get('at') ?? '').split(',').filter(Boolean).map(Number);
+        if (!kept && at.length >= 3 && at.every(Number.isFinite)) {
+          player.position.splice(0, 3, at[0]!, at[1]!, at[2]!);
+          player.face(at[3] ?? 0, at[4] ?? 0);
+          if (!player.flying) player.toggleFlying();
+        }
         // A required capability that fails to compile stops the session; a lost device builds the world again
         rowsOf.watch(scene.rows, { stop: generation.fail, lose: generation.fail });
         gpu.watchGame(() => {

@@ -87,17 +87,20 @@ it('calls the generator once in each kernel', async () => {
   expect(copies).toEqual({
     // A trunk's turn reads the ground beside it, apart from the columns
     derive: { ...column, groundAt: 2, downhillOf: 1, generated: 1 },
-    bed: { ...column, generated: 1 },
+    bed: column,
     fillTiles: column,
     fillMaps: column,
     prepare: column,
     lay: column,
     layRuns: column,
+    // A lake's survey of the generator's columns
+    survey: column,
     listTrees: trees,
     listWoods: trees,
     askTrees: trees,
     fillVolume: trees,
     scrollVolume: trees,
+    // Open water's ring of points too, as the bed job reads them for an awake tile's sides
     seaRing: column,
   });
   // Each Perlin sample writes out one lattice gradient, its hashing and its random generator's
@@ -111,6 +114,7 @@ it('calls the generator once in each kernel', async () => {
     prepare: 216,
     lay: 216,
     layRuns: 216,
+    survey: 216,
     listTrees: 101,
     listWoods: 101,
     askTrees: 101,

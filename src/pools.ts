@@ -1,9 +1,9 @@
 import { readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuMutable, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 import type { EditAdmission, EditDraft } from './blocks.ts';
-import { type Brick, CLOSED, LEAVE, placeOf, SIDE, type Tile, tileKey } from './bricks.ts';
+import { type Brick, CLOSED, LEAVE, placeOf, SIDE, SIDE_SHIFT, type Tile, tileKey } from './bricks.ts';
 import { CEILING, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
-import { heightOf } from './land.ts';
+import { heightOf, settledTop } from './land.ts';
 import { Flows } from './interval-remap.ts';
 import { WATER } from './reach.ts';
 
@@ -397,6 +397,36 @@ function admissionsOver(
   };
 }
 
+/**
+ * A tile's water as it settled, standing in for the generator's still water over the tile once
+ * the tile gives back its slot: its surface over every column under it, 0 where it went dry; the
+ * water it held, in cells; its `state`, a bit each of `SETTLE`; and, of a lake's tile, `lake`: 1,
+ * or 2 and up where some of its columns hold another body's water, the pools' `masks` entry naming
+ * them, offset by 2. Kept by the tile's `key`, `settledKeyOf`.
+ */
+export const TileWater = d.struct({ key: d.u32, level: d.f32, volume: d.f32, state: d.u32, lake: d.u32 });
+/**
+ * A settled tile's state: it holds water settled at its own level, drawn as a plane where `plane`,
+ * and a lake's reservoir owns it where `lake`; then from `SIDES_SHIFT` a bit for each side its
+ * lake's water crosses to the tile beside it, toward +x, -x, +z and -z.
+ */
+export const SETTLE = { settled: 1, plane: 2, lake: 4 } as const;
+export const SIDES_SHIFT = 3;
+/**
+ * The settled tiles' table: each in the entry of its place among `SETTLED_SIDE` × `SETTLED_SIDE`
+ * tiles, wrapping, or the next free after it, so a lake up to that many tiles across fills it
+ * without two tiles meeting.
+ */
+export const SETTLED_SIDE = 128;
+export const SETTLED_ENTRIES = SETTLED_SIDE * SETTLED_SIDE;
+/** The most tiles of a lake that hold another body's water in some of their columns, whose masks the pools keep. */
+export const LAKE_MASKS = 512;
+/** The most entries a tile's lookup passes before it takes the tile to hold none. */
+export const SETTLED_PROBES = 32;
+/** The key of the tile `bx, bz` in the settled tiles' table, never 0, which an empty entry holds. */
+export const settledKeyOf = (bx: number, bz: number) => (((bx & 0xffff) << 16) | (bz & 0xffff)) ^ 0x80008000;
+/** The entry a tile's lookup in the settled tiles' table starts at. */
+export const settledEntryOf = (bx: number, bz: number) => ((bx & (SETTLED_SIDE - 1)) * SETTLED_SIDE) | (bz & (SETTLED_SIDE - 1));
 const LeaseDirectory = d.struct({
   count: d.u32,
   /** Sorted by tile x then z. Each entry holds those coordinates, the slot and the awake index. */
@@ -418,7 +448,96 @@ const PoolData = d.struct({
   /** Adjacent ground heights, the even column in the low 16 bits. */
   floors: d.arrayOf(d.u32, RESTS / 2),
   directory: LeaseDirectory,
+  settled: d.arrayOf(TileWater, SETTLED_ENTRIES),
+  /** A lake's water banked since it began, in `lakes.BANKED` units, wrapping: what crossed its faces into it, then what tiles joining it held. */
+  banked: d.arrayOf(d.atomic(d.u32), 2),
+  /** Of the lake's tiles that hold another body's water, its columns, a bit each, x fastest, 8 words a tile. */
+  masks: d.arrayOf(d.u32, LAKE_MASKS * 8),
+  /** The lake's tiles, a bit each at their tile's entry, `settledEntryOf`. */
+  members: d.arrayOf(d.u32, SETTLED_ENTRIES / 32),
 });
+/** The bytes the pools' `masks` and `members` start at. */
+export const MASKS_AT = d.memoryLayoutOf(PoolData, (pools) => pools.masks).offset;
+export const MEMBERS_AT = d.memoryLayoutOf(PoolData, (pools) => pools.members).offset;
+/**
+ * The settled tiles' lookups over a view of the pools: the entry of the tile `tile`, its `key` 0
+ * where it holds none; whether the tile `tile` is the lake's; whether the column `cell` of a lake's tile whose `lake` word is `lake`
+ * holds another body's water; and the still top over `cell`, the generator's `generated` or its
+ * tile's settled water's, as `land.settledTop` packs it, the generator's where it holds another body's.
+ */
+export const settledIn = (pools: TgpuMutable<typeof PoolData>) => {
+  const at = (tile: d.v2i) => {
+    'use gpu';
+    const key = (((d.u32(tile.x) & 0xffff) << 16) | (d.u32(tile.y) & 0xffff)) ^ 0x80008000;
+    let entry = ((d.u32(tile.x) & (SETTLED_SIDE - 1)) * SETTLED_SIDE) | (d.u32(tile.y) & (SETTLED_SIDE - 1));
+    // Only a matching key's record is read whole
+    for (let n = 0; n < SETTLED_PROBES; n++) {
+      const held = pools.$.settled[entry].key;
+      if (held === key) return TileWater(pools.$.settled[entry]);
+      if (held === 0) break;
+      entry = (entry + 1) & (SETTLED_ENTRIES - 1);
+    }
+    return TileWater();
+  };
+  const member = (tile: d.v2i) => {
+    'use gpu';
+    const n = ((d.u32(tile.x) & (SETTLED_SIDE - 1)) * SETTLED_SIDE) | (d.u32(tile.y) & (SETTLED_SIDE - 1));
+    return ((pools.$.members[n >>> 5] >>> (n & 31)) & 1) !== 0;
+  };
+  const outsideOf = (lake: number, cell: d.v2i) => {
+    'use gpu';
+    if (lake < 2) return false;
+    const n = (d.u32(cell.y) & (SIDE - 1)) * SIDE + (d.u32(cell.x) & (SIDE - 1));
+    return ((pools.$.masks[(lake - 2) * 8 + (n >>> 5)] >>> (n & 31)) & 1) !== 0;
+  };
+  const still = (cell: d.v2i, generated: number) => {
+    'use gpu';
+    const own = std.bitShiftRight(cell, d.vec2u(SIDE_SHIFT));
+    const found = at(own);
+    if ((found.state & SETTLE.lake) !== 0 && outsideOf(found.lake, cell)) return generated;
+    let level = found.level;
+    // A lake's tiles stand at their fronts' levels: each column blends the middles of the four tiles
+    // nearest it, those its lake's water reaches across their sides, so neighbours meet at their edges
+    if ((found.state & SETTLE.lake) !== 0) {
+      const spot = (d.vec2f(cell) + 0.5 - SIDE / 2) / SIDE;
+      const corner = d.vec2i(std.floor(spot));
+      const f = spot - std.floor(spot);
+      const east = corner.x === own.x;
+      const south = corner.y === own.y;
+      const step = d.vec2i(std.select(d.i32(-1), d.i32(1), east), std.select(d.i32(-1), d.i32(1), south));
+      const toward = d.vec2f(std.select(1 - f.x, f.x, east), std.select(1 - f.y, f.y, south));
+      const xSide = std.select(d.u32(2), d.u32(1), east);
+      const zSide = std.select(d.u32(8), d.u32(4), south);
+      const sides = found.state >>> SIDES_SHIFT;
+      let x = level;
+      let z = level;
+      let both = level;
+      let xSides = d.u32(0);
+      let zSides = d.u32(0);
+      if ((sides & xSide) !== 0) {
+        const beside = at(own + d.vec2i(step.x, 0));
+        if (beside.key !== 0 && (beside.state & SETTLE.lake) !== 0) {
+          x = beside.level;
+          xSides = beside.state >>> SIDES_SHIFT;
+        }
+      }
+      if ((sides & zSide) !== 0) {
+        const beside = at(own + d.vec2i(0, step.y));
+        if (beside.key !== 0 && (beside.state & SETTLE.lake) !== 0) {
+          z = beside.level;
+          zSides = beside.state >>> SIDES_SHIFT;
+        }
+      }
+      if ((xSides & zSide) !== 0 || (zSides & xSide) !== 0) {
+        const beside = at(own + step);
+        if (beside.key !== 0 && (beside.state & SETTLE.lake) !== 0) both = beside.level;
+      }
+      level = std.mix(std.mix(level, x, toward.x), std.mix(z, both, toward.x), toward.y);
+    }
+    return std.select(generated, settledTop(level, (found.state & SETTLE.plane) !== 0), found.key !== 0);
+  };
+  return { at, member, outsideOf, still };
+};
 export const packFloors = (even: number, odd: number) => {
   'use gpu';
   return d.u32(even) | (d.u32(odd) << 16);

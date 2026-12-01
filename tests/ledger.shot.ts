@@ -4,11 +4,12 @@ import { constants, PerformanceObserver, type PerformanceEntry } from 'node:perf
 import { instrument, type GpuCommand } from '@typegpu/kit/debug/recording';
 import { it, onTestFinished } from 'vitest';
 import * as blastsOf from '../src/blasts.ts';
-import { SEA } from '../src/cells.ts';
+import { Kind, SEA } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { QUALITY, SPAWN } from '../src/scene.ts';
 import { PNG } from 'pngjs';
 import { globals } from 'webgpu';
+import { lakeNear } from './lake.ts';
 import { cornersBench } from './bench.ts';
 import { paceDawnPolls, place, stage } from './shoot.ts';
 
@@ -24,6 +25,9 @@ import { paceDawnPolls, place, stage } from './shoot.ts';
  *   near the ground, 30 s at 30 frames a second;
  * - `lake`: a charge on the bank of a raised pond, its water let out, 15 s;
  * - `sea`: a heavy crater 48 across in the sea's bed by the shore, 15 s;
+ * - `drain`: a carve 40 across at a lake's shore, as `drain.shot.ts` digs it, 15 s from the carve,
+ *   then 10 s from 40 s and from 90 s on, as `drain-40s` and `drain-90s`, and with DRAINED=1
+ *   10 s once its tiles sleep, as `drain-settled`;
  * - `falls`: the corners bench's rough stone steps, falls round every kind of corner, seen close, held.
  * QUALITY picks the preset, BENCHES some benches, LABEL names the run, CLOUDS=0 leaves the clouds
  * out (builds without them ignore it), OUT is the directory for the ledger lines and the JSON.
@@ -31,7 +35,7 @@ import { paceDawnPolls, place, stage } from './shoot.ts';
  * SEEDED=1 seeds the stage, as for stills a candidate's are compared with.
  */
 const [WIDTH, HEIGHT] = (process.env.SIZE ?? '2560x1440').split('x').map(Number) as [number, number];
-const ALL = ['spawn', 'cruise', 'dive', 'top', 'charge', 'lake', 'sea', 'falls'] as const;
+const ALL = ['spawn', 'cruise', 'dive', 'top', 'charge', 'lake', 'sea', 'drain', 'falls'] as const;
 type Bench = (typeof ALL)[number];
 const CRUISE = { from: [3700, -2600], towards: [2600, -6200], speed: 250, seconds: 10, lift: 30, pitch: -0.12 } as const;
 const TOP = { ...CRUISE, speed: 58 * 2 ** 5, seconds: 6, lift: 60, pitch: -0.08 } as const;
@@ -43,6 +47,10 @@ const EVENT_SECONDS = 15;
 const BEFORE = 60;
 /** The raised pond on whose bank the lake's charge goes: 36 across, the land outside 8 under it. */
 const TARN = { at: [-3546, -5506], surface: 42.85, across: 36 } as const;
+/** The lake of 87,000 columns east of the start, and where its shore is carved. */
+const DRAIN = { at: [5831, 39, -2593], radius: 40, towards: [5670, -2593] } as const;
+/** RESERVOIR=1 gives the drained lake a reservoir over its tiles, in a square 1024 across about `towards`, before it is timed. */
+const RESERVOIR = process.env.RESERVOIR === '1';
 
 /**
  * CAPTURE=<path>:<bench>:<frame> pauses that bench at that sampled frame for a Metal capture: it
@@ -290,7 +298,7 @@ it('records the perf ledger benches', async () => {
     return samples;
   }
 
-  function report(bench: Bench, samples: Sample[], note = '') {
+  function report(bench: string, samples: Sample[], note = '') {
     if (process.env.FACES === '1') note += `, lost ${lost.join('/')}`;
     lost = [];
     const gpu = samples.map((s) => s.gpu!);
@@ -458,6 +466,44 @@ it('records the perf ledger benches', async () => {
       report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
       s.destroy();
       shot = undefined;
+    } else if (bench === 'drain') {
+      const s = await fresh();
+      const [hx, hy, hz] = DRAIN.at;
+      const eye = [hx - 20, SEA + 40, hz + 30];
+      await place(s, { name: 'drain', hour: 12, at: [hx, hz], height: 70, yaw: 0, pitch: -0.3 });
+      s.loam.freezeHour();
+      await standAt(s, eye, [DRAIN.towards[0], SEA, DRAIN.towards[1]]);
+      if (RESERVOIR) {
+        s.loam.fluid.startLake((await lakeNear(DRAIN.towards, 1024)).members);
+        for (let n = 0; n < 30; n++) {
+          pin(s, eye);
+          await s.run(1);
+        }
+      }
+      const before = await sample(s, BEFORE, () => pin(s, eye));
+      s.loam.brushes.apply({ brush: 'sphere', target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 }, radius: DRAIN.radius, strength: 0.5, inverse: true, kind: Kind.soil });
+      s.loam.brushes.lift();
+      report(bench, await sample(s, EVENT_SECONDS * 60, () => pin(s, eye)), `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}, awake ${s.loam.fluid.pooled.awake}`);
+      let seconds = EVENT_SECONDS;
+      for (const from of [40, 90]) {
+        for (; seconds < from; seconds += 1 / 60) {
+          pin(s, eye);
+          await s.run(1);
+        }
+        report(`drain-${from}s`, await sample(s, 600, () => pin(s, eye)), `, awake ${s.loam.fluid.pooled.awake}`);
+        seconds += 10;
+      }
+      // DRAINED=1 waits for the lake's tiles to sleep, at most four minutes more, and times the view of it at rest
+      if (process.env.DRAINED === '1') {
+        // SETTLED_AT, in seconds, waits at least that long, so runs that settle at different times time the same sky
+        const least = Number(process.env.SETTLED_AT ?? 0);
+        for (let n = 0; n < 240 * 60 && (s.loam.fluid.pooled.awake > 0 || seconds < least); n++) {
+          pin(s, eye);
+          await s.run(1);
+          seconds += 1 / 60;
+        }
+        report('drain-settled', await sample(s, 600, () => pin(s, eye)), `, awake ${s.loam.fluid.pooled.awake} after ${seconds.toFixed(0)} s`);
+      }
     } else if (bench === 'falls') {
       const s = await fresh();
       await place(s, { name: 'falls', hour: 12 });

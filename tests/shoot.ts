@@ -323,6 +323,24 @@ export async function landed(width: number, height: number, options?: Parameters
   return shot;
 }
 
+/**
+ * A spot of deep open sea, about 7 km west of spawn, with the sea all about it for 280 cells: the
+ * sea refills what is dug there, where the spawn lake holds only its own water.
+ */
+export const OPEN_SEA = [-2756, -5729] as const;
+
+/** Flies the player `lift` over the ground at `x, z` and waits for the window there to settle. */
+export async function moveTo(shot: Awaited<ReturnType<typeof stage>>, [x, z]: readonly [number, number], lift: number) {
+  const { blocks, fluid, player, terrain } = shot.loam;
+  if (!player.flying) player.toggleFlying();
+  player.velocity.fill(0);
+  player.position.splice(0, 3, x + 0.5, 120, z + 0.5);
+  for (let n = 0; n < 300 && !(blocks.ready && blocks.holds(x, z)); n++) await shot.run(1);
+  player.position[1] = (terrain.landAt(x, z) ?? blocks.ground(x, z)) + lift;
+  for (let n = 0; n < 600 && fluid.pooled.awake > 0; n++) await shot.run(1);
+  await shot.run(2);
+}
+
 /** Stands the player where `view` says, runs its `before` and lets the picture settle. */
 export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View) {
   const { loam } = shot;

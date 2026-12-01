@@ -5,11 +5,12 @@ import { applied, type Brick, IDENTITY, placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT,
 import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, kindInWord, leafy, LEVEL, SEA, STOREYS, TREE_SHIFT, VOLUME, withKindInWord } from './cells.ts';
 import { WET } from './fluid.ts';
 import { remapOver } from './interval-remap.ts';
+import { BANKED, type Lake, MOST, outsideOf, SEA_STILL, SURVEYED, SURVEYS } from './lakes.ts';
 import { BED_DEFERRED, BED_PUBLISHED, openToWater, packFloors, PAGE_RECORDS, seaColumn, WINDOW_TILES } from './pools.ts';
-import { columnAt, GROVE, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
+import { columnAt, GROVE, OPEN, openCellOf, UNBLASTED, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, settledTop, surfaceOf, wetOf } from './land.ts';
 import { row } from './rows.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
-import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
+import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LAKE_MASKS, LEVELS, MARGIN, MASKS_AT, MEMBERS_AT, POOLS, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SIDES_SHIFT, settledEntryOf, settledIn, settledKeyOf, shapedColumn, SHELVES, SKY, SPAN, STRIP, TileWater, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
 
 /** Words of voxels the cells set in a frame can patch at once. */
 const EDITS = 1 << 17;
@@ -67,6 +68,20 @@ const BED_KNOWN = d.memoryLayoutOf(BedJob, (job) => job.known).offset / 4;
 const BED_VERSION = d.memoryLayoutOf(BedJob, (job) => job.version).offset / 4;
 const BED_GRANT = d.memoryLayoutOf(BedJob, (job) => job.grant).offset / 4;
 /**
+ * A tile whose water settled to one level, to keep as its record in entry `entry` and give back
+ * slot `slot`; `index` is its last awake index, whose beds hold its ground. Where `lake` is set the
+ * tile joins the lake's reservoir: its record holds the lake's drawn `level` and its lake word, as
+ * `TileWater.lake`, and the water of its lake's columns is banked.
+ */
+const SettleJob = d.struct({ tile: d.vec2i, slot: d.u32, index: d.u32, entry: d.u32, key: d.u32, level: d.f32, lake: d.u32 });
+const SETTLE_WORDS = d.sizeOf(SettleJob) / 4;
+/** Tiles settled in a frame at most. */
+const SETTLES = 64;
+/** A tile a lake's reservoir owns, whose record takes `level`, the lake's level as its front draws it there, and its lake word, as `TileWater.lake`, in entry `entry`. */
+const LakeJob = d.struct({ tile: d.vec2i, entry: d.u32, key: d.u32, level: d.f32, sides: d.u32, lake: d.u32 });
+/** The most tiles a lake's reservoir owns. */
+const LAKE_TILES = MOST;
+/**
  * A derived column's bit set where the edits changed it, where the generated top lies in it, and
  * where the depth of a pond the generator lays over that top does.
  */
@@ -75,6 +90,8 @@ const BASE_SHIFT = 16;
 const POND_SHIFT = 27;
 /** Water this near the sea's surface is the sea's. */
 const SEA_NEAR = 0.05;
+/** How far under the sea's surface a drained sea-level lake still draws as the sea. */
+const LOWERED = 3;
 /** Columns of the land around a tile that shaping reads. */
 const AROUND = SIDE + 2;
 /** The steps of `derive`'s loop over its region's columns, a thread's every `COLUMNS`th. */
@@ -148,7 +165,8 @@ export function create(
   editing: Editing,
   { size = CACHE, pooled = POOL }: EditorOptions = {},
 ): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused', number>> } {
-  const { where, cells, map, looks, pools, records, water, volume, blastedAt, landAt, beds, rims, seas: seaTiles, store, recipes } = editing;
+  const { where, cells, map, looks, pools, stills: stillMap, records, water, volume, blastedAt, landAt, beds, rims, seas: seaTiles, store, recipes } = editing;
+  const settled = settledIn(pools);
   // The map's own fills read whether it grows recipe trees
   const edits = root.createBuffer(d.arrayOf(Edit, EDITS)).$usage('storage');
   const cache = root.createBuffer(d.arrayOf(d.u32, size)).$usage('storage');
@@ -176,6 +194,13 @@ export function create(
   /** A bit for each map cell whose word an edit laid this frame, for `lookRuns` to give its look. */
   const relooks = root.createMutable(d.arrayOf(d.atomic(d.u32), (LEVELS * SPAN * SPAN) / 32));
   const bedding = bedJobs.as('uniform');
+  const settleJobs = root.createBuffer(d.arrayOf(SettleJob, SETTLES)).$usage('storage');
+  const settleJob = settleJobs.as('readonly');
+  const lakeJobs = root.createBuffer(d.arrayOf(LakeJob, LAKE_TILES)).$usage('storage');
+  const lakeJob = lakeJobs.as('readonly');
+  /** The corners of the blocks of generated columns a survey reads this frame, and what it read. */
+  const surveyBlocks = root.createUniform(d.arrayOf(d.vec4i, SURVEYS));
+  const surveyed = root.createMutable(d.arrayOf(d.u32, SURVEYS * SURVEYED * SURVEYED));
   const edit = edits.as('readonly');
   const cached = cache.as('readonly');
   const table = tables.as('readonly');
@@ -562,10 +587,10 @@ export function create(
    * slot `pool` of the pools, or where it holds none of its own, the generator's still water at its
    * surface over the bed.
    */
-  const waterOver = (column: number, bed: number, pool: number, at: number) => {
+  const waterOver = (column: number, bed: number, pool: number, at: number, place: d.v2i) => {
     'use gpu';
     if (pool !== SHUT && pools.$.written[pool] !== 0) return pools.$.depths[pool * COLUMNS + at];
-    const top = stillTop(column);
+    const top = settled.still(place, stillTop(column));
     return std.select(d.f32(0), std.max(stillOf(top) - bed, 0), top > 0);
   };
   /** The slot of the water of the tile `x, z` columns into a lay job's square, as `derivedIn` finds its columns'. */
@@ -663,6 +688,30 @@ export function create(
     'use gpu';
     return std.abs(surface - LEVEL) < SEA_NEAR;
   };
+  /** Whether still water at `surface` stands where a sea-level lake's does: at the sea's surface or drained up to `LOWERED` under it. */
+  const seaBand = (surface: number) => {
+    'use gpu';
+    return surface > LEVEL - LOWERED && surface < LEVEL + SEA_NEAR;
+  };
+  /**
+   * Whether water over a column at `surface` draws as the sea, at its own level: the sea's, or
+   * still water of a lake the generator filled to the sea's surface that has drained up to
+   * `LOWERED` cells under it: it stands in the lake's tiles, its slot's rest in slot `pool`, `at`
+   * columns in, stands in that band, as a drained lake's rest does, or the record of the tile of
+   * column `place` draws it as the sea.
+   */
+  const seaOver = (column: number, pool: number, at: number, surface: number, place: d.v2i) => {
+    'use gpu';
+    if (seaAt(surface)) return true;
+    if (surface >= LEVEL || surface < LEVEL - LOWERED) return false;
+    // Land carved in the lake's tiles and flooded from it has no rest, but holds the lake's water
+    if (settled.member(std.bitShiftRight(place, d.vec2u(SIDE_SHIFT)))) return true;
+    // A slot not yet written holds no rest of this tile's
+    if (pool === SHUT || pools.$.written[pool] === 0) return false;
+    const rest = pools.$.depths[RESTS + pool * COLUMNS + at];
+    if (rest <= WET) return false;
+    return seaBand(d.f32((column >>> BASE_SHIFT) & HEIGHT_MASK) + rest) || (settled.at(std.bitShiftRight(place, d.vec2u(SIDE_SHIFT))).state & SETTLE.plane) !== 0;
+  };
 
   /** A tile's cells at level 1, the most a lay job reduces. */
   const MOST = (SIDE / 2) * (SIDE / 2);
@@ -684,6 +733,8 @@ export function create(
   const wets = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
   const seas = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
   const pooledSum = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  /** Of a wider cell's columns that hold the sea, how far under the sea's surface theirs stand summed, in 64ths. */
+  const seaSum = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
   const deep = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
   /**
    * Lays derived columns over a level's map, a workgroup to a tile, or to a cell wider than a tile: level 0 takes each edited column as it is. A wider cell most of whose columns
@@ -712,7 +763,8 @@ export function create(
       if (level === 0) {
         const pooled = pooledIn(list, d.u32(1), lid & (SIDE - 1), lid >>> SIDE_SHIFT);
         const column = std.select(derived.$[pooled], d.u32(0), pooled === SHUT);
-        const cell = least + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT)) - origin;
+        const place = least + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
+        const cell = place - origin;
         if (column !== 0 && std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN)))) {
           const at = d.u32(cell.y * SPAN + cell.x);
           if (landed && (column & EDITED) !== 0) {
@@ -720,9 +772,9 @@ export function create(
             std.atomicOr(relooks.$[at >>> 5], d.u32(1) << (at & 31));
           }
           const bed = bedOf(column, pooled);
-          const amount = waterOver(column, bed, poolListed.$[list], lid);
+          const amount = waterOver(column, bed, poolListed.$[list], lid, place);
           const surface = bed + amount;
-          const kind = std.select(d.u32(Water.dry), std.select(d.u32(Water.pool), d.u32(Water.sea), seaAt(surface)), amount > WET);
+          const kind = std.select(d.u32(Water.dry), std.select(d.u32(Water.pool), d.u32(Water.sea), seaOver(column, poolListed.$[list], lid, surface, place)), amount > WET);
           map.$[WATERS + at] = waterWord(kind, surface);
           layWets(at, list, d.u32(1), d.vec2u(lid & (SIDE - 1), lid >>> SIDE_SHIFT), d.u32(1));
         }
@@ -739,6 +791,7 @@ export function create(
         std.atomicStore(wets.$[lid], 0);
         std.atomicStore(seas.$[lid], 0);
         std.atomicStore(pooledSum.$[lid], 0);
+        std.atomicStore(seaSum.$[lid], 0);
         std.atomicStore(deep.$[lid], 0);
       }
       std.workgroupBarrier();
@@ -750,14 +803,19 @@ export function create(
         const column = derived.$[pooled];
         const c = (z >>> level) * across + (x >>> level);
         const bed = bedOf(column, pooled);
-        const amount = waterOver(column, bed, poolIn(list, n, x, z), (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1)));
+        const pool = poolIn(list, n, x, z);
+        const inTile = (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1));
+        const place = least + d.vec2i(d.i32(x), d.i32(z));
+        const amount = waterOver(column, bed, pool, inTile, place);
         std.atomicAdd(seen.$[c], 1);
         if (amount > WET) {
           const surface = bed + amount;
           std.atomicAdd(wets.$[c], 1);
           std.atomicAdd(deep.$[c], d.u32(amount * 16 + 0.5));
-          if (seaAt(surface)) std.atomicAdd(seas.$[c], 1);
-          else std.atomicAdd(pooledSum.$[c], d.u32(surface * 16 + 0.5));
+          if (seaOver(column, pool, inTile, surface, place)) {
+            std.atomicAdd(seas.$[c], 1);
+            std.atomicAdd(seaSum.$[c], d.u32(std.max(LEVEL - surface, 0) * 64 + 0.5));
+          } else std.atomicAdd(pooledSum.$[c], d.u32(surface * 16 + 0.5));
         }
         if (!landed || (column & EDITED) === 0) continue;
         const height = column & HEIGHT_MASK;
@@ -813,17 +871,19 @@ export function create(
       // The cell's water: its columns in untouched tiles hold the generator's, as its level fills it
       const all = side * side;
       const place = least + d.vec2i(corner);
-      const prior = stillWord(columnAt(place, d.i32(side), blastedAt(d.vec2f(place) + d.f32(side) * 0.5)).still);
+      const generated = columnAt(place, d.i32(side), blastedAt(d.vec2f(place) + d.f32(side) * 0.5));
+      const prior = stillWord(settled.still(place + d.i32(side >>> 1), generated.still), d.f32(heightOf(generated.column)));
       const left = all - std.atomicLoad(seen.$[lid]);
       const wet = std.atomicLoad(wets.$[lid]) + std.select(d.u32(0), left, wetOf(prior));
       const sea = std.atomicLoad(seas.$[lid]) + std.select(d.u32(0), left, seaOf(prior));
+      const seaSurface = LEVEL - (d.f32(std.atomicLoad(seaSum.$[lid])) / 64 + std.select(d.f32(0), d.f32(left) * std.max(LEVEL - surfaceOf(prior), 0), seaOf(prior))) / d.f32(std.max(sea, 1));
       const besides = wet - sea;
       const sum = d.f32(std.atomicLoad(pooledSum.$[lid])) / 16 + std.select(d.f32(0), d.f32(left) * surfaceOf(prior), wetOf(prior) && !seaOf(prior));
       // A cell less than half wet is dry, unless its water would stand half a cell deep spread over it
       let kind = d.u32(Water.pool);
       if (wet * 2 < all && d.f32(std.atomicLoad(deep.$[lid])) < d.f32(all) * 8) kind = Water.dry;
       else if (sea * 2 >= wet) kind = Water.sea;
-      map.$[WATERS + at] = waterWord(kind, std.select(sum / d.f32(std.max(besides, 1)), LEVEL, kind === Water.sea));
+      map.$[WATERS + at] = waterWord(kind, std.select(sum / d.f32(std.max(besides, 1)), seaSurface, kind === Water.sea));
       layWets(at, list, n, corner, side);
       const mode = modes.$[lid];
       if (mode === NONE) return;
@@ -990,25 +1050,33 @@ export function create(
       // The generated columns it reads, from one call of the generator or from level 0's base: its
       // cell's still water, the cells of the four tiles beside it, and a rim cell's, whose height
       // shaping keeps. Each 32 threads take a side's 32 cells a round, a side a round, and pass over
-      // a side found to hold land
+      // a side found to hold land. Last, a side wholly under the sea is open water, which gives as
+      // much as is drawn, only where its ring of `OPEN` points lies under the sea too
       const based = inBase(job.tile * SIDE - SIDE, 3 * SIDE);
       let still = d.u32(0);
       let rimmed = d.vec2u();
-      for (let n = 0; n < 6; n++) {
+      for (let n = 0; n < 7; n++) {
         if (n === 0 && !fill) continue;
         if (n > 0 && (job.index < 0 || job.known !== 0)) break;
         if (n === 5 && lid >= 4 * SIDE) break;
+        if (n === 6 && lid >= 4 * OPEN.samples) break;
         const round = d.u32(std.clamp(n - 1, 0, 3));
-        const way = ((lid >>> 5) + round) & 3;
-        if (n > 1 && n < 5 && ((std.atomicLoad(landSides.$) >>> way) & 1) !== 0) continue;
+        const way = std.select(((lid >>> 5) + round) & 3, std.intdiv(lid, OPEN.samples), n === 6);
+        if (n > 1 && n !== 5 && ((std.atomicLoad(landSides.$) >>> way) & 1) !== 0) continue;
         const at = (lid & 31) + 32 * ((lid >>> 7) + 2 * round);
         const beside = (job.tile + SIDES.$[way]) * SIDE + d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
-        const place = std.select(std.select(cell, beside, n < 5), job.tile * SIDE + local, n === 0);
+        const ring = n === 6;
+        const place = std.select(std.select(std.select(cell, beside, n < 5), job.tile * SIDE + local, n === 0), openCellOf(job.tile + SIDES.$[way], lid % OPEN.samples), ring);
         let made = d.vec2u();
+        // The tile's own still and its rim cell read level 0's base where it holds them, the sides
+        // the generator; either way a settled tile's record stands in for the generator's water
         if (based && (n === 0 || n === 5)) made = landAt(place);
-        else made = generated(place);
+        else {
+          const found = columnAt(place, std.select(d.i32(1), d.i32(OPEN.spacing), ring), std.select(blastedAt(d.vec2f(place) + 0.5), UNBLASTED, ring));
+          made = d.vec2u(found.column, std.select(settled.still(place, found.still), found.still, ring));
+        }
         if (n === 0) still = made.y;
-        else if (n < 5) {
+        else if (n !== 5) {
           if (!seaColumn(made.x, made.y)) std.atomicOr(landSides.$, d.u32(1) << way);
         } else rimmed = d.vec2u(made);
       }
@@ -1056,6 +1124,128 @@ export function create(
     }),
   });
 
+  /**
+   * Of a settling tile's wet columns: their surfaces summed in 64ths, how many there are, their
+   * water summed in 64ths, and whether any one's rest stands where a sea-level lake's does; then all its
+   * water in `BANKED.joins` units.
+   */
+  const settledSums = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), 5));
+  /**
+   * Keeps the record of a tile whose water settled to one level, a workgroup to a tile: the mean
+   * surface of its wet columns, over the ground its last awake index's beds hold, and the water it
+   * holds. It draws as the sea where its rest, or the record it had, did and it stands within
+   * `LOWERED` under the sea's surface. Level 0's still surfaces take the level, for the beds and
+   * the window to read.
+   */
+  const settle = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [COLUMNS],
+      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ wid, lid }) => {
+      'use gpu';
+      const job = SettleJob(settleJob.$[wid.x]);
+      const water = pools.$.depths[job.slot * COLUMNS + lid];
+      const ground = beds.$[job.index * COLUMNS + lid];
+      const place = job.tile * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
+      // Another body's columns stand at the generator's water, which the lake neither banks nor draws
+      const other = settled.outsideOf(job.lake, place);
+      if (job.lake !== 0 && !other) std.atomicAdd(settledSums.$[4], d.u32(water * BANKED.joins + 0.5));
+      if (water > WET) {
+        std.atomicAdd(settledSums.$[0], d.u32((ground + water) * 64 + 0.5));
+        std.atomicAdd(settledSums.$[1], 1);
+        std.atomicAdd(settledSums.$[2], d.u32(water * 64 + 0.5));
+        const rest = pools.$.depths[RESTS + job.slot * COLUMNS + lid];
+        if (rest > WET && seaBand(ground + rest)) std.atomicOr(settledSums.$[3], 1);
+      }
+      std.workgroupBarrier();
+      const wet = std.atomicLoad(settledSums.$[1]);
+      const lake = job.lake !== 0;
+      const level = std.select(std.select(d.f32(0), d.f32(std.atomicLoad(settledSums.$[0])) / 64 / d.f32(std.max(wet, 1)), wet > 0), job.level, lake);
+      const had = TileWater(pools.$.settled[job.entry]);
+      const sea = lake || std.atomicLoad(settledSums.$[3]) !== 0 || (had.key === job.key && (had.state & SETTLE.plane) !== 0);
+      const plane = (wet > 0 || lake) && sea && seaBand(level);
+      if (lid === 0) {
+        pools.$.settled[job.entry] = TileWater({
+          key: job.key,
+          level,
+          volume: d.f32(std.atomicLoad(settledSums.$[2])) / 64,
+          state: d.u32(SETTLE.settled) | std.select(d.u32(0), d.u32(SETTLE.plane), plane) | std.select(d.u32(0), d.u32(SETTLE.lake), lake),
+          lake: job.lake,
+        });
+        if (lake) std.atomicAdd(pools.$.banked[1], std.atomicLoad(settledSums.$[4]));
+      }
+      const at = place - where.$.levels[0].xy;
+      if (!other && std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SPAN)))) {
+        const cell = d.u32(at.y * SPAN + at.x);
+        const top = settledTop(level, plane);
+        stillMap.$[cell] = top;
+        // Level 0's lays write only edited columns, so its words take the record here, as the fill would
+        map.$[WATERS + cell] = stillWord(top, d.f32(heightOf(map.$[cell])));
+      }
+    }),
+  });
+
+  /**
+   * Gives the tiles a lake's reservoir owns the levels their jobs give, a workgroup to a tile: their
+   * records, for the beds, the window, the lays and the far water to read.
+   */
+  const drawLake = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [COLUMNS],
+      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ wid, lid }) => {
+      'use gpu';
+      const job = LakeJob(lakeJob.$[wid.x]);
+      const level = job.level;
+      const plane = seaBand(level);
+      if (lid === 0) {
+        const had = TileWater(pools.$.settled[job.entry]);
+        pools.$.settled[job.entry] = TileWater({
+          key: job.key,
+          level,
+          volume: std.select(d.f32(0), had.volume, had.key === job.key),
+          state: d.u32(SETTLE.settled | SETTLE.lake) | std.select(d.u32(0), d.u32(SETTLE.plane), plane) | (job.sides << SIDES_SHIFT),
+          lake: job.lake,
+        });
+      }
+    }),
+  });
+  /**
+   * Gives the tiles of `drawLake`'s jobs level 0's still surfaces and water words, a workgroup to a
+   * tile, once every record is written: each column's from the records about it, as `settled.still`
+   * blends them, so the jobs' neighbours meet them at their edges. Another body's columns keep the
+   * generator's water the fill gave them.
+   */
+  const drawLakeCells = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [COLUMNS],
+      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ wid, lid }) => {
+      'use gpu';
+      const job = LakeJob(lakeJob.$[wid.x]);
+      const place = job.tile * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
+      const at = place - where.$.levels[0].xy;
+      if (!settled.outsideOf(job.lake, place) && std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SPAN)))) {
+        const cell = d.u32(at.y * SPAN + at.x);
+        const top = settled.still(place, d.u32(0));
+        stillMap.$[cell] = top;
+        // Level 0's lays write only edited columns, so its words take the record here, as the fill would
+        map.$[WATERS + cell] = stillWord(top, d.f32(heightOf(map.$[cell])));
+      }
+    }),
+  });
+
+  /** Reads the generator's columns over a survey's blocks, a workgroup to 64 columns, for a lake to find its extent. */
+  const survey = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= SURVEYS * SURVEYED * SURVEYED) return;
+      const n = id.x % (SURVEYED * SURVEYED);
+      const place = surveyBlocks.$[std.intdiv(id.x, SURVEYED * SURVEYED)].xy + d.vec2i(d.i32(n % SURVEYED), d.i32(std.intdiv(n, SURVEYED)));
+      const made = columnAt(place, 1, blastedAt(d.vec2f(place) + 0.5));
+      surveyed.$[id.x] = d.u32(heightOf(made.column)) | std.select(d.u32(0), d.u32(SEA_STILL), made.still === SEA);
+    }),
+  });
 
   /** Of each cell a lay job reduces: how many of its columns are solid where its sweep stands, and the next height any of them changes at. */
   const covered = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
@@ -1416,6 +1606,10 @@ export function create(
 
   /** The store's counters: run lists that found no block, which keep their last state. */
   const heaped = readback.create(root, store.heap, { bytes: true, hz: 2, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
+  /** Surveys asked for and not yet dispatched, the blocks of the one dispatched this frame, and what reads it back. */
+  const surveys: { blocks: readonly (readonly [number, number])[]; resolve: (columns: Uint32Array) => void; reject: (error: unknown) => void }[] = [];
+  let surveying = 0;
+  const surveyReader = readback.create(root, surveyed.buffer, { bytes: true, staging: 1, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
   type Mirror = { corner: Int32Array; voxels: Uint8Array };
   // The adopted volume and the newest completed copy may be different. A late copy can replace neither
   const mirrors: Mirror[] = Array.from({ length: 3 }, () => ({
@@ -1555,6 +1749,38 @@ export function create(
   const chunked = new Set<number>();
   const { leases } = water;
   const watered = new Set<number>();
+  /** Each settled tile's entry in the pools' records by key, the entries taken, and the tiles to settle at the next upload and those it uploaded. */
+  const settledAt = new Map<number, number>();
+  const entryTaken = new Uint8Array(SETTLED_ENTRIES);
+  let settles: { slot: number; index: number; entry: number; key: number; bx: number; bz: number; lake: boolean }[] = [];
+  let settling: typeof settles = [];
+  const settleWords = new Uint32Array(SETTLES * SETTLE_WORDS);
+  const settleLevels = new Float32Array(settleWords.buffer);
+  const SETTLE_LEVEL = d.memoryLayoutOf(SettleJob, (job) => job.level).offset / 4;
+  /** The lake whose reservoir owns tiles, the tiles' jobs and how many the next apply gives the lake's level. */
+  let lake: Lake | undefined;
+  const LAKE_WORDS = d.sizeOf(LakeJob) / 4;
+  const lakeWords = new Int32Array(LAKE_TILES * LAKE_WORDS);
+  const lakeLevels = new Float32Array(lakeWords.buffer);
+  const LAKE_LEVEL = d.memoryLayoutOf(LakeJob, (job) => job.level).offset / 4;
+  const LAKE_SIDES = d.memoryLayoutOf(LakeJob, (job) => job.sides).offset / 4;
+  const LAKE_WORD = d.memoryLayoutOf(LakeJob, (job) => job.lake).offset / 4;
+  let drawing = 0;
+  /** The lake word, as `TileWater.lake`, of each of the lake's tiles that holds another body's water. */
+  const masked = new Map<number, number>();
+  const lakeWordOf = (key: number) => masked.get(key) ?? 1;
+  /** The entry of the tile `bx, bz` in the settled tiles' table, taking one if it has none, or -1 where its probes are full. */
+  const entryFor = (bx: number, bz: number) => {
+    const record = settledKeyOf(bx, bz) >>> 0;
+    let entry = settledAt.get(record);
+    if (entry !== undefined) return entry;
+    let at = settledEntryOf(bx, bz);
+    for (let n = 0; n < SETTLED_PROBES && entryTaken[at]; n++) at = (at + 1) & (SETTLED_ENTRIES - 1);
+    if (entryTaken[at]) return -1;
+    entryTaken[at] = 1;
+    settledAt.set(record, at);
+    return at;
+  };
   /** Keeps a tile in the chunks `tilesWithin` passes over. */
   function indexTile(key: number) {
     if (chunked.has(key)) return;
@@ -1671,7 +1897,7 @@ export function create(
       return laid;
     },
 
-    changed: () => journal.pending || (editRow.ready && (postponed || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0 || standalone.size > 0 || water.hasRetired)),
+    changed: () => journal.pending || (editRow.ready && (postponed || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0 || standalone.size > 0 || water.hasRetired || settles.length > 0 || surveys.length > 0 || lake?.wanted !== undefined)),
 
     upload(origins, kept, redone, floor, moved, shifted, counts) {
       frame++;
@@ -1926,8 +2152,47 @@ export function create(
         }
         bedQueue.delete(index);
         bedded.push([index, key, generation, attempt]);
+        // A tile the lake owned, woken, takes its record's water into its slot from the reservoir
+        if (fill) lake?.leave(key);
       }
       if (bedCount) root.device.queue.writeBuffer(root.unwrap(bedJobs), 0, bedWords, 0, bedCount * BED_WORDS);
+      if (surveys.length && !surveying) {
+        const { blocks } = surveys[0]!;
+        surveyBlocks.write(Array.from({ length: SURVEYS }, (_, n) => d.vec4i(blocks[n]?.[0] ?? 0, blocks[n]?.[1] ?? 0, 0, 0)));
+        surveying = blocks.length;
+      }
+      // The lake's tiles take its level before those joining it this frame take theirs
+      const drawn: number[] = [];
+      drawing = 0;
+      const wanted = lake?.wanted;
+      if (lake && wanted) {
+        const levels = new Map<number, number>();
+        for (const [key, level] of wanted) {
+          const [bx, bz] = placeOf(key);
+          const entry = entryFor(bx, bz);
+          if (entry < 0 || drawing === LAKE_TILES) continue;
+          lakeWords.set([bx, bz, entry, settledKeyOf(bx, bz)], drawing * LAKE_WORDS);
+          lakeWords[drawing * LAKE_WORDS + LAKE_SIDES] = lake.sides(key);
+          lakeWords[drawing * LAKE_WORDS + LAKE_WORD] = lakeWordOf(key);
+          lakeLevels[drawing++ * LAKE_WORDS + LAKE_LEVEL] = level;
+          levels.set(key, level);
+          drawn.push(key);
+        }
+        lake.redrawn(levels);
+        if (drawing) root.device.queue.writeBuffer(root.unwrap(lakeJobs), 0, lakeWords, 0, drawing * LAKE_WORDS);
+      }
+      settling = settles;
+      settles = [];
+      settling.forEach(({ slot, index, entry, key, bx, bz, lake: joined }, n) => {
+        const at = n * SETTLE_WORDS;
+        // A tile the window took before its record was kept settles as its own water
+        const joins = joined && !!lake?.owns(tileKey(bx, bz));
+        settleWords.set([bx, bz, slot, index, entry, key, 0, joins ? lakeWordOf(tileKey(bx, bz)) : 0], at);
+        const level = lake?.levelAt(tileKey(bx, bz)) ?? 0;
+        settleLevels[at + SETTLE_LEVEL] = level;
+        if (joins) lake!.dispatched(tileKey(bx, bz), level);
+      });
+      if (settling.length) root.device.queue.writeBuffer(root.unwrap(settleJobs), 0, settleWords, 0, settling.length * SETTLE_WORDS);
       pending = { derives: derives.length, lays: lays.length, beds: bedCount };
       stats.derived += derives.length;
       stats.laid += lays.length;
@@ -1961,11 +2226,14 @@ export function create(
         if (redo.y < redo.w) strips(level, redo.y, redo.w);
       });
       watered.clear();
-      // Water the generator laid into a tile's slot is the tile's, for the next upload to lay
+      // Water the generator laid into a tile's slot is the tile's, for the next upload to lay; a
+      // tile the lake owned takes it from the lake
       for (const key of fills) {
         leases.at(key)!.filled = true;
         watered.add(key);
+        lake?.leave(key);
       }
+      for (const key of drawn) watered.add(key);
     },
 
     // The mirror copies the land before the bricks, which the CPU lays over it itself
@@ -1976,6 +2244,26 @@ export function create(
     },
 
     apply(pass, counts) {
+      // Before any bed or lay reads the records, and before their slots are claimed again
+      if (drawing) {
+        drawLake.with(pass).dispatchWorkgroups(drawing);
+        drawLakeCells.with(pass).dispatchWorkgroups(drawing);
+      }
+      drawing = 0;
+      if (surveying) {
+        survey.with(pass).dispatchWorkgroups((surveying * SURVEYED * SURVEYED) / 64);
+        const { resolve, reject } = surveys.shift()!;
+        const count = surveying * SURVEYED * SURVEYED;
+        surveyReader.next().then((columns) => resolve(columns.subarray(0, count)), reject);
+        surveying = 0;
+      }
+      // A settled tile's record is kept before its slot goes back, which `recordReleased` frees below
+      if (settling.length) settle.with(pass).dispatchWorkgroups(settling.length);
+      for (const { bx, bz } of settling) {
+        const key = tileKey(bx, bz);
+        if (leases.at(key) && !leases.awakeAt(key)) leases.transition(key, { kind: 'release' });
+      }
+      settling = [];
       if (counts.refill) applyBricks.with(pass).dispatchWorkgroups(ROW / 4, VOLUME / 8, STOREYS / 8);
       if (counts.edits) applyEdits.with(pass).dispatchWorkgroups(Math.ceil(counts.edits / 64));
       listing ||= pending.derives > 0 || pending.lays > 0;
@@ -1998,6 +2286,7 @@ export function create(
     capture(frame) {
       mirror.capture(frame);
       water.captureBeds(frame, bedded.length > 0);
+      surveyReader.capture(frame);
       if (!listing) return;
       heaped.request();
       heaped.capture(frame);
@@ -2012,16 +2301,35 @@ export function create(
 
     claimedOf: (bx, bz) => leases.at(tileKey(bx, bz))?.slot ?? -1,
 
-    release(bx, bz) {
+    release(bx, bz, atRecord = false) {
       const key = tileKey(bx, bz);
       const claim = leases.at(key);
-      if (!claim || blocks.bricks.tiles.has(key) || leases.awakeAt(key)) return false;
+      // A tile with a record keeps its slot until it settles again, as its water may be off its rest
+      // by less than a release sees, unless its water was found at the record's level
+      if (!claim || blocks.bricks.tiles.has(key) || leases.awakeAt(key) || (!atRecord && settledAt.has(settledKeyOf(bx, bz) >>> 0))) return false;
       leases.transition(key, { kind: 'release' });
       if (claim.filled) watered.add(key);
       return true;
     },
 
+    settle(bx, bz, index, joins = false) {
+      const key = tileKey(bx, bz);
+      const claim = leases.at(key);
+      if (!claim?.filled || blocks.bricks.tiles.has(key) || settles.length === SETTLES) return false;
+      const entry = entryFor(bx, bz);
+      if (entry < 0) return false;
+      // The slot stays the tile's until the record is kept, so nothing reads the tile without either
+      settles.push({ slot: claim.slot, index, entry, key: settledKeyOf(bx, bz) >>> 0, bx, bz, lake: joins && !!lake });
+      // Laid again with its record's water
+      watered.add(key);
+      return true;
+    },
+
     touched: (bx, bz) => blocks.bricks.tiles.has(tileKey(bx, bz)),
+
+    survey: (blocks) => new Promise((resolve, reject) => surveys.push({ blocks, resolve, reject })),
+
+    recorded: (bx, bz) => settledAt.has(settledKeyOf(bx, bz) >>> 0),
 
     unbed(bx, bz, index) {
       if (bedQueue.get(index)?.key === tileKey(bx, bz)) bedQueue.delete(index);
@@ -2039,6 +2347,14 @@ export function create(
     bed(bx, bz, index, generation, attempt) {
       const key = tileKey(bx, bz);
       bedQueue.set(index, { key, generation, attempt });
+      // A tile woken again before its record is kept keeps its slot and its water
+      if (settles.length) {
+        settles = settles.filter((settled) => {
+          const kept = settled.bx !== bx || settled.bz !== bz;
+          if (!kept && settled.lake) lake?.cancel(key);
+          return kept;
+        });
+      }
     },
 
     get bedded() {
@@ -2047,6 +2363,28 @@ export function create(
 
     get edited() {
       return edited;
+    },
+
+    get lake() {
+      return lake;
+    },
+
+    set lake(next) {
+      lake = next;
+      // Its tiles, and the masks of those that hold another body's water; past `LAKE_MASKS`, a tile draws as its lake's whole
+      masked.clear();
+      const masks = new Uint32Array(LAKE_MASKS * 8);
+      const members = new Uint32Array(SETTLED_ENTRIES / 32);
+      for (const [key, heights] of next?.members ?? []) {
+        const entry = settledEntryOf(...placeOf(key));
+        members[entry >>> 5]! |= 1 << (entry & 31);
+        const mask = outsideOf(heights);
+        if (!mask || masked.size === LAKE_MASKS) continue;
+        masks.set(mask, masked.size * 8);
+        masked.set(key, masked.size + 2);
+      }
+      root.device.queue.writeBuffer(root.unwrap(pools.buffer), MEMBERS_AT, members);
+      if (masked.size) root.device.queue.writeBuffer(root.unwrap(pools.buffer), MASKS_AT, masks, 0, masked.size * 8);
     },
 
     watered(bx, bz) {
@@ -2083,11 +2421,11 @@ export function create(
 
     initAsync: () => pipelines.compile([applyBricks, applyEdits]),
 
-    later: (also) => editRow.start(() => pipelines.compile([store.recycle, records.store.recycle, water.release, derive, bed, lay, layRuns, lookRuns, unmark, ...also])),
+    later: (also) => editRow.start(() => pipelines.compile([store.recycle, records.store.recycle, water.release, derive, bed, settle, drawLake, drawLakeCells, survey, lay, layRuns, lookRuns, unmark, ...also])),
 
     destroy() {
       journal.close();
-      for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, relooks.buffer, mirror, heaped]) made.destroy();
+      for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, settleJobs, lakeJobs, relooks.buffer, surveyed.buffer, mirror, heaped, surveyReader]) made.destroy();
     },
   };
 }

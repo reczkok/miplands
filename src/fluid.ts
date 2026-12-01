@@ -5,12 +5,13 @@ import { sequence } from './blasts.ts';
 import { Edge, edgeOf, FILM, riseOf, WET } from './edges.ts';
 import { placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tileKey } from './bricks.ts';
 import { Kind, LEVEL, SEA, STOREYS, VOLUME } from './cells.ts';
-import { columnAt as generatedColumn, heightOf, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
+import { columnAt as generatedColumn, heightOf, OPEN, openCellOf, stillOf, surfaceOf, UNBLASTED, volcanoNear, wetOf } from './land.ts';
+import { BANKED, create as createLake, find as findLake, type Lake } from './lakes.ts';
 import { topOf } from './runs.ts';
 import { Flows, remapOver } from './interval-remap.ts';
 import { Lava, openToWater, packFloors, seaColumn, WINDOW_SPACES, WINDOW_TILES } from './pools.ts';
 import { WATER } from './reach.ts';
-import { AWAKE, HANDLES, MARGIN, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
+import { AWAKE, HANDLES, MARGIN, RESTS, settledIn, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
 /**
  * The step the sim's constants are given for, how hard a difference of surfaces drives a flow, and
  * how much of a flow lasts such a step. The Water setting splits each into `steps` finer ones, each
@@ -145,7 +146,7 @@ const Tiles = d.struct({
 /** Tiles of the window whose water moved or that took a slot, to write into their slots: each one's least column over 16 and its slot. */
 const Stored = d.arrayOf(d.vec4i, TILES * TILES);
 /** The kinds of face past a column, in the high byte above its awake index. */
-export const FACE = { sealed: 0, tile: 1, window: 2, sea: 3, held: 4 } as const;
+export const FACE = { sealed: 0, tile: 1, window: 2, sea: 3, held: 4, lake: 5 } as const;
 const FACE_SHIFT = 24;
 
 export const faceKind = (code: number) => {
@@ -191,14 +192,25 @@ const RINGED = Math.ceil((AROUND * AROUND) / 32);
  * the depth its columns moved, summed step by step in millionths of a cell, and its marks, then
  * the window's ring.
  */
-const ACTIVITY = AWAKE * 2 + RINGED + 6;
+const ACTIVITY = AWAKE * 2 + RINGED + 6 + AWAKE * 3;
 /** Where the window's tiles' bits begin in the activity: those whose water is not at rest, then those that hold water. */
 const WINDOWED = AWAKE * 2 + RINGED;
+/**
+ * Where each awake tile's levels begin in the activity, three words a tile in 1024ths of a cell:
+ * its highest wet surface, then `LEVELLED_TOP` less its lowest wet surface and its lowest dry
+ * bed, each the most the steps saw, 0 where none was.
+ */
+const LEVELLED = WINDOWED + 6;
+const LEVELLED_TOP = 4096;
+/** How far apart a tile's wet surfaces may stand for its water to settle at one level. */
+const FLAT = 0.05;
 const MILLIONTHS = 1e6;
 /** Marks: a bit for each side whose closed face has a head past it, then that water crosses a face fast. */
 const FLOWING = 16;
 /** A mark of a tile whose water is not at rest, as the generator left it. */
 const DIFFERS = 32;
+/** A mark of a tile with water in a space over a column's ground. */
+const SPACED = 64;
 /**
  * A wet side standing this much over the other side's surface, or its bed, across a closed face
  * asks for the tile past it.
@@ -593,7 +605,7 @@ interface Running {
  * The seconds of water a step runs, its share of a `STEP`, and how far the frame lies past the
  * last step towards the next, which the drawings blend the last two steps' depths by.
  */
-const Pace = d.struct({ step: d.f32, share: d.f32, alpha: d.f32 });
+const Pace = d.struct({ step: d.f32, share: d.f32, alpha: d.f32, lake: d.f32 });
 
 /**
  * A column keeps its slot as the window moves, by wrapping its world coordinates to the window.
@@ -606,7 +618,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    */
   let steps: number = WATER;
   let sim = clock.fixedStep({ step: STEP / steps, maxSteps: 3 * steps });
-  const pace = { step: sim.step, share: 1 / steps, alpha: 0 };
+  const pace = { step: sim.step, share: 1 / steps, alpha: 0, lake: LEVEL };
   const paced = root.createUniform(Pace, pace);
   /** What lasts a step of what lasts a `STEP` at a share `keeps`. */
   const lasting = (keeps: number) => {
@@ -659,6 +671,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const map = terrain.maps.as('readonly');
   const stills = terrain.stills.as('readonly');
   const pool = terrain.pools.as('mutable');
+  const settled = settledIn(pool);
   const tiled = root.createUniform(Tiles);
   const storing = root.createUniform(Stored);
   const handing = root.createUniform(Stored);
@@ -685,8 +698,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    */
   const activities = root.createBuffer(d.arrayOf(d.atomic(d.u32), ACTIVITY)).$usage('storage');
   const activity = activities.as('mutable');
-  /** The activity as a packet copied it out, for the CPU to read back. */
-  const packets = root.createBuffer(d.arrayOf(d.u32, ACTIVITY));
+  /** The activity as a packet copied it out, then the lake's bank, for the CPU to read back. */
+  const packets = root.createBuffer(d.arrayOf(d.u32, ACTIVITY + 2));
+  const BANK_AT = d.memoryLayoutOf(terrain.pools.dataType, (pools) => pools.banked).offset;
   const far = STORAGE_BUFFERS > 8 ? root.createReadonly(Far) : root.createUniform(Far);
   const ringed = root.createUniform(Ring);
   /** Whether each tile about the window is wholly the generator's sea, by its place in the ring. */
@@ -698,6 +712,14 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** Of a tile's columns in a step: the most a depth moved, as bits, and the marks they set. */
   const stirring = tgpu.workgroupVar(d.atomic(d.u32));
   const marking = tgpu.workgroupVar(d.atomic(d.u32));
+  const levelled = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), 3));
+  /** Water a workgroup's columns sent to a lake's reservoir at a step, in `BANKED.faces` units, wrapping. */
+  const banking = tgpu.workgroupVar(d.atomic(d.u32));
+  /** The water `flux` sends to a lake's reservoir across the sides `lake` marks in a step, in `BANKED.faces` units as a u32 that wraps. */
+  const bankedOf = (flux: d.v4f, lake: d.v4f) => {
+    'use gpu';
+    return d.u32(d.i32(std.round(std.dot(flux, lake) * paced.$.step * BANKED.faces)));
+  };
   const { where } = terrain;
   /**
    * Each slot's glow and the height of its lava's top, texel for slot, for what lava lights to
@@ -788,11 +810,15 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return inTile(local + SIDES.$[side]);
   };
 
-  /** The water at rest over a column of the window, as the generator left it: its still water over the land and lava. */
-  const restAt = (local: d.v2i, ground: number, lava: number) => {
+  /**
+   * The water at rest over a column of the window, as the generator left it: its still water over
+   * its land as generated and shaped, before any edit, and the lava, as the slot's bed writes it.
+   */
+  const restAt = (local: d.v2i, lava: number) => {
     'use gpu';
     const top = stills.$[mapped(local)];
-    return std.select(d.f32(0), std.max(stillOf(top) - ground - lava, 0), top > 0);
+    const base = d.f32(heightOf(stills.$[SPAN * SPAN + mapped(local)]));
+    return std.select(d.f32(0), std.max(stillOf(top) - base - lava, 0), top > 0);
   };
 
   /** Of a column's packed `shelves`: its first other space's index, and how many it has. */
@@ -1227,7 +1253,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       });
       if (into !== SHUT && pool.$.lava[into] !== 0) cooled = records.lavaOf(pool.$.lava[into], inTile(thread.xy));
       const lava = cooled.depth;
-      const rest = restAt(thread.zw, ground, lava);
+      const rest = restAt(thread.zw, lava);
       let water = rest;
       if (into !== SHUT && pool.$.written[into] !== 0) water = pool.$.depths[into * COLUMNS + inTile(thread.xy)];
       const woke = tiled.$.awake[n >>> 2][n & 3];
@@ -1615,13 +1641,14 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       let waits = d.vec4f();
       let deep = d.vec4f(1);
       let parting = d.vec4f();
+      let lake = d.vec4f();
       let wakes = d.u32(0);
       const top = ground + here.lava + here.water;
       const rose = roseOf(slot);
       const mine = d.vec3f(ground + here.lava, here.ceiling, top);
       const own = std.bitShiftRight(thread.zw, d.vec2u(SIDE_SHIFT));
       const ownAt = d.u32(own.y * TILES + own.x);
-      const offHere = ((ringed.$.edited[ownAt >>> 5] >>> (ownAt & 31)) & 1) !== 0 || std.abs(here.water - restAt(thread.zw, ground, here.lava)) > WET;
+      const offHere = ((ringed.$.edited[ownAt >>> 5] >>> (ownAt & 31)) & 1) !== 0 || std.abs(here.water - restAt(thread.zw, here.lava)) > WET;
       for (let side = 0; side < 4; side++) {
         const next = thread.zw + SIDES.$[side];
         const mask = d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3));
@@ -1630,6 +1657,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           const past = ringed.$.codes[n];
           const code = liveFace(past.x, past.w);
           const land = d.f32(heightOf(map.$[mapped(next)]));
+          // Another body's column in a lake's tile stands at the generator's water, as the sea's does
+          const beside = thread.xy + SIDES.$[side];
+          const other = faceKind(code) === FACE.lake && settled.outsideOf(settled.at(std.bitShiftRight(beside, d.vec2u(SIDE_SHIFT))).lake, beside);
           const at = inTile(thread.xy + SIDES.$[side]);
           if (faceKind(code) === FACE.tile) {
             const index = faceIndex(code);
@@ -1642,11 +1672,19 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             }
           } else if (faceKind(code) === FACE.held) {
             waits += mask;
-          } else if (faceKind(code) === FACE.sea && ringSea.$[n] !== 0) {
+          } else if ((faceKind(code) === FACE.sea && ringSea.$[n] !== 0) || other) {
             fed += mask;
             open += mask;
             falls += mask * (top - std.max(LEVEL, land));
             deep += mask * (deepOf(mine, d.vec3f(land, here.ceiling, std.max(LEVEL, land))) - 1);
+          } else if (faceKind(code) === FACE.lake) {
+            // The rest of a lake's tile stands at its level, giving where its edge is wet
+            const head = std.max(paced.$.lake, land);
+            fed += mask * d.f32(paced.$.lake > land + WET);
+            open += mask;
+            lake += mask;
+            falls += mask * (top - head);
+            deep += mask * (deepOf(mine, d.vec3f(land, here.ceiling, head)) - 1);
           } else {
             const still = stills.$[mapped(next)];
             let other = std.select(land, std.max(stillOf(still), land), still > 0);
@@ -1690,7 +1728,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       const lavaOut = std.max(here.lavaOut * lasting(LAVA_KEEPS) + slides * (paced.$.step * PULL * pull), d.vec4f()) * lavaOpen;
       // No column gives more than it holds, nor lava its film; the sea gives as much as is drawn
-      cell.$.columns[slot].waterOut = limitedFlow(waterOut, here.water) + std.min(flows, d.vec4f()) * fed + here.waterOut * waits;
+      const sends = limitedFlow(waterOut, here.water) + std.min(flows, d.vec4f()) * fed + here.waterOut * waits;
+      cell.$.columns[slot].waterOut = d.vec4f(sends);
+      if (std.any(std.ne(lake, d.vec4f()))) std.atomicAdd(pool.$.banked[0], bankedOf(sends, lake));
       cell.$.columns[slot].lavaOut = lavaOut * std.min(1, std.max(here.lava - film, 0) / std.max(std.dot(lavaOut, d.vec4f(paced.$.step)), 1e-6));
       cell.$.columns[slot].melted = here.melt;
       cell.$.columns[slot].top = top;
@@ -1914,15 +1954,21 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     }),
   });
 
-  /** Finds which tiles about the window are wholly the generator's sea, a workgroup to a tile. */
+  /** Finds which tiles about the window are wholly the generator's open water, a workgroup to a tile. */
   const seaRing = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
       const tile = d.vec2i(d.i32(wid.x % AROUND), d.i32(std.intdiv(wid.x, AROUND))) - 1;
       if (std.all(std.ge(tile, d.vec2i())) && std.all(std.lt(tile, d.vec2i(TILES)))) return;
       const local = tile * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
-      const made = generatedColumn(cornerOf() + local, 1, d.vec4f());
-      if (!seaColumn(made.column, made.still)) std.atomicOr(marking.$, 1);
+      // Its columns, then its ring of `OPEN` points: a lake, narrower than open water, holds only its own
+      for (let n = 0; n < 2; n++) {
+        if (n === 1 && lid >= OPEN.samples) break;
+        const ring = n === 1;
+        const place = std.select(cornerOf() + local, openCellOf(std.bitShiftRight(cornerOf(), d.vec2u(SIDE_SHIFT)) + tile, lid), ring);
+        const made = generatedColumn(place, std.select(d.i32(1), d.i32(OPEN.spacing), ring), std.select(d.vec4f(), UNBLASTED, ring));
+        if (!seaColumn(made.column, made.still)) std.atomicOr(marking.$, 1);
+      }
       std.workgroupBarrier();
       if (lid === 0) ringSea.$[wid.x] = std.select(d.u32(1), d.u32(0), std.atomicLoad(marking.$) !== 0);
     }),
@@ -1958,6 +2004,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       let waits = d.vec4f();
       let deep = d.vec4f(1);
       let parting = d.vec4f();
+      let lake = d.vec4f();
       const rose = flowed.$[SET + wid.x * COLUMNS + lid].z;
       let marks = d.u32(0);
       for (let side = 0; side < 4; side++) {
@@ -1966,6 +2013,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const kind = faceKind(face);
         const past = faceIndex(face);
         const at = acrossOf(local, side);
+        // Another body's column in a lake's tile stands at the generator's water, as the sea's does
+        const other = kind === FACE.lake && settled.outsideOf(settled.at(me.tile + SIDES.$[side]).lake, column + SIDES.$[side]);
         if (kind === FACE.tile) {
           const there = farColumnOf(past, at);
           const meets = tileFlows.fallOf(mine.x, mine.y, mine.z, there, at);
@@ -1987,9 +2036,18 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           }
         } else if (kind === FACE.held) {
           waits += mask;
+        } else if (kind === FACE.lake && !other) {
+          // The rest of a lake's tile stands at its level, giving where its edge is wet
+          const edge = rim.$[wid.x * 4 * SIDE + d.u32(side) * SIDE + d.u32(std.select(local.x, local.y, side < 2))];
+          const head = std.max(paced.$.lake, edge.x);
+          fed += mask * d.f32(paced.$.lake > edge.x + WET);
+          open += mask;
+          lake += mask;
+          falls += mask * (top - head);
+          deep += mask * (deepOf(mine, d.vec3f(edge.x, mine.y, head)) - 1);
         } else {
           const edge = rim.$[wid.x * 4 * SIDE + d.u32(side) * SIDE + d.u32(std.select(local.x, local.y, side < 2))];
-          if (kind === FACE.sea && ((seas >>> d.u32(side)) & 1) !== 0) {
+          if ((kind === FACE.sea && ((seas >>> d.u32(side)) & 1) !== 0) || other) {
             fed += mask;
             open += mask;
             falls += mask * (top - std.max(LEVEL, edge.x));
@@ -2002,6 +2060,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
               const there = pool.$.depths[slot * COLUMNS + at];
               other = edge.x + there;
               offThere = offThere || std.abs(there - pool.$.depths[RESTS + slot * COLUMNS + at]) > WET;
+            } else {
+              // A tile that settled after this one was bedded holds its record's level, not its rim's
+              const found = settled.at(me.tile + SIDES.$[side]);
+              if (found.key !== 0) other = std.max(found.level, edge.x);
             }
             if (offHere || offThere) {
               if ((water > WET && top > other + WAKE_HEAD) || (other > edge.x + WET && other > top + WAKE_HEAD)) marks |= d.u32(1) << d.u32(side);
@@ -2014,6 +2076,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const out = std.max(flows, d.vec4f());
       const flux = limitedFlow(out, water) + std.min(flows, d.vec4f()) * fed + flowed.$[wid.x * COLUMNS + lid] * waits;
       flowed.$[wid.x * COLUMNS + lid] = d.vec4f(flux);
+      if (std.any(std.ne(lake, d.vec4f()))) std.atomicAdd(banking.$, bankedOf(flux, lake));
       // Its neighbours read how far it rose at this step, so only the rest is written
       flowed.$[SET + wid.x * COLUMNS + lid].x = top;
       flowed.$[SET + wid.x * COLUMNS + lid].y = 1;
@@ -2056,6 +2119,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       if (lid !== 0) return;
       const marked = std.atomicLoad(marking.$);
       if (marked !== 0) std.atomicOr(activity.$[wid.x * 2 + 1], marked);
+      const banked = std.atomicLoad(banking.$);
+      if (banked !== 0) std.atomicAdd(pool.$.banked[0], banked);
     }),
   });
 
@@ -2142,6 +2207,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       flowed.$[SET + wid.x * COLUMNS + lid].z = water - was;
       let moved = std.abs(water - was);
       let differs = pool.$.lava[me.slot] !== 0 || std.abs(water - pool.$.depths[RESTS + me.slot * COLUMNS + lid]) > WET;
+      const ground = bed.$[own.x * COLUMNS + lid];
+      if (water > WET) {
+        std.atomicMax(levelled.$[0], d.u32((ground + water) * 1024));
+        std.atomicMax(levelled.$[1], d.u32((LEVELLED_TOP - ground - water) * 1024));
+      } else std.atomicMax(levelled.$[2], d.u32((LEVELLED_TOP - ground) * 1024));
       // The column's other spaces trade water with the awake columns beside as the ground's does
       for (let k = d.u32(1); k <= records.countIn(own.w); k++) {
         const record = records.atRecord(own.z, d.u32(k) - 1);
@@ -2187,6 +2257,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         records.setFlows(record, 8, out);
         moved = std.max(moved, std.abs(held - before));
         differs = differs || held > WET;
+        if (held > WET) std.atomicOr(marking.$, SPACED);
       }
       std.atomicMax(stirring.$, std.bitcastF32toU32(moved));
       if (fastest > FLUX) std.atomicOr(marking.$, FLOWING);
@@ -2197,6 +2268,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       std.atomicAdd(activity.$[wid.x * 2], d.u32(std.min(most, 10) * MILLIONTHS));
       const marked = std.atomicLoad(marking.$);
       if (marked !== 0) std.atomicOr(activity.$[wid.x * 2 + 1], marked);
+      for (let k = d.u32(0); k < 3; k++) std.atomicMax(activity.$[LEVELLED + wid.x * 3 + k], std.atomicLoad(levelled.$[k]));
     }),
   });
 
@@ -2625,7 +2697,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const local = at - cornerOf();
       if (within(local)) continue;
       const n = ringAt(at);
-      if (faceKind(ringed.$.codes[n].x) === FACE.sea && ringSea.$[n] !== 0 && heightOf(map.$[mapped(local)]) < level) return true;
+      // The sea's water past the window's edge, or a lake's, which takes what spills as the sea does
+      const kind = faceKind(ringed.$.codes[n].x);
+      if (((kind === FACE.sea && ringSea.$[n] !== 0) || kind === FACE.lake) && heightOf(map.$[mapped(local)]) < level) return true;
     }
     return false;
   };
@@ -2634,7 +2708,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     const tile = Awake(far.$.tiles[index]);
     const local = column - tile.tile * SIDE;
     for (let side = d.u32(0); side < 4; side++) {
-      if (faceKind(awakeFace(tile, index, local + SIDES.$[side], side)) !== FACE.sea || ((seaSides.$[index] >>> side) & 1) === 0) continue;
+      const kind = faceKind(awakeFace(tile, index, local + SIDES.$[side], side));
+      if (kind !== FACE.lake && (kind !== FACE.sea || ((seaSides.$[index] >>> side) & 1) === 0)) continue;
       const along = std.select(local.x, local.y, side < 2);
       if (rim.$[index * 4 * SIDE + side * SIDE + d.u32(along)].x < d.f32(level)) return true;
     }
@@ -2869,7 +2944,73 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const tileSlots = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.slots).offset, 2 * TILES * TILES);
   const tileAwake = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.awake).offset, TILES * TILES);
   const tileLeaving = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.leaving).offset, TILES * TILES);
-  const stats = { claimed: 0, refused: 0, woken: 0, slept: 0, released: 0, awake: 0, stepping: 0, windowCapFrames: 0 };
+  const stats = { claimed: 0, refused: 0, woken: 0, slept: 0, released: 0, settled: 0, awake: 0, stepping: 0, joined: 0, windowCapFrames: 0 };
+  /** The lake whose reservoir owns tiles past the fine water, and whether its bank is cleared at the next record. */
+  let lake: Lake | undefined;
+  let clearing = false;
+  /** The water's time in seconds, which a lake's fronts are timed by. */
+  let seconds = 0;
+  /**
+   * The lakes found so far, by each of their tiles, the newest of each; whether a find is under
+   * way; the tiles whose edits found no lake near, or the sea; and how the last find went.
+   */
+  const lakes = new Map<number, Lake>();
+  let finding = false;
+  let findsLakes = true;
+  const unlaked = new Set<number>();
+  let found = { ms: 0, tiles: 0 };
+  /** Begins a lake's reservoir, as `startLake` says. */
+  const startLake = (members: ReadonlyMap<number, Iterable<number>>, levels?: (key: number) => number | undefined) => {
+    const free = (key: number) => {
+      const [bx, bz] = placeOf(key);
+      // A tile whose record this lake never drew holds water of its own, at a level of its own
+      return !inWindow(bx, bz) && terrain.claimedOf(bx, bz) < 0 && !leases.awakeAt(key) && (levels?.(key) !== undefined || !terrain.recorded(bx, bz));
+    };
+    lake = createLake(members, free, recorded + 1, levels);
+    for (const key of members.keys()) lakes.set(key, lake);
+    terrain.lake = lake;
+    clearing = true;
+    farChanged = true;
+    return lake;
+  };
+  /**
+   * An edit at the tile `key`: a lake whose tiles lie about it takes the reservoir again, at the
+   * levels it drew its tiles at; else, unless the tile found none before, the lake of water at the
+   * sea's surface nearest it is found, over the frames its survey takes, and begins one.
+   */
+  const lakeAt = (key: number) => {
+    if (finding || !findsLakes || unlaked.has(key)) return;
+    const [bx, bz] = placeOf(key);
+    // A lake known already goes on, never begun again: the records its tiles keep are its water
+    const resume = (known: Lake) => {
+      if (known !== lake) startLake(known.members, (tile) => (known.owns(tile) ? known.levelOf(tile) : undefined));
+    };
+    for (let n = 0; n < 9; n++) {
+      const near = lakes.get(tileKey(bx + (n % 3) - 1, bz + Math.floor(n / 3) - 1));
+      if (!near) continue;
+      resume(near);
+      return;
+    }
+    finding = true;
+    const began = performance.now();
+    findLake(terrain.survey, bx * SIDE + SIDE / 2, bz * SIDE + SIDE / 2).then(
+      (result) => {
+        finding = false;
+        found = { ms: performance.now() - began, tiles: result && 'members' in result ? result.members.size : 0 };
+        if (result && 'members' in result) {
+          const known = [...result.members.keys()].map((tile) => lakes.get(tile)).find((near) => near !== undefined);
+          if (known) resume(known);
+          else startLake(result.members);
+          return;
+        }
+        unlaked.add(key);
+        if (result) for (const tile of result.sea) unlaked.add(tile);
+      },
+      () => {
+        finding = false;
+      },
+    );
+  };
   /** The tiles to write into their slots this frame, by key, and the list the GPU takes. */
   const writes = new Set<number>();
   const stored = Array.from({ length: WINDOW_TILES }, () => d.vec4i());
@@ -2925,13 +3066,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /** Whether the awake tiles changed since the GPU last took them, the indices it steps and the window's moves. */
   let farChanged = false;
   let basinLayout = 0;
+  /** The record a tile last settled in, whose slot its neighbours read until the next refreshes them. */
+  let recorded = 0;
+  let settledAt = -1;
   let high = 0;
   let moves = 0;
   /**
    * The packet the steps add to, and the one copied out and not yet read: the generations and
    * window moves as it began.
    */
-  let filling = { generations: leases.packetGenerations(), moves };
+  let filling = { generations: leases.packetGenerations(), moves, frame: 0 };
   let copied: typeof filling | undefined;
   let packetAt = 0;
 
@@ -3015,6 +3159,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       return;
     }
+    if (lake?.owns(tileKey(bx, bz))) {
+      past.code = FACE.lake << FACE_SHIFT;
+      return;
+    }
     const slot = terrain.poolOf(bx, bz);
     // The GPU's sea masks tell which of the generator's untouched tiles are wholly sea.
     past.code = (slot >= 0 || terrain.touched(bx, bz) ? FACE.sealed : FACE.sea) << FACE_SHIFT;
@@ -3050,6 +3198,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
    * began, and the ring when the window moved, are dropped: a head stands until it is answered,
    * so the next packet asks again.
    */
+  /**
+   * Whether an awake tile's water stood at one level through the packet: its wet surfaces within
+   * `FLAT` of each other, no dry column's bed under them and no water in a space over a ground.
+   */
+  const levelOf = (act: Uint32Array, index: number, marks: number) => {
+    if (marks & SPACED) return false;
+    const [highest, lowest, dry] = [act[LEVELLED + index * 3]!, act[LEVELLED + index * 3 + 1]!, act[LEVELLED + index * 3 + 2]!];
+    if (highest === 0) return true;
+    const low = LEVELLED_TOP - lowest / 1024;
+    return highest / 1024 - low <= FLAT && (dry === 0 || LEVELLED_TOP - dry / 1024 >= low - WET);
+  };
   const keepAwake = (act: Uint32Array, packet: typeof filling) => {
     farChanged = true;
     // The tiles each pour of water reaches, once a packet rather than once an awake tile
@@ -3077,11 +3236,27 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         if (marks & (1 << side)) wake(bx + dx, bz + dz);
       });
       row.quiet = loud ? 0 : row.quiet + 1;
+      // A lake's tile settled at one level joins its reservoir, or waits for a free settle
+      if (row.quiet >= SLEEPS && lake?.member(row.key) && !terrain.touched(bx, bz) && levelOf(act, index, marks)) {
+        if (terrain.settle(bx, bz, index, true)) {
+          sleep(index);
+          stats.slept++;
+          stats.joined++;
+          lake.joining(row.key);
+          settledAt = recorded;
+        } else row.quiet = SLEEPS - 1;
+        continue;
+      }
       if (row.quiet >= SLEEPS) {
         sleep(index);
         stats.slept++;
-        // Back at rest, its slot goes back to the free list
+        // Back at rest, its slot goes back to the free list; settled at one level, the level
+        // stands in for the generator's and the slot goes back too
         if ((marks & DIFFERS) === 0 && terrain.release(bx, bz)) stats.released++;
+        else if (levelOf(act, index, marks) && terrain.settle(bx, bz, index)) {
+          stats.settled++;
+          settledAt = recorded;
+        }
         else terrain.watered(bx, bz);
       }
     }
@@ -3305,6 +3480,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         });
       running.push(pour);
       source();
+      if (water > 0) lakeAt(tileKey(Math.floor(x / SIDE), Math.floor(z / SIDE)));
       return {
         get state() { return grantOf(pour); },
         move(x: number, z: number, changes: { seconds: number; reach?: number; water?: number; y?: number; top?: number }) {
@@ -3316,6 +3492,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           pour.y = changes.y ?? pour.y;
           pour.top = changes.top ?? pour.top;
           source();
+          if (pour.water > 0) lakeAt(tileKey(Math.floor(x / SIDE), Math.floor(z / SIDE)));
           return true;
         },
         stop() {
@@ -3345,6 +3522,32 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
 
     /** Each awake tile's flows, as the window's columns keep theirs, 16 × 16 a tile by its awake index. */
     farFlows,
+
+    /**
+     * Begins a lake's reservoir over the tiles `members`, each by key with its columns' generated
+     * heights, x fastest: it owns those past the window holding no water of their own, each at the
+     * level `levels` gives or the generator's still level, and the fine water trades with it from
+     * the next record. An edit beside a lake of water at the sea's surface finds and begins one.
+     */
+    startLake,
+
+    /** Whether an edit beside a lake of water at the sea's surface finds and begins its reservoir. */
+    get findsLakes() {
+      return findsLakes;
+    },
+    set findsLakes(finds: boolean) {
+      findsLakes = finds;
+    },
+
+    /** How long the last lake found took to find, in milliseconds, and its tiles, 0 where it found none. */
+    get found() {
+      return found;
+    },
+
+    /** The lake whose reservoir owns tiles, if one began. */
+    get lake() {
+      return lake;
+    },
 
     /**
      * The tiles given their own water so far and those refused it with the pools full; those woken,
@@ -3465,6 +3668,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      * the columns about `x`, `z`, including their spaces at the player's height `y`.
      */
     record(frame: Frame, told: (kind: number, x: number, y: number, z: number) => void, x: number, y: number, z: number) {
+      recorded++;
       const bytes = eventReader.take();
       if (bytes) {
         // The ring never runs past the events heard of, so every one since is still in it
@@ -3490,8 +3694,19 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       probeAt.write(probePoint);
 
       const due = sim.update(frame.dt);
+      seconds += due * sim.step;
       pace.alpha = sim.alpha;
+      pace.lake = lake?.head ?? LEVEL;
       paced.write(pace);
+      if (lake) {
+        lake.frame = recorded;
+        lake.seconds = seconds;
+      }
+      // A lake begun since the last record banks from 0
+      if (clearing) {
+        root.unwrap(frame.encoder).clearBuffer(root.unwrap(terrain.pools), BANK_AT, 8);
+        clearing = false;
+      }
       // A tile a pour reaches stays awake past the window, which may have left it since it began
       if (due > 0) for (const pour of running) if (pour.water !== 0) sourcedTiles(pour, wake);
       for (const [index, key, generation, attempt] of terrain.bedded) {
@@ -3532,8 +3747,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       previousFloor = terrain.floor;
       terrain.water.receiveDepartures((key, wet) => {
         const [bx, bz] = placeOf(key);
-        if (wet === 0 && terrain.release(bx, bz)) stats.released++;
-        else terrain.watered(bx, bz);
+        // Its water at rest stands at the still the window read, a record's where it has one; a
+        // lake's tile left at rest goes back to its reservoir
+        if (wet === 0 && terrain.release(bx, bz, true)) {
+          stats.released++;
+          if (lake?.member(key) && !terrain.touched(bx, bz)) lake.rejoin(key);
+        } else terrain.watered(bx, bz);
         capacityDirty = true;
         farChanged = true;
       });
@@ -3636,6 +3855,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           const key = tileKey(bx, bz);
           tileVersions[n] = terrain.water.sliceVersion(key);
           if (live.has(key) && !preceding.has(key)) {
+            // A lake's tile coming in takes its water from the reservoir
+            lakes.get(key)?.leave(key);
             const woke = leases.awakeAt(key);
             if (woke) {
               if (woke.state === 'active') tileAwake[n] = woke.index;
@@ -3651,6 +3872,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       // An edit wakes its tiles past the window and the eight about each, or lays an awake one's bed
       // and rims again
       if (terrain.edited.length) farChanged = true;
+      // A settled tile's slot goes back as the terrain records the frame after; its neighbours read its record from then
+      if (settledAt >= 0 && recorded > settledAt) {
+        farChanged = true;
+        settledAt = -1;
+      }
       for (const key of terrain.edited) {
         const [bx, bz] = placeOf(key);
         for (let dz = -1; dz <= 1; dz++) {
@@ -3663,9 +3889,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             wake(bx + dx, bz + dz);
           }
         }
+        lakeAt(key);
       }
       const act = activityReader.take();
       if (act && copied) {
+        lake?.banked(act[ACTIVITY]!, act[ACTIVITY + 1]!, copied.frame);
         keepAwake(act, copied);
         copied = undefined;
       }
@@ -3824,9 +4052,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       if (packing) {
         const raw = root.unwrap(frame.encoder);
         raw.copyBufferToBuffer(root.unwrap(activities), 0, root.unwrap(packets), 0, ACTIVITY * 4);
+        raw.copyBufferToBuffer(root.unwrap(terrain.pools), BANK_AT, root.unwrap(packets), ACTIVITY * 4, 8);
         raw.clearBuffer(root.unwrap(activities));
-        copied = filling;
-        filling = { generations: leases.packetGenerations(), moves };
+        copied = { ...filling, frame: recorded };
+        filling = { generations: leases.packetGenerations(), moves, frame: 0 };
         packetAt = frame.time;
         activityReader.request();
       }

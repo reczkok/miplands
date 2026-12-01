@@ -238,8 +238,14 @@ const CANOPY = { reach: 6, step: 3, height: 32, every: 6, key: 0.4 } as const;
  * `threshold`, so the lamps' cores spill, warm, and the walls they light do not.
  */
 const NIGHT = { exposure: 3, threshold: 0.5 } as const;
-/** The adapted exposure's range by day. */
+/**
+ * The adapted exposure's range by day, and how many times higher its ceiling lifts after sunset,
+ * as the sine of the sun's height falls over `LIFTS`, so the darkening sky dims the picture as the
+ * night closes the range rather than all at once where it first meets the ceiling.
+ */
 const DAY_EXPOSURE = { lowest: 0.05, highest: 24 } as const;
+const DUSK_LIFT = 4;
+const LIFTS = [0.02, -0.06] as const;
 
 /** The hue of open shade, moss under a pale sky, and of the lights, the sun's warmth, at a luminance of 1. */
 const MOSS = d.vec3f(0.82, 1.08, 1.02);
@@ -863,13 +869,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   const glow = own(bloom.create(root, { source: aa, region: postRegion, bright: glowing }));
   const adapted = own(exposure.create(root, { source: aa, region: postRegion, settings: DAY_EXPOSURE }));
-  /** The adapted exposure's range at a share of the night: the day's, closing to the night's fixed exposure. */
-  const exposureRange = (night: number) => ({
-    lowest: DAY_EXPOSURE.lowest + (NIGHT.exposure - DAY_EXPOSURE.lowest) * night,
-    highest: DAY_EXPOSURE.highest + (NIGHT.exposure - DAY_EXPOSURE.highest) * night,
-  });
-  /** The night the exposure was last set for: a dark scene keeps a low key and a fixed exposure. */
+  /** The adapted exposure's range at a share of the night and of its lift: the day's, lifted, closing to the night's fixed exposure. */
+  const exposureRange = (night: number, lift: number) => {
+    const highest = DAY_EXPOSURE.highest * DUSK_LIFT ** lift;
+    return {
+      lowest: DAY_EXPOSURE.lowest + (NIGHT.exposure - DAY_EXPOSURE.lowest) * night,
+      highest: highest + (NIGHT.exposure - highest) * night,
+    };
+  };
+  /** The night and lift the exposure was last set for: a dark scene keeps a low key and a fixed exposure. */
   let keyed = -1;
+  let keyedLift = -1;
   /** Whether a matched shot holds the exposure at a value. */
   let exposureHeld = false;
   /** How far into dusk bloom's threshold was last set for. */
@@ -1717,12 +1727,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       thresholdFor = dusk;
       glow.settings.patch({ threshold: 1 + (NIGHT.threshold - 1) * dusk });
     }
-    if (Math.abs(night - keyed) > 0.01 || shaded !== keyedShade) {
+    const lift = Math.min(1, Math.max(0, (LIFTS[0] - skyOf.sunHeightAt(day.hour)) / (LIFTS[0] - LIFTS[1])));
+    if (Math.abs(night - keyed) > 0.01 || Math.abs(lift - keyedLift) > 0.01 || shaded !== keyedShade) {
       keyed = night;
+      keyedLift = lift;
       keyedShade = shaded;
       // Under a canopy by day the eye keeps a lower key, so a wood stays darker than the open
       const under = 1 - (1 - CANOPY.key) * shaded * (1 - keyed);
-      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, ...(exposureHeld ? {} : exposureRange(keyed)) });
+      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, ...(exposureHeld ? {} : exposureRange(keyed, keyedLift)) });
       nightGrade.write(keyed);
     }
     if ((poolsIn -= frame.dt) <= 0) {
@@ -2082,7 +2094,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Holds the exposure at a value, as matched shots do; `undefined` lets it adapt again. */
     expose(value: number | undefined) {
       exposureHeld = value !== undefined;
-      adapted.settings.patch(value === undefined ? exposureRange(keyed) : { lowest: value, highest: value });
+      adapted.settings.patch(value === undefined ? exposureRange(keyed, keyedLift) : { lowest: value, highest: value });
     },
 
     /**

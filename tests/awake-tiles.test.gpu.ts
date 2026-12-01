@@ -7,13 +7,12 @@ import { facing } from '../src/player.ts';
 import { SPAWN } from '../src/scene.ts';
 import { recordIn } from '../src/pools.ts';
 import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain.ts';
-import { landed } from './shoot.ts';
+import { landed, OPEN_SEA } from './shoot.ts';
 
 // The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
 
 type Shot = Awaited<ReturnType<typeof landed>>;
 const AHEAD = facing(SPAWN.yaw, 0);
-const along = (distance: number) => [SPAWN.position[0] + AHEAD[0]! * distance, SPAWN.position[2] + AHEAD[2]! * distance] as const;
 /** A generator pond in the lake district, by a cell of it and its surface. */
 const POND = { x: -3077, z: -4981, surface: 42.85 };
 /** A high plain, flat at 207–208. */
@@ -123,8 +122,10 @@ it('§2 §4: gives back the slots of tiles woken over still water, and wakes not
 async function craterFill(back: number) {
   const shot = await flying();
   const { loam } = shot;
-  const crater = along(70);
-  await standAt(shot, along(70 - back), 60);
+  const crater = OPEN_SEA;
+  // The water about it is the sea's here, not a lake's reservoir
+  loam.fluid.findsLakes = false;
+  await standAt(shot, [crater[0] - back, crater[1]], 60);
   loam.blocks.stamp(blastsOf.crater([crater[0], await groundAt(shot, crater), crater[1]], 48, 1, blastsOf.HEAVY));
   for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
   const clock = clockOf(shot);

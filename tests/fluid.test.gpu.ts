@@ -6,7 +6,7 @@ import { facing } from '../src/player.ts';
 import type { Loam } from '../src/scene.ts';
 import { MARGIN, SPAN } from '../src/terrain.ts';
 import { farFaults, wordsOf } from './far.ts';
-import { landed } from './shoot.ts';
+import { landed, moveTo, OPEN_SEA } from './shoot.ts';
 
 /** The water and lava of each world column in a box, read from the GPU. */
 async function fluidIn(loam: Loam, x0: number, z0: number, x1: number, z1: number) {
@@ -261,15 +261,15 @@ it('draws the lake about a crater at its shore from afar as the window holds it,
   shot.destroy();
 }, 300_000);
 
-it("§6: fills a crater blasted in the lake past the window to the lake's surface", async () => {
+it("§6: fills a crater blasted in the sea past the window to the sea's surface", async () => {
   const shot = await landed(160, 90);
   const { loam } = shot;
-  loam.player.toggleFlying();
-  const [dx, , dz] = facing(loam.player.yaw, 0);
-  const [x0, , z0] = loam.player.position;
+  const [x0, z0] = [OPEN_SEA[0] - 110, OPEN_SEA[1]];
+  await moveTo(shot, [x0, z0], 20);
+  const [dx, dz] = [1, 0];
   let at: [number, number] | undefined;
   for (let ahead = 100; !at && ahead < 128; ahead++) {
-    const [x, z] = [Math.floor(x0! + dx * ahead), Math.floor(z0! + dz * ahead)];
+    const [x, z] = [Math.floor(x0 + dx * ahead), Math.floor(z0 + dz * ahead)];
     for (let n = 0; n < 300 && loam.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
     if (loam.terrain.landAt(x, z)! < SEA - 4) at = [x, z];
   }

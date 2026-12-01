@@ -6,12 +6,13 @@ import * as perlin from './perlin.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
 import { VIEW } from './reach.ts';
-import { AWAKE, create as createPools, SKY, type WaterPools } from './pools.ts';
+import { AWAKE, create as createPools, settledIn, SKY, type WaterPools } from './pools.ts';
+import type { Lake, Survey } from './lakes.ts';
 import { row, type Row } from './rows.ts';
 import { bottomOf, create as createRuns, heapOf, type Store, topOf, wordsFor } from './runs.ts';
 import { ALPINE, bareSlopeAt, BURNT_REACH, Cell, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
-export { AWAKE, POOLS, RECORD, RESTS, SKY } from './pools.ts';
+export { AWAKE, LAKE_MASKS, MASKS_AT, MEMBERS_AT, POOLS, RECORD, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf, settledIn, settledKeyOf, SIDES_SHIFT, SKY, TileWater } from './pools.ts';
 /** A column's far wet list can hold this many drawable spaces. */
 export const SHELVES = 0x3f;
 /** Clipmap levels: level `k` holds a column every `2 ** k` cells. */
@@ -143,6 +144,8 @@ export interface Editing {
   /** Each map cell's look, which the editor writes for the cells it lays runs over. */
   readonly looks: TgpuMutable<d.WgslArray<d.Vec2u>>;
   readonly pools: TgpuMutable<WaterPools['pools']['dataType']>;
+  /** Level 0's still tops, which the window reads where no tile holds water: see `Terrain.stills`. */
+  readonly stills: TgpuMutable<d.WgslArray<d.U32>>;
   /** The slots' records in the pools. */
   readonly records: Records;
   readonly water: WaterPools;
@@ -227,10 +230,28 @@ export interface Editor {
   touched(bx: number, bz: number): boolean;
   /**
    * Gives back the slot of the tile at `bx, bz`, whose water is the generator's again, for another
-   * tile to claim: the tile holds the generator's water from the next upload. An edited tile keeps
-   * its slot; returns whether it was given back.
+   * tile to claim: the tile holds the generator's water from the next upload, or its record's. An
+   * edited tile keeps its slot, and so does one with a record to settle again, unless `atRecord`
+   * says its water stands at the record's level; returns whether it was given back.
    */
-  release(bx: number, bz: number): boolean;
+  release(bx: number, bz: number, atRecord?: boolean): boolean;
+  /**
+   * Keeps the water of the tile at `bx, bz`, asleep and last awake as index `index`, as its record
+   * of one level and gives back its slot, as `release` does: the tile holds its record's water from
+   * the next upload, and the far map, the beds and the window read that in place of the
+   * generator's. An edited tile keeps its slot; returns whether it settled.
+   */
+  settle(bx: number, bz: number, index: number, lake?: boolean): boolean;
+  /**
+   * The lake whose reservoir owns tiles past the fine water: a settle into it keeps the record at
+   * its drawn level and banks the tile's water, a tile it owns given its water leaves it, and the
+   * owned tiles' records take the level it wants drawn at the next upload.
+   */
+  lake: Lake | undefined;
+  /** Reads the generator's columns over blocks for a lake to find its extent, as `lakes.Survey` says. */
+  survey: Survey;
+  /** Whether the tile at `bx, bz` has a record of settled water. */
+  recorded(bx: number, bz: number): boolean;
   /** Cancels the bed work queued for awake tile `index` if it is still the tile at `bx, bz`'s. */
   unbed(bx: number, bz: number, index: number): void;
   /** Whether bed work is queued for awake tile `index`. */
@@ -380,6 +401,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const water = createPools(root);
   const { pools, beds, rims, seas, records: recorded } = water;
   const pool = pools.as('mutable');
+  const settled = settledIn(pool);
   const volume = root.createBuffer(Volume).$usage('storage');
   const where = root.createUniform(Where);
   /** Level 0's packed column as filled and shaped at the world's column `xz`, clamped to its map. */
@@ -555,8 +577,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       store.give(map.$[WETS + at]);
       map.$[WETS + at] = 0;
       look.$[(id.z * SPAN + id.y) * SPAN + id.x] = d.vec2u(seen, 0);
-      map.$[WATERS + (id.z * SPAN + id.y) * SPAN + id.x] = stillWord(filled.still);
-      if (id.z === 0) still.$[id.y * SPAN + id.x] = filled.still;
+      // A tile whose water settled holds that in place of the generator's
+      const top = settled.still(cell + std.intdiv(spacing, 2), filled.still);
+      map.$[WATERS + (id.z * SPAN + id.y) * SPAN + id.x] = stillWord(top, d.f32(heightOf(filled.column)));
+      if (id.z === 0) still.$[id.y * SPAN + id.x] = top;
     }),
   };
   const fillMaps = root.createComputePipeline(fillMap);
@@ -911,7 +935,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
 
-  const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, water, volume, blastedAt, landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
+  const editor = edit?.({ where, cells, map, looks: look, pools: pool, stills: still, records: recorded, water, volume, blastedAt, landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
   /** No strips of any level changed. */
   const unchanged = new Uint32Array(LEVELS);
   const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS), touched: new Int32Array(LEVELS * 4) };
@@ -1501,7 +1525,16 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     claim: (bx: number, bz: number) => editor?.claim(bx, bz) ?? -1,
     claimedOf: (bx: number, bz: number) => editor?.claimedOf(bx, bz) ?? -1,
     touched: (bx: number, bz: number) => editor?.touched(bx, bz) ?? false,
-    release: (bx: number, bz: number) => editor?.release(bx, bz) ?? false,
+    release: (bx: number, bz: number, atRecord?: boolean) => editor?.release(bx, bz, atRecord) ?? false,
+    settle: (bx: number, bz: number, index: number, lake?: boolean) => editor?.settle(bx, bz, index, lake) ?? false,
+    get lake() {
+      return editor?.lake;
+    },
+    set lake(lake: Lake | undefined) {
+      if (editor) editor.lake = lake;
+    },
+    survey: (blocks: Parameters<Survey>[0]) => editor?.survey(blocks) ?? Promise.reject(new Error('no editor')),
+    recorded: (bx: number, bz: number) => editor?.recorded(bx, bz) ?? false,
     unbed: (bx: number, bz: number, index: number) => editor?.unbed(bx, bz, index),
     bedding: (index: number) => editor?.bedding(index) ?? false,
     watered: (bx: number, bz: number) => editor?.watered(bx, bz),

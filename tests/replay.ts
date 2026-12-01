@@ -78,9 +78,10 @@ function perform(loam: Loam, done: Done | Given) {
  * Replays a session: the acts done before the recording, in order and as far apart in time as
  * they were, at 60 frames a second, and waits the same time after the last of them. Then it
  * runs each recorded frame with its own dt and player pose, and applies the acts that followed it.
- * `each` sees each recorded frame once it ran, with its seconds since the recording began.
+ * `each` sees each recorded frame once it ran, with its seconds since the recording began, and
+ * `ticks` each frame run before the recording, with its seconds. It stops at `until` seconds, if given.
  */
-export async function replay(driver: Driver, session: Session, each?: (row: Row, seconds: number, index: number) => Promise<void> | void) {
+export async function replay(driver: Driver, session: Session, each?: (row: Row, seconds: number, index: number) => Promise<void> | void, ticks?: (seconds: number) => Promise<void> | void, until = Infinity) {
   const { loam } = driver;
   const rows = rowsOf(session);
   const acts = [...session.acts].sort((a, b) => a.time - b.time);
@@ -92,14 +93,16 @@ export async function replay(driver: Driver, session: Session, each?: (row: Row,
   let clock = before[0]?.time ?? first;
   let next = 0;
   if (rows[0]) standOn(loam, rows[0]);
-  while (next < before.length || clock + 1 / 60 < first) {
+  while ((next < before.length || clock + 1 / 60 < first) && clock - session.start.time < until) {
     while (next < before.length && before[next]!.time <= clock) notes.push(perform(loam, before[next++]!));
     await driver.run(1 / 60);
     clock += 1 / 60;
+    await ticks?.(clock - session.start.time);
   }
   next = 0;
   for (let n = 0; n < rows.length; n++) {
     const row = rows[n]!;
+    if (row.time - session.start.time >= until) break;
     standOn(loam, row);
     await driver.run(rows[n + 1]?.dt ?? 1 / 60);
     await each?.(row, row.time - session.start.time, n);
