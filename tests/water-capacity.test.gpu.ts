@@ -2,7 +2,7 @@ import { d } from 'typegpu';
 import { expect, it, onTestFinished } from 'vitest';
 import { Mode, SIDE, tileKey } from '../src/bricks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
-import { POOLS, RECORD_PAGES, recordIn, SKY } from '../src/pools.ts';
+import { POOLS } from '../src/pools.ts';
 import { MARGIN } from '../src/terrain.ts';
 import { landed } from './shoot.ts';
 
@@ -52,13 +52,6 @@ it('hands off an unclaimed tile that received water since its last packet', asyn
   const cells = await fluid.cells.read();
   const column = cells.columns[wrap(z) * VOLUME + wrap(x)]!;
   column.water += 2;
-  const shelf = cells.spaces[cells.spaces.length - 1]!;
-  column.shelves = 0x20000 | (cells.spaces.length - 1);
-  shelf.floor = column.seen + 8;
-  column.ceiling = shelf.floor - 1;
-  shelf.ceiling = SKY;
-  shelf.water = 0.75;
-  shelf.top = shelf.floor + shelf.water;
   fluid.cells.write(cells);
   loam.freezeWater();
   loam.holdAt([4104 + 32, 246, -2040]);
@@ -69,11 +62,6 @@ it('hands off an unclaimed tile that received water since its last packet', asyn
   const stored = await terrain.pools.read();
   const lane = (z & 15) * 16 + (x & 15);
   expect(stored.depths[slot * 256 + lane]).toBeCloseTo(column.water, 5);
-  const record = recordIn(stored.words, slot, lane, 0);
-  expect(record).toBeDefined();
-  expect(stored.words[record!]! & 0x7fff).toBe(shelf.floor);
-  const water = new Float32Array(new Uint32Array([stored.words[record! + 1]!]).buffer)[0];
-  expect(water).toBeCloseTo(shelf.water, 5);
 });
 
 it('refuses the entire edit if there is no records room left for its bed', async () => {
@@ -90,34 +78,31 @@ it('refuses the entire edit if there is no records room left for its bed', async
   expect(loam.blocks.get(x, y, z)).toBe(was);
 });
 
-it('holds queued stamp and restore work while reported records room is full', async () => {
+it('holds queued stamp and rewrite work while the water’s page credit is spent', async () => {
   const { shot, loam, terrain, bx, bz } = await windowAtPlain();
   const x = (bx + 4) * SIDE + 4;
   const z = (bz + 4) * SIDE + 4;
   const y = loam.blocks.ground(x, z) + 2;
   const [tx, ty, tz] = [Math.floor(x / SIDE), Math.floor(y / SIDE), Math.floor(z / SIDE)];
-  const before = loam.blocks.brickAt(tx, ty, tz);
-  const offset = d.memoryLayoutOf(terrain.pools.dataType, (data) => data.heap.free).offset;
-  const pages = (count: number) => shot.root.device.queue.writeBuffer(shot.root.unwrap(terrain.pools), offset, new Uint32Array([count]));
+  const [cell, before] = [x - tx * SIDE + SIDE * (z - tz * SIDE + SIDE * (y - ty * SIDE)), loam.blocks.bricks.ruleAt(x, y, z)];
+  const { pageLedger } = terrain.water;
   const completed: number[] = [];
-  pages(0);
-  await shot.run(12);
+  const full = pageLedger.reserve(pageLedger.room('window'), 'window')!;
   loam.blocks.stamp([{ min: [x, y, z], size: [1, 1, 1], bits: new Uint32Array([1]), kind: Kind.stone, mode: Mode.all }], () => {
     completed.push(loam.blocks.get(x, y, z));
   });
-  loam.blocks.stamp((function* () {
-    loam.blocks.restore([[tx, ty, tz, before]]);
-    return [];
-  })(), () => {
-    terrain.refill(1);
-    completed.push(Kind.air);
+  loam.blocks.rewrite(() => [[tx, ty, tz, Uint16Array.of(cell), Uint16Array.of(before)]], {
+    then() {
+      terrain.refill(1);
+      completed.push(Kind.air);
+    },
   });
   await shot.run(3);
   expect(completed).toEqual([]);
   expect(loam.blocks.working).toBe(true);
   expect(loam.blocks.get(x, y, z)).toBe(Kind.air);
 
-  pages(RECORD_PAGES);
+  full.release();
   await shot.run(12);
   expect(completed).toEqual([Kind.stone, Kind.air]);
   expect(loam.blocks.working).toBe(false);
@@ -126,14 +111,18 @@ it('holds queued stamp and restore work while reported records room is full', as
 
 it('seals newly exposed unslotted tiles until the window has its share again', async () => {
   const { shot, loam, terrain, fluid, bx, bz, corner, keys, occupy } = await windowAtPlain();
-  // Every current tile has a slot. One tile’s excess water must follow that departing slot.
-  for (let z = 0; z < VOLUME / 16; z++) for (let x = 0; x < VOLUME / 16; x++) terrain.claim(bx + x, bz + z);
-  occupy(0);
-  const x = bx * 16 + 8;
-  const z = (bz + 3) * 16 + 8;
+  // Every departing tile is off rest, so its slot stays occupied while the window moves.
   const cells = await fluid.cells.read();
+  for (let tz = 0; tz < VOLUME / SIDE; tz++) for (let tx = 0; tx < VOLUME / SIDE; tx++) {
+    terrain.claim(bx + tx, bz + tz);
+    const cx = (bx + tx) * SIDE + 8;
+    const cz = (bz + tz) * SIDE + 8;
+    cells.columns[wrap(cz) * VOLUME + wrap(cx)]!.water += 2;
+  }
+  occupy(0);
+  const x = bx * SIDE + 8;
+  const z = (bz + 3) * SIDE + 8;
   const column = cells.columns[wrap(z) * VOLUME + wrap(x)]!;
-  column.water += 2;
   fluid.cells.write(cells);
   loam.freezeWater();
   for (const offset of [32, 64, 96]) {

@@ -80,8 +80,8 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
   const drop = (x: number, z: number, high: number, big: boolean) => {
     pin([x, groundAt(x, z) + high, z]);
     player.face(player.yaw, -Math.PI / 2 + 0.01);
-    if (big) shot.loam.throwBig();
-    else shot.loam.throwCharge();
+    if (big) shot.loam.use('big');
+    else shot.loam.use('throw');
   };
   const turf = [Math.floor(sx) + 12, Math.floor(sz) + 6];
   if (CLIPS.includes('rim')) {

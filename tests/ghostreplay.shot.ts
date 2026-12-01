@@ -21,7 +21,7 @@ import { outputPath, stage } from './shoot.ts';
 it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', async () => {
   const whole = JSON.parse(readFileSync(process.env.SESSION!, 'utf8')) as Session;
   // The brush acts all come before the recording: replay up to a second after the last of them
-  const last = Math.max(...whole.acts.filter((done) => done.act === 'brush').map((done) => done.time));
+  const last = Math.max(...whole.acts.filter((done) => ('command' in done ? done.command === 'tick' : done.act === 'brush')).map((done) => done.time));
   const session: Session = { ...whole, frames: 0, path: [], acts: whole.acts.filter((done) => done.time <= last + 1), start: { ...whole.start, time: last + 1 } };
   const shot = await stage(640, 360);
   const { loam } = shot;
@@ -32,7 +32,7 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
   let pressed = '';
   // The stroke's columns as its ticks left them, met and moved again here as the scene's are
   const { meet } = readsOf(brushes.land);
-  const fresh = (): Edit => ({ land: brushes.land, columns: columnsOf(meet), before: new Map(), after: undefined, ticks: 0 });
+  const fresh = (): Edit => ({ land: brushes.land, columns: columnsOf(meet), ticks: 0 });
   let dry = fresh();
   const lift = brushes.lift.bind(brushes);
   brushes.lift = () => {
@@ -44,12 +44,13 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
   brushes.apply = (tick: Tick) => {
     recorded.push(tick);
     const key = `${tick.brush} ${tick.inverse} ${tick.radius} ${tick.strength}`;
-    if (brushes.stroking && pressed === key) return;
+    if (brushes.stroking && pressed === key) return true;
     if (brushes.brush !== tick.brush) brushes.choose(tick.brush);
     brushes.setRadius(tick.radius);
     for (let n = 0; n < 8 && Math.abs(brushes.strength - tick.strength) > 1e-6; n++) brushes.turn(brushes.strength > tick.strength ? -1 : 1, 'strength', true);
     brushes.press(tick.inverse);
     pressed = key;
+    return true;
   };
   const rows: string[] = [];
   const made: Tick[] = [];

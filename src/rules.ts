@@ -196,14 +196,13 @@ export const columnCell = (k: number, y: number, was: number, cells: number, top
 /**
  * The height of the sheet the water brush shows over a column `dx, dz` from the ring's centre
  * within `reach2`, the radius squared rounded down, over `space`, the space its stream pours into
- * there as `Ground.space` gives it: a pour's on the floor of any space, a drain's on the water of
- * the ground's, the only one a drain takes from. -1 for none.
+ * there as `Ground.space` gives it: a pour's on the floor, a drain's on that space's water. -1 for none.
  */
 export const sheet = (dx: number, dz: number, reach2: number, space: d.v3f, inverse: number) => {
   'use gpu';
   if (dx * dx + dz * dz > reach2 || space.z < 0) return -1;
   if (inverse === 0) return space.x;
-  if (space.z === 0 && space.y > 0.02) return space.x + space.y;
+  if (space.y > 0.02) return space.x + space.y;
   return -1;
 };
 

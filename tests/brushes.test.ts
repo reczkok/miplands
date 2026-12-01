@@ -15,7 +15,7 @@ it.each([
 ] as const)('raises a column %s a cell only as its fractional top crosses the cell’s middle', (_, target, axis) => {
   let met = 0;
   const columns = columnsOf(() => (met++, { cells: 10, top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, before: new Map(), after: undefined, ticks: 1 };
+  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 1 };
   const raise = BRUSHES.find((brush) => brush.name === 'raise')!;
   // A quarter of a cell a tick at the ring's centre, past a stroke's first tick
   const tick: Tick = { brush: 'raise', target, radius: 0.5, strength: 0.5, inverse: false, kind: Kind.stone };
@@ -30,7 +30,7 @@ it.each([
 
 it('lifts a column a whole cell on a stroke’s first tick, however weak, so a tap shows', () => {
   const columns = columnsOf(() => ({ cells: 10, top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, before: new Map(), after: undefined, ticks: 0 };
+  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 0 };
   const raise = BRUSHES.find((brush) => brush.name === 'raise')!;
   const tick: Tick = { brush: 'raise', target: { x: 0, y: 9, z: 0, nx: 0, ny: 1, nz: 0 }, radius: 0.5, strength: 0.1, inverse: false, kind: Kind.stone };
   const cells: number[] = [];
@@ -44,7 +44,7 @@ it.each([
 ] as const)('%s moves the land as far as its exact rule, however little a tick moves a column', (brush, strength, exactly) => {
   const land = (u: number, v: number) => 20 + Math.round(3 * Math.sin(u / 3) * Math.cos(v / 4));
   const columns = columnsOf((u, v) => ({ cells: land(u, v), top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, before: new Map(), after: undefined, ticks: 1 };
+  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 1 };
   const shaping = BRUSHES.find((each) => each.name === brush)!;
   const [radius, near] = [16, 4];
   const tick: Tick = { brush, target: { x: 0, y: land(0, 0) - 1, z: 0, nx: 0, ny: 1, nz: 0 }, radius, strength, inverse: false, kind: Kind.stone };
@@ -97,7 +97,7 @@ it.each([
     const height = Math.round(20 + Math.max(0, 4 - Math.hypot(u - u0, v - v0)));
     return { height, cells: height, top: Kind.grass, body: Kind.soil };
   });
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, before: new Map(), after: undefined, ticks: 1 };
+  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 1 };
   const smooth = BRUSHES.find((brush) => brush.name === 'smooth')!;
   const tick: Tick = { brush: 'smooth', target, radius: 6, strength: 1, inverse: true, kind: Kind.stone };
   // Five minutes held: the peak runs away from its foot until every column stands at an end of its span, the ring's rim last
@@ -152,11 +152,41 @@ it('keeps the player and brush priorities when a ray enters at a corner', () => 
   expect(hit).toEqual({ x: 1, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: true });
 });
 
+/** A room on the deck: a wall two cells high about five columns by five. */
+function room(blocks: blocksOf.Blocks) {
+  const cells: blocksOf.Cell[] = [];
+  for (let z = 24; z <= 30; z++) for (let x = 94; x <= 100; x++) if (x === 94 || x === 100 || z === 24 || z === 30) for (const y of [62, 63]) cells.push([x, y, z, Kind.stone]);
+  blocks.place(cells);
+  blocks.work();
+}
+
+it('lets a basin’s answer go when a dig opens the basin, so the fill there finds the land past it', () => {
+  const { root } = recordingRoot();
+  const blocks = worldBlocks();
+  room(blocks);
+  const brushes = brushesOf.create(root, landOf(blocks));
+  brushes.toggle();
+  brushes.choose('fill');
+  const frame = { dt: 1 / 60 } as Frame;
+  const aimed = () => {
+    brushes.show([96.5, 63.5, 27.5], [-1, 0, 0], 64, 36);
+    do brushes.record(frame);
+    while (brushes.laying);
+    return brushes.describe();
+  };
+  expect(aimed()).toMatch(/25 columns/);
+  // A gap dug through the far wall, which the search read, opens the room onto the deck, past the columns a fill takes
+  blocks.place([[100, 62, 27, Kind.air], [100, 63, 27, Kind.air]], { source: { cause: 'dig', edit: 1, stroke: 0 } });
+  blocks.work();
+  expect(aimed()).toMatch(/too big/);
+  brushes.destroy();
+  root.destroy();
+});
+
 it('fills a basin pressed while its search runs once it ends, and finds one past the budget too big', () => {
   const { root } = recordingRoot();
   const blocks = worldBlocks();
-  // A room on the deck: a wall two cells high about five columns by five
-  for (let z = 24; z <= 30; z++) for (let x = 94; x <= 100; x++) if (x === 94 || x === 100 || z === 24 || z === 30) for (const y of [62, 63]) blocks.set(x, y, z, Kind.stone);
+  room(blocks);
   let streams = 0;
   const land: Land = { ...landOf(blocks), stream: () => void streams++ };
   const brushes = brushesOf.create(root, land);

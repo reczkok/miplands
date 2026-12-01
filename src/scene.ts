@@ -21,6 +21,7 @@ import tgpu, { d, std, type Configurable, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
+import { boxOf } from './bricks.ts';
 import * as bodiesOf from './bodies.ts';
 import * as stiltsOf from './stilts.ts';
 import * as brushesOf from './brushes.ts';
@@ -47,6 +48,7 @@ import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
 import * as foliage from './foliage.ts';
 import * as skyOf from './sky.ts';
+import * as sourcesOf from './sources.ts';
 import * as terrainOf from './terrain.ts';
 import * as waterOf from './water.ts';
 import * as taa from './taa.ts';
@@ -119,12 +121,8 @@ const MOUND = 2.6;
 const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0, -0.2, 0.4], [0, -0.2, -0.4]] as const;
 /** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
 const SPRING = { rate: 6, reach: 1, seconds: 20 };
-/**
- * Spring and drain blocks: the most that stand at once, the water a second a spring wells on each
- * column it reaches and a drain draws, how far each reaches, and how often, in seconds, they are
- * looked over.
- */
-const WELLS = { most: 8, rate: 4, reach: 0.5, drains: 1.5, every: 0.5 };
+/** The most spring and drain blocks that stand at once. */
+const WELLS = { most: 8 };
 /**
  * Spray off the churn where falls land, as puffs a second from water churned this hard, within
  * this far of the eye; columns this many cells apart share their puffs.
@@ -329,19 +327,21 @@ export interface Options {
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
   const view = cameras.custom(root, { reversed: true });
-  // Past the volume's floor and top, the land's height comes from the levels' maps
-  const blocks = blocksOf.create((x, z) => terrain.landAt(x, z));
-  /** Every lamp's cell, whose warm air lifts open wings. */
-  const warm = new Map<string, readonly [number, number, number]>();
+  // Past the volume's floor and top, the land's height comes from the levels' maps; every edit asks the water's admission
+  const blocks = blocksOf.create(
+    (x, z) => terrain.landAt(x, z),
+    (draft) => terrain.water.reserveEdit(draft),
+  );
+  /** Every lamp's warm air lifts open wings. */
   const updraft = (x: number, y: number, z: number) => {
     let rise = 0;
-    for (const [cx, cy, cz] of warm.values()) {
+    sources.lamps(Math.floor(x - THERMAL.radius), Math.floor(z - THERMAL.radius), Math.ceil(x + THERMAL.radius), Math.ceil(z + THERMAL.radius), (cx, cy, cz) => {
       const above = y - cy;
       const off = Math.hypot(x - cx - 0.5, z - cz - 0.5) / THERMAL.radius;
       if (above > 0 && above < THERMAL.height && off < 1) {
         rise = Math.max(rise, THERMAL.rise * (1 - off * off) * (1 - above / THERMAL.height));
       }
-    }
+    });
     // Molten lava's heat lifts wings hard high over it
     const lava = fluid.depthsAt(x, z);
     if (lava && lava.lava > LAVA_THERMAL.deep && y - lava.ground < THERMAL.height) {
@@ -517,6 +517,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const grass = grassOf.create(root, terrain, drawnBy, time, shown, faces.lawnInk);
   const pebbles = pebblesOf.create(terrain, faces.propInk);
   const effects = effectsOf.create(root, view, boxes);
+  /** The lamps, springs and drains the bricks hold, which light, warm and pour wherever they stand. */
+  const sources = sourcesOf.create(blocks, {
+    light: (position) => lamps.add({ position }),
+    dark: (row) => lamps.remove(row),
+    warm: (cells) => effects.warm(cells),
+    stream: fluid.stream,
+  });
   const motes = motesOf.create(root, view);
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
   const restAt = (column: d.v2i) => {
@@ -531,11 +538,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** Falling leaves, made when a preset first asks for them and kept, drawn while `leafy` once their row is ready. */
   let leafy = !options.without?.includes('leaves');
   let leaves = leafy ? leavesOf.create(root, view, faces, terrain, time, restAt) : undefined;
-  const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt }, (x, y, z, size) =>
-    bodies.ripple(x, y, z, size),
+  const stilts = stiltsOf.create(
+    { landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt, revision: () => terrain.mapsRevision, readings: fluid.readings },
+    (x, y, z, size) => bodies.ripple(x, y, z, size),
   );
   const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain);
+  /** The changes to the land, which the thermals, wisps and stilts read again where they reach. */
+  const changes = blocks.bricks.reader();
   // The ghost reads the volume and, past it, level 0's map, then coarser ones, as the blocks and `landAt` do
   const volumeRead = terrain.volume.as('readonly');
   const mapsRead = terrain.maps.as('readonly');
@@ -568,6 +578,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       return d.i32(-1);
     },
     space: fluid.spaceAt,
+    tiles: terrainOf.AWAKE,
+    tileOf: fluid.farTileOf,
+    farSpace: fluid.farSpaceAt,
   };
   const brushes = brushesOf.create(root, {
     ground,
@@ -578,12 +591,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     stream: fluid.stream,
     player: () => player.cells,
     refused,
-    changed: putOutTaken,
+    told: answered,
     // The volume here follows the bricks put back from a volume the GPU copies out anew
-    restored: () => {
-      terrain.refill(1);
-      putOutTaken();
-    },
+    restored: () => terrain.refill(1),
   });
   const birds = birdsOf.create(root, air, boxes);
 
@@ -871,11 +881,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let started = options.place !== undefined;
   /** Whether the next frame lists every ring's faces and the far water again whole, as a probe of stale lists asks. */
   let relisting = false;
-  /** Lamps' lights, by their cell. */
-  const lit = new Map<string, table.RowId<typeof lighting.PointLight>>();
-  /** The springs and drains standing, by cell, each with its pour while that runs. */
-  const wells = new Map<string, { readonly at: readonly [number, number, number]; readonly kind: number; stream: ReturnType<typeof fluid.stream> }>();
-  let tended = 0;
   const projection = mat4.create();
   const looking = mat4.create();
   /** The frame's eye, the point it looks at and its up, written in place. */
@@ -940,7 +945,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const kind = blocks.get(Math.floor(at[0]! + dx * radius), Math.floor(at[1]! + dy * radius), Math.floor(at[2]! + dz * radius));
       if (kind !== Kind.air) kinds.add(kind);
     }
-    blocks.stamp(blastsOf.crater(at, radius, ++blasted), putOutTaken);
+    blocks.stamp(blastsOf.crater(at, radius, ++blasted), undefined, { source: { cause: 'charge', edit: 0, stroke: 0 }, told: answered });
     effects.blast(at, radius, [...kinds]);
     // Hot rock bleeds lava into the hole
     fluid.pour(at[0]!, at[2]!, { reach: radius * 0.4, lava: BLEEDS.rate, hot: true, seconds: BLEEDS.seconds });
@@ -978,12 +983,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           }
         })();
     carving++;
-    blocks.stamp(shaped, ([bowl]) => {
-      carving--;
-      putOutTaken();
-      bowls.push(bowl!);
-      sweeps.push(sweep(bowl!));
-    });
+    blocks.stamp(
+      shaped,
+      ([bowl]) => {
+        carving--;
+        bowls.push(bowl!);
+        sweeps.push(sweep(bowl!));
+      },
+      {
+        source: { cause: 'charge', edit: 0, stroke: 0 },
+        told(answer) {
+          if (answer.kind === 'refused') carving--;
+          answered(answer);
+        },
+      },
+    );
     const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
     if (look.plume) effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
     if (look.burns) {
@@ -1072,7 +1086,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
               piece.push([cx + dx, cy + dy, cz + dz]);
             }
           }
-          if (!rooted && piece.length < PIECE) for (const [cx, cy, cz] of piece) put(cx!, cy!, cz!, Kind.air);
+          if (!rooted && piece.length < PIECE) for (const [cx, cy, cz] of piece) put(cx!, cy!, cz!, Kind.air, 'sweep');
         }
       }
       yield;
@@ -1206,16 +1220,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
    */
   function told(event: number, x: number, y: number, z: number) {
     if (event === fluidOf.Event.glass) {
-      if (blocks.get(x, y, z) === Kind.air) put(x, y, z, Kind.glass);
+      if (blocks.get(x, y, z) === Kind.air) put(x, y, z, Kind.glass, 'reaction');
       effects.steam([x + 0.5, y + 1, z + 0.5]);
       return;
     }
     if (event === fluidOf.Event.cool) {
       const kind = blocks.get(x, y, z);
-      if (kind !== Kind.basalt && kind !== Kind.glass && kind !== Kind.lamp && !woody(kind)) put(x, y, z, Kind.basalt);
+      if (kind !== Kind.basalt && kind !== Kind.glass && kind !== Kind.lamp && !woody(kind)) put(x, y, z, Kind.basalt, 'reaction');
       return;
     }
-    if (blocks.get(x, y - 1, z) === Kind.grass) put(x, y - 1, z, Kind.ash);
+    if (blocks.get(x, y - 1, z) === Kind.grass) put(x, y - 1, z, Kind.ash, 'reaction');
     // A tree whose trunk stands in the column burns whole
     for (let up = y; up < y + 3; up++) {
       if (woody(blocks.get(x, up, z))) {
@@ -1238,7 +1252,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       for (let cz = fz + row.low.z; cz < fz + row.high.z; cz++) {
         for (let cx = fx + row.low.x; cx < fx + row.high.x; cx++) {
           if (!blocks.holds(cx, cz)) continue;
-          for (let cy = foot + row.low.y; cy < foot + row.high.y; cy++) if (woody(blocks.get(cx, cy, cz))) put(cx, cy, cz, Kind.air);
+          for (let cy = foot + row.low.y; cy < foot + row.high.y; cy++) if (woody(blocks.get(cx, cy, cz))) put(cx, cy, cz, Kind.air, 'fell');
         }
       }
       return;
@@ -1255,7 +1269,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const open = [[x, y, z]];
     for (let cell = open.pop(); cell; cell = open.pop()) {
       const [cx, cy, cz] = cell as [number, number, number];
-      put(cx, cy, cz, Kind.air);
+      put(cx, cy, cz, Kind.air, 'fell');
       for (const [dx, dy, dz] of NEIGHBOURS) {
         const [nx, ny, nz] = [cx + dx, cy + dy, cz + dz];
         const key = `${nx},${ny},${nz}`;
@@ -1287,74 +1301,43 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return [sx / count, sz / count] as const;
   }
 
-  /** Puts out the lamps whose cells a shape took. */
-  function putOutTaken() {
-    for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
-  }
-
-  const editHasRoom = () => terrain.roomy && fluid.roomy;
-
-  /** Whether the player may not change the land yet, or the water store is too full for it, telling them so. */
+  /** Whether the player may not change the land yet, telling them so. */
   function refused() {
     // Until laying compiles an edit would reach the volume alone, under the maps' land as it was
     if (!rows.edits.ready) {
       options.tell?.('The land is still getting ready');
       return true;
     }
-    if (editHasRoom()) return false;
-    options.tell?.('The water store is full: the land takes no more changes');
-    return true;
+    return false;
   }
 
-  function put(x: number, y: number, z: number, kind: number) {
-    shine(x, y, z, kind);
-    well(x, y, z, kind);
-    blocks.set(x, y, z, kind);
+  /** Tells the player an edit waits for the water store to free room, or that the water refused it whole. */
+  function answered(answer: blocksOf.Unadmitted) {
+    if (answer.kind === 'waiting') options.tell?.('Waiting for water room');
+    else if (answer.reason === 'window-spaces') options.tell?.('The water store is full: the land takes no more changes');
   }
 
-  /** Starts a spring's or a drain's pour in a cell, or ends the one that was there. */
-  function well(x: number, y: number, z: number, kind: number) {
-    const cell = `${x},${y},${z}`;
-    wells.get(cell)?.stream?.stop();
-    wells.delete(cell);
-    if (welling(kind)) wells.set(cell, { at: [x, y, z], kind, stream: undefined });
-    tended = WELLS.every;
+  /** Puts a kind in a cell the player aims at, once the water admits it, as `cause`. */
+  function edit(x: number, y: number, z: number, kind: number, cause: 'place' | 'dig') {
+    blocks.place([[x, y, z, kind]], {
+      source: { cause, edit: 0, stroke: 0 },
+      told: answered,
+    });
   }
+
+  /** The cells the world changed since its changes last went to the blocks, by cause. */
+  const changing = new Map<'reaction' | 'fell' | 'sweep', blocksOf.Cell[]>();
+  /** The cells `put` set since they last went to the blocks. */
+  const putting: blocksOf.Cell[] = [];
 
   /**
-   * Checks springs and drains twice a second. A standing block can wait for its bed and start
-   * another pour after one ends. Digging out or undoing the block ends the pour.
+   * Sets a cell as the world does, by `cause`: lava's reactions, and a tree felled or swept. It
+   * goes in with the frame's other cells of its cause, as one edit, once the water admits it.
    */
-  function tend(dt: number) {
-    if (wells.size === 0 || (tended += dt) < WELLS.every) return;
-    tended = 0;
-    for (const [cell, standing] of wells) {
-      const { at: [x, y, z], kind } = standing;
-      if (blocks.holds(x, z) && blocks.get(x, y, z) !== kind) {
-        standing.stream?.stop();
-        wells.delete(cell);
-        continue;
-      }
-      const spring = kind === Kind.spring;
-      const pour = { seconds: Number.POSITIVE_INFINITY, reach: spring ? WELLS.reach : WELLS.drains, water: spring ? WELLS.rate : -WELLS.rate, y: y + 1.5 };
-      if (!standing.stream?.move(x + 0.5, z + 0.5, pour)) standing.stream = fluid.stream(x + 0.5, z + 0.5, pour);
-    }
-  }
-
-  /** Lights a lamp's cell, or puts out the lamp that was in it. */
-  function shine(x: number, y: number, z: number, kind: number) {
-    const cell = `${x},${y},${z}`;
-    warm.delete(cell);
-    if (kind === Kind.lamp) warm.set(cell, [x, y, z]);
-    effects.warm([...warm.values()]);
-    const was = lit.get(cell);
-    if (was !== undefined) {
-      lamps.remove(was);
-      lit.delete(cell);
-    }
-    if (kind === Kind.lamp && lit.size < 16) {
-      lit.set(cell, lamps.add({ position: [x + 0.5, y + 0.5, z + 0.5] }));
-    }
+  function put(x: number, y: number, z: number, kind: number, cause: 'reaction' | 'fell' | 'sweep') {
+    let cells = changing.get(cause);
+    if (!cells) changing.set(cause, (cells = []));
+    cells.push([x, y, z, kind]);
   }
 
   function recordFrame(frame: Frame) {
@@ -1396,6 +1379,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         flashes.splice(n, 1);
       }
     }
+    changes.take((deltas) => {
+      for (const delta of deltas) {
+        const box = boxOf(delta);
+        air.forget(box, delta.revision);
+        wisps.forget(box, delta.revision);
+        stilts.forget(box, delta.revision);
+      }
+    });
     const dark = day.dark;
     stilts.daylight(dark);
     eye[0] = player.position[0];
@@ -1467,7 +1458,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     ahead[2] = eye[2] + dz;
     if (brushes.on) brushes.show(eye, direction, surface.width, surface.height);
     brushes.settle(frame.dt);
-    tend(frame.dt);
+    sources.update(frame.dt, player.position);
     const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
     const near = nearFor(clearance);
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
@@ -1515,10 +1506,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     sprayOverFalls(frame.dt, eye);
     lamps.flush();
-    // A queued stamp or restore may outlive the room available when it was asked for.
-    if (blocks.working && terrain.roomy) {
-      blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, frame.dt * 100)));
-    }
+    for (const [cause, cells] of changing) blocks.place(cells, { source: { cause, edit: 0, stroke: 0 } });
+    changing.clear();
+    if (putting.length > 0) blocks.place(putting.splice(0), { source: { cause: 'place', edit: 0, stroke: 0 }, told: answered });
+    blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, frame.dt * 100)));
     // A volume that moved holds more of the big craters, whose trees are swept again
     if (blocks.adopted !== adopted) {
       adopted = blocks.adopted;
@@ -1595,9 +1586,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects,
     day,
     wisps,
+    /** Places a kind in a cell, with the frame's other cells put, as one edit once the water admits it: tests and tools build with it. */
     put(x: number, y: number, z: number, kind: number) {
-      if (editHasRoom()) put(x, y, z, kind);
-      else options.tell?.('The water store is full: the land takes no more changes');
+      putting.push([x, y, z, kind]);
     },
     /** The low cloud, when it drifts over the land. */
     banks,
@@ -1645,7 +1636,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
     /** The springs and drains standing, and how many of them pour now. */
     get wells() {
-      return { standing: wells.size, pouring: [...wells.values()].filter(({ stream }) => stream).length };
+      const { wells, pouring } = sources.counts;
+      return { standing: wells, pouring };
     },
 
     /** Chooses the kind that `place` puts down, one of the hotbar's. */
@@ -1653,78 +1645,102 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       selected = kind;
     },
 
-    /** Digs out the cell the player aims at. */
-    dig() {
-      if (refused()) return;
-      const { aim } = player;
-      if (!aim.found) return;
-      const kind = blocks.get(aim.x, aim.y, aim.z);
-      if (kind === Kind.bedrock) return options.tell?.('Bedrock: the bottom of the world');
-      effects.chip(aim.x, aim.y, aim.z, kind);
-      put(aim.x, aim.y, aim.z, Kind.air);
-    },
-
-    /** Throws a charge along the view, to burst soon after it lands. */
-    throwCharge() {
-      if (refused()) return;
-      blasts.throw(player.eye, playerOf.facing(player.yaw, player.pitch));
-    },
-
     /**
-     * Throws a big charge along the view, carried on with the wings' course: it bursts as it lands
-     * from high, or burns long enough to get clear.
+     * The command a verb gives at an aim, the player's unless a recording's, with its target
+     * resolved; or nothing, when the land refuses it, telling the player why.
      */
-    throwBig() {
+    command(verb: Verb, aim: Aim = player.aim): Command | undefined {
       if (refused()) return;
-      const live = blasts.burning.filter((charge) => charge.big).length + flashes.filter((flash) => flash.heat).length;
-      if (live >= BIG_MOST) {
+      const eye: Vec = [...player.eye];
+      const facing: Vec = [...playerOf.facing(player.yaw, player.pitch)];
+      if (verb === 'throw') return { command: 'throw', eye, facing };
+      if (verb === 'big') {
+        const live = blasts.burning.filter((charge) => charge.big).length + flashes.filter((flash) => flash.heat).length;
+        if (live < BIG_MOST) return { command: 'big', eye, facing, velocity: player.gliding ? [...player.velocity] : [...calm] };
         options.tell?.(`${BIG_MOST} big charges at a time`);
         return;
       }
-      const charge = blasts.heave(player.eye, playerOf.facing(player.yaw, player.pitch), player.gliding ? player.velocity : calm, BIG.radius);
-      shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
-    },
-
-    /** Sets a charge down on the cell the player aims at, to burst after its fuse. */
-    setCharge() {
-      if (refused()) return;
-      const { aim } = player;
-      if (aim.found) blasts.place(aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz);
-    },
-
-    /** Heaps a mound of the selected kind where the player aims, filling only the air; of stone for a spring or a drain. */
-    raise() {
-      if (refused()) return;
-      const { aim } = player;
       if (!aim.found) return;
-      const at = [aim.x + aim.nx + 0.5, aim.y + aim.ny + 0.5, aim.z + aim.nz + 0.5];
-      const shape = blastsOf.mound(at, MOUND, laidOf(selected));
-      // The heap leaves the player standing where they are, not inside it
-      blocksOf.eachMarked(shape, (x, y, z) => {
-        if (player.overlaps(x, y, z)) {
-          const [sx, , sz] = shape.size;
-          const bit = blocksOf.stampIndex(x - shape.min[0], y - shape.min[1], z - shape.min[2], sx, sz);
-          shape.bits[bit >> 5]! &= ~(1 << (bit & 31));
+      const cell: Vec = [aim.x, aim.y, aim.z];
+      const side: Vec = [aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz];
+      switch (verb) {
+        case 'dig':
+          if (blocks.get(...cell) !== Kind.bedrock) return { command: 'dig', cell };
+          options.tell?.('Bedrock: the bottom of the world');
+          return;
+        case 'place':
+          if (side[1] >= CEILING) return void options.tell?.('Too high to build');
+          if (welling(selected) && sources.counts.wells >= WELLS.most) return void options.tell?.(`${WELLS.most} springs and drains at most: dig one up first`);
+          if (player.overlaps(...side)) return;
+          return { command: 'place', cell: side, kind: selected };
+        case 'heap':
+          return { command: 'heap', centre: [side[0] + 0.5, side[1] + 0.5, side[2] + 0.5], kind: laidOf(selected) };
+        case 'set':
+        case 'spring':
+          return { command: verb, cell: side };
+      }
+    },
+
+    /** Does a verb where the player aims now, and gives the command it was, or nothing when refused. */
+    use(verb: Verb): Command | undefined {
+      const done = this.command(verb);
+      if (done) this.apply(done);
+      return done;
+    },
+
+    /**
+     * Does a command as it was resolved, from the player now or from a recording, which it never
+     * aims again; says whether it was accepted, which an undo or redo with no stroke is not.
+     */
+    apply(command: Command): boolean {
+      switch (command.command) {
+        case 'dig': {
+          const [x, y, z] = command.cell;
+          effects.chip(x, y, z, blocks.get(x, y, z));
+          edit(x, y, z, Kind.air, 'dig');
+          return true;
         }
-      });
-      blocks.stamp([shape]);
-    },
-
-    /** Opens a spring on the cell the player aims at, welling water for a while: no key does now, but recordings of it still replay. */
-    spring() {
-      if (refused()) return;
-      const { aim } = player;
-      if (aim.found) fluid.pour(aim.x + aim.nx, aim.z + aim.nz, { water: SPRING.rate, reach: SPRING.reach, seconds: SPRING.seconds, y: aim.y + aim.ny + 0.5 });
-    },
-
-    /** Puts the selected kind against the side the player aims at. */
-    place() {
-      if (refused()) return;
-      const { aim } = player;
-      const [x, y, z] = [aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz];
-      if (aim.found && y >= CEILING) return options.tell?.('Too high to build');
-      if (aim.found && welling(selected) && wells.size >= WELLS.most) return options.tell?.(`${WELLS.most} springs and drains at most: dig one up first`);
-      if (aim.found && !player.overlaps(x, y, z)) put(x, y, z, selected);
+        case 'place':
+          edit(...command.cell, command.kind, 'place');
+          return true;
+        case 'heap': {
+          const shape = blastsOf.mound(command.centre, MOUND, command.kind);
+          // The heap leaves the player standing where they are, not inside it
+          blocksOf.eachMarked(shape, (x, y, z) => {
+            if (player.overlaps(x, y, z)) {
+              const [sx, , sz] = shape.size;
+              const bit = blocksOf.stampIndex(x - shape.min[0], y - shape.min[1], z - shape.min[2], sx, sz);
+              shape.bits[bit >> 5]! &= ~(1 << (bit & 31));
+            }
+          });
+          blocks.stamp([shape], undefined, { source: { cause: 'heap', edit: 0, stroke: 0 }, told: answered });
+          return true;
+        }
+        case 'throw':
+          blasts.throw(command.eye, command.facing);
+          return true;
+        case 'big': {
+          const charge = blasts.heave(command.eye, command.facing, command.velocity, BIG.radius);
+          shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
+          return true;
+        }
+        case 'set':
+          blasts.place(...command.cell);
+          return true;
+        case 'spring': {
+          const [x, y, z] = command.cell;
+          fluid.pour(x, z, { water: SPRING.rate, reach: SPRING.reach, seconds: SPRING.seconds, y: y + 0.5 });
+          return true;
+        }
+        case 'tick':
+          return brushes.apply(command.tick);
+        case 'lift':
+          brushes.lift();
+          return true;
+        case 'undo':
+        case 'redo':
+          return brushes[command.command]();
+      }
     },
 
     /** Shows each level in a colour of its own, or the land again. */
@@ -1861,3 +1877,33 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 }
 
 export type Loam = Awaited<ReturnType<typeof createScene>>;
+
+type Vec = [number, number, number];
+
+/** Where the player aims: the cell the eye lands on and the side it meets, if it found one. */
+export interface Aim {
+  readonly found: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
+}
+
+/** The verbs on the world a player aims or throws, which `command` resolves. */
+export type Verb = 'dig' | 'place' | 'heap' | 'throw' | 'set' | 'big' | 'spring';
+
+/**
+ * A player's command on the world with its target resolved, as the session records it and a
+ * replay applies it: a cell, a heap's centre, a charge's flight, a brush's tick, or the stroke's
+ * end and its history. A spring no key opens now; recordings of it still replay.
+ */
+export type Command =
+  | { readonly command: 'dig' | 'set' | 'spring'; readonly cell: Vec }
+  | { readonly command: 'place'; readonly cell: Vec; readonly kind: number }
+  | { readonly command: 'heap'; readonly centre: Vec; readonly kind: number }
+  | { readonly command: 'throw'; readonly eye: Vec; readonly facing: Vec }
+  | { readonly command: 'big'; readonly eye: Vec; readonly facing: Vec; readonly velocity: Vec }
+  | { readonly command: 'tick'; readonly tick: brushesOf.Tick }
+  | { readonly command: 'lift' | 'undo' | 'redo' };

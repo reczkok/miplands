@@ -1,6 +1,6 @@
 import { expect, it, onTestFinished } from 'vitest';
 import { planOf, type Tick } from '../src/brushes.ts';
-import { Kind, VOLUME } from '../src/cells.ts';
+import { Kind, SEA, VOLUME } from '../src/cells.ts';
 import * as ghostOf from '../src/ghost.ts';
 import { landed } from './shoot.ts';
 
@@ -54,7 +54,9 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
       }
     }
   }
-  // The last three pads a cell deep in each of their spaces, the others dry
+  // The pads go in as one edit once the water admits it; then the last three a cell deep in each of their spaces, the others dry
+  await shot.run(1);
+  for (let n = 0; n < 900 && blocks.working; n++) await shot.run(1);
   await shot.run(20);
   const all = await fluid.cells.read();
   for (const [n, [x0, z0]] of pads.entries()) {
@@ -81,7 +83,7 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
   /** The ghost's sheets, as `x,z` keys to the height of each sheet's top. */
   async function sheetsOf(tick: Tick) {
     ghost.plan(planOf([tick], brushes.land.player()));
-    ghost.mirror(blocks.bricks.brick, blocks.corner);
+    ghost.mirror(blocks.bricks, blocks.corner);
     const encoder = root.createCommandEncoder();
     ghost.record(encoder);
     encoder.submit();
@@ -126,12 +128,84 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
     const poured = await streamed(tick, pad);
     rows.push(`${name}: ${Object.keys(poured).length} columns poured or drained, ${Object.keys(shown).length} shown`);
     expect.soft(shown, name).toEqual(poured);
+    return Object.keys(poured).length;
   };
   await check('pour into the tunnel, up to its step', false, pads[0]!, floor, 5);
   await check('pour under the deck', false, pads[1]!, floor, 6);
   await check('pour on the deck', false, pads[2]!, floor + 4, 6);
   await check('drain in the tunnel, up to its step', true, pads[3]!, floor, 5);
   await check('drain under the deck', true, pads[4]!, floor, 6);
-  await check('drain on the deck', true, pads[5]!, floor + 4, 6);
+  const drained = await check('drain on the deck', true, pads[5]!, floor + 4, 6);
+  expect.soft(drained, 'a wet deck produces a nonempty drain footprint').toBeGreaterThan(0);
+  const pad = pads[5]!;
+  const [x, z] = [pad[0] + 6, pad[1] + 6];
+  const key = `${x},${z}`;
+  const before = (await spacesIn(pad)).get(key)!;
+  fluid.pour(x, z, { y: floor + 4.5, water: -1000, seconds: 1 / 60 });
+  await shot.run(1);
+  const after = (await spacesIn(pad)).get(key)!;
+  expect(after.find((gap) => gap.floor === floor + 4)?.water).toBe(0);
+  expect(after[0]!.water).toBeCloseTo(before[0]!.water, 3);
   console.log(rows.join('\n'));
+}, 300_000);
+
+/**
+ * Past the window and the ring of tiles about it, inside the brush's reach: a pour over dry land
+ * whose tiles sleep lands on the maps' top, and a drain over a lake reads the awake tiles' spaces,
+ * on their beds with their depths.
+ */
+it('shows the water ghost on tiles past the window, asleep and awake', async () => {
+  const shot = await landed(160, 90);
+  onTestFinished(() => shot.destroy());
+  const { loam, root } = shot;
+  const { blocks, brushes, fluid, player, terrain } = loam;
+  player.update = () => {};
+  const [px, pz] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
+  const ghost = ghostOf.create(root, brushes.land.ground);
+  onTestFinished(() => ghost.destroy());
+  const tickAt = (x: number, z: number, inverse: boolean): Tick => ({ brush: 'water', target: { x, y: blocks.top(x, z)! - 1, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse, kind: Kind.stone });
+  async function sheetsOf(tick: Tick) {
+    ghost.plan(planOf([tick], brushes.land.player()));
+    const encoder = root.createCommandEncoder();
+    ghost.record(encoder);
+    encoder.submit();
+    const sheets: Record<string, number> = {};
+    for (const [sx, y, sz, w] of await ghost.read()) if ((w! & 7) === 3) sheets[`${sx},${sz}`] = Math.round(y! * 100) / 100;
+    return sheets;
+  }
+  const columnsOf = (sheets: Record<string, number>) => Object.keys(sheets).map((key) => key.split(',').map(Number) as [number, number]);
+  /** A column 100 to 250 cells east or west of the player, on a tile's edge so the ring spans two tiles, whose ring `wet` says all of. */
+  const find = (wet: (x: number, z: number) => boolean) => {
+    for (let away = 100; away <= 250; away++) {
+      for (const sign of [1, -1]) {
+        for (let dz = -48; dz <= 48; dz += 8) {
+          const [x, z] = [(((px + sign * away) >> 4) << 4) + 1, pz + dz];
+          let all = true;
+          for (let oz = -3; oz <= 3 && all; oz++) for (let ox = -3; ox <= 3 && all; ox++) all = blocks.top(x + ox, z + oz) !== undefined && wet(x + ox, z + oz);
+          if (all) return [x, z] as const;
+        }
+      }
+    }
+    throw new Error('no such column');
+  };
+
+  const [dx, dz] = find((x, z) => blocks.top(x, z)! > SEA + 1);
+  const asleep = await sheetsOf(tickAt(dx, dz, false));
+  expect(columnsOf(asleep).length, 'a sheet over the columns the pour reaches').toBeGreaterThan(8);
+  expect(asleep, 'on the maps’ top').toEqual(Object.fromEntries(columnsOf(asleep).map(([x, z]) => [`${x},${z}`, blocks.top(x, z)!])));
+
+  const [lx, lz] = find((x, z) => blocks.top(x, z)! < SEA - 1);
+  for (let bz = (lz - 3) >> 4; bz <= (lz + 3) >> 4; bz++) for (let bx = (lx - 3) >> 4; bx <= (lx + 3) >> 4; bx++) fluid.wake(bx, bz);
+  for (let n = 0; n < 60 && [(lx - 3) >> 4, (lx + 3) >> 4].some((bx) => terrain.poolOf(bx, lz >> 4) < 0); n++) await shot.run(1);
+  await shot.run(4);
+  const drained = await sheetsOf(tickAt(lx, lz, true));
+  const [beds, { depths }] = await Promise.all([terrain.beds.read(), terrain.pools.read()]);
+  const standing = Object.fromEntries(
+    columnsOf(drained).map(([x, z]) => {
+      const at = (z & 15) * 16 + (x & 15);
+      return [`${x},${z}`, Math.round((beds[fluid.wake(x >> 4, z >> 4) * 256 + at]! + depths[terrain.poolOf(x >> 4, z >> 4) * 256 + at]!) * 100) / 100];
+    }),
+  );
+  expect(columnsOf(drained).length, 'a sheet over the columns the drain reaches').toBeGreaterThan(20);
+  expect(drained, 'on the lake’s surface in the awake tiles').toEqual(standing);
 }, 300_000);

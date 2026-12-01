@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { Mode } from '../src/blocks.ts';
+import { Mode, type Unadmitted } from '../src/blocks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
 import { recordIn } from '../src/pools.ts';
 import { MARGIN } from '../src/terrain.ts';
@@ -83,7 +83,7 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
   shot.destroy();
 }, 300_000);
 
-it('lists no spaces past what a half of them holds, keeping every space and its water, and refuses edits', async () => {
+it('refuses an edit past the window’s spaces and keeps the existing water', async () => {
   const shot = await landed(160, 90);
   const { loam } = shot;
   const [px, pz] = [Math.floor(loam.player.position[0]!), Math.floor(loam.player.position[2]!)];
@@ -122,35 +122,28 @@ it('lists no spaces past what a half of them holds, keeping every space and its 
   }
   expect(loam.fluid.roomy).toBe(true);
 
-  // Sixteen sheets of stone a cell apart over 88 by 96 columns ask for more spaces than a half holds
+  // Sixteen sheets of stone over 88 by 96 columns ask for more spaces than a half holds.
   const [x0, z0, y0] = [px - 40, pz - 48, loam.blocks.ground(px, pz) + 6];
   const size = [88, 31, 96] as const;
   const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32));
-  for (let y = 0; y < size[1]; y += 2) {
-    for (let k = 0; k < size[2]; k++) {
-      for (let i = 0; i < size[0]; i++) {
-        const bit = i + size[0] * (k + size[2] * y);
-        bits[bit >> 5]! |= 1 << (bit & 31);
-      }
-    }
+  for (let y = 0; y < size[1]; y += 2) for (let k = 0; k < size[2]; k++) for (let i = 0; i < size[0]; i++) {
+    const bit = i + size[0] * (k + size[2] * y);
+    bits[bit >> 5]! |= 1 << (bit & 31);
   }
-  const sheets = (kind: number) => loam.blocks.stamp([{ min: [x0, y0, z0], size, kind, mode: Mode.all, bits }]);
-  sheets(Kind.stone);
+  const [was, revision] = [loam.blocks.get(px, y0, pz), loam.blocks.bricks.revision];
+  const heard: Unadmitted[] = [];
+  loam.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, { source: { cause: 'heap', edit: 0, stroke: 0 }, told: (answer) => heard.push(answer) });
   for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
-  await shot.run(30);
-  expect(loam.fluid.roomy).toBe(false);
-  const { columns } = await loam.fluid.cells.read();
-  expect(columns[mod(pz) * VOLUME + mod(px)]!.shelves >>> 17).toBe(0);
-  expect(await basin()).toEqual(before);
-
-  // Taken away again, the spaces fit and the basin's water stands where it stood
-  sheets(Kind.air);
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  expect(heard).toEqual([{ kind: 'refused', reason: 'window-spaces' }]);
+  expect(loam.blocks.bricks.revision).toBe(revision);
   await shot.run(30);
   expect(loam.fluid.roomy).toBe(true);
-  for (const [[ground, held], [, was]] of (await basin()).map((now, n) => [now, before[n]!] as const)) {
+  expect(loam.blocks.get(px, y0, pz)).toBe(was);
+  const { columns } = await loam.fluid.cells.read();
+  expect(columns[mod(pz) * VOLUME + mod(px)]!.shelves >>> 17).toBe(0);
+  for (const [[ground, held], [, beforeDepth]] of (await basin()).map((now, n) => [now, before[n]!] as const)) {
     expect(ground).toBe(0);
-    expect(held).toBeCloseTo(was, 3);
+    expect(held).toBeCloseTo(beforeDepth, 3);
   }
   shot.destroy();
 }, 300_000);

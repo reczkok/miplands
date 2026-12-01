@@ -40,12 +40,16 @@ it('times brush feedback under load', async () => {
   let stamps = 0;
   const stamped: number[] = [];
   const stamp = blocks.stamp;
-  blocks.stamp = (shaping, then) => {
+  blocks.stamp = (shaping, then, asked) => {
     const ours = brushing;
-    stamp(shaping, (shapes) => {
-      if (ours) stamped.push(performance.now());
-      then?.(shapes);
-    });
+    stamp(
+      shaping,
+      (shapes) => {
+        if (ours) stamped.push(performance.now());
+        then?.(shapes);
+      },
+      asked,
+    );
   };
   const apply = (dt: number) => {
     let times = 0;

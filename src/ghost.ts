@@ -1,6 +1,6 @@
 import { cameras, type Frame, frames, passes } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuCommandEncoder, type TgpuRoot } from 'typegpu';
-import { SIDE } from './bricks.ts';
+import { SIDE, SIDE_SHIFT } from './bricks.ts';
 import { BEDROCK, CEILING, Kind, STOREYS, VOLUME, woody } from './cells.ts';
 import { AXES, cornerOf, sidesOf, towards } from './faces.ts';
 import { cellsOf, columnCell, ditherAt, held, LEAVE, meanOf, raised, reaches, noiseAt, share, sheet, smoothed, spanned, sphere, toneOf, UNIT, WALK, WIDEST } from './rules.ts';
@@ -25,8 +25,14 @@ import { cellsOf, columnCell, ditherAt, held, LEAVE, meanOf, raised, reaches, no
 
 /** The most ticks a plan shows together: a frame's sequence, folded or spaced along a fast stroke. */
 export const SEQUENCE = 4;
-/** The most faces the list holds: past them a column's faces are walked. It holds two sheets a column of the water's square or of a fill's basins. */
-const FACES = 65536;
+/** The most columns a basin the fill brush fills holds; one that runs on past them is open. */
+export const BASIN = 16384;
+/**
+ * The most faces the list holds: past them a column's faces are walked. It holds two sheets a
+ * column of the water's square or of a fill's basins, four at most, one beside each side of the
+ * column aimed at.
+ */
+export const FACES = 2 * 4 * BASIN;
 /** The most columns' records a plan makes: a column of the sequence's balls or squares about its ring at most. */
 const RECORDS = SEQUENCE * (2 * WIDEST + 1) ** 2;
 /** Words of a column's record's mask: two bits for each of its 128 blocks, whether a cell of it shows a face across the column and along it. */
@@ -57,7 +63,12 @@ const LOOKS = tgpu.const(d.arrayOf(d.vec4f, 6), [
   d.vec4f(1, 0.6, 0.3, 0.25),
   d.vec4f(0.35, 0.72, 1, 0.26),
 ]);
-const LIFTS = tgpu.const(d.arrayOf(d.f32, 6), [0, 0.004, 0.004, 0.2, 0.02, 0]);
+/**
+ * How far each tone's faces stand off their planes, sheets up off the land. The land's lie on
+ * theirs, as a walked column's do: the ghost draws over the finished picture, with nothing to
+ * stand off.
+ */
+const LIFTS = tgpu.const(d.arrayOf(d.f32, 6), [0, 0, 0, 0.2, 0.02, 0]);
 
 /** A step to the neighbour each way, by direction. */
 const STEPPED = tgpu.const(d.arrayOf(d.vec3i, 6), [d.vec3i(1, 0, 0), d.vec3i(-1, 0, 0), d.vec3i(0, 1, 0), d.vec3i(0, -1, 0), d.vec3i(0, 0, 1), d.vec3i(0, 0, -1)]);
@@ -110,10 +121,10 @@ export type Plan = d.Infer<typeof Plan>;
  * A column as a tick of a column brush's plan meets it: its top's height in the column rules'
  * parts and whole cells, before the tick; the height a stroke first met it at; its top's and
  * body's kinds and whether it is met, reached by the tick and changed by the sequence so far,
- * packed; then its top after the tick, in parts and whole cells; the whole cells it held before
- * the sequence; or the height of a water brush's sheet over it, -1 for none.
+ * packed; then its top after the tick, in parts and whole cells; or the height of a water
+ * brush's sheet over it, -1 for none.
  */
-const Column = d.struct({ height: d.i32, met: d.i32, cells: d.i32, kinds: d.u32, after: d.i32, goal: d.i32, before: d.i32, sheet: d.f32 });
+const Column = d.struct({ height: d.i32, met: d.i32, cells: d.i32, kinds: d.u32, after: d.i32, goal: d.i32, sheet: d.f32 });
 type ColumnOf = d.Infer<typeof Column>;
 const MET = 1 << 16;
 const REACHED = 1 << 17;
@@ -158,11 +169,17 @@ export interface Ground {
   /** The kind of the land's top at a column from the maps, as `Land.kindAt` reads it, or -1. */
   readonly surface: (xz: d.v2i) => number;
   /**
-   * The space a stream at height `y` pours into over a column, as the water's `intervalAt` picks
-   * it: its floor, the water standing on it, and which, 0 for the ground's; -1 for which where the
-   * cell at `y` is solid or the water holds no such column.
+   * The space a stream at height `y` pours into over a column of the water's window, as its
+   * `intervalAt` picks it: its floor, the water standing on it, and which, 0 for the ground's; -1
+   * for which where the cell at `y` is solid, -2 where the window does not hold the column.
    */
   readonly space: (xz: d.v2i, y: number) => d.v3f;
+  /** How many tiles past the window the water keeps awake at most, by index. */
+  readonly tiles: number;
+  /** An awake tile's place in tiles, and 1 where its water is laid, else 0, by its index. */
+  readonly tileOf: (index: number) => d.v3i;
+  /** The space at height `y` over a column of the awake tile at `index`, as `space` gives the window's. */
+  readonly farSpace: (index: number, xz: d.v2i, y: number) => d.v3f;
 }
 
 /** A brick of rules as `mirror` reads it. */
@@ -170,15 +187,24 @@ export interface Rules {
   readonly width: number;
   readonly palette: readonly number[];
   readonly words: Uint32Array;
-  readonly version: number;
+}
+
+/** The bricks `mirror` follows: each brick of rules, the revision it last changed at, and the last revision. */
+export interface Mirrored {
+  brick(bx: number, by: number, bz: number): Rules | undefined;
+  changedAt(bx: number, by: number, bz: number): number;
+  readonly revision: number;
 }
 
 /** A vertex of a face or of a column's box: for a face where along its sides it lies, its outlined sides and tone; for a box its world place and record. */
 const Face = d.struct({ position: d.vec4f, across: d.vec2f, edges: d.vec4f, tone: d.f32, world: d.vec3f, record: d.f32 });
 const Seen = d.struct({ color: d.vec4f });
 
-/** Creates an empty ghost over the land `ground` reads. */
-export function create(root: TgpuRoot, ground: Ground) {
+/**
+ * Creates an empty ghost over the land `ground` reads. `room` is the most faces of columns' records
+ * the list takes before it walks them, `FACES` unless a test asks fewer to see the walk.
+ */
+export function create(root: TgpuRoot, ground: Ground, room = FACES) {
   /** The faces the ghost lists: each its cell, and its direction, tone and outlined sides packed in `w`; and their draw. */
   const faces = root.createBuffer(d.arrayOf(d.vec4f, FACES)).$usage('storage');
   const [read, written] = [faces.as('readonly'), faces.as('mutable')];
@@ -229,8 +255,8 @@ export function create(root: TgpuRoot, ground: Ground) {
     if (count >= FACES) return;
     laid.set([x, y, z, direction | (tone << 3) | (edges << 6)], count++ * 4);
   };
-  /** What each slot of the mirror holds: the brick, its version and its place. */
-  const sent = Array.from({ length: SLOTS }, () => ({ brick: undefined as Rules | undefined, version: -1, at: Number.NaN }));
+  /** The place of the brick each slot of the mirror holds. */
+  const sent = new Float64Array(SLOTS).fill(Number.NaN);
   const bits = new Uint32Array(PLANE);
 
   /** Whether the volume holds a column. */
@@ -345,7 +371,7 @@ export function create(root: TgpuRoot, ground: Ground) {
    */
   const meet = (u: number, v: number, k: number) => {
     'use gpu';
-    const found = Column({ height: 0, met: 0, cells: 0, kinds: 0, after: 0, goal: 0, before: 0, sheet: -1 });
+    const found = Column({ height: 0, met: 0, cells: 0, kinds: 0, after: 0, goal: 0, sheet: -1 });
     let height = d.i32(k);
     if (plan.$.frame.x === 1 && plan.$.frame.y > 0) {
       height = topAt(d.vec2i(u, v), k);
@@ -390,10 +416,10 @@ export function create(root: TgpuRoot, ground: Ground) {
       const at = columnIn(before, u, v);
       if (at >= 0) {
         const was = met.$[at];
-        return Column({ height: was.after, met: was.met, cells: was.goal, kinds: was.kinds & CARRIED, after: was.after, goal: was.goal, before: was.before, sheet: -1 });
+        return Column({ height: was.after, met: was.met, cells: was.goal, kinds: was.kinds & CARRIED, after: was.after, goal: was.goal, sheet: -1 });
       }
     }
-    let found = Column({ height: 0, met: 0, cells: 0, kinds: 0, after: 0, goal: 0, before: 0, sheet: -1 });
+    let found = Column({ height: 0, met: 0, cells: 0, kinds: 0, after: 0, goal: 0, sheet: -1 });
     const known = knownRead.$[(u & (KNOWN - 1)) + KNOWN * (v & (KNOWN - 1))];
     if (plan.$.stroke !== 0 && known.u === u && known.v === v && known.stroke === plan.$.stroke) {
       found.height = known.height;
@@ -403,7 +429,6 @@ export function create(root: TgpuRoot, ground: Ground) {
     } else found = meet(u, v, k);
     found.after = found.height;
     found.goal = found.cells;
-    found.before = found.cells;
     return found;
   };
 
@@ -413,7 +438,7 @@ export function create(root: TgpuRoot, ground: Ground) {
     return d.i32(Index.$.index);
   };
 
-  /** Meets each column of the tick's square; the water brush finds its sheet over it too. */
+  /** Meets each column of the tick's square. */
   const meetPass = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
@@ -424,10 +449,58 @@ export function create(root: TgpuRoot, ground: Ground) {
       const u = step.columns.x + d.i32(id.x);
       const v = step.columns.y + d.i32(id.y);
       const centre = step.centre;
-      const column = metAt(tick, u, v, centre.y);
+      met.$[columnIn(tick, u, v)] = std.copy(metAt(tick, u, v, centre.y));
+    }),
+  });
+
+  /** The awake tiles' indices under a workgroup's columns, which span two tiles each way at most, -1 for none. */
+  const awake = tgpu.workgroupVar(d.arrayOf(d.atomic(d.i32), 4));
+  /**
+   * The space a stream at height `y` pours into over a column: in the water's window, else in the
+   * awake tile the workgroup found under it. Past the window a pour wakes the tile it reaches and
+   * lays its water from the maps, so before then it lands on the maps' top.
+   */
+  const spaceOf = (xz: d.v2i, y: number, tile: number) => {
+    'use gpu';
+    const space = ground.space(xz, y);
+    if (space.z > -2) return space;
+    const index = std.atomicLoad(awake.$[tile]);
+    if (index >= 0) {
+      const far = ground.farSpace(d.u32(index), xz, y);
+      if (far.z > -2) return far;
+    }
+    const top = ground.top(xz);
+    if (top === NONE || d.f32(top) > y) return d.vec3f(0, 0, -1);
+    return d.vec3f(d.f32(top), 0, 0);
+  };
+  /**
+   * Finds the water brush's sheet over each column of its square, on the space its stream pours
+   * into, apart from the land the meet reads: the water's spaces take a stage's storage buffers.
+   */
+  const spacePass = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [8, 8],
+      in: { id: d.builtin.globalInvocationId, wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
+    })(({ id, wid, lid }) => {
+      'use gpu';
+      const step = plan.$.steps[0];
+      const side = step.columns.z;
+      const least = std.bitShiftRight(step.columns.xy + d.vec2i(wid.xy * 8), d.vec2u(SIDE_SHIFT));
+      if (lid < 4) std.atomicStore(awake.$[lid], -1);
+      std.workgroupBarrier();
+      for (let index = lid; index < ground.tiles; index += 64) {
+        const tile = ground.tileOf(index);
+        const at = tile.xy - least;
+        if (tile.z !== 0 && std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(2)))) std.atomicStore(awake.$[at.x + 2 * at.y], d.i32(index));
+      }
+      std.workgroupBarrier();
+      if (d.i32(id.x) >= side || d.i32(id.y) >= side) return;
+      const u = step.columns.x + d.i32(id.x);
+      const v = step.columns.y + d.i32(id.y);
+      const centre = step.centre;
+      const tile = std.bitShiftRight(d.vec2i(u, v), d.vec2u(SIDE_SHIFT)) - least;
       // The stream pours at the open cell's middle, as `stream` gives it its `y`
-      if (plan.$.tool === Tool.water) column.sheet = d.f32(sheet(u - centre.x, v - centre.z, plan.$.reach2, ground.space(d.vec2i(u, v), d.f32(centre.y) + 0.5), plan.$.inverse));
-      met.$[columnIn(tick, u, v)] = std.copy(column);
+      met.$[columnIn(0, u, v)].sheet = d.f32(sheet(u - centre.x, v - centre.z, plan.$.reach2, spaceOf(d.vec2i(u, v), d.f32(centre.y) + 0.5, d.u32(tile.x + 2 * tile.y)), plan.$.inverse));
     }),
   });
 
@@ -501,8 +574,26 @@ export function create(root: TgpuRoot, ground: Ground) {
     'use gpu';
     let tick = d.i32(-1);
     if (plan.$.tool !== Tool.sphere) tick = lastWith(u, v);
-    if (tick < 0) return Column({ height: 0, met: 0, cells: 0, kinds: 0, after: 0, goal: 0, before: 0, sheet: -1 });
+    if (tick < 0) return Column({ height: 0, met: 0, cells: 0, kinds: 0, after: 0, goal: 0, sheet: -1 });
     return std.copy(met.$[columnIn(tick, u, v)]);
+  };
+  /**
+   * What a column brush's sequence makes of the cell at `u, k, v`, at world height `y`, its
+   * column's top and body of the kinds `kinds` packs: what the last tick that changes it makes of
+   * it, as the ticks go in one after another. So a column lowered and raised again fills the cells
+   * its lowering emptied or topped, a cave's among them, and one raised and lowered again empties
+   * those its raise filled.
+   */
+  const columnBecomes = (place: d.v3i, y: number, kinds: number, clear: number) => {
+    'use gpu';
+    for (let tick = d.i32(plan.$.count) - 1; tick >= 0; tick--) {
+      const at = columnIn(tick, place.x, place.z);
+      if (at < 0) continue;
+      const column = met.$[at];
+      const becomes = columnCell(place.y, y, column.cells, column.goal, d.i32(kinds & 0xff), d.i32((kinds >>> 8) & 0xff), clear);
+      if (becomes !== LEAVE) return becomes;
+    }
+    return d.i32(LEAVE);
   };
   /** The tone the plan gives the cell at `u, k, v` of the column `column` holds: what its brush's rule makes of it over the sequence, against what it holds. */
   const toneIn = (place: d.v3i, column: ColumnOf) => {
@@ -520,7 +611,10 @@ export function create(root: TgpuRoot, ground: Ground) {
       }
     } else {
       if ((column.kinds & CHANGED) === 0) return d.u32(0);
-      becomes = columnCell(place.y, cell.y, column.before, column.goal, d.i32(column.kinds & 0xff), d.i32((column.kinds >>> 8) & 0xff), clear);
+      becomes = columnBecomes(place, cell.y, column.kinds, clear);
+      // A column brush lays its kinds over a tree's cells as over air: they show added
+      const was = kindAt(cell);
+      if (becomes !== LEAVE && becomes !== Kind.air && becomes !== was && woody(was)) return d.u32(Tone.add);
     }
     return d.u32(toneOf(becomes, solidAt(cell)));
   };
@@ -623,12 +717,20 @@ export function create(root: TgpuRoot, ground: Ground) {
       std.workgroupBarrier();
       const many = std.atomicLoad(found.$);
       if (at === 0) {
-        // The faces go in the list where they all fit, else the column is walked
+        // The faces go in the list where they all fit, else the column is walked. A workgroup takes
+        // its room only where it fits, never more to give back, so the list's count is always the
+        // faces written: a room taken and given back would let another's land past the count
         listed.$ = FACES;
         if (many <= STASH) {
-          const start = std.atomicAdd(counted.$.instanceCount, many);
-          if (start + many <= FACES) listed.$ = start;
-          else std.atomicSub(counted.$.instanceCount, many);
+          let start = std.atomicLoad(counted.$.instanceCount);
+          while (start + many <= room) {
+            const taken = std.atomicCompareExchangeWeak(counted.$.instanceCount, start, start + many);
+            if (taken.exchanged) {
+              listed.$ = start;
+              break;
+            }
+            start = taken.old_value;
+          }
         }
       }
       std.workgroupBarrier();
@@ -677,7 +779,8 @@ export function create(root: TgpuRoot, ground: Ground) {
 
   /**
    * Appends a record for each column a column brush changes, a thread a column of the tick's
-   * square, over the cells the sequence changes; a column a later tick's square holds is that tick's.
+   * square, over the cells any of the sequence's ticks changes, from a cell under the lowest top
+   * the column passes to the highest; a column a later tick's square holds is that tick's.
    */
   const columnPass = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
@@ -688,9 +791,18 @@ export function create(root: TgpuRoot, ground: Ground) {
       const u = square.x + d.i32(id.x);
       const v = square.y + d.i32(id.y);
       if (lastWith(u, v) !== tick) return;
-      const column = met.$[columnIn(tick, u, v)];
-      if ((column.kinds & CHANGED) === 0 || column.goal === column.before) return;
-      recordOf(u, v, std.min(column.before, column.goal) - 1, std.max(column.before, column.goal));
+      if ((met.$[columnIn(tick, u, v)].kinds & CHANGED) === 0) return;
+      let low = d.i32(-NONE);
+      let high = d.i32(NONE);
+      for (let each = 0; each <= tick; each++) {
+        const at = columnIn(each, u, v);
+        if (at < 0) continue;
+        const column = met.$[at];
+        if (column.goal === column.cells) continue;
+        low = std.min(low, std.min(column.cells, column.goal) - 1);
+        high = std.max(high, std.max(column.cells, column.goal));
+      }
+      if (low < high) recordOf(u, v, low, high);
     }),
   });
 
@@ -741,6 +853,7 @@ export function create(root: TgpuRoot, ground: Ground) {
    * The colour of the face `code` of the cell at `u, k, v` where the eye's ray `ray` meets it at
    * `t`, `ddx` and `ddy` the ray's change to the next pixels: where along its sides it lies, and
    * how far a pixel moves along them, from how the point on the face's plane moves with the ray.
+   * Land's faces lie on their planes, as the list draws them.
    */
   const shadeOf = (code: number, place: d.v3i, t: number, ray: d.v3f, ddx: d.v3f, ddy: d.v3f) => {
     'use gpu';
@@ -749,7 +862,9 @@ export function create(root: TgpuRoot, ground: Ground) {
     const normal = d.vec3f(AXES.$[direction >>> 1]);
     const sideA = d.vec3f(AXES.$[along.x]);
     const sideB = d.vec3f(AXES.$[along.y]);
-    const facing = std.dot(ray, normal);
+    // A ray along the face's plane moves along it as far as a pixel's change goes, never past
+    const toward = std.dot(ray, normal);
+    const facing = std.select(std.min(toward, -1e-6), std.max(toward, 1e-6), toward >= 0);
     const dx = (ddx - ray * (std.dot(ddx, normal) / facing)) * t;
     const dy = (ddy - ray * (std.dot(ddy, normal) / facing)) * t;
     const off = cameras.current.$.position + ray * t - d.vec3f(cellIn(place));
@@ -863,20 +978,22 @@ export function create(root: TgpuRoot, ground: Ground) {
   });
 
   /** The bricks the mirror follows, and the volume's least corner, as `mirror` last gave them. */
-  let source: { brickAt: (bx: number, by: number, bz: number) => Rules | undefined; corner: readonly number[] } | undefined;
+  let source: { bricks: Mirrored; corner: readonly number[] } | undefined;
+  /** The revision of the bricks and the volume's least brick when the mirror last sent them. */
+  const synced = { revision: -1, corner: [Number.NaN, Number.NaN, Number.NaN] };
 
-  /** Sends each of the volume's bricks whose rules changed since the mirror last sent it. */
-  function sync(brickAt: (bx: number, by: number, bz: number) => Rules | undefined, corner: readonly number[]) {
+  /** Sends each of the volume's bricks that changed since the mirror last sent them, or whose slot held another brick. */
+  function sync({ bricks, corner }: { bricks: Mirrored; corner: readonly number[] }) {
     const [cx, cy, cz] = corner.map((along) => Math.floor(along / SIDE)) as [number, number, number];
+    if (bricks.revision === synced.revision && cx === synced.corner[0] && cy === synced.corner[1] && cz === synced.corner[2]) return;
     for (let by = cy; by < cy + LAYERS; by++) {
       for (let bz = cz; bz < cz + BRICKS; bz++) {
         for (let bx = cx; bx < cx + BRICKS; bx++) {
           const slot = (bx & (BRICKS - 1)) + BRICKS * ((bz & (BRICKS - 1)) + BRICKS * (by & (LAYERS - 1)));
-          const brick = brickAt(bx, by, bz);
           const at = ((bx + 2 ** 15) * 2 ** 16 + bz + 2 ** 15) * 2 ** 8 + by;
-          const was = sent[slot]!;
-          if (was.brick === brick && was.at === at && was.version === (brick?.version ?? -1)) continue;
-          Object.assign(was, { brick, at, version: brick?.version ?? -1 });
+          if (sent[slot] === at && bricks.changedAt(bx, by, bz) <= synced.revision) continue;
+          sent[slot] = at;
+          const brick = bricks.brick(bx, by, bz);
           tags.write(new Int32Array([bx, by, bz, brick ? 1 : 0]), { startOffset: slot * 16 });
           if (!brick) continue;
           // A bit where the cell's rule answers wood with a kind of its own
@@ -894,6 +1011,8 @@ export function create(root: TgpuRoot, ground: Ground) {
         }
       }
     }
+    synced.revision = bricks.revision;
+    synced.corner = [cx, cy, cz];
   }
 
   /** Each row of `knowns` sent since the last upload: the least and greatest place along it. */
@@ -928,11 +1047,12 @@ export function create(root: TgpuRoot, ground: Ground) {
     /**
      * Keeps the GPU's copy of which wood the edits placed, for the bricks of the volume with its
      * least corner at `corner`, `x, y, z`: each frame a plan meets its columns up from their tops,
-     * which is when the GPU reads it, it sends each brick whose rules changed since it was last
-     * sent.
+     * which is when the GPU reads it, it sends the bricks changed since the revision it last sent,
+     * and those that came into the volume.
      */
-    mirror(brickAt: (bx: number, by: number, bz: number) => Rules | undefined, corner: readonly number[]) {
-      source = { brickAt, corner };
+    mirror(bricks: Mirrored, corner: readonly number[]) {
+      if (source && source.bricks !== bricks) synced.revision = -1;
+      source = { bricks, corner };
     },
 
     /**
@@ -1025,7 +1145,7 @@ export function create(root: TgpuRoot, ground: Ground) {
     /** Records the passes that build the ghost from its plan, if it has one. */
     record(target: Frame | TgpuCommandEncoder) {
       if (!planned) return;
-      if (source && planned.tool !== Tool.sphere && planned.frame.x === 1 && planned.frame.y > 0) sync(source.brickAt, source.corner);
+      if (source && planned.tool !== Tool.sphere && planned.frame.x === 1 && planned.frame.y > 0) sync(source);
       walking = planned.tool !== Tool.water;
       draws.write(EMPTY);
       boxes.write(NO_BOXES);
@@ -1035,7 +1155,7 @@ export function create(root: TgpuRoot, ground: Ground) {
       if (planned.tool === Tool.sphere) ballPass.with(pass).dispatchWorkgroups(ring, ring, planned.count);
       else if (planned.tool === Tool.water) {
         const side = Math.ceil(planned.steps[0]!.columns.z / 8);
-        meetPass.with(indices[0]!).with(pass).dispatchWorkgroups(side, side);
+        spacePass.with(pass).dispatchWorkgroups(side, side);
         sheetPass.with(pass).dispatchWorkgroups(side, side);
       } else {
         // Each tick moves the columns the one before it left

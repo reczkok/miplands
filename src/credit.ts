@@ -10,8 +10,11 @@ const MIDDLE = 12.5;
 /** The HUD's cell in CSS pixels, as `--u` has it: 2 on a 1440-tall screen, never under 1. */
 export const cell = () => Math.min(2, Math.max(1, Math.min(innerWidth, innerHeight) / 720));
 
-/** Makes the line, its logo `pixel` CSS pixels a pixel of its own, rounded to whole device pixels. */
-export function credit(pixel: () => number) {
+/**
+ * Makes the line, its logo `pixel` CSS pixels a pixel of its own, rounded to whole device pixels,
+ * fitted again as the window resizes until `signal` aborts.
+ */
+export function credit(pixel: () => number, signal?: AbortSignal) {
   const link = document.createElement('a');
   link.className = 'credit ink';
   link.href = DOCS;
@@ -34,7 +37,7 @@ export function credit(pixel: () => number) {
     logo.style.verticalAlign = `${Math.ceil(capitals / 2 - MIDDLE * whole) / dpr}px`;
   };
   fit();
-  void document.fonts.ready.then(fit);
-  addEventListener('resize', fit);
+  void document.fonts.ready.then(() => signal?.aborted || fit());
+  addEventListener('resize', fit, { signal });
   return link;
 }

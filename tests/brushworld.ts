@@ -43,7 +43,8 @@ export const kindAt = (x: number, z: number) => ((x >> 3) + (z >> 3)) & 1 ? Kind
 export function worldBlocks(tops = height, cells = generated()) {
   const blocks = blocksOf.create(tops);
   blocks.adopt(cells, 0, 0, 0);
-  for (const [x, dy, z] of PLACED) blocks.set(x, height(x, z) + dy, z, Kind.wood);
+  blocks.place(PLACED.map(([x, dy, z]) => [x, height(x, z) + dy, z, Kind.wood] as const));
+  blocks.work();
   return blocks;
 }
 
@@ -93,6 +94,15 @@ const nowhere: ghostOf.Ground = {
     'use gpu';
     return d.vec3f(0, 0, -1);
   },
+  tiles: 0,
+  tileOf: () => {
+    'use gpu';
+    return d.vec3i();
+  },
+  farSpace: () => {
+    'use gpu';
+    return d.vec3f(0, 0, -2);
+  },
 };
 
 /** The land the brushes see, over `blocks`; `stamped` hears each tick's shapes as they go in. */
@@ -100,11 +110,15 @@ export function landOf(blocks: blocksOf.Blocks, stamped?: (shapes: readonly Shap
   const solid = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY));
   const watched: blocksOf.Blocks = {
     ...blocks,
-    stamp: (shaping, then) =>
-      blocks.stamp(shaping, (shapes) => {
-        stamped?.(shapes);
-        then?.(shapes);
-      }),
+    stamp: (shaping, then, asked) =>
+      blocks.stamp(
+        shaping,
+        (shapes) => {
+          stamped?.(shapes);
+          then?.(shapes);
+        },
+        asked,
+      ),
   };
   return {
     blocks: watched,
@@ -113,7 +127,7 @@ export function landOf(blocks: blocksOf.Blocks, stamped?: (shapes: readonly Shap
     waterAt,
     player: () => [PLAYER[0], PLAYER[1], PLAYER[2], PLAYER[0] + 1, PLAYER[1] + 2, PLAYER[2] + 1],
     refused: () => false,
-    changed: () => {},
+    told: () => {},
     restored: () => {},
     stream: () => undefined,
     ground,

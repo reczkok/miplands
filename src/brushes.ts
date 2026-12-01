@@ -1,7 +1,7 @@
 import { cameras, type Frame as Recording, passes } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
-import { type Blocks, Mode, type Shape, stampIndex } from './blocks.ts';
-import { type Brick, SIDE } from './bricks.ts';
+import { type Blocks, Mode, type Rewrite, type Shape, stampIndex, type Unadmitted } from './blocks.ts';
+import { boxOf, brickKey, CELLS, compose, type Delta, IDENTITY, meets, SIDE } from './bricks.ts';
 import { BEDROCK, CEILING, Kind } from './cells.ts';
 import type { Fluid } from './fluid.ts';
 import * as ghostOf from './ghost.ts';
@@ -44,8 +44,7 @@ const SPACED = ghostOf.SEQUENCE;
 const FLOW = 8;
 /** How long a water stroke's pour runs past its last tick, so a slow frame does not break it and a lost lift ends it. */
 const LINGERS = 3 / TICKS;
-/** The most columns a basin the fill brush fills holds; one that runs on past them is open. */
-const BASIN = 16384;
+const { BASIN } = ghostOf;
 /**
  * How fast the fill brush pours or drains the columns it fills from, in cells a second; the most
  * seconds it runs; how near its level, in cells, every column of the basin the CPU knows must stand
@@ -73,14 +72,14 @@ export interface Land {
   solid(x: number, y: number, z: number): boolean;
   /** The kind of the land's top at a column from the levels' maps. */
   kindAt(x: number, z: number): number | undefined;
-  /** The water's depth over a column where the CPU knows it. */
-  waterAt(x: number, z: number): number | undefined;
+  /** The water's depth in the interval on `floor`, or on the ground when omitted. */
+  waterAt(x: number, z: number, floor?: number): number | undefined;
   /** The cells that must stay open, those the player stands in: from the least corner up to, not including, the greatest. */
   player(): Box;
   /** Whether the land takes no more changes now, which says why. */
   refused(): boolean;
-  /** Hears that a tick's shapes went in. */
-  changed(): void;
+  /** Hears that an edit waits for room, or was refused whole. */
+  told(answer: Unadmitted): void;
   /** Hears that bricks were put back, so the volume's cells must follow them. */
   restored(): void;
   /** Starts a pour the water brushes move and end. */
@@ -226,6 +225,18 @@ export function historyOf<T>(most: number) {
       if (item !== undefined) done.push(item);
       return item;
     },
+    /** Calls `visit` for each thing kept, done or undone. */
+    each(visit: (item: T) => void) {
+      for (const item of done) visit(item);
+      for (const item of undone) visit(item);
+    },
+    /** The thing undo takes back next, and the one redo does again next. */
+    get last() {
+      return done.at(-1);
+    },
+    get lastUndone() {
+      return undone.at(-1);
+    },
     /** Whether there is a thing to undo, or to redo. */
     get undoable() {
       return done.length > 0;
@@ -236,18 +247,38 @@ export function historyOf<T>(most: number) {
   };
 }
 
-/** A brick's place and a copy of it, or undefined where none was laid. */
-type Kept = readonly [bx: number, by: number, bz: number, brick: Brick | undefined];
-
-/** A stroke's edit: its columns, and copies of the bricks it changed as they were before it and, once undone, after it. */
+/** A stroke's edit: the land and its columns, which its ticks' shapes are made from. */
 export interface Edit {
   readonly land: Land;
   readonly columns: Columns;
-  readonly before: Map<number, Kept>;
-  after: Kept[] | undefined;
   /** The ticks applied so far. */
   ticks: number;
 }
+
+/**
+ * The cells of a brick a stroke wrote, each marked in `wrote`, with its rule just before the
+ * stroke first wrote it and just after it last did; and the rules others laid over it from its
+ * first write to its last, `between`, and since, `since`, made when a rule is first laid there.
+ * Undo sets a cell to `before`, `between` and `since` in turn, and redo to `after` and `since`:
+ * the land as every rule laid but the stroke's, or with them.
+ */
+interface Written {
+  readonly at: readonly [bx: number, by: number, bz: number];
+  readonly wrote: Uint32Array;
+  readonly before: Uint16Array;
+  readonly after: Uint16Array;
+  between: Uint16Array | undefined;
+  since: Uint16Array | undefined;
+}
+
+/** A stroke as undo keeps it: its number, the cells it wrote by brick, and how many of its ticks are queued. */
+interface Kept {
+  readonly stroke: number;
+  readonly bricks: Map<number, Written>;
+  queued: number;
+}
+
+const wrote = (written: Written, cell: number) => ((written.wrote[cell >> 5]! >>> (cell & 31)) & 1) === 1;
 
 /** A tool for the land: what one tick of a stroke lays, worked out a batch at a time. */
 interface Brush {
@@ -649,15 +680,20 @@ interface Sequence {
   readonly spots: ReadonlyMap<string, number>;
 }
 
+/** The box of columns a search has read so far, which grows as it reads. */
+type Read = [x0: number, y0: number, z0: number, x1: number, y1: number, z1: number];
+
 /**
  * The fill's answer for the column it would start from and its level: still searching, a batch
  * a frame, with whether a press waits on it; the closed basins it would fill, with their columns;
  * open, where it spills over; or over budget, where a basin runs past the columns a fill takes.
+ * Each holds the box of the columns its search read, which a change to the land there drops it by.
  */
-type Answer =
-  | { readonly is: 'searching'; readonly key: string; readonly at: readonly [x: number, z: number]; readonly level: number; readonly search: Generator<void, Answer>; pressed: boolean }
-  | { readonly is: 'closed'; readonly key: string; readonly level: number; readonly basins: readonly Basin[]; readonly columns: number }
-  | { readonly is: 'open' | 'overBudget'; readonly key: string; readonly level: number };
+type Answer = { readonly key: string; readonly level: number; readonly read: Box } & (
+  | { readonly is: 'searching'; readonly at: readonly [x: number, z: number]; readonly search: Generator<void, Answer>; pressed: boolean }
+  | { readonly is: 'closed'; readonly basins: readonly Basin[]; readonly columns: number }
+  | { readonly is: 'open' | 'overBudget' }
+);
 
 /**
  * What the ghost shows, made again from the aim, the settings and the stroke every frame no land
@@ -684,15 +720,40 @@ export function create(root: TgpuRoot, land: Land) {
   let adding: number = Kind.stone;
   const shown = { points, size: d.vec4f(), color: d.vec4f() };
   const target: Target & { found: boolean } = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
-  const strokes = historyOf<Edit>(KEPT);
+  const strokes = historyOf<Kept>(KEPT);
+  /** The strokes whose ticks are still queued, which the history may not hold yet. */
+  const unsettled = new Set<Kept>();
+  /** The journal, read for the cells the kept strokes wrote and the rules laid over them since. */
+  const journal = blocks.bricks.reader();
+  /**
+   * The cells the kept strokes wrote, by brick, whose every rule laid the journal hears: one that
+   * leaves a written cell as it is now still lies over it once undo takes the stroke back.
+   */
+  const written = new Uint32Array(CELLS / 32);
+  blocks.bricks.keep((bx, by, bz) => {
+    sync();
+    const key = brickKey(bx, by, bz);
+    let any = false;
+    const add = (kept: Kept) => {
+      const marks = kept.bricks.get(key)?.wrote;
+      if (!marks) return;
+      if (!any) written.fill(0);
+      any = true;
+      for (let n = 0; n < marks.length; n++) written[n]! |= marks[n]!;
+    };
+    for (const kept of unsettled) add(kept);
+    strokes.each(add);
+    return any ? written : undefined;
+  });
   let on = false;
   let chosen = 0;
   let radius: number = START.radius;
   let strength: number = START.strength;
   /** Each brush's radius and strength as it was left, which taking it again brings back. */
   const kept: (readonly [radius: number, strength: number])[] = [];
-  /** The edit the ticks applied since the last lift go into, kept for undo, and its number from 1, which the ghost knows its columns by. */
+  /** The edit the ticks applied since the last lift go into, what undo keeps of it, and its number from 1, which the ghost knows its columns by. */
   let edit: Edit | undefined;
+  let keeping: Kept | undefined;
   let edits = 0;
   /** The sequence the frame's ghost was made from, by what it was made from, which `ticks` lays when they agree. */
   let made: { readonly held: Held; readonly key: string; readonly sequence: Sequence } | undefined;
@@ -701,10 +762,11 @@ export function create(root: TgpuRoot, land: Land) {
   /** What the last fill did, for the readout. */
   let filled = '';
   /** The fills that run: the basin's columns with their ground, its level, its pours and the seconds it has run. */
-  const fills: { columns: Map<number, readonly [number, number, number]>; level: number; streams: Stream[]; age: number }[] = [];
+  const fills: { columns: Map<number, readonly [number, number, number]>; level: number; streams: Stream[] }[] = [];
   let looked = 0;
 
-  const { topAt, meet } = readsOf(land);
+  const reads = readsOf(land);
+  const { topAt, meet } = reads;
 
   /** Lays the ring's points about a centre, flat across the plane square to the axis `normal`, a little off it. */
   function loop([x, y, z]: readonly number[], reach: number, [nx, ny, nz]: readonly number[]) {
@@ -725,9 +787,9 @@ export function create(root: TgpuRoot, land: Land) {
    * Searches for the basins a fill from the column `x, z` would fill to `level`, then lays their
    * level and sends it, a batch at a time.
    */
-  function* search(key: string, x: number, z: number, level: number): Generator<void, Answer> {
-    const { basins, over } = yield* basinsAt(x, z, level);
-    if (basins.length === 0) return { is: over ? 'overBudget' : 'open', key, level };
+  function* search(key: string, x: number, z: number, level: number, read: Read): Generator<void, Answer> {
+    const { basins, over } = yield* basinsAt(x, z, level, read);
+    if (basins.length === 0) return { is: over ? 'overBudget' : 'open', key, level, read };
     const sheets = new Map<number, readonly [number, number, number]>();
     for (const { columns } of basins) {
       for (const [at, [cx, cz]] of columns) {
@@ -738,13 +800,14 @@ export function create(root: TgpuRoot, land: Land) {
     ghost.clear();
     yield* ghost.sheets(sheets, columnKey, ghostOf.Tone.level);
     ghost.send();
-    return { is: 'closed', key, level, basins, columns: sheets.size };
+    return { is: 'closed', key, level, basins, columns: sheets.size, read };
   }
 
-  /** A search for the fill's answer from the column `x, z` to `level`. */
+  /** A search for the fill's answer from the column `x, z` to `level`, which has read its columns' whole height. */
   const searching = (x: number, z: number, level: number, pressed = false): Answer => {
     const key = `${x},${z},${level}`;
-    return { is: 'searching', key, at: [x, z], level, search: search(key, x, z, level), pressed };
+    const read: Read = [x, -Infinity, z, x + 1, Infinity, z + 1];
+    return { is: 'searching', key, at: [x, z], level, read, search: search(key, x, z, level, read), pressed };
   };
 
   /**
@@ -773,6 +836,7 @@ export function create(root: TgpuRoot, land: Land) {
 
   /** The fill's answer where it aims: the one it has, or one it starts, unless a press waits on another; searched for this frame's share. */
   function answerAt(): Answer {
+    sync();
     const [x, , z] = openOf(target);
     const level = levelOf(target);
     if (answer?.key !== `${x},${z},${level}` && !pressed()) answer = searching(x, z, level);
@@ -855,46 +919,143 @@ export function create(root: TgpuRoot, land: Land) {
     return { at: 'live', plan: planOf(shown, land.player(), columns ? edit!.ticks : 0, columns ? edits : 0) };
   }
 
-  /** Copies the bricks a stroke's shapes reach into it, each the first time, before they go in. */
-  function* keep(into: Edit, shapes: readonly Shape[]) {
-    for (const { min, size } of shapes) {
-      for (let by = Math.floor(min[1] / SIDE); by * SIDE < min[1] + size[1]; by++) {
-        for (let bz = Math.floor(min[2] / SIDE); bz * SIDE < min[2] + size[2]; bz++) {
-          for (let bx = Math.floor(min[0] / SIDE); bx * SIDE < min[0] + size[0]; bx++) {
-            const key = ((bx + 2 ** 16) * 2 ** 17 + bz + 2 ** 16) * 2 ** 8 + by;
-            if (into.before.has(key)) continue;
-            into.before.set(key, [bx, by, bz, blocks.brickAt(bx, by, bz)]);
-            yield;
-          }
-        }
+  /** The kept stroke of a number, while undo keeps it or its ticks are queued. */
+  function keptOf(number: number) {
+    let found: Kept | undefined;
+    for (const kept of unsettled) if (kept.stroke === number) found = kept;
+    strokes.each((kept) => {
+      if (kept.stroke === number) found = kept;
+    });
+    return found;
+  }
+
+  /** Marks the cells a tick of a kept stroke changed as written, with their rules before its first write and after its last. */
+  function write(kept: Kept, delta: Delta) {
+    const key = brickKey(delta.bx, delta.by, delta.bz);
+    let written = kept.bricks.get(key);
+    if (!written) {
+      written = { at: [delta.bx, delta.by, delta.bz], wrote: new Uint32Array(CELLS / 32), before: new Uint16Array(CELLS), after: new Uint16Array(CELLS), between: undefined, since: undefined };
+      kept.bricks.set(key, written);
+    }
+    const { since } = written;
+    for (let n = 0; n < delta.cells.length; n++) {
+      const cell = delta.cells[n]!;
+      if (!wrote(written, cell)) {
+        written.wrote[cell >> 5]! |= 1 << (cell & 31);
+        written.before[cell] = delta.before[n]!;
+      } else if (since && since[cell] !== IDENTITY) {
+        // What others laid since the stroke last wrote the cell now lies between its writes
+        written.between ??= new Uint16Array(CELLS).fill(IDENTITY);
+        written.between[cell] = compose(written.between[cell]!, since[cell]!);
+        since[cell] = IDENTITY;
       }
+      written.after[cell] = delta.after[n]!;
+    }
+  }
+
+  /** Lays a delta's rule over what was laid since at each cell a kept stroke wrote. */
+  function layOver(kept: Kept, delta: Delta, op: number) {
+    const written = kept.bricks.get(brickKey(delta.bx, delta.by, delta.bz));
+    if (!written) return;
+    for (const cell of delta.cells) {
+      if (!wrote(written, cell)) continue;
+      written.since ??= new Uint16Array(CELLS).fill(IDENTITY);
+      written.since[cell] = compose(written.since[cell]!, op);
     }
   }
 
   /**
-   * Queues land work to go in after the work queued before it, `then` hearing it in; the stroke
-   * counts it queued until then, and settles once nothing it queued is left.
+   * Reads the journal up to now into the kept strokes: a tick's cells into its stroke, and every
+   * other rule laid, but an undo's or a redo's, over the cells each wrote. Ticks of other strokes
+   * stay out, as history: a newer stroke is undone before an older one is.
    */
-  function queue(work: Generator<void, readonly Shape[]>, then: () => void) {
-    if (stroke.is === 'idle') stroke = { is: 'settling', queued: 0, left: stroke.left };
-    stroke.queued++;
-    blocks.stamp(work, () => {
-      then();
-      if (stroke.is === 'idle') return;
-      stroke.queued--;
-      if (stroke.is === 'settling' && stroke.queued === 0) stroke = { is: 'idle', left: stroke.left };
+  function sync() {
+    journal.take((deltas) => {
+      for (const delta of deltas) {
+        if (answer && meets(answer.read, boxOf(delta))) forget();
+        if (delta.by < 0 || delta.cause === 'undo' || delta.cause === 'redo') continue;
+        if (delta.cause === 'tick') {
+          const kept = keptOf(delta.stroke);
+          if (kept) write(kept, delta);
+          continue;
+        }
+        const op = delta.op;
+        if (op === undefined) continue;
+        for (const kept of unsettled) layOver(kept, delta, op);
+        strokes.each((kept) => {
+          if (!unsettled.has(kept)) layOver(kept, delta, op);
+        });
+      }
     });
   }
 
-  /** Puts back the bricks `kept` gives once the shapes asked for before have gone in. */
-  function putBack(kept: () => Iterable<Kept>) {
+  /** The rules undo sets the cells a stroke wrote to, or redo, by brick. */
+  function rewritesOf(kept: Kept, redo: boolean): Rewrite[] {
+    const rewrites: Rewrite[] = [];
+    for (const written of kept.bricks.values()) {
+      const cells: number[] = [];
+      const rules: number[] = [];
+      for (let cell = 0; cell < CELLS; cell++) {
+        if (!wrote(written, cell)) continue;
+        const since = written.since?.[cell] ?? IDENTITY;
+        cells.push(cell);
+        rules.push(redo ? compose(written.after[cell]!, since) : compose(written.before[cell]!, compose(written.between?.[cell] ?? IDENTITY, since)));
+      }
+      rewrites.push([...written.at, Uint16Array.from(cells), Uint16Array.from(rules)]);
+    }
+    return rewrites;
+  }
+
+  /**
+   * Queues a land edit to go in after those queued before it: `ask` hands the blocks the edit and
+   * what it hears. The stroke counts it queued until it goes in, `then` hearing it, or is refused,
+   * and settles once nothing it queued is left.
+   */
+  function queue(ask: (asked: { told(answer: Unadmitted): void; then(): void }) => void, then: () => void, ended?: () => void) {
+    if (stroke.is === 'idle') stroke = { is: 'settling', queued: 0, left: stroke.left };
+    stroke.queued++;
+    const settled = () => {
+      ended?.();
+      if (stroke.is === 'idle') return;
+      stroke.queued--;
+      if (stroke.is === 'settling' && stroke.queued === 0) stroke = { is: 'idle', left: stroke.left };
+    };
+    ask({
+      told(answer) {
+        land.told(answer);
+        if (answer.kind === 'refused') settled();
+      },
+      then() {
+        then();
+        settled();
+      },
+    });
+  }
+
+  /**
+   * Undoes the last stroke kept, or redoes the last undone, once the edits queued before have gone
+   * in, if the water admits it: its cells take the rules `rewritesOf` gives over the land as it is
+   * then, and the history moves.
+   */
+  function putBack(redo: boolean) {
+    let taking: Kept | undefined;
+    // An undo takes back the newest stroke, though its ticks are still queued: those waiting for room
+    // it drops, and it takes back what of the stroke went in, if any
+    const newest = redo ? undefined : ([...unsettled].at(-1) ?? strokes.last);
     queue(
-      (function* () {
-        blocks.restore(kept());
-        return [];
-      })(),
+      ({ told, then }) =>
+        blocks.rewrite(
+          () => {
+            sync();
+            taking = redo ? strokes.lastUndone : strokes.last === newest ? newest : undefined;
+            return taking ? rewritesOf(taking, redo) : [];
+          },
+          { source: { cause: redo ? 'redo' : 'undo', edit: 0, stroke: 0 }, told, then },
+        ),
       () => {
-        forget();
+        if (!taking) return;
+        if (redo) strokes.redo();
+        else strokes.undo();
         land.restored();
       },
     );
@@ -917,8 +1078,15 @@ export function create(root: TgpuRoot, land: Land) {
    * and its lowest; one past `BASIN` columns is left out, `over` saying so, as is one the maps hold
    * no land for, which is open.
    */
-  function* basinsAt(x0: number, z0: number, level: number): Generator<void, { basins: Basin[]; over: boolean }> {
+  function* basinsAt(x0: number, z0: number, level: number, read: Read): Generator<void, { basins: Basin[]; over: boolean }> {
     const keyOf = columnKey;
+    const topAt = (x: number, z: number, y: number) => {
+      read[0] = Math.min(read[0], x);
+      read[2] = Math.min(read[2], z);
+      read[3] = Math.max(read[3], x + 1);
+      read[5] = Math.max(read[5], z + 1);
+      return reads.topAt(x, z, y);
+    };
     const seen = new Set<number>();
     const basins: Basin[] = [];
     let popped = 0;
@@ -959,6 +1127,7 @@ export function create(root: TgpuRoot, land: Land) {
    * once a search for one ends.
    */
   function fillTo({ target }: Tick) {
+    sync();
     const [x, , z] = openOf(target);
     const level = levelOf(target);
     if (answer?.key !== `${x},${z},${level}`) answer = searching(x, z, level);
@@ -987,7 +1156,7 @@ export function create(root: TgpuRoot, land: Land) {
       while (reach < 3 && [...disc(reach + 1)].every(([dx, dz]) => columns.has(keyOf(x + dx, z + dz)))) reach++;
       // One pour fills up to the level and one draws down to it, so the water sloshing past it either way comes back
       const streams = [FILL.rate, -FILL.rate].flatMap((rate) => land.stream(x + 0.5, z + 0.5, { seconds: FILL.seconds, reach, water: rate, y: ground + 0.5, top: level }) ?? []);
-      if (streams.length) fills.push({ columns, level, streams, age: 0 });
+      if (streams.length) fills.push({ columns, level, streams });
       started += streams.length;
     }
     filled = started ? `${found.columns} columns` : 'too many pours';
@@ -1002,25 +1171,29 @@ export function create(root: TgpuRoot, land: Land) {
   return {
     /**
      * Runs the search a fill's press waits on, while no land tick is queued, and pours once it
-     * ends. Ends each fill whose basin stands at its level in every column the CPU knows the water
-     * of, or that ran its time, looking twice a second while any runs.
+     * ends. Ends a granted fill when the sampled basin reaches its level or its streams end.
      */
     settle(dt: number) {
+      sync();
       if (pressed() && (stroke.is === 'idle' || stroke.queued === 0)) advance();
       if (fills.length === 0) return;
-      for (const fill of fills) fill.age += dt;
       if ((looked += dt) < FILL.every) return;
       looked = 0;
       for (let n = fills.length - 1; n >= 0; n--) {
-        const { columns, level, age } = fills[n]!;
+        const { columns, level, streams } = fills[n]!;
+        if (streams.every((stream) => stream.state.kind === 'ended')) {
+          end(n);
+          continue;
+        }
+        if (streams.some((stream) => stream.state.kind === 'blocked')) continue;
         let [known, off] = [0, 0];
         for (const [x, z, ground] of columns.values()) {
-          const water = land.waterAt(x, z);
+          const water = land.waterAt(x, z, ground);
           if (water === undefined) continue;
           known++;
           off = Math.max(off, Math.abs(ground + water - level));
         }
-        if (age >= FILL.seconds || (known > 0 && off < FILL.near)) end(n);
+        if (known === columns.size && off < FILL.near) end(n);
       }
     },
 
@@ -1057,7 +1230,7 @@ export function create(root: TgpuRoot, land: Land) {
         ghost.plan(preview.plan);
       } else if (preview.at === 'none' || preview.answer.is !== 'closed') ghost.plan(undefined);
       if (preview.at !== 'live') return;
-      ghost.mirror(blocks.bricks.brick, blocks.corner);
+      ghost.mirror(blocks.bricks, blocks.corner);
       ghost.record(frame);
     },
     /** How many faces the ghost last drew, and the faces, read back: for tests and timing. */
@@ -1145,6 +1318,7 @@ export function create(root: TgpuRoot, land: Land) {
         if (!pressed()) answer = undefined;
       }
       edit = undefined;
+      keeping = undefined;
       stream?.stop();
       stream = undefined;
     },
@@ -1196,49 +1370,56 @@ export function create(root: TgpuRoot, land: Land) {
 
     /**
      * Applies a tick of the stroke that runs, or starts one: its shapes are made and go in after
-     * the shapes before them, and the bricks they reach are copied first, for undo.
+     * the shapes before them, and undo keeps the cells they change as the journal tells them. Says
+     * whether the land took the tick.
      */
-    apply(tick: Tick) {
-      if (tick.brush === 'water') return pourOn(tick);
-      if (tick.brush === 'fill') return fillTo(tick);
-      if (land.refused()) return;
+    apply(tick: Tick): boolean {
+      if (tick.brush === 'water') return (pourOn(tick), true);
+      if (tick.brush === 'fill') return (fillTo(tick), true);
+      if (land.refused()) return false;
       const brush = BRUSHES.find((each) => each.name === tick.brush);
-      if (!brush) return;
-      if (!edit) {
-        edit = { land, columns: columnsOf(meet), before: new Map(), after: undefined, ticks: 0 };
-        edits++;
-        strokes.push(edit);
+      if (!brush) return false;
+      if (!edit || !keeping) {
+        edit = { land, columns: columnsOf(meet), ticks: 0 };
+        keeping = { stroke: ++edits, bricks: new Map(), queued: 0 };
       }
       const into = edit;
+      const kept = keeping;
+      kept.queued++;
+      unsettled.add(kept);
       queue(
-        (function* () {
-          const shapes = yield* brush.shapes(tick, into);
-          into.ticks++;
-          yield* keep(into, shapes);
-          return shapes;
-        })(),
+        ({ told, then }) =>
+          blocks.stamp(
+            (function* () {
+              const shapes = yield* brush.shapes(tick, into);
+              into.ticks++;
+              return shapes;
+            })(),
+            then,
+            { source: { cause: 'tick', edit: 0, stroke: kept.stroke }, told },
+          ),
         () => {
-          forget();
-          land.changed();
+          // A stroke joins the history once its first tick goes in
+          if (strokes.last !== kept) strokes.push(kept);
+        },
+        () => {
+          if (--kept.queued === 0) unsettled.delete(kept);
         },
       );
+      return true;
     },
 
     /** Takes back the last stroke kept, if any, and says whether there was one. Water is not taken back. */
     undo() {
       this.lift();
-      const undone = strokes.undo();
-      if (!undone) return false;
-      putBack(() => {
-        undone.after = [...undone.before.values()].map(([bx, by, bz]) => [bx, by, bz, blocks.brickAt(bx, by, bz)] as const);
-        return undone.before.values();
-      });
+      if (!strokes.undoable && unsettled.size === 0) return false;
+      putBack(false);
       return true;
     },
 
-    /** Whether a land stroke can be taken back, or done again. */
+    /** Whether a land stroke can be taken back, a stroke still queued too, or done again. */
     get undoable() {
-      return strokes.undoable;
+      return strokes.undoable || unsettled.size > 0;
     },
     get redoable() {
       return strokes.redoable;
@@ -1255,9 +1436,8 @@ export function create(root: TgpuRoot, land: Land) {
     /** Does the last stroke undone again, if any, and says whether there was one. */
     redo() {
       this.lift();
-      const redone = strokes.redo();
-      if (!redone) return false;
-      putBack(() => redone.after!);
+      if (!strokes.redoable) return false;
+      putBack(true);
       return true;
     },
 
@@ -1317,6 +1497,8 @@ export function create(root: TgpuRoot, land: Land) {
     /** Frees the ghost's buffers. */
     destroy() {
       ghost.destroy();
+      journal.close();
+      blocks.bricks.keep(undefined);
     },
   };
 }

@@ -37,8 +37,8 @@ it('plays on without heavy effects that failed to compile, and digs', async () =
   const { loam, run, tell, stop, lose } = await failingScene('Mushroom');
   expect([loam.rows.heavy.now.state, loam.rows.edits.now.state]).toEqual(['failed', 'ready']);
   run(4);
-  loam.dig();
-  loam.throwBig();
+  loam.use('dig');
+  loam.use('big');
   run(4);
   expect(tell).not.toHaveBeenCalledWith('The land is still getting ready');
   expect([stop.mock.calls.length, lose.mock.calls.length]).toEqual([0, 0]);

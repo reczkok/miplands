@@ -48,7 +48,7 @@ it('agrees on a weak raise that ends on a half cell', async () => {
   // A column at 100 raised at the centre of a ring of 6 at strength 0.1: the first tick a whole
   // cell, then ten of a twentieth each, which the dither's even spread takes to 101.5, a cell up
   const columns = columnsOf(() => ({ cells: 100, top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, before: new Map(), after: undefined, ticks: 0 };
+  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 0 };
   const raise = BRUSHES.find((brush) => brush.name === 'raise')!;
   const tick: Tick = { brush: 'raise', target: { x: 0, y: 99, z: 0, nx: 0, ny: 1, nz: 0 }, radius: 6, strength: 0.1, inverse: false, kind: Kind.stone };
   const plans = Array.from({ length: 11 }, (_, n) => planOf([tick], [0, 0, 0, 0, 0, 0], n));

@@ -1,11 +1,13 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import type { Session } from '../src/session.ts';
-import { replay } from './replay.ts';
-import { savePng, stage } from './shoot.ts';
+import { replay, storeHash } from './replay.ts';
+import { outputPath, savePng, stage } from './shoot.ts';
 
 // Replays a session file on dawn.node: `SESSION=<file>`, with `AT=12,20` seconds into the
 // recording to save frames as shots/generated/<TAG>-<seconds>s.png. `SCALE` shrinks the page's size.
+// Its notes go to shots/generated/<TAG>.txt, ending with a hash of the brick store, which
+// replaying the same file again gives again.
 
 it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
   const session = JSON.parse(readFileSync(process.env.SESSION!, 'utf8')) as Session;
@@ -23,6 +25,8 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
     savePng(`${tag}-${at[due]}s`, w, h, await shot.pixels());
     at.splice(due, 1);
   });
-  for (const note of notes) console.log(note);
+  for (let n = 0; n < 900 && shot.loam.blocks.working; n++) await shot.run(1);
+  notes.push(`bricks ${storeHash(shot.loam.blocks.bricks)} at revision ${shot.loam.blocks.bricks.revision}`);
+  writeFileSync(outputPath(`${tag}.txt`), notes.join('\n'));
   shot.destroy();
 }, 3_600_000);

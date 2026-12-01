@@ -22,7 +22,7 @@ it('lays a big crater as its cells', async () => {
   for (let dz = -REACH; dz <= REACH; dz++) for (let dx = -REACH; dx <= REACH; dx++) before.set(dz * 1000 + dx, loam.blocks.ground(x + dx, z + dz));
   pin([x, ground + 45, z]);
   player.face(player.yaw, -Math.PI / 2 + 0.01);
-  loam.throwBig();
+  loam.use('big');
   for (let n = 0; n < 400; n++) {
     pin(over);
     await shot.run(1);

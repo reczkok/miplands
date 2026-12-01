@@ -1,3 +1,4 @@
+import type { Box } from './bricks.ts';
 import { Kind, SEA } from './cells.ts';
 import type { Terrain } from './terrain.ts';
 
@@ -37,21 +38,25 @@ export const rolls = (x: number, z: number, salt = 0) => {
 
 /**
  * Creates the air over the land: wind lifting off the slopes that face it, and warm columns over
- * dry rock and ash, strongest at noon. `surfaceAt` reads the land once it is known; `sun` says
- * how strongly the sun warms the ground, from 0 at night to 1.
+ * dry rock and ash, strongest at noon. `surfaceAt` reads the land once it is known, at the maps'
+ * `mapsRevision`; `sun` says how strongly the sun warms the ground, from 0 at night to 1.
  */
-export function create({ surfaceAt, heightAt }: Pick<Terrain, 'surfaceAt' | 'heightAt'>, sun: () => number) {
+export function create(land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevision'>, sun: () => number) {
+  const { surfaceAt, heightAt } = land;
+  /** Each square's warm column as last read, or null for none, and the revision the maps must reach before a square the land changed under is read again. */
   const squares = new Map<string, Thermal | null>();
+  const stale = new Map<string, number>();
 
-  /** The warm column of a square, if it has one, once the land under it is known. */
+  /** The warm column of a square, if it has one, once the land under it is known: read again once the maps show a change to it. */
   function thermalOf(x: number, z: number) {
     const key = `${x},${z}`;
     const known = squares.get(key);
-    if (known !== undefined) return known ?? undefined;
+    const until = stale.get(key);
+    if (known !== undefined && (until === undefined || land.mapsRevision < until)) return known ?? undefined;
     const roll = rolls(x, z, 5);
     const at = [x * SQUARE + 50 + roll() * (SQUARE - 100), z * SQUARE + 50 + roll() * (SQUARE - 100)] as const;
     const surface = surfaceAt(at[0], at[1]);
-    if (surface === undefined) return undefined;
+    if (surface === undefined) return known ?? undefined;
     const warmth = surface.height > SEA + 6 ? (WARMTH[surface.kind] ?? 0) : 0;
     // Birds circle over the highest ground around, clear of a slope beside the column
     let base = surface.height;
@@ -59,10 +64,22 @@ export function create({ surfaceAt, heightAt }: Pick<Terrain, 'surfaceAt' | 'hei
     const top = Math.max(base + HEIGHT, CEILING);
     const thermal = warmth > 0 && roll() < 0.75 ? { x: at[0], z: at[1], base, rise: warmth * (0.8 + roll() * 0.4), top } : null;
     squares.set(key, thermal);
+    stale.delete(key);
     return thermal ?? undefined;
   }
 
   return {
+    /** Reads again, once the maps reach `revision`, the squares whose land a change in `box` reached. */
+    forget(box: Box, revision: number) {
+      for (let sz = Math.floor(box[2] / SQUARE); sz <= Math.floor((box[5] - 1) / SQUARE); sz++) {
+        for (let sx = Math.floor(box[0] / SQUARE); sx <= Math.floor((box[3] - 1) / SQUARE); sx++) {
+          const key = `${sx},${sz}`;
+          if (squares.has(key)) stale.set(key, Math.max(stale.get(key) ?? revision, revision));
+        }
+      }
+    },
+
+
     /** How fast the air rises at a point, in cells a second, off slopes and warm ground. */
     updraft(x: number, y: number, z: number) {
       const ground = heightAt(x, z);

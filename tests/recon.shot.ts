@@ -378,7 +378,7 @@ it('records the reconstruction benches at each world scale', async () => {
     const before = await sample(shot, BEFORE, () => pin(shot, eye), 1 / 30);
     pin(shot, [target[0]!, target[1]! + 45, target[2]!]);
     loam.player.face(loam.player.yaw, -Math.PI / 2 + 0.01);
-    loam.throwBig();
+    loam.use('big');
     pin(shot, eye);
     look(shot, eye, seen);
     return { before, after: await sample(shot, seconds * 30, () => pin(shot, eye), 1 / 30) };

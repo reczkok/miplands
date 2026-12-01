@@ -1121,12 +1121,12 @@ export function create(
     }),
   });
 
-  /** The wet list of a cell of a level's map, or 0 where it lies wholly in the window, which draws its own. */
+  /** The wet list for a cell whose shelves are not drawn by the live window. */
   const shelvesOf = (level: number, cell: d.v2i) => {
     'use gpu';
     const spacing = d.i32(1) << d.u32(level);
     const corner = d.vec2i(where.$.levels[level].xy) + cell * spacing;
-    if (fluid.inside(corner) && fluid.inside(corner + spacing - 1)) return d.u32(0);
+    if (fluid.ownsShelves(corner) && fluid.ownsShelves(corner + spacing - 1)) return d.u32(0);
     return map.$[WETS + d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x)];
   };
   /**
@@ -1373,9 +1373,12 @@ export function create(
     'use gpu';
     const owned = ownedOf(top);
     const level = d.i32(top.level % LEVELS);
-    if (fluid.inside(d.vec2i(std.floor(owned)))) return true;
+    const column = d.vec2i(std.floor(owned));
     const cell = cellIn(level, owned);
-    if (top.level >= LEVELS) return !(shelfIn(cell, top.near.y + cameras.current.$.position.y).y > -1e8);
+    if (top.level >= LEVELS) {
+      return fluid.ownsShelves(column) || !(shelfIn(cell, top.near.y + cameras.current.$.position.y).y > -1e8);
+    }
+    if (fluid.inside(column)) return true;
     return !wetOf(map.$[WATERS + cell]);
   };
   const drawTops = (pass: Parameters<NonNullable<Parameters<typeof passes.drawing>[0]['draw']>>[0]) => {

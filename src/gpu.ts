@@ -487,10 +487,10 @@ function waitedOn({ pending, finished, created }: Diagnostics) {
   return `Compiled ${finished.length}/${created}${finished.length ? ` · last ${finished.at(-1)!.label}` : ''}`;
 }
 
-/** Lists the session's compiles over the loading screen, four times a second, until it stops or a tap hides them. */
+/** Lists the session's compiles over the loading screen, four times a second, until it stops, a later session takes over or a tap hides them. */
 function show(session: Diagnostics) {
   const update = () => {
-    if (session.stopped) return;
+    if (session !== current || session.stopped) return;
     screen.list(waitedOn(session), describe(session));
     setTimeout(() => screen.showing() && update(), 250);
   };

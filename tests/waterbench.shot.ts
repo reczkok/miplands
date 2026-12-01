@@ -359,7 +359,7 @@ const EVENTS: Event[] = [
         const { player } = shot.loam;
         pin(shot, [target[0]!, target[1]! + 45, target[2]!]);
         player.face(player.yaw, -Math.PI / 2 + 0.01);
-        shot.loam.throwBig();
+        shot.loam.use('big');
         pin(shot, eye);
         const [dx, dy, dz] = [eye[0]! - target[0]!, eye[1]! - target[1]!, eye[2]! - target[2]!];
         player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));

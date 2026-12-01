@@ -99,6 +99,8 @@ export function load(fixed: Partial<Record<Name, unknown>>) {
  * and calls `apply` with the name of each change, once `values` holds it and it is saved. `apply`
  * may return a promise, while which the line says it is applying.
  * `fixed` names the settings the address set and `words` the text for one the page does not offer.
+ * `loaded` gives what the page loaded with where the GPU may hold less than the chosen, as the View
+ * distance: a line tells of it where it differs from the choice.
  * `hints` starts the hints over. A `turn` event on `page` says another group shows. Returns `rate`,
  * which writes the frames a second the game draws in the page's foot.
  */
@@ -108,6 +110,7 @@ export function create(
   values: Values,
   fixed: ReadonlySet<Name>,
   words: Partial<Record<Name, string>>,
+  loaded: Partial<Values>,
   apply: (name: Name) => void | Promise<void>,
   hints: () => void,
 ) {
@@ -170,7 +173,10 @@ export function create(
      */
     let pointed = -1;
     const of = (n: number) => `<b>${setting.words[n]}:</b> ${setting.tells[n]}`;
-    told(line, () => (pointed >= 0 ? of(pointed) : chosen() >= 0 ? of(chosen()) : `<b>${setting.label}:</b> set by the address`));
+    // The choice stays the player's where the GPU holds less, which the page loaded with
+    const held = offered.indexOf(loaded[name] as Values[Name]);
+    const lowered = () => (held >= 0 && held !== chosen() ? `. This GPU holds ${setting.words[held]} at most, which the page loaded with` : '');
+    told(line, () => (pointed >= 0 ? of(pointed) : chosen() >= 0 ? of(chosen()) : `<b>${setting.label}:</b> set by the address`) + lowered());
     const slots = offered.map((_, n) => {
       const slot = document.createElement('button');
       slot.type = 'button';

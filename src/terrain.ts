@@ -194,6 +194,8 @@ export interface Editor {
   readonly listing: boolean;
   /** Whether the land was edited since the last call. */
   changed(): boolean;
+  /** The revision of the bricks every level's map has had laid over it, as of the last upload. */
+  readonly laid: number;
   /**
    * Uploads the changes the volume and maps lack, writing what they are into `counts`: for each
    * level that `moved`, its map holds the columns of the rectangle `kept` gives, from x and y to z
@@ -240,8 +242,6 @@ export interface Editor {
   claim(bx: number, bz: number): number;
   /** Takes the water the window wrote into the tile's slot as the tile's, for the maps to lay. */
   watered(bx: number, bz: number): void;
-  /** Whether another edit can ask for room after the window's share. */
-  readonly roomy: boolean;
   /** Laying edits over the maps, which `later` compiles: until it is ready an edit reaches the volume alone. */
   readonly edits: Row;
   /**
@@ -944,9 +944,20 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   /** The columns edits patched in each level's map, in world columns, since the last read was asked for and since the last one came: their tiles work out again. */
   const patchedAsked = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
   const patched = Array.from({ length: LEVELS }, () => [Infinity, Infinity, -Infinity, -Infinity]);
-  /** Each level's corner when its columns were read, and when they were asked for. */
+  /** Each level's corner when its columns were read. */
   const farCorners = Array.from({ length: LEVELS }, () => [0, 0]);
-  const farAsked = Array.from({ length: LEVELS }, () => [0, 0]);
+  /**
+   * What each frame since a read was asked for copied out, by the frame's index: each level's
+   * corner and the revision of the bricks laid over the maps. A read takes those of the frame its
+   * copy was made in, whichever frame asked for it.
+   */
+  const copied = new Map<number, { readonly corners: readonly (readonly [number, number])[]; readonly revision: number }>();
+  /** The frame the last read was asked for in and the revision laid then, and the frame the last copy read was made in. */
+  let askedFrame = -1;
+  let askedRevision = 0;
+  let readFrame = -1;
+  /** The revision of the bricks the columns read last were laid over. */
+  let farRevision = 0;
 
   /** The centre of each level, in world columns: it moves when the eye strays from it. */
   const centres = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
@@ -978,6 +989,12 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   let using = 0;
   /** How many times the grounds were raised, which the water's spaces follow. */
   let raised = 0;
+
+  /** Copies the maps out if a read was asked for, noting what the frame copies: a copy asked for and not yet read is made in this frame or a later one. */
+  function capture(frame: Frame) {
+    if (askedFrame > readFrame) copied.set(frame.index, { corners: origins.map(({ x, y }) => [x, y] as const), revision: editor?.laid ?? 0 });
+    far.capture(frame);
+  }
 
   /**
    * Works out a level's tile tops from the columns read last, its corner at `left, back` and its
@@ -1310,6 +1327,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     fieldIn,
     /** Each volume column's ground under any tree, by its place in the volume. */
     grounds,
+    /** The revision of the bricks the maps the CPU reads were laid over: an edit after it may not show in `surfaceAt`, `heightAt` and `landAt` yet. */
+    get mapsRevision() {
+      return farRevision;
+    },
+
     /** How many frames raised the grounds so far: the volume filled again or was edited. */
     get raised() {
       return raised;
@@ -1331,10 +1353,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const columns = far.take();
       if (columns) {
         farColumns = columns;
-        for (let level = 0; level < LEVELS; level++) {
-          farCorners[level]![0] = farAsked[level]![0]!;
-          farCorners[level]![1] = farAsked[level]![1]!;
-        }
+        const copy = copied.get(far.latestFrame)!;
+        copy.corners.forEach(([x, z], level) => farCorners[level]!.splice(0, 2, x, z));
+        farRevision = copy.revision;
+        readFrame = far.latestFrame;
+        for (const frame of copied.keys()) if (frame <= readFrame) copied.delete(frame);
         untiled = (1 << LEVELS) - 1;
         refilled |= refilledAsked;
         refilledAsked = 0;
@@ -1362,7 +1385,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const edited = editor?.changed() ?? false;
       if (moved === 0 && !shifted && !edited && !burns) {
         editor?.capture(frame);
-        far.capture(frame);
+        capture(frame);
         return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, patched: false, scrolled: 0, touched: untouched, burnt: 0 };
       }
 
@@ -1407,11 +1430,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       pass.end();
       editor?.capture(frame);
       // The CPU's copy follows the maps as they move and as edits are laid over them
-      if (moved || counts.patches || burnt) {
+      // and as the edits laid over them come to a revision no read has had
+      const laid = editor?.laid ?? 0;
+      if (moved || counts.patches || burnt || laid > askedRevision) {
         for (let level = 0; level < LEVELS; level++) {
           const [origin, redo, asked] = [origins[level]!, redone[level]!, patchedAsked[level]!];
-          farAsked[level]![0] = origin.x;
-          farAsked[level]![1] = origin.y;
           for (const rect of [counts.patches ? redo : undefined, (burnt >> level) & 1 ? burned[level]! : undefined]) {
             if (!rect || rect.x >= rect.z || rect.y >= rect.w) continue;
             const [x0, z0, x1, z1] = [origin.x + (rect.x << level), origin.y + (rect.y << level), origin.x + (rect.z << level), origin.y + (rect.w << level)];
@@ -1420,8 +1443,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         }
         refilledAsked |= whole;
         far.request();
+        askedFrame = frame.index;
+        askedRevision = laid;
       }
-      far.capture(frame);
+      capture(frame);
 
       // A ring is stale when its level moved. A patched map or a shape that landed lists none again
       // whole: the lays that lay the edits over the columns filled again list their rings' tiles
@@ -1476,10 +1501,6 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     },
     get edited() {
       return editor?.edited ?? [];
-    },
-    /** Whether the pools have room for the water of another edit; edits are refused once they have not. */
-    get roomy() {
-      return editor?.roomy ?? true;
     },
     /** Whether edits lay over the maps yet; the player's are refused until they do. */
     get laying() {

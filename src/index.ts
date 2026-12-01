@@ -10,7 +10,7 @@ import * as rowsOf from './rows.ts';
 import { KINDS, patterns } from './cubes.ts';
 import { loading, negotiated } from './loading.ts';
 import { paced } from './pace.ts';
-import { createScene, type Loam, QUALITY } from './scene.ts';
+import { createScene, type Loam, QUALITY, type Verb } from './scene.ts';
 import * as sessionOf from './session.ts';
 import { BRUSH_NAMES, inverseOf, toolOf } from './tools.ts';
 import * as touchOf from './touch.ts';
@@ -74,9 +74,8 @@ const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
   puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
 };
+/** The player's settings, the View distance and Water step as chosen: the page loads with them as far as the adapter's limits hold, `VIEW` and `WATER`. */
 const settings = optionsOf.load(fixed);
-// The settings show the reach the page runs at, which the adapter's limits may have lowered from the saved
-Object.assign(settings, { view: VIEW, water: WATER });
 let fps = settings.fps;
 /** How many times smaller per side the world is drawn than shown. */
 const smallerOf = (preset: (typeof QUALITY)[keyof typeof QUALITY]) => preset.upscale / ('share' in preset ? preset.share : 1);
@@ -180,8 +179,8 @@ const strengths = wheelOf.create();
 let world: Loam | undefined;
 /**
  * What a world built again after a lost device keeps of the last: where the player stood and
- * faced, how they moved, the hour and its pace, the block and the brush in hand. The water starts
- * fresh. Block edits come back once dive ②'s edit journal lands: its replay into the new world
+ * faced, how they moved, the hour and its pace, the block and the brush in hand, and the wisps
+ * caught. The water starts fresh. Block edits come back once dive ②'s edit journal lands: its replay into the new world
  * belongs beside where this is restored, in `attach`.
  */
 let kept:
@@ -193,6 +192,7 @@ let kept:
       readonly hastened: number;
       readonly kind: number;
       readonly brush: { readonly on: boolean; readonly name: string; readonly radius: number; readonly strength: number };
+      readonly caught: readonly string[];
     }
   | undefined;
 
@@ -208,6 +208,7 @@ const fit = () => {
   settings,
   new Set((Object.keys(fixed) as optionsOf.Name[]).filter((name) => fixed[name] !== undefined)),
   { world: `${Math.round(settings.world * 100)}%`, budget: settings.budget ? `${settings.budget} ms` : 'Off', fps: settings.fps ? String(settings.fps) : 'Max' },
+  { view: VIEW, water: WATER },
   (name) => {
     // Without a world, as one is built again, the next takes the settings as they are
     if (name === 'quality') {
@@ -278,8 +279,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         });
         const lift = () => {
           if (!brushes.stroking) return;
-          recorder.act('lift');
           brushes.lift();
+          recorder.command({ command: 'lift' });
         };
         // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
         scene.pace = Number(query.get('speed') ?? 1) || 1;
@@ -304,10 +305,6 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
           KeyF: ['toggleFlying', () => player.toggleFlying()],
           KeyT: ['skip', () => ui.tell(scene.day.skip())],
-          KeyG: ['throwCharge', () => scene.throwCharge()],
-          KeyB: ['setCharge', () => scene.setCharge()],
-          KeyM: ['throwBig', () => scene.throwBig()],
-          KeyQ: ['raise', () => scene.raise()],
           KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn ${Math.round(100 / upscale)}%`)],
           KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
           KeyL: ['toggleLevels', () => scene.toggleLevels()],
@@ -318,6 +315,15 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             ui.tell(brushes.toggle() ? named(brushes.brush) : 'Blocks');
             held();
           }],
+        };
+        /** The keys that give a command on the world, by the verb each gives. */
+        const commands: Record<string, Verb | undefined> = { KeyG: 'throw', KeyB: 'set', KeyM: 'big', KeyQ: 'heap' };
+        /** Does a verb where the player aims and records it, and says whether the world accepted it. */
+        const give = (verb: Verb) => {
+          gpu.did(verb);
+          const done = scene.use(verb);
+          if (done) recorder.command(done);
+          return !!done;
         };
         pace = (to) => {
           player.setPace(to);
@@ -335,13 +341,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             brushes.press(inverseOf(brushes.brush, inverse));
             return false;
           }
-          gpu.did(inverse ? 'place' : 'dig');
-          recorder.act(inverse ? 'place' : 'dig');
-          // Only a dig or a place at a cell in reach counts as tried
-          const reached = player.aim.found;
-          if (inverse) scene.place();
-          else scene.dig();
-          if (reached) used(inverse ? 'place' : 'dig');
+          // Only a dig or a place the world accepted counts as tried
+          if (give(inverse ? 'place' : 'dig')) used(inverse ? 'place' : 'dig');
           return true;
         };
         /** What a key does as it goes down, from the keyboard or a thumb. */
@@ -359,8 +360,10 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             gpu.did(act);
             run();
           }
+          const given = commands[code];
+          const accepted = given !== undefined && give(given);
           const verb = VERBS[code];
-          if (verb && (verb !== 'brushes' || brushes.on)) used(verb);
+          if (verb && (verb !== 'brushes' || brushes.on) && (given === undefined || accepted)) used(verb);
           // R takes the water brush, and from it the fill
           if (code === 'KeyR') {
             lift();
@@ -384,8 +387,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           // Undo takes back land strokes only, and says so, never a pour
           if (brushes.on && code === 'KeyZ') {
             lift();
-            recorder.act(shift ? 'redo' : 'undo');
             const done = shift ? brushes.redo() : brushes.undo();
+            if (done) recorder.command({ command: shift ? 'redo' : 'undo' });
             ui.tell(done ? (shift ? 'Land stroke redone' : 'Land stroke undone') : shift ? 'No land stroke to redo' : 'No land stroke to undo');
           }
         };
@@ -570,7 +573,10 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
 
         // A world built again takes the last one's place, moves, hour and tool
         if (kept) {
-          const { flying, pace: flown, hour, hastened, kind, brush } = kept;
+          const { flying, pace: flown, hour, hastened, kind, brush, caught } = kept;
+          // Told of already, the wisps caught stay caught
+          scene.wisps.recall(caught);
+          wisps = scene.wisps.found;
           if (player.flying !== flying) player.toggleFlying();
           player.setPace(flown);
           scene.day.hour = hour;
@@ -606,6 +612,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
               hastened: scene.pace,
               kind: scene.selected,
               brush: { on: brushes.on, name: brushes.brush, radius: brushes.radius, strength: brushes.strength },
+              caught: [...scene.wisps.caught],
             };
             abort.abort();
             thumbs?.destroy();
@@ -685,8 +692,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         if (brushes.on) {
           // A spring or a drain stands one at a time, so the brushes lay stone for them
           for (const tick of brushes.ticks(frame.dt, laidOf(scene.selected))) {
-            session!.act('brush', undefined, tick);
-            brushes.apply(tick);
+            if (brushes.apply(tick)) session!.command({ command: 'tick', tick });
           }
         }
         if (session!.on) {

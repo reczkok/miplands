@@ -1,5 +1,5 @@
 import * as bricksOf from './bricks.ts';
-import { answerOf, CELLS, LEAVE, lutOf, Mode, ruleOf, SIDE } from './bricks.ts';
+import { answerOf, type BrickReplacement, brickKey, CELLS, type Delta, LEAVE, lutOf, Mode, NOBODY, type OpeningReplacement, ruleOf, SIDE, type Source } from './bricks.ts';
 import { BEDROCK, CEILING, Kind, LEVEL, STOREYS, VOLUME, woody } from './cells.ts';
 
 export { Mode } from './bricks.ts';
@@ -40,6 +40,77 @@ function outside(a: Box, b: Box): Box[] {
   return parts.filter((part) => part[0] < part[3] && part[1] < part[4] && part[2] < part[5]);
 }
 
+/** A cell and the kind to put in it. */
+export type Cell = readonly [x: number, y: number, z: number, kind: number];
+
+/** Cells of a brick, by their place in it, and the rules to set them to, as an undo sets them. */
+export type Rewrite = readonly [bx: number, by: number, bz: number, cells: Uint16Array, rules: Uint16Array];
+
+/**
+ * An edit as the water is asked to admit it, before any of it goes in: the revision it was made
+ * over, and the bricks and tiles' openings it would leave where it changes them.
+ */
+export interface EditDraft {
+  readonly revision: number;
+  readonly bricks: readonly BrickReplacement[];
+  readonly openings: readonly OpeningReplacement[];
+}
+
+/**
+ * The water's answer to an edit's draft: granted, with the pages it holds for it until `commit`
+ * spends them as the edit goes in or `cancel` gives them back; waiting for records room, which
+ * leaves the land as it is; or refused whole, the window's listing past its spaces.
+ */
+export type EditAdmission =
+  | { readonly kind: 'granted'; readonly pages: number; commit(): void; cancel(): void }
+  | { readonly kind: 'waiting'; readonly reason: 'records-room' }
+  | { readonly kind: 'refused'; readonly reason: 'window-spaces' };
+
+/** The point every edit asks before any of it goes in. */
+export type Admission = (draft: EditDraft) => Promise<EditAdmission>;
+
+/**
+ * The answers an edit hears besides going in: it waits for room, or is refused whole, by the water
+ * or because the player asked for another while it waited.
+ */
+export type Unadmitted = Exclude<EditAdmission, { kind: 'granted' }> | { readonly kind: 'refused'; readonly reason: 'superseded' };
+
+/** The changes the world makes of itself, which no command of the player's supersedes. */
+const WORLD: ReadonlySet<Source['cause']> = new Set(['reaction', 'fell', 'sweep']);
+
+/**
+ * An edit waiting to go in: its steps, who asked for it, whether its admission is being asked and
+ * the answer once it came, whether it has waited for room, whether it was dropped while asked, and
+ * whether it is in the bricks, the volume following.
+ */
+interface Job {
+  readonly steps: Generator<Step, unknown, EditAdmission | undefined>;
+  readonly asked: Asked<never>;
+  asking: boolean;
+  answer: EditAdmission | undefined;
+  waited: boolean;
+  dropped: boolean;
+  installed: boolean;
+}
+
+/**
+ * Who asks for an edit, and what they hear of it: `source` for the journal; `told` when it first
+ * waits for room and when it is refused, which ends it; `then` once it is in.
+ */
+export interface Asked<T = void> {
+  readonly source?: Source;
+  told?(answer: Unadmitted): void;
+  then?(done: T): void;
+}
+
+/**
+ * A step an edit yields to the work that runs it: a batch done, a wait for the next frame, its
+ * draft's admission asked for, or the edit put in the bricks, which nothing drops after.
+ */
+const HOLD = Symbol('hold');
+const INSTALLED = Symbol('installed');
+type Step = void | typeof HOLD | typeof INSTALLED | Promise<EditAdmission>;
+
 export const stampIndex = (x: number, y: number, z: number, width: number, depth: number) => x + width * (z + depth * y);
 
 /** Whether a shape marks the cell `x, y, z` of its box, counted from its least corner. */
@@ -57,41 +128,40 @@ export function eachMarked(shape: Shape, visit: (x: number, y: number, z: number
 }
 
 const REACH = 2 ** 20;
-const cellKey = (x: number, y: number, z: number) => ((x + REACH) * (2 * REACH) + z + REACH) * CEILING + y;
 /** The highest cell edited is kept for square chunks of this many columns. */
 const CHUNK = 128;
 const chunkKey = (x: number, z: number) => (Math.floor(x / CHUNK) + REACH) * 2 * REACH + Math.floor(z / CHUNK) + REACH;
 
-type Edit = [x: number, y: number, z: number, kind: number];
-
 /**
  * Creates the CPU's view of the cells near the player: the voxel volume as the GPU generated it,
  * with the rules of the edits' bricks laid over it, and the land's height at a column from
- * `landAt`, the levels' maps as last read, where the volume does not reach it. The bricks are kept for the session; the cells set
- * since the last hand-over go to the GPU as words to patch too, so it shows them before it lays
- * the bricks again. Shapes go in a step at a time over the frames, as `work` gives them time.
+ * `landAt`, the levels' maps as last read, where the volume does not reach it. The bricks are kept
+ * for the session, and every change to them goes into their journal. Shapes go in a step at a time
+ * over the frames, as `work` gives them time.
  */
-export function create(landAt: (x: number, z: number) => number | undefined = () => undefined) {
+export function create(landAt: (x: number, z: number) => number | undefined = () => undefined, admit?: Admission) {
   const bricks = bricksOf.create();
-  /** The cells set since the GPU last took them. */
-  const freshEdits = new Map<number, Edit>();
   /** The top of the highest cell set or shaped in each chunk, for `raisedWithin`. */
   const raised = new Map<number, number>();
   /** How many volumes the blocks took from the GPU. */
   let adopted = 0;
-  /** The shapes waiting to go in, each a step at a time. */
-  const jobs: Generator<void, void>[] = [];
-  /** Whether a shape went in since the GPU last laid the bricks. */
-  let landed = false;
-  /** Who hears where the cells changed, as a box of columns from x0, z0 up to x1, z1, once they are in. */
-  const hearers = new Set<(x0: number, z0: number, x1: number, z1: number) => void>();
+  /** The edits waiting to go in, in order, each a step at a time, and the one whose step runs now. */
+  let jobs: Job[] = [];
+  let running: Job | undefined;
+  /** The changes of the edit put in last, and how many of them the volume has taken. */
+  let behind: readonly Delta[] = [];
+  let taken = 0;
+  /**
+   * The milliseconds of work left to the frame: `work` gives them, and the edits' steps spend them
+   * there, in an edit queued while none waits, and in the microtasks their admissions settle in.
+   */
+  let left = 0;
   /** A brick's cells a shape marks, by their place in it. */
   const marked = new Uint16Array(CELLS);
   let voxels: Uint8Array | undefined;
   let cornerX = 0;
   let cornerZ = 0;
   let floor = 0;
-  let stale = false;
   /** Whether the next volume from the GPU is taken whole, the bricks laid over all of it, as after bricks were put back. */
   let renew = false;
   /** Each column's top as `ground` found it, or -1 until it is asked for again. */
@@ -117,10 +187,6 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     return voxels[voxelOf(x, y, z)]!;
   }
 
-  function put(x: number, y: number, z: number, kind: number) {
-    if (voxels && within(x, y, z)) voxels[voxelOf(x, y, z)] = kind;
-  }
-
   /** The place of a cell in the volume, which must hold it. */
   const voxelOf = (x: number, y: number, z: number) => x - cornerX + VOLUME * (z - cornerZ + VOLUME * (y - floor));
 
@@ -128,28 +194,27 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   const grownAt = (kind: number, x: number, y: number, z: number) => woody(kind) && answerOf(bricks.ruleAt(x, y, z), kind) === LEAVE;
 
   /**
-   * Lays shapes' rules into the bricks and the volume a brick a step, so the two never differ
-   * between steps, a tile at a time from the middle out: each shape in order over the tile's
-   * bricks, an open shape then opening the columns it marks at its top. A tile so changes over a
-   * frame or two, not once for every layer of bricks.
+   * Lays shapes' rules into a draft's bricks a brick a step, a tile at a time from the middle out:
+   * each shape in order over the tile's bricks, an open shape then opening the columns it marks at
+   * its top.
    */
-  function* laying(shapes: readonly Shape[]) {
+  function* laying(shapes: readonly Shape[], source: Source, draft: Draft) {
     const [x0, z0] = [0, 2].map((axis) => Math.min(...shapes.map(({ min }) => Math.floor(min[axis]! / SIDE)))) as [number, number];
     const [x1, z1] = [0, 2].map((axis) => Math.max(...shapes.map(({ min, size }) => Math.ceil((min[axis]! + size[axis]!) / SIDE)))) as [number, number];
     const tiles: [number, number][] = [];
     for (let bz = z0; bz < z1; bz++) for (let bx = x0; bx < x1; bx++) tiles.push([bx, bz]);
     const [cx, cz] = [(x0 + x1 - 1) / 2, (z0 + z1 - 1) / 2];
     tiles.sort(([ax, az], [bx, bz]) => Math.hypot(ax - cx, az - cz) - Math.hypot(bx - cx, bz - cz));
-    for (const [bx, bz] of tiles) for (const shape of shapes) yield* layingTile(shape, bx, bz);
+    for (const [bx, bz] of tiles) for (const shape of shapes) yield* layingTile(shape, bx, bz, source, draft);
   }
 
-  /** Lays a shape's rule into one tile's bricks, from the lowest, then opens the columns an open shape marks there. */
-  function* layingTile(shape: Shape, bx: number, bz: number) {
+  /** Lays a shape's rule into one tile of a draft's bricks, from the lowest, then opens the columns an open shape marks there. */
+  function* layingTile(shape: Shape, bx: number, bz: number, source: Source, draft: Draft) {
+    const store = draft.bricks;
     const [sx, sy, sz] = shape.size;
     const [mx, my, mz] = shape.min;
     if (bx * SIDE >= mx + sx || (bx + 1) * SIDE <= mx || bz * SIDE >= mz + sz || (bz + 1) * SIDE <= mz) return;
     const rule = ruleOf(shape.kind, shape.mode);
-    const lut = lutOf(rule);
     const [y0, y1] = [Math.max(my, BEDROCK), Math.min(my + sy, CEILING)];
     const [xs, xe, zs, ze] = [Math.max(mx, bx * SIDE), Math.min(mx + sx, (bx + 1) * SIDE), Math.max(mz, bz * SIDE), Math.min(mz + sz, (bz + 1) * SIDE)];
     for (let by = Math.floor(y0 / SIDE); by * SIDE < y1; by++) {
@@ -159,12 +224,11 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
           for (let x = xs; x < xe; x++) {
             if (!marks(shape, x - mx, y - my, z - mz)) continue;
             marked[count++] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
-            if (voxels && within(x, y, z)) voxels[voxelOf(x, y, z)] = lut[voxels[voxelOf(x, y, z)]!]!;
           }
         }
       }
-      bricks.lay(bx, by, bz, marked, count, rule);
-      forget(bx * SIDE, bz * SIDE, (bx + 1) * SIDE, (bz + 1) * SIDE);
+      draft.seed(bx, by, bz);
+      store.lay(bx, by, bz, marked, count, rule, source);
       if (count) yield;
     }
     if (shape.mode !== Mode.open) return;
@@ -174,12 +238,246 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       for (let x = xs; x < xe; x++) {
         if (!marks(shape, x - mx, sy - 1, z - mz)) continue;
         from[x - bx * SIDE + SIDE * (z - bz * SIDE)] = roof;
-        if (voxels && inside(x - cornerX, z - cornerZ)) for (let y = Math.max(roof, floor); y < floor + STOREYS; y++) voxels[voxelOf(x, y, z)] = Kind.air;
       }
     }
-    bricks.open(bx, bz, from);
-    forget(bx * SIDE, bz * SIDE, (bx + 1) * SIDE, (bz + 1) * SIDE);
+    draft.seedTile(bx, bz);
+    store.open(bx, bz, from, source);
     yield;
+  }
+
+  /**
+   * A draft of an edit: copies of the bricks it reaches, and the openings of their tiles, taken as
+   * it first reaches each, to lay over without changing the land; the changes it lays, read from
+   * its own journal; and what it would leave.
+   */
+  function draftOf() {
+    const revision = bricks.revision;
+    const store = bricksOf.create();
+    store.keep(bricks.kept);
+    const journal = store.reader();
+    const seeded = new Set<number>();
+    const reached: [number, number, number][] = [];
+    const seed = (bx: number, by: number, bz: number) => {
+      const key = brickKey(bx, by, bz);
+      if (seeded.has(key)) return;
+      seeded.add(key);
+      reached.push([bx, by, bz]);
+      store.seed(bx, by, bz, bricks.brick(bx, by, bz), bricks.tile(bx, bz)?.open);
+    };
+    const changed = () => reached.filter(([bx, by, bz]) => store.changedAt(bx, by, bz) > 0);
+    return {
+      bricks: store,
+      seed,
+      /** Takes every brick of a tile and its opening, which an opening changes. */
+      seedTile(bx: number, bz: number) {
+        seed(bx, -1, bz);
+        bricks.tile(bx, bz)?.bricks.forEach((_, by) => seed(bx, by, bz));
+      },
+      /** The edit as the water is asked to admit it, copies of what it would leave. */
+      asked(): EditDraft {
+        const reaches = changed();
+        return {
+          revision,
+          bricks: reaches.filter(([, by]) => by >= 0).map(([bx, by, bz]) => [bx, by, bz, bricksOf.copyOf(store.brick(bx, by, bz))] as const),
+          openings: reaches.filter(([, by]) => by < 0).map(([bx, , bz]) => [bx, bz, store.tile(bx, bz)!.open!.slice()] as const),
+        };
+      },
+      /** The changes laid, in order, and the bricks and openings they leave, to put in. */
+      staged() {
+        const deltas: Delta[] = [];
+        journal.take((laid) => void deltas.push(...laid));
+        const reaches = changed();
+        return {
+          deltas,
+          bricks: reaches.filter(([, by]) => by >= 0).map(([bx, by, bz]) => [bx, by, bz, store.brick(bx, by, bz)] as const),
+          openings: reaches.filter(([, by]) => by < 0).map(([bx, , bz]) => [bx, bz, store.tile(bx, bz)!.open!] as const),
+        };
+      },
+      /** Whether the land changed under the draft since it was begun, so it no longer holds. */
+      moved: () => reached.some(([bx, by, bz]) => bricks.changedAt(bx, by, bz) > revision),
+    };
+  }
+  type Draft = ReturnType<typeof draftOf>;
+
+  /**
+   * An edit's steps: its draft, made over the land as it is, asked of the admission point before
+   * any of it goes in; waiting, the land stays as it is and it asks again a frame later; refused,
+   * none of it goes in; granted, it goes in whole, as one revision. A grant whose draft the land
+   * changed under since is given back and the draft made again. Returns whether it went in.
+   */
+  function* admitted(drafting: (draft: Draft) => Generator<void, void>, asked: Asked<never>): Generator<Step, boolean, EditAdmission | undefined> {
+    let waited = false;
+    for (;;) {
+      const draft = draftOf();
+      yield* drafting(draft);
+      if (!admit) {
+        yield* install(draft);
+        return true;
+      }
+      const asking = draft.asked();
+      let answer = (yield admit(asking))!;
+      while (answer.kind === 'waiting' && !draft.moved()) {
+        if (!waited) asked.told?.(answer);
+        waited = true;
+        yield HOLD;
+        if (draft.moved()) break;
+        answer = (yield admit(asking))!;
+      }
+      if (answer.kind === 'refused') {
+        asked.told?.(answer);
+        return false;
+      }
+      if (answer.kind === 'granted' && !draft.moved()) {
+        answer.commit();
+        yield* install(draft);
+        return true;
+      }
+      if (answer.kind === 'granted') answer.cancel();
+    }
+  }
+
+  /**
+   * Puts a draft's edit into the bricks whole, as one revision; then the volume takes its changes
+   * a brick a step: each rule laid over the cells it changed, each opening's air, a cell set
+   * outright waiting for the next volume the GPU copies out, which the volume then takes whole.
+   * Until it has, a read of the volume finds each brick as it was before the edit or after.
+   */
+  function* install(draft: Draft): Generator<Step, void, EditAdmission | undefined> {
+    const { deltas, bricks: staged, openings } = draft.staged();
+    bricks.install(deltas, staged, openings);
+    yield INSTALLED;
+    [behind, taken] = [deltas, 0];
+    while (taken < behind.length) {
+      take(behind[taken++]!);
+      yield;
+    }
+    behind = [];
+  }
+
+  /** Lets the volume take every change of the edit put in last, as a volume that moves does first. */
+  function catchUp() {
+    while (taken < behind.length) take(behind[taken++]!);
+  }
+
+  /** Lays a change of the bricks into the volume. */
+  function take(delta: Delta) {
+    const [x0, z0] = [delta.bx * SIDE, delta.bz * SIDE];
+    forget(x0, z0, x0 + SIDE, z0 + SIDE);
+    if (!voxels) return;
+    if (delta.opened) {
+      const { before, after } = delta.opened;
+      for (let column = 0; column < SIDE * SIDE; column++) {
+        const [x, z] = [x0 + (column % SIDE), z0 + Math.floor(column / SIDE)];
+        if (after[column]! >= before[column]! || !inside(x - cornerX, z - cornerZ)) continue;
+        for (let y = Math.max(after[column]!, floor); y < Math.min(before[column]!, floor + STOREYS); y++) voxels[voxelOf(x, y, z)] = Kind.air;
+      }
+    } else if (delta.op === undefined) renew = true;
+    else {
+      const lut = lutOf(delta.op);
+      for (const cell of delta.cells) {
+        const [x, y, z] = [x0 + (cell % SIDE), delta.by * SIDE + (cell >> 8), z0 + ((cell >> 4) % SIDE)];
+        if (within(x, y, z)) voxels[voxelOf(x, y, z)] = lut[voxels[voxelOf(x, y, z)]!]!;
+      }
+    }
+  }
+
+  /**
+   * Queues an edit's steps after those before it; one queued while none waits runs at once, as the
+   * frame's work left allows. A command of the player's while an edit waits for room drops the
+   * player's edits queued, but the earlier ticks of the stroke it is a tick of, and goes before the
+   * world's own.
+   */
+  function queue(steps: Generator<Step, unknown, EditAdmission | undefined>, asked: Asked<never>) {
+    const job: Job = { steps, asked, asking: false, answer: undefined, waited: false, dropped: false, installed: false };
+    const source = asked.source ?? NOBODY;
+    if (WORLD.has(source.cause) || !jobs.some(({ waited }) => waited)) jobs.push(job);
+    else supersede(job, source);
+    if (admit && jobs.length === 1) advance();
+  }
+
+  /**
+   * Queues a command after the edit running or asked for now, if that stays, and the earlier ticks
+   * of the stroke it is a tick of, and before the world's own edits; and drops the player's others.
+   */
+  function supersede(job: Job, source: Source) {
+    const world = (queued: Job) => WORLD.has((queued.asked.source ?? NOBODY).cause);
+    const tick = (queued: Job) => source.cause === 'tick' && queued.asked.source?.cause === 'tick' && queued.asked.source.stroke === source.stroke;
+    const stays = (queued: Job) => queued === running || queued.installed || world(queued) || tick(queued);
+    const kept = jobs.filter(stays);
+    const dropped = jobs.filter((queued) => !stays(queued));
+    const head = kept[0] === jobs[0] && (jobs[0]?.asking || jobs[0] === running || jobs[0]?.installed) ? kept.slice(0, 1) : [];
+    const rest = kept.slice(head.length);
+    jobs = [...head, ...rest.filter((queued) => !world(queued)), job, ...rest.filter(world)];
+    for (const queued of dropped) drop(queued);
+  }
+
+  /** Ends a queued edit unlaid, refused as superseded: one whose admission is being asked gives its grant back once it comes. */
+  function drop(job: Job) {
+    job.dropped = true;
+    if (!job.asking) job.steps.return(undefined);
+    job.asked.told?.({ kind: 'refused', reason: 'superseded' });
+  }
+
+  /**
+   * Runs the edits' steps while the frame's work lasts, until none is left or the first waits on its
+   * admission, which runs them on as it settles: an admission costs a microtask, not a frame.
+   */
+  function advance() {
+    const end = performance.now() + left;
+    try {
+      steps(end);
+    } finally {
+      left = Math.max(0, end - performance.now());
+    }
+  }
+
+  function steps(end: number) {
+    while (jobs.length && performance.now() < end) {
+      const job = jobs[0]!;
+      if (job.asking) return;
+      const answer = job.answer;
+      job.answer = undefined;
+      running = job;
+      let step: IteratorResult<Step, unknown>;
+      try {
+        step = job.steps.next(answer);
+      } finally {
+        running = undefined;
+      }
+      if (step.done) {
+        jobs = jobs.filter((queued) => queued !== job);
+        continue;
+      }
+      if (step.value === HOLD) {
+        job.waited = true;
+        return;
+      }
+      if (step.value === INSTALLED) {
+        job.installed = true;
+        continue;
+      }
+      if (step.value) {
+        job.asking = true;
+        void step.value.then((given) => {
+          job.asking = false;
+          if (job.dropped) {
+            if (given.kind === 'granted') given.cancel();
+            job.steps.return(undefined);
+          } else job.answer = given;
+          advance();
+        });
+        return;
+      }
+    }
+  }
+
+  /** Marks the chunks a box of cells reaches as edited up to its top, for `raisedWithin`. */
+  function raise(min: readonly number[], size: readonly number[]) {
+    for (let z = Math.floor(min[2]! / CHUNK) * CHUNK; z < min[2]! + size[2]!; z += CHUNK) {
+      for (let x = Math.floor(min[0]! / CHUNK) * CHUNK; x < min[0]! + size[0]!; x += CHUNK) {
+        raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, min[1]! + size[1]!));
+      }
+    }
   }
 
   /** Lays the bricks' rules, and before them the columns' openings, over the volume's cells in `box`. */
@@ -297,6 +595,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     },
     /** Whether the volume holds a column. */
     holds: (x: number, z: number) => voxels !== undefined && inside(x - cornerX, z - cornerZ),
+    /** Whether the volume holds a cell as its rules leave it now, not waiting on the GPU's next copy to take the bricks put back. */
+    knows: (x: number, y: number, z: number) => voxels !== undefined && !renew && within(x, y, z),
     solid: (x: number, y: number, z: number) => get(x, y, z) !== Kind.air,
     /** Whether a point is in the sea: open, and under its surface. */
     wet: (x: number, y: number, z: number) =>
@@ -305,27 +605,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     get ready() {
       return voxels !== undefined;
     },
-    /** The bricks of rules the edits laid. */
-    bricks,
-
-    set(x: number, y: number, z: number, kind: number) {
-      if (y < BEDROCK || y >= CEILING) return;
-      const [bx, by, bz] = [Math.floor(x / SIDE), Math.floor(y / SIDE), Math.floor(z / SIDE)];
-      marked[0] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
-      bricks.lay(bx, by, bz, marked, 1, ruleOf(kind, Mode.all));
-      freshEdits.set(cellKey(x, y, z), [x, y, z, kind]);
-      put(x, y, z, kind);
-      forget(x, z, x + 1, z + 1);
-      if (kind !== Kind.air) raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, y + 1));
-      stale = true;
-      for (const hear of hearers) hear(x, z, x + 1, z + 1);
-    },
-
-    /** Calls `hear` with each box of columns the cells changed in, once they are in; returns a call that stops it. */
-    listen(hear: (x0: number, z0: number, x1: number, z1: number) => void) {
-      hearers.add(hear);
-      return () => hearers.delete(hear);
-    },
+    /** The bricks of rules the edits laid, to read: only an admitted edit changes them. */
+    bricks: bricks as Omit<typeof bricks, 'lay' | 'assign' | 'open' | 'reopen' | 'replace' | 'seed' | 'install'>,
 
     /** The top of the highest cell set or shaped from `x0, z0` up to `x1, z1`, or 0. */
     raisedWithin(x0: number, z0: number, x1: number, z1: number) {
@@ -340,56 +621,93 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     /**
      * Lays the shapes `shaping` makes over the cells, in order, after the shapes asked for before:
      * into the bricks and the volume a step at a time, as `work` runs. `then` hears them once they
-     * are in. `shaping` may yield to spread its own work over the frames too.
+     * are in, and the journal hears them as `source`'s. `shaping` may yield to spread its own work
+     * over the frames too.
      */
-    stamp(shaping: Generator<void, readonly Shape[]> | readonly Shape[], then?: (shapes: readonly Shape[]) => void) {
-      jobs.push(
-        (function* () {
+    stamp(shaping: Generator<void, readonly Shape[]> | readonly Shape[], then?: (shapes: readonly Shape[]) => void, asked: Asked<never> = {}) {
+      const source = asked.source ?? NOBODY;
+      queue(
+        (function* (): Generator<Step, void, EditAdmission | undefined> {
           const shapes = 'next' in shaping ? yield* shaping : shaping;
-          yield* laying(shapes);
-          for (const { min, size } of shapes) {
-            for (let z = Math.floor(min[2] / CHUNK) * CHUNK; z < min[2] + size[2]; z += CHUNK) {
-              for (let x = Math.floor(min[0] / CHUNK) * CHUNK; x < min[0] + size[0]; x += CHUNK) {
-                raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, min[1] + size[1]));
-              }
-            }
-          }
-          stale = true;
-          landed = true;
+          if (!(yield* admitted((draft) => laying(shapes, source, draft), asked))) return;
+          for (const { min, size } of shapes) raise(min, size);
           then?.(shapes);
-          for (const hear of hearers) for (const { min, size } of shapes) hear(min[0], min[2], min[0] + size[0], min[2] + size[2]);
         })(),
+        asked,
       );
     },
 
     /**
-     * Puts back bricks as they were, each a place in bricks and a copy of the brick there or
-     * undefined for none, as an undo does. The GPU lays them at once; the volume here takes the
-     * cells from the next volume the GPU copies out, which `then` should ask for.
+     * Puts kinds in cells once admitted, all of them as one edit, a later cell over an earlier one:
+     * as the player places or digs, and as the world changes, lava's reactions and trees felled.
+     * The journal hears each cell as a change of one cell. `asked.then` hears them in.
      */
-    restore(kept: Iterable<readonly [bx: number, by: number, bz: number, brick: bricksOf.Brick | undefined]>) {
-      for (const [bx, by, bz, brick] of kept) {
-        bricks.replace(bx, by, bz, brick);
-        const chunk = chunkKey(bx * SIDE, bz * SIDE);
-        raised.set(chunk, Math.max(raised.get(chunk) ?? 0, (by + 1) * SIDE));
-      }
-      renew = true;
-      stale = true;
-      landed = true;
+    place(cells: readonly Cell[], asked: Asked = {}) {
+      const source = asked.source ?? NOBODY;
+      const putting = cells.filter(([, y]) => y >= BEDROCK && y < CEILING);
+      const one = new Uint16Array(1);
+      queue(
+        (function* (): Generator<Step, void, EditAdmission | undefined> {
+          const laid = yield* admitted(function* (draft) {
+            for (let n = 0; n < putting.length; n++) {
+              const [x, y, z, kind] = putting[n]!;
+              const [bx, by, bz] = [Math.floor(x / SIDE), Math.floor(y / SIDE), Math.floor(z / SIDE)];
+              one[0] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
+              draft.seed(bx, by, bz);
+              draft.bricks.lay(bx, by, bz, one, 1, ruleOf(kind, Mode.all), source, 'cell');
+              if (n % CELLS === CELLS - 1) yield;
+            }
+          }, asked);
+          if (!laid) return;
+          for (const [x, y, z, kind] of putting) if (kind !== Kind.air) raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, y + 1));
+          asked.then?.();
+        })(),
+        asked,
+      );
     },
 
-    /** A copy of the brick of rules at a place in bricks, or undefined where none is laid. */
-    brickAt: (bx: number, by: number, bz: number) => bricksOf.copyOf(bricks.brick(bx, by, bz)),
+    /**
+     * Sets cells to rules once admitted, as an undo or a redo does: `rewriting` gives them, over the
+     * land as it is when the edit's draft is made, and `asked.then` hears the edit in, whether it
+     * set any. The GPU lays them at once; the volume here takes the cells from the next volume the
+     * GPU copies out.
+     */
+    rewrite(rewriting: () => readonly Rewrite[], asked: Asked = {}) {
+      const source = asked.source ?? NOBODY;
+      let putting: readonly Rewrite[] = [];
+      queue(
+        (function* (): Generator<Step, void, EditAdmission | undefined> {
+          const laid = yield* admitted(function* (draft) {
+            putting = rewriting();
+            for (const [bx, by, bz, cells, rules] of putting) {
+              draft.seed(bx, by, bz);
+              draft.bricks.assign(bx, by, bz, cells, rules, cells.length, source);
+            }
+          }, asked);
+          if (!laid) return;
+          for (const [bx, by, bz] of putting) {
+            const chunk = chunkKey(bx * SIDE, bz * SIDE);
+            raised.set(chunk, Math.max(raised.get(chunk) ?? 0, (by + 1) * SIDE));
+          }
+          asked.then?.();
+        })(),
+        asked,
+      );
+    },
 
-    /** Runs the shapes' steps waiting for as long as `budget` milliseconds, or until none is left. */
+    /** Runs the edits' steps waiting for as long as `budget` milliseconds, until none is left or the first waits on its admission. */
     work(budget = Number.POSITIVE_INFINITY) {
-      const began = performance.now();
-      while (jobs.length && performance.now() - began < budget) if (jobs[0]!.next().done) jobs.shift();
+      left = budget;
+      advance();
     },
 
-    /** Whether shapes are waiting to go in. */
+    /** Whether edits are waiting to go in. */
     get working() {
       return jobs.length > 0;
+    },
+    /** Whether an edit waits for the water's room. */
+    get waiting() {
+      return jobs.some(({ waited }) => waited);
     },
 
     /**
@@ -398,6 +716,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
      * has them already.
      */
     adopt(generated: Uint8Array, x: number, y: number, z: number) {
+      catchUp();
       adopted++;
       const [dx, dy, dz] = [x - cornerX, y - floor, z - cornerZ];
       const held = !renew && voxels !== undefined && Math.abs(dx) < VOLUME && Math.abs(dy) < STOREYS && Math.abs(dz) < VOLUME;
@@ -444,46 +763,53 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       renew = true;
     },
 
-    /** Whether an edit was made since the last call. */
-    changed() {
-      const was = stale;
-      stale = false;
-      return was;
-    },
-
-    /** Whether a shape went in since the last call, so the volume's cells take the bricks again. */
-    landed() {
-      const was = landed;
-      landed = false;
-      return was;
-    },
-
     /**
-     * Writes the cells set since the last call inside the volume with its corner and floor at
-     * `corner` as words to patch, three numbers each: the word, the bytes of it to keep and the
-     * kinds to put in the others. Returns how many.
+     * Takes the revisions waiting for `cursor` as the GPU's patches inside the volume with its
+     * corner and floor at `corner`: each cell set as a word to patch into `out`, three numbers each,
+     * the word, the bytes of it to keep and the kinds to put in the others. A revision whose words
+     * `out` has no room left for waits, with those after it, for the next call, unless it is the
+     * first, which then goes in as its tiles laid again. Returns how many words, the tiles changed
+     * and whether a shape or an assignment went in, so the volume takes the bricks again.
      */
-    voxelEdits(corner: readonly [x: number, y: number, z: number], out: Uint32Array) {
+    patches(cursor: bricksOf.Cursor, corner: readonly [x: number, y: number, z: number], out: Uint32Array, tiles: Set<number>) {
       const words = new Map<number, number>();
-      for (const [ex, ey, ez, kind] of freshEdits.values()) {
-        const [x, y, z] = [ex - corner[0], ey - corner[1], ez - corner[2]];
-        if (x < 0 || z < 0 || y < 0 || x >= VOLUME || z >= VOLUME || y >= STOREYS) continue;
-        const cell = x + VOLUME * (z + VOLUME * y);
-        let at = words.get(cell >> 2);
-        if (at === undefined) {
-          if (words.size * 3 >= out.length) continue;
-          at = words.size * 3;
-          words.set(cell >> 2, at);
-          out[at] = cell >> 2;
-          out[at + 1] = 0xffffffff;
-          out[at + 2] = 0;
+      let landed = false;
+      const cellOf = (delta: Delta) => {
+        const index = delta.cells[0]!;
+        const [x, y, z] = [delta.bx * SIDE + (index % SIDE) - corner[0], delta.by * SIDE + (index >> 8) - corner[1], delta.bz * SIDE + ((index >> 4) % SIDE) - corner[2]];
+        return x >= 0 && z >= 0 && y >= 0 && x < VOLUME && z < VOLUME && y < STOREYS ? x + VOLUME * (z + VOLUME * y) : -1;
+      };
+      cursor.take((deltas) => {
+        const fresh = new Set<number>();
+        for (const delta of deltas) {
+          if (delta.laid !== 'cell') continue;
+          const cell = cellOf(delta);
+          if (cell >= 0 && !words.has(cell >> 2)) fresh.add(cell >> 2);
         }
-        const shift = (cell & 3) * 8;
-        out[at + 1]! &= ~(0xff << shift);
-        out[at + 2] = (out[at + 2]! & ~(0xff << shift)) | (kind << shift);
-      }
-      freshEdits.clear();
-      return words.size;
+        const fits = (words.size + fresh.size) * 3 <= out.length;
+        if (!fits && words.size > 0) return false;
+        for (const delta of deltas) {
+          tiles.add(bricksOf.tileKey(delta.bx, delta.bz));
+          if (delta.laid !== 'cell' || !fits) {
+            landed = true;
+            continue;
+          }
+          const cell = cellOf(delta);
+          if (cell < 0) continue;
+          let at = words.get(cell >> 2);
+          if (at === undefined) {
+            at = words.size * 3;
+            words.set(cell >> 2, at);
+            out[at] = cell >> 2;
+            out[at + 1] = 0xffffffff;
+            out[at + 2] = 0;
+          }
+          const shift = (cell & 3) * 8;
+          out[at + 1]! &= ~(0xff << shift);
+          out[at + 2] = (out[at + 2]! & ~(0xff << shift)) | ((delta.op! & LEAVE) << shift);
+        }
+      });
+      return { words: words.size, landed };
     },
 
   };

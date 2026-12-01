@@ -38,11 +38,13 @@ it('films a swim out of the sea onto a bank', { timeout: 900_000 }, async () => 
   for (let n = 0; n < 400 && !(blocks.ready && blocks.holds(x - 8, z - 8) && blocks.holds(x + 8, z + 8)); n++) await shot.run(1, 1 / 30);
   await shot.run(20, 1 / 30);
   // A stone bank `HIGH` over the sea, its edge along x, the sea west of it
+  const bank: [number, number, number, number][] = [];
   for (let dz = -5; dz <= 5; dz++) {
     for (let dx = 0; dx < 6; dx++) {
-      for (let y = blocks.ground(x + dx, z + dz); y < SEA + HIGH; y++) blocks.set(x + dx, y, z + dz, Kind.stone);
+      for (let y = blocks.ground(x + dx, z + dz); y < SEA + HIGH; y++) bank.push([x + dx, y, z + dz, Kind.stone]);
     }
   }
+  blocks.place(bank);
   player.toggleFlying();
   const out = [-1, 0] as const;
   const [startX, startZ] = [x + 0.5 + out[0] * 5, z + 0.5];

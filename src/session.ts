@@ -1,6 +1,6 @@
 import type { Frame } from '@typegpu/kit';
 import type { Tick } from './brushes.ts';
-import type { Loam } from './scene.ts';
+import type { Aim, Command, Loam } from './scene.ts';
 
 /**
  * A session's record for tests to replay: the eye's path frame by frame and every act on the
@@ -10,7 +10,7 @@ import type { Loam } from './scene.ts';
  */
 
 /** What each frame of the path holds, in order. */
-const FIELDS = [
+export const FIELDS = [
   'time',
   'dt',
   'eyeX',
@@ -32,45 +32,33 @@ const LONGEST = 600;
 const ROOM = LONGEST * 240;
 
 /**
- * The acts on the world `scene.ts` offers, and the toggles that change the picture, by the name of
- * the scene's method that does each; brush mode's by the name of its own: a tick of a stroke, the
- * stroke's end, undo and redo.
+ * The toggles that change the picture or the hour, the hotbar's choice and the brushes' switch, by
+ * the name of the scene's method that does each: a replay calls the same method.
  */
-export type Act =
-  | 'dig'
-  | 'place'
-  | 'throwCharge'
-  | 'setCharge'
-  | 'throwBig'
-  | 'raise'
-  | 'spring'
-  | 'select'
-  | 'skip'
-  | 'toggleFlying'
-  | 'toggleUpscale'
-  | 'toggleSmooth'
-  | 'toggleLevels'
-  | 'freezeWater'
-  | 'freezeHour'
-  | 'toggleBrushes'
-  | 'brush'
-  | 'lift'
-  | 'undo'
-  | 'redo';
+export type Act = 'select' | 'skip' | 'toggleFlying' | 'toggleUpscale' | 'toggleSmooth' | 'toggleLevels' | 'freezeWater' | 'freezeHour' | 'toggleBrushes';
 
-/** An act with the frame's time and the state it was done from: a replay puts the state back and calls the same method. */
-export interface Done {
-  act: Act;
+/** The acts on the world older files hold in place of commands, which a replay resolves at their recorded aim. */
+export type Aimed = 'dig' | 'place' | 'throwCharge' | 'setCharge' | 'throwBig' | 'raise' | 'spring' | 'brush' | 'lift' | 'undo' | 'redo';
+
+/** The frame's time and the stance a record was made from, which a replay puts back first. */
+export interface Stance {
   time: number;
-  /** Whether a recording ran when it was done. */
+  /** Whether a recording ran when it was made. */
   recorded: boolean;
-  kind?: number;
-  /** A brush's tick, which a replay applies as it is, at its own target. */
-  brush?: Tick;
   selected: number;
   player: { position: number[]; yaw: number; pitch: number; flying: boolean };
-  aim: { found: boolean; x: number; y: number; z: number; nx: number; ny: number; nz: number };
 }
+
+/** An act, or in older files an act on the world with the aim it was done at and a brush's tick. */
+export interface Done extends Stance {
+  act: Act | Aimed;
+  kind?: number;
+  brush?: Tick;
+  aim?: Aim;
+}
+
+/** A command the world accepted, with its target resolved: a replay applies it as it is and never aims again. */
+export type Given = Stance & Command & { id: number; outcome: 'accepted' };
 
 interface Start {
   time: number;
@@ -82,16 +70,30 @@ export interface Session {
   fields: typeof FIELDS;
   frames: number;
   path: number[];
-  acts: Done[];
+  /** The acts and commands in the order they were made. */
+  acts: (Done | Given)[];
 }
 
 export function create(scene: Loam, page: { width: () => number; height: () => number; upscale: () => number }) {
-  const done: Done[] = [];
+  const done: (Done | Given)[] = [];
+  /** The commands accepted so far, which number them. */
+  let given = 0;
   let path: Float64Array | undefined;
   let frames = 0;
   let started: Start | undefined;
 
   const round = (value: number) => Math.round(value * 1e4) / 1e4;
+
+  /** The stance a record is made from now. */
+  const stance = ({ now, on }: { now: number; on: boolean }): Stance => {
+    const { player } = scene;
+    return {
+      time: round(now),
+      recorded: on,
+      selected: scene.selected,
+      player: { position: [...player.position], yaw: player.yaw, pitch: player.pitch, flying: player.flying },
+    };
+  };
 
   function save() {
     const stamp = new Date();
@@ -119,28 +121,19 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
   return {
     /** Whether a recording runs. */
     on: false,
+    /** The acts and commands noted so far, in order. */
+    acts: done as readonly (Done | Given)[],
     /** The frame acts are noted at: the host sets it each frame while no recording runs. */
     now: 0,
 
     /** Notes an act just before the scene does it. */
-    act(act: Act, kind?: number, brush?: Tick) {
-      const { player } = scene;
-      const { aim } = player;
-      done.push({
-        act,
-        time: round(this.now),
-        recorded: this.on,
-        kind,
-        brush,
-        selected: scene.selected,
-        player: {
-          position: [...player.position],
-          yaw: player.yaw,
-          pitch: player.pitch,
-          flying: player.flying,
-        },
-        aim: { found: aim.found, x: aim.x, y: aim.y, z: aim.z, nx: aim.nx, ny: aim.ny, nz: aim.nz },
-      });
+    act(act: Act, kind?: number) {
+      done.push({ act, kind, ...stance(this) });
+    },
+
+    /** Notes a command the world accepted. */
+    command(command: Command) {
+      done.push({ ...command, id: ++given, outcome: 'accepted', ...stance(this) });
     },
 
     /** Starts a recording, or stops it and saves the file; says what it did. */

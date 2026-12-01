@@ -284,10 +284,10 @@ it('puts the maps back as generated when an edit is undone', async () => {
   const [x, z] = PLAIN;
   const before = await at.maps();
   const ground = at.blocks.ground(x, z);
-  at.blocks.set(x, ground, z, Kind.stone);
+  at.blocks.place([[x, ground, z, Kind.stone]]);
   await at.settle();
   expect((await at.maps())(0, x, z)! & HEIGHT_MASK).toBe(ground + 1);
-  at.blocks.set(x, ground, z, Kind.air);
+  at.blocks.place([[x, ground, z, Kind.air]]);
   await at.settle();
   const compared = within(await at.maps(), before, x, z, 64);
   expect(compared.map((level) => level.differ)).toEqual(compared.map(() => 0));
@@ -387,7 +387,7 @@ it("lays a tile whose runs found no room in a slot just given to it as generated
   await at.settle();
   // Floating blocks over one tile fill the one slot with their lists
   const gaps = [-4, 0, 4].flatMap((dz) => [-4, 0, 4].map((dx) => [dx, dz] as const));
-  for (const [dx, dz] of gaps) at.blocks.set(x + dx, at.blocks.ground(x + dx, z + dz) + 4, z + dz, Kind.stone);
+  at.blocks.place(gaps.map(([dx, dz]) => [x + dx, at.blocks.ground(x + dx, z + dz) + 4, z + dz, Kind.stone] as const));
   await at.settle();
   const maps = await at.maps();
   expect(gaps.every(([dx, dz]) => maps.listed(0, x + dx, z + dz))).toBe(true);
@@ -397,9 +397,13 @@ it("lays a tile whose runs found no room in a slot just given to it as generated
   eye[0] = bx;
   await at.settle(30);
   const before = await at.maps();
+  const available = await at.store().heap.read();
   at.store().heap.write({ tops: Array.from({ length: 10 }, (_, c) => (c === 0 ? 4 : 0)), freed: 0, failed: 0 });
+  // Observe the failed derive before its bed receipt schedules a retry.
+  const capture = at.terrain.water.captureBeds;
+  at.terrain.water.captureBeds = () => {};
   const own = gaps.map(([dx, dz]) => [dx + 2, dz + 2] as const);
-  for (const [dx, dz] of own) at.blocks.set(bx + dx, at.blocks.ground(bx + dx, z + dz) + 4, z + dz, Kind.stone);
+  at.blocks.place(own.map(([dx, dz]) => [bx + dx, at.blocks.ground(bx + dx, z + dz) + 4, z + dz, Kind.stone] as const));
   await at.settle();
   const after = await at.maps();
   const moved = [...gaps, ...own].filter(([dx, dz]) => after(0, bx + dx, z + dz) !== before(0, bx + dx, z + dz) || after.listed(0, bx + dx, z + dz));
@@ -407,6 +411,11 @@ it("lays a tile whose runs found no room in a slot just given to it as generated
   // The four blocks it took come back, and so do the lists the slot held
   const heap = await at.store().heap.read();
   expect([heap.tops[0], heap.failed]).toEqual([4 + gaps.length, gaps.length - 4]);
+  at.store().heap.write({ ...heap, tops: [heap.tops[0]!, ...available.tops.slice(1)] });
+  at.terrain.water.captureBeds = capture;
+  await at.settle(18);
+  const retried = await at.maps();
+  expect(own.every(([dx, dz]) => retried.listed(0, bx + dx, z + dz))).toBe(true);
   at.destroy();
 }, 120_000);
 
@@ -418,7 +427,7 @@ it('keeps the gap in a wider cell where at least half its columns hold it, and c
   const [cx, cz] = [x - ((x - origin.x) & 15), z - ((z - origin.y) & 15)];
   // A floating slab over half of one cell of level 4, and over one column fewer of the next
   const slab = (left: number, columns: number) => {
-    for (let n = 0; n < columns; n++) at.blocks.set(left + (n & 7), 215, cz + (n >> 3), Kind.stone);
+    at.blocks.place(Array.from({ length: columns }, (_, n) => [left + (n & 7), 215, cz + (n >> 3), Kind.stone] as const));
   };
   slab(cx, 128);
   slab(cx + 16, 127);

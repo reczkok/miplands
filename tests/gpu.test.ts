@@ -85,3 +85,35 @@ it('builds the world again on a new device after each loss, twice a page, then s
   expect(page.setInterval).not.toHaveBeenCalled();
   expect(page.document.addEventListener.mock.calls.filter(([type]) => type === 'visibilitychange')).toHaveLength(1);
 });
+
+it("lists only the latest session's compiles after each loss, leaving no timer of the last", async () => {
+  // With `?compile=debug` each session lists its compiles four times a second while the list shows
+  const page = spies();
+  vi.stubGlobal('location', { search: '?compile=debug' });
+  vi.stubGlobal('window', {});
+  const listed = vi.fn();
+  vi.doMock('../src/stop.ts', () => ({ showing: () => true, list: listed, hide: vi.fn(), say: vi.fn() }));
+  vi.useFakeTimers();
+  try {
+    const gpu = await import('../src/gpu.ts');
+    const devices = [fakeDevice(), fakeDevice(), fakeDevice()];
+    page.navigator.gpu.requestAdapter.mockImplementation(async () => adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device));
+    const session = gpu.begin(adapterOf(devices[0]!.device), [], (_root, generation) => {
+      generation.ready();
+      return { destroy: vi.fn(), run: vi.fn(() => Promise.reject(new Error('destroyed'))) };
+    }, { recovering: vi.fn(), stopped: vi.fn() });
+    await vi.waitFor(() => expect(session.state.state).toBe('playable'));
+    for (const [lost, { lose }] of devices.slice(0, 2).entries()) {
+      lose();
+      await vi.waitFor(() => expect(session.state).toMatchObject({ state: 'playable', generation: lost + 2 }));
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(vi.getTimerCount()).toBe(1);
+    listed.mockClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(listed).toHaveBeenCalledTimes(4);
+  } finally {
+    vi.useRealTimers();
+    vi.doUnmock('../src/stop.ts');
+  }
+});

@@ -1,13 +1,14 @@
-import { stampIndex } from '../src/blocks.ts';
+import { Mode, stampIndex } from '../src/blocks.ts';
 import { BRUSHES, columnsOf, finish, type Land, openOf, readsOf, type Edit, type Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
+import { Kind, woody } from '../src/cells.ts';
 import { Tone } from '../src/ghost.ts';
 
 /**
  * The ghost as rc 937a1d6 laid it on the CPU, frozen here for the face-set tests: its `lay`,
  * `toneLayer` and the ghost's `layer` and `sheets`, unchanged but for returning the faces as
- * strings, `x,y,z,code` each, where `code` packs the direction, tone and outlined sides, and for
- * laying a sequence of ticks as one.
+ * strings, `x,y,z,code` each, where `code` packs the direction, tone and outlined sides, for
+ * laying a sequence of ticks as one, and for showing a tree's cells a shape laying all replaces
+ * with another kind as added, as the commit replaces them.
  */
 
 const STEPS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
@@ -25,7 +26,7 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land, stroke?: Ed
   const faces: string[] = [];
   const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) => faces.push(`${x},${y},${z},${direction | (tone << 3) | (edges << 6)}`);
   const { meet } = readsOf(land);
-  const dry: Edit = stroke ?? { land, columns: columnsOf(meet), before: new Map(), after: undefined, ticks: 0 };
+  const dry: Edit = stroke ?? { land, columns: columnsOf(meet), ticks: 0 };
   const shapes = ('brush' in ticks ? [ticks] : ticks).flatMap((tick) => {
     const laid = finish(BRUSHES.find((each) => each.name === tick.brush)!.shapes(tick, dry));
     dry.ticks++;
@@ -36,7 +37,7 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land, stroke?: Ed
   const size = [0, 1, 2].map((axis) => Math.max(...shapes.map((shape) => shape.min[axis]! + shape.size[axis]!)) + 1 - low[axis]!);
   const [sx, sy, sz] = size as [number, number, number];
   const tones = new Uint8Array(sx * sy * sz);
-  for (const { min, size: [wx, wy, wz], kind, bits } of shapes) {
+  for (const { min, size: [wx, wy, wz], kind, mode, bits } of shapes) {
     for (let cy = 0; cy < wy; cy++) {
       for (let cz = 0; cz < wz; cz++) {
         for (let cx = 0; cx < wx; cx++) {
@@ -44,7 +45,10 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land, stroke?: Ed
           if (((bits[bit >> 5]! >>> (bit & 31)) & 1) === 0) continue;
           const [x, y, z] = [min[0] + cx, min[1] + cy, min[2] + cz];
           const solid = land.solid(x, y, z);
-          tones[x - low[0]! + sx * (z - low[2]! + sz * (y - low[1]!))] = kind === Kind.air ? (solid ? Tone.remove : 0) : solid ? 0 : Tone.add;
+          // Laying all, as the column brushes do, a kind over a tree's cell replaces it as it fills air
+          const was = land.blocks.holds(x, z) ? land.blocks.get(x, y, z) : Kind.air;
+          const fills = !solid || (mode === Mode.all && woody(was) && was !== kind);
+          tones[x - low[0]! + sx * (z - low[2]! + sz * (y - low[1]!))] = kind === Kind.air ? (solid ? Tone.remove : 0) : fills ? Tone.add : 0;
         }
       }
     }
@@ -79,7 +83,7 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land, stroke?: Ed
 /**
  * The faces a water brush's tick's ghost shows: a sheet a column, outlined as `sheets` laid them,
  * over the space the stream pours into there, as `spaceAt` gives it: a pour's on its floor, a
- * drain's on the water of the ground's.
+ * drain's on that space's water.
  */
 export function sheetFaces(tick: Tick, spaceAt: (x: number, z: number, y: number) => readonly [floor: number, water: number, which: number]): string[] {
   const faces: string[] = [];
@@ -95,7 +99,7 @@ export function sheetFaces(tick: Tick, spaceAt: (x: number, z: number, y: number
       const [floor, water, which] = spaceAt(cx, cz, oy + 0.5);
       if (which < 0) continue;
       if (!tick.inverse) sheets.set(keyOf(cx, cz), [cx, cz, floor]);
-      else if (which === 0 && water > 0.02) sheets.set(keyOf(cx, cz), [cx, cz, floor + water]);
+      else if (water > 0.02) sheets.set(keyOf(cx, cz), [cx, cz, floor + water]);
     }
   }
   const tone = tick.inverse ? Tone.drain : Tone.water;

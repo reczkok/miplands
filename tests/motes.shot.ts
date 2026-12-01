@@ -100,15 +100,16 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
     await hoverAt([x, groundAt(x, z) + 40, z + 40]);
     let floor = 0;
     for (let dz = -6; dz < 18; dz++) for (let dx = -8; dx < 9; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+    const cells: [number, number, number, number][] = [];
     for (let dz = -6; dz < 18; dz++) {
       for (let dx = -8; dx < 9; dx++) {
-        for (let y = blocks.ground(x + dx, z + dz); y < floor; y++) blocks.set(x + dx, y, z + dz, Kind.stone);
-        for (let y = floor; y < floor + 30; y++) if (blocks.solid(x + dx, y, z + dz)) blocks.set(x + dx, y, z + dz, Kind.air);
-        if (dz >= 4 && (Math.abs(dx) === 8 || dz === 17)) blocks.set(x + dx, floor, z + dz, Kind.stone);
-        if (dz < 0) for (let y = floor; y < floor + 20; y++) blocks.set(x + dx, y, z + dz, Kind.stone);
+        for (let y = blocks.ground(x + dx, z + dz); y < floor; y++) cells.push([x + dx, y, z + dz, Kind.stone]);
+        for (let y = floor; y < floor + 30; y++) if (blocks.solid(x + dx, y, z + dz)) cells.push([x + dx, y, z + dz, Kind.air]);
+        if (dz >= 4 && (Math.abs(dx) === 8 || dz === 17)) cells.push([x + dx, floor, z + dz, Kind.stone]);
+        if (dz < 0) for (let y = floor; y < floor + 20; y++) cells.push([x + dx, y, z + dz, Kind.stone]);
       }
     }
-    fluid.pour(x + 0.5, z - 3.5, { water: 8, reach: 1.5, seconds: 1e6 });
+    blocks.place(cells, { then: () => fluid.pour(x + 0.5, z - 3.5, { water: 8, reach: 1.5, seconds: 1e6 }) });
     await frames(240);
     return [x + 0.5, floor + 1, z + 1.5];
   };

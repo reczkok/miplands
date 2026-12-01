@@ -153,7 +153,8 @@ it("relists the tiles under the lays when an edit patches level 0's, once the la
   loop.run(0);
   loop.run(1 / 60);
   expect(records[1]!.stale).toBe(0);
-  blocks.set(2, 50, 3, Kind.stone);
+  blocks.place([[2, 50, 3, Kind.stone]]);
+  blocks.work();
   loop.run(2 / 60);
   // Until the laying compiles, the edit goes into the volume alone
   expect(records[2]!.stale).toBe(0b1);
@@ -219,6 +220,10 @@ it('records the brush ghost only while brush mode shows it', async () => {
   brushes.press(false);
   expect([brushes.ticks(1, Kind.stone), more(live, recorded())]).toEqual([[], { 'begin-compute': -1, dispatch: -5, 'end-compute': -1 }]);
   blocks.work = work;
+  // The tick, held from its admission while the work stood still, asks it in a frame and goes in
+  // in the next, the water answering in between
+  run(1);
+  await Promise.resolve();
   run(1);
   expect(brushes.ticks(0, Kind.stone).map((tick) => tick.times)).toEqual([20]);
 });

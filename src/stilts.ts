@@ -1,10 +1,30 @@
 import * as machines from '@typegpu/kit/machines';
+import type { Box } from './bricks.ts';
 import { LEVEL, SEA } from './cells.ts';
 
-/** What the stilts read of the world: the land's top at a column, and the water over it where it is known closely. */
+/**
+ * What the stilts read of the world: the land's top at a column, and the water over it where it
+ * is known closely; the revision the land's reads are at, and how many times the water has been
+ * read, which a square read from the water is read again after.
+ */
 export interface Shore {
   landAt(x: number, z: number): number | undefined;
   waterAt(x: number, z: number): number | undefined;
+  revision(): number;
+  readings(): number;
+}
+
+/**
+ * A square as last read: its home or none, the water's reading it was read at if it read any
+ * water, and the revision the land must reach before a square a change reached is read again.
+ */
+interface Square {
+  key: string;
+  x: number;
+  z: number;
+  home: Home | null;
+  water: number | undefined;
+  until: number | undefined;
 }
 
 /** One group at most to each square of land this many cells wide, the squares this far around the eye kept. */
@@ -124,12 +144,12 @@ export function create(
     lasts: 4,
   }));
   /** The squares read so far by their key, each with its home in the shallows or none, and the stilts there. */
-  const homes = new Map<string, { key: string; x: number; z: number; home: Home | null }>();
-  const squares: { dx: number; dz: number; x: number; z: number; key: string; known: boolean }[] = [];
+  const homes = new Map<string, Square>();
+  const squares: { dx: number; dz: number; x: number; z: number; key: string }[] = [];
   for (let ring = 0; ring <= AROUND; ring++) {
     for (let dz = -ring; dz <= ring; dz++) {
       for (let dx = -ring; dx <= ring; dx++) {
-        if (Math.max(Math.abs(dx), Math.abs(dz)) === ring) squares.push({ dx, dz, x: 0, z: 0, key: '', known: false });
+        if (Math.max(Math.abs(dx), Math.abs(dz)) === ring) squares.push({ dx, dz, x: 0, z: 0, key: '' });
       }
     }
   }
@@ -139,10 +159,13 @@ export function create(
   const wet = new Uint8Array(samples * samples);
   const eye = [0, 0, 0];
   let night = false;
+  /** Whether a read since this was last cleared took the window's water. */
+  let tookWater = false;
 
   /** Water over a column: as the window's water says, else as deep as the sea over the land; undefined unknown. */
   function depthAt(x: number, z: number) {
     const water = shore.waterAt(x, z);
+    tookWater ||= water !== undefined;
     if (water !== undefined) return water;
     const land = shore.landAt(x, z);
     return land === undefined ? undefined : LEVEL - land;
@@ -177,6 +200,7 @@ export function create(
    */
   function read(sx: number, sz: number) {
     wet.fill(0);
+    tookWater = false;
     let count = 0;
     for (let j = 0; j < samples; j++) {
       const z = sz * SQUARE + (j + 0.5) * SAMPLE;
@@ -271,28 +295,41 @@ export function create(
         square.x = cx + square.dx;
         square.z = cz + square.dz;
         square.key = `${square.x},${square.z}`;
-        square.known = homes.has(square.key);
       }
     }
-    // A few squares a frame, the nearest first
+    // A few squares a frame, the nearest first: those never read, and those read before a change to their land or water
+    const [revision, readings] = [shore.revision(), shore.readings()];
     let read_ = 0;
-    for (const square of squares) {
-      if (square.known) continue;
+    for (const { x, z, key } of squares) {
+      const known = homes.get(key);
+      if (known && !(known.until !== undefined && revision >= known.until) && !(known.water !== undefined && readings > known.water)) continue;
       if (read_++ === 4) break;
-      const { x, z, key } = square;
       const found = read(x, z);
       if (found === undefined) continue;
-      const home: Home | null = found && { x: found.x, z: found.z, members: [] };
-      homes.set(key, { key, x, z, home });
-      square.known = true;
-      if (!home || !found) continue;
-      for (let n = 0; n < found.size; n++) {
-        const i = stilts.findIndex((stilt) => stilt.home === undefined);
-        const at = n === 0 ? [found.x, found.z] : spot(found.x, found.z, 2, 9);
-        if (i < 0 || !at) break;
-        settle(i, home, at[0]!, at[1]!);
-        home.members.push(i);
-      }
+      const square = known ?? { key, x, z, home: null, water: undefined, until: undefined };
+      homes.set(key, Object.assign(square, { water: tookWater ? readings : undefined, until: undefined }));
+      house(square, found);
+    }
+  }
+
+  /**
+   * Gives a square the home a read found: its stilts wade about the new spot, joined by more if it
+   * holds more water. One the read found none in keeps the stilts it has, which leave as they strand.
+   */
+  function house(square: Square, found: { x: number; z: number; size: number } | null) {
+    if (!found) {
+      if (!square.home?.members.length) square.home = null;
+      return;
+    }
+    const home = (square.home ??= { x: found.x, z: found.z, members: [] });
+    home.x = found.x;
+    home.z = found.z;
+    for (let n = home.members.length; n < found.size; n++) {
+      const i = stilts.findIndex((stilt) => stilt.home === undefined);
+      const at = n === 0 ? [found.x, found.z] : spot(found.x, found.z, 2, 9);
+      if (i < 0 || !at) break;
+      settle(i, home, at[0]!, at[1]!);
+      home.members.push(i);
     }
   }
 
@@ -488,6 +525,16 @@ export function create(
         const near = away(i) < NEAR;
         walk(i, dt, near);
         hold(i, dt, near);
+      }
+    },
+
+    /** Reads again, once the land reaches `revision`, the squares a change in `box` reached. */
+    forget(box: Box, revision: number) {
+      for (let sz = Math.floor(box[2] / SQUARE); sz <= Math.floor((box[5] - 1) / SQUARE); sz++) {
+        for (let sx = Math.floor(box[0] / SQUARE); sx <= Math.floor((box[3] - 1) / SQUARE); sx++) {
+          const square = homes.get(`${sx},${sz}`);
+          if (square) square.until = Math.max(square.until ?? revision, revision);
+        }
       }
     },
 

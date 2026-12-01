@@ -253,7 +253,9 @@ describe('the blocks', () => {
     expect(blocks.ready).toBe(false);
     blocks.adopt(land(), 0, 0, 0);
     expect(blocks.ground(70, 70)).toBe(SEA + 4);
-    for (let y = SEA + 3; y >= SEA - 2; y--) blocks.set(70, y, 70, Kind.air);
+    const patches = blocks.bricks.reader();
+    blocks.place(Array.from({ length: 6 }, (_, n) => [70, SEA + 3 - n, 70, Kind.air] as const));
+    blocks.work();
     expect(blocks.wet(70.5, SEA - 1.5, 70.5)).toBe(true);
     expect(blocks.wet(70.5, SEA + 1, 70.5)).toBe(false);
 
@@ -262,7 +264,7 @@ describe('the blocks', () => {
     expect(blocks.ground(71, 70)).toBe(SEA + 4);
 
     const words = new Uint32Array(64);
-    expect(blocks.voxelEdits([32, 0, -32], words)).toBe(6);
+    expect(blocks.patches(patches, [32, 0, -32], words, new Set()).words).toBe(6);
   });
 
   it('keep the bedrock under digs, charges and a refill', () => {
@@ -275,7 +277,8 @@ describe('the blocks', () => {
     };
     const blocks = blocksOf.create();
     blocks.adopt(land(), 0, 0, 0);
-    for (let y = 7; y >= -1; y--) blocks.set(64, y, 64, Kind.air);
+    blocks.place(Array.from({ length: 9 }, (_, n) => [64, 7 - n, 64, Kind.air] as const));
+    blocks.work();
     expect(blocks.ground(64, 64)).toBe(BEDROCK);
     blocks.stamp([...shaped(blastsOf.crater([40.5, 3, 40.5], 8, 1)), ...shaped(blastsOf.crater([90.5, 3, 90.5], 12, 2, blastsOf.HEAVY))]);
     blocks.work();
@@ -387,7 +390,7 @@ describe('a blast', () => {
   it('carves a crater lined with scorched rock, which an edit after it builds in and a refill keeps', () => {
     const blocks = blocksOf.create();
     blocks.adopt(land(), 0, 0, 0);
-    blocks.set(64, SEA + 3, 64, Kind.stone);
+    blocks.place([[64, SEA + 3, 64, Kind.stone]]);
     const at = [64.5, SEA + 4, 64.5];
     const stamped = vi.fn();
     blocks.stamp(blastsOf.crater(at, 6, 1), stamped);
@@ -398,7 +401,8 @@ describe('a blast', () => {
     expect(blocks.ground(64, 64)).toBeLessThan(SEA + 2);
     expect(blocks.ground(64 + 12, 64)).toBe(SEA + 4);
     expect(blocks.get(64, blocks.ground(64, 64) - 1, 64)).toBe(Kind.ash);
-    blocks.set(64, blocks.ground(64, 64), 64, Kind.lamp);
+    blocks.place([[64, blocks.ground(64, 64), 64, Kind.lamp]]);
+    blocks.work();
 
     const floor = blocks.ground(64, 64);
     blocks.adopt(land(), 0, 0, 0);
@@ -414,7 +418,8 @@ describe('a blast', () => {
     blocks.work();
     expect(blocks.ground(64, 64)).toBeGreaterThan(SEA + 5);
     expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.soil);
-    blocks.set(64, SEA + 4, 64, Kind.air);
+    blocks.place([[64, SEA + 4, 64, Kind.air]]);
+    blocks.work();
     blocks.adopt(land(), 0, 0, 0);
     expect(blocks.get(64, SEA + 4, 64)).toBe(Kind.air);
     expect(blocks.get(64, SEA + 5, 64)).toBe(Kind.sand);

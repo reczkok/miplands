@@ -69,7 +69,7 @@ it('swims in a tunnel blasted down through the lake floor with small charges, th
     player.position.splice(0, 3, x + 0.5, blocks.ground(x, z) + 0.2, z + 0.5);
     player.face(0, -1.55);
     await shot.run(2);
-    loam.setCharge();
+    loam.use('set');
     await shot.run(200);
   }
   const foot = blocks.ground(x, z);
@@ -80,7 +80,7 @@ it('swims in a tunnel blasted down through the lake floor with small charges, th
     player.position.splice(0, 3, along + 0.5, foot + 0.1, z + 0.5);
     player.face(-Math.PI / 2, -0.2);
     await shot.run(2);
-    loam.setCharge();
+    loam.use('set');
     await shot.run(200);
   }
   await shot.run(300);

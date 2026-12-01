@@ -1,7 +1,8 @@
 import { readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuMutable, type TgpuComputePass, type TgpuRoot } from 'typegpu';
-import { SIDE } from './bricks.ts';
-import { CEILING, SEA, VOLUME } from './cells.ts';
+import type { EditAdmission, EditDraft } from './blocks.ts';
+import { type Brick, CLOSED, LEAVE, placeOf, SIDE, type Tile, tileKey } from './bricks.ts';
+import { CEILING, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
 import { heightOf } from './land.ts';
 import { Flows } from './interval-remap.ts';
 import { WATER } from './reach.ts';
@@ -13,6 +14,9 @@ export const RECORD = 12;
 export const AWAKE = 512 * WATER;
 export const WINDOW_TILES = (VOLUME / SIDE) ** 2;
 export const WINDOW_SPACES = 65536;
+export const BED_REPORTS = 512;
+export const BED_DEFERRED = 1;
+export const BED_PUBLISHED = 2;
 
 const COLUMNS = SIDE * SIDE;
 const PAGE_SHIFT = 9;
@@ -32,12 +36,369 @@ const FREE = POOLS;
 const RETIRED = FREE + RECORD_PAGES;
 const ARENA = RETIRED + RECORD_PAGES;
 
+const FULL_BRICK = (1 << SIDE) - 1;
+const brickBands = new WeakMap<Brick, { version: number; columns: Uint16Array }>();
+
+export const openToWater = (kind: number) => {
+  'use gpu';
+  return kind === Kind.air || woody(kind);
+};
+
+// The three possible inputs to a brick rule: air, tree and other material.
+const kinds = Uint8Array.from({ length: 256 }, (_, kind) => kind === Kind.air ? 0 : openToWater(kind) ? 1 : 2);
+const solidAnswers = Uint8Array.from({ length: 1 << 15 }, (_, rule) => {
+  let packed = 0;
+  for (let input = 0; input < 3; input++) {
+    const answer = (rule >>> (5 * input)) & LEAVE;
+    if (answer === LEAVE ? input === 2 : kinds[answer] === 2) packed |= 1 << input;
+  }
+  return packed;
+});
+
+/** A solid-cell mask per column, for each of the three possible inputs to the rule. */
+function bandsOf(brick: Brick) {
+  const cached = brickBands.get(brick);
+  if (cached?.version === brick.version) return cached.columns;
+  const columns = new Uint16Array(COLUMNS * 3);
+  const palette = brick.palette.map((rule) => solidAnswers[rule]!);
+  const { width, words } = brick;
+  if (width === 0) {
+    for (let input = 0; input < 3; input++) if ((palette[0]! >>> input) & 1) columns.fill(FULL_BRICK, input * COLUMNS, (input + 1) * COLUMNS);
+  } else {
+    const mask = (1 << width) - 1;
+    for (let y = 0; y < SIDE; y++) {
+      for (let column = 0; column < COLUMNS; column++) {
+        const bit = (y * COLUMNS + column) * width;
+        const value = (words[bit >>> 5]! >>> (bit & 31)) & mask;
+        const packed = width === 16 ? solidAnswers[value]! : palette[value]!;
+        columns[column]! |= (packed & 1) << y;
+        columns[COLUMNS + column]! |= ((packed >>> 1) & 1) << y;
+        columns[2 * COLUMNS + column]! |= (packed >>> 2) << y;
+      }
+    }
+  }
+  brickBands.set(brick, { version: brick.version, columns });
+  return columns;
+}
+
+function edgesIn(bits: number) {
+  bits -= (bits >>> 1) & 0x5555;
+  bits = (bits & 0x3333) + ((bits >>> 2) & 0x3333);
+  bits = (bits + (bits >>> 4)) & 0x0f0f;
+  return (bits + (bits >>> 8)) & 31;
+}
+
+const plane = VOLUME * VOLUME;
+const below = (height: number, within: number) => (1 << Math.max(0, Math.min(height, within))) - 1;
+type KnownVoxels = { x: number; y: number; z: number; voxels: Uint8Array };
+const voxelBands = new WeakMap<KnownVoxels, Map<number, Uint16Array>>();
+
+/** Store the tree and material masks of each held brick once per volume. */
+function knownBands(base: KnownVoxels, x: number, z: number, floor: number, top: number) {
+  const first = x + VOLUME * z + plane * (floor - base.y);
+  let cache = voxelBands.get(base);
+  if (!cache) voxelBands.set(base, cache = new Map());
+  const cached = cache.get(first);
+  if (cached) return cached;
+  const columns = new Uint16Array(COLUMNS * 2);
+  for (let y = 0; y < top - floor; y++) for (let dz = 0; dz < SIDE; dz++) for (let dx = 0; dx < SIDE; dx++) {
+    const kind = kinds[base.voxels[first + plane * y + VOLUME * dz + dx]!]!;
+    if (kind) columns[(kind - 1) * COLUMNS + dz * SIDE + dx]! |= 1 << y;
+  }
+  cache.set(first, columns);
+  return columns;
+}
+
+/** Bounds the full-height directory and every slice, using the generated kinds the CPU holds. */
+export function intervalBound(tile: Pick<Tile, 'bricks' | 'open'> | undefined, at?: { x: number; z: number; base: KnownVoxels }) {
+  const x = at ? at.x - at.base.x : -1;
+  const z = at ? at.z - at.base.z : -1;
+  const base = x >= 0 && z >= 0 && x + SIDE <= VOLUME && z + SIDE <= VOLUME ? at?.base : undefined;
+  const parts: { floor: number; top: number; bands: Uint16Array; known?: Uint16Array }[] = [];
+  tile?.bricks.forEach((brick, storey) => {
+    const floor = storey * SIDE;
+    if (!brick || floor >= CEILING) return;
+    const top = Math.min(floor + SIDE, CEILING);
+    const known = base && floor >= base.y && top <= base.y + STOREYS ? knownBands(base, x, z, floor, top) : undefined;
+    parts.push({ floor, top, bands: bandsOf(brick), known });
+  });
+  // An opening cut into generated ground without any rules leaves a single ground interval.
+  if (parts.length === 0) return 0;
+  const first = parts[0]!.floor;
+  const last = parts.at(-1)!.top;
+  const exact = base && (first > base.y || (first === 0 && base.y === 0)) && (last < base.y + STOREYS || last === CEILING) && parts.every((part) => part.known);
+  let bound = 0;
+  for (let column = 0; column < COLUMNS; column++) {
+    const opening = tile?.open?.[column] ?? CLOSED;
+    const lane = x + (column % SIDE) + VOLUME * (z + Math.floor(column / SIDE));
+    if (exact) {
+      // Untouched land between and outside the edited bricks is monotone, even with an opening.
+      const groundAt = (y: number) => y < opening && kinds[base.voxels[lane + plane * (y - base.y)]!] === 2;
+      let previous = first > 0 && groundAt(first - 1);
+      let groundRun = first > 0 && opening > 0;
+      let runs = Number(groundRun && !previous);
+      let from = first;
+      for (const { floor, top, bands, known } of parts) {
+        if (from < floor) {
+          const starts = groundAt(from);
+          const ends = groundAt(floor - 1);
+          runs += Number((previous || starts) && !ends);
+          groundRun ||= starts;
+          previous = ends;
+        }
+        const material = known![COLUMNS + column]!;
+        const closed = below(opening - floor, top - floor);
+        const tree = known![column]! & closed;
+        const other = material & closed;
+        const filled = ((bands[column]! & ~(tree | other)) | (bands[COLUMNS + column]! & tree) | (bands[2 * COLUMNS + column]! & other)) & below(top - floor, SIDE);
+        groundRun ||= (filled & material) !== 0;
+        runs += Number(previous && (filled & 1) === 0);
+        runs += edgesIn(filled & ~(filled >>> 1) & below(top - floor - 1, SIDE));
+        previous = (filled >>> (top - floor - 1)) !== 0;
+        from = top;
+      }
+      const above = last < CEILING && groundAt(last);
+      runs += Number(previous || above);
+      bound += Math.max(0, runs - Number(groundRun || above));
+      continue;
+    }
+    let from = 0;
+    let lowerSolid = 0;
+    let upperSolid = 0;
+    let edges = 0;
+    let changed = false;
+    for (const { floor, top, bands, known } of parts) {
+      if (from < floor) {
+        edges += upperSolid + (from >= opening ? lowerSolid : Number(opening < floor));
+        lowerSolid = Number(floor <= opening);
+        upperSolid = 0;
+      }
+      const length = top - floor;
+      const full = below(length, SIDE);
+      const closed = below(opening - floor, length);
+      const opened = full ^ closed;
+      const air = bands[column]!;
+      const tree = bands[COLUMNS + column]!;
+      const material = bands[2 * COLUMNS + column]!;
+      let lower = (material & closed) | (air & opened);
+      let upper = ((air | tree) & closed) | (air & opened);
+      let upperOpen = full ^ (((air & tree) & closed) | (air & opened));
+      if (known) {
+        const inTree = known[column]! & closed;
+        const inGround = known[COLUMNS + column]! & closed;
+        lower = ((air & ~(inTree | inGround)) | (tree & inTree) | (material & inGround)) & full;
+        upper = lower;
+        upperOpen = full ^ lower;
+      }
+      const lowerOpen = full ^ lower;
+      changed ||= lower !== closed || upper !== 0 || upperOpen !== full;
+      edges += (lowerSolid & lowerOpen) | (upperSolid & upperOpen);
+      edges += edgesIn((lower & (lowerOpen >>> 1)) | (upper & (upperOpen >>> 1)));
+      lowerSolid = lower >>> (length - 1);
+      upperSolid = upper >>> (length - 1);
+      from = top;
+    }
+    if (changed) {
+      if (from < CEILING) edges += from >= opening ? lowerSolid : Number(opening < CEILING);
+      // The sky is above the generated ground. The one edge across the ground height is separate.
+      bound += edges + upperSolid + 1;
+    }
+  }
+  return bound;
+}
+
+type PageOwner = 'window' | 'far';
+
+export function createPageLedger() {
+  let assigned = 0;
+  let window = 0;
+  let epoch = 0;
+  let peak = 0;
+  const room = (owner: PageOwner) =>
+    Math.max(0, RECORD_PAGES - assigned - (owner === 'far' ? Math.max(0, WINDOW_PAGES - window) : 0));
+
+  return {
+    room,
+    get assigned() { return assigned; },
+    get epoch() { return epoch; },
+    get peak() { return peak; },
+    reserve(pages: number, owner: PageOwner) {
+      if (pages > room(owner)) return undefined;
+      assigned += pages;
+      if (owner === 'window') window += pages;
+      if (pages) epoch++;
+      peak = Math.max(peak, assigned);
+      let held = true;
+      return {
+        get pages() { return pages; },
+        grow(extra: number) {
+          if (!held || extra > room(owner)) return false;
+          pages += extra;
+          assigned += extra;
+          if (owner === 'window') window += extra;
+          if (extra) epoch++;
+          peak = Math.max(peak, assigned);
+          return true;
+        },
+        move(next: PageOwner) {
+          if (!held || next === owner) return;
+          window += next === 'window' ? pages : -pages;
+          owner = next;
+          if (pages) epoch++;
+        },
+        shrink(next: number) {
+          if (!held || next >= pages) return;
+          const spare = pages - next;
+          pages = next;
+          assigned -= spare;
+          if (owner === 'window') window -= spare;
+          epoch++;
+        },
+        release() {
+          if (!held) return;
+          held = false;
+          assigned -= pages;
+          if (owner === 'window') window -= pages;
+          if (pages) epoch++;
+        },
+      };
+    },
+  };
+}
+type PageCredit = NonNullable<ReturnType<ReturnType<typeof createPageLedger>['reserve']>>;
+
+type LayoutCredit = { revision: number; bound: number; credit: PageCredit };
+const pagesFor = (bound: number) => Math.ceil(bound / PAGE_RECORDS);
+
+function admissionsOver(pageLedger: ReturnType<typeof createPageLedger>, leases: ReturnType<typeof leasesOver>) {
+  let tileAt: (key: number) => Tile | undefined = () => undefined;
+  const cached = new WeakMap<Tile, { edits: number; bound: number }>();
+  const tentative = new Map<number, LayoutCredit>();
+  const committed = new Map<number, LayoutCredit>();
+  let window: ReadonlySet<number> = new Set();
+  let waiting = 0;
+  let base: KnownVoxels | undefined;
+  const place: [number, number] = [0, 0];
+
+  function boundFor(key: number, tile: Pick<Tile, 'bricks' | 'open'>) {
+    if (!base) return intervalBound(tile);
+    const [x, z] = placeOf(key, place);
+    return intervalBound(tile, { x: x * SIDE, z: z * SIDE, base });
+  }
+
+  function boundOf(key: number) {
+    const tile = tileAt(key);
+    if (!tile) return 0;
+    const previous = cached.get(tile);
+    if (previous?.edits === tile.edits) return previous.bound;
+    const bound = boundFor(key, tile);
+    cached.set(tile, { edits: tile.edits, bound });
+    return bound;
+  }
+
+  async function reserveEdit(draft: EditDraft): Promise<EditAdmission> {
+    const tiles = new Map<number, Pick<Tile, 'bricks' | 'open'>>();
+    const replace = (key: number) => {
+      let candidate = tiles.get(key);
+      if (!candidate) {
+        const tile = tileAt(key);
+        candidate = { bricks: tile?.bricks.slice() ?? [], open: tile?.open };
+        tiles.set(key, candidate);
+      }
+      return candidate;
+    };
+    for (const [bx, by, bz, brick] of draft.bricks) replace(tileKey(bx, bz)).bricks[by] = brick;
+    for (const [bx, bz, open] of draft.openings) replace(tileKey(bx, bz)).open = open;
+    const bounds = new Map<number, number>();
+    for (const [key, tile] of tiles) bounds.set(key, boundFor(key, tile));
+    let spaces = 0;
+    for (const key of window) {
+      spaces += Math.max(bounds.get(key) ?? 0, boundOf(key), tentative.get(key)?.bound ?? 0, committed.get(key)?.bound ?? 0);
+    }
+    if (spaces > WINDOW_SPACES) return { kind: 'refused', reason: 'window-spaces' };
+    const slots = leases.reserveSlots(bounds.keys());
+    if (!slots) {
+      waiting++;
+      return { kind: 'waiting', reason: 'records-room' };
+    }
+    const credits = new Map<number, LayoutCredit>();
+    let pages = 0;
+    for (const [key, bound] of bounds) {
+      const credit = tentative.has(key) ? undefined : pageLedger.reserve(pagesFor(bound), window.has(key) ? 'window' : 'far');
+      if (!credit) {
+        for (const row of credits.values()) row.credit.release();
+        slots.cancel();
+        waiting++;
+        return { kind: 'waiting', reason: 'records-room' };
+      }
+      credits.set(key, { revision: draft.revision, bound, credit });
+      pages += credit.pages;
+    }
+    for (const [key, row] of credits) tentative.set(key, row);
+    let held = true;
+    return {
+      kind: 'granted',
+      pages,
+      commit() {
+        if (!held) return;
+        held = false;
+        slots.commit(window);
+        for (const [key, row] of credits) {
+          tentative.delete(key);
+          committed.get(key)?.credit.release();
+          committed.set(key, row);
+        }
+      },
+      cancel() {
+        if (!held) return;
+        held = false;
+        slots.cancel();
+        for (const [key, row] of credits) {
+          tentative.delete(key);
+          row.credit.release();
+        }
+      },
+    };
+  }
+
+  return {
+    reserveEdit, boundOf,
+    setVoxels(next: KnownVoxels) { base = next; },
+    setLookup(lookup: (key: number) => Tile | undefined) { tileAt = lookup; },
+    rememberBound(key: number, bound: number) {
+      const tile = tileAt(key);
+      if (tile) cached.set(tile, { edits: tile.edits, bound });
+    },
+    setWindow(open: ReadonlySet<number>) {
+      window = open;
+      for (const [key, row] of tentative) row.credit.move(open.has(key) ? 'window' : 'far');
+      for (const [key, row] of committed) row.credit.move(open.has(key) ? 'window' : 'far');
+    },
+    take(key: number) {
+      const row = committed.get(key);
+      committed.delete(key);
+      return row;
+    },
+    restore(key: number, row: LayoutCredit) {
+      if (committed.has(key)) return false;
+      committed.set(key, row);
+      return true;
+    },
+    versionOf: (key: number) => tileAt(key)?.edits ?? 0,
+    pendingBound: (key: number) => Math.max(committed.get(key)?.bound ?? 0, tentative.get(key)?.bound ?? 0),
+    ownsWindow: (key: number) => window.has(key),
+    get waiting() { return waiting; },
+  };
+}
+
 const PoolData = d.struct({
   depths: d.arrayOf(d.f32, 2 * RESTS),
-  heap: d.struct({ free: d.atomic(d.u32), capped: d.u32, retired: d.atomic(d.u32), refused: d.atomic(d.u32) }),
+  heap: d.struct({ free: d.atomic(d.u32), retired: d.atomic(d.u32), refused: d.atomic(d.u32) }),
   /** The resident bed generation and the most recent attempt, with success in its low bit. */
   status: d.arrayOf(d.vec2u, AWAKE),
+  reports: d.arrayOf(d.vec2u, BED_REPORTS),
   written: d.arrayOf(d.u32, POOLS),
+  geometry: d.arrayOf(d.u32, POOLS),
   lava: d.arrayOf(d.u32, POOLS),
   confirmed: d.arrayOf(d.vec2u, POOLS),
   words: d.arrayOf(d.u32, ARENA + PAGE_WORDS * RECORD_PAGES),
@@ -57,12 +418,12 @@ function pagesOver(root: TgpuRoot, pool: TgpuMutable<typeof PoolData>) {
     const link = page - 1;
     return (pool.$.words[pageAt(anchor) + LINKS + (link >>> 1)] >>> ((link & 1) * 16)) & 0xffff;
   };
-  const takeFrom = (count: number, reserve: number) => {
+  const take = (count: number) => {
     'use gpu';
     const needed = std.max(d.u32(1), (count + PAGE_RECORDS - 1) >>> PAGE_SHIFT);
     for (;;) {
       const free = std.atomicLoad(pool.$.heap.free);
-      if (needed + reserve > free) {
+      if (needed > free) {
         std.atomicAdd(pool.$.heap.refused, 1);
         return d.u32(0);
       }
@@ -80,17 +441,10 @@ function pagesOver(root: TgpuRoot, pool: TgpuMutable<typeof PoolData>) {
       return anchor;
     }
   };
-  const take = (count: number) => {
+  const count = (anchor: number) => {
     'use gpu';
-    return takeFrom(count, d.u32(0));
-  };
-  const takeFar = (count: number) => {
-    'use gpu';
-    return takeFrom(count, d.u32(WINDOW_PAGES));
-  };
-  const updateCapacity = () => {
-    'use gpu';
-    pool.$.heap.capped = d.u32(std.atomicLoad(pool.$.heap.free) < WINDOW_PAGES);
+    if (anchor === 0) return d.u32(0);
+    return pool.$.words[pageAt(anchor)];
   };
   const give = (anchor: number) => {
     'use gpu';
@@ -109,13 +463,10 @@ function pagesOver(root: TgpuRoot, pool: TgpuMutable<typeof PoolData>) {
         for (let page = d.u32(0); page < needed; page++) pool.$.words[FREE + start + page] = pageOf(anchor, page);
       }
       std.workgroupBarrier();
-      if (lid === 0) {
-        std.atomicStore(pool.$.heap.retired, 0);
-        updateCapacity();
-      }
+      if (lid === 0) std.atomicStore(pool.$.heap.retired, 0);
     }),
   });
-  return { take, takeFar, give, recycle, pageOf, updateCapacity };
+  return { take, give, recycle, pageOf, count };
 }
 
 export const Lava = d.struct({
@@ -324,12 +675,12 @@ type LeaseEvent =
 
 const awake = (lease: Lease | undefined): lease is AwakeLease => lease?.state === 'requested' || lease?.state === 'active';
 
-function leasesOver(retire: (slot: number) => void) {
+function leasesOver(retire: (slot: number, key: number) => void) {
   const rows = new Map<number, Lease>();
   const indices = new Array<AwakeLease | undefined>(AWAKE).fill(undefined);
   const freeSlots: number[] = [];
-  const confirming = new Set<number>();
   let nextSlot = 0;
+  let heldSlots = 0;
   let generation = 0;
   let stepping = 0;
 
@@ -345,7 +696,6 @@ function leasesOver(retire: (slot: number) => void) {
       case 'request': {
         row = row ?? transition(key, { kind: 'claim', window: false });
         if (!row || awake(row)) return row;
-        confirming.delete(key);
         const bedKey = ++generation;
         row = {
           ...row, state: 'requested', generation, index: event.index, bedKey,
@@ -379,8 +729,6 @@ function leasesOver(retire: (slot: number) => void) {
           indices[row.index] = undefined;
           stepping--;
         }
-        if (event.kind === 'hand') confirming.add(key);
-        else confirming.delete(key);
         row = {
           key, slot: row.slot, filled: row.filled, generation: ++generation,
           state: event.kind === 'window' ? 'window' : 'sleeping', calm: 0,
@@ -388,15 +736,11 @@ function leasesOver(retire: (slot: number) => void) {
         break;
       }
       case 'written':
-        if (row) {
-          row.filled = true;
-          confirming.delete(key);
-        }
+        if (row) row.filled = true;
         break;
       case 'release':
         if (!row || awake(row)) return row;
-        retire(row.slot);
-        confirming.delete(key);
+        retire(row.slot, key);
         rows.delete(key);
         return undefined;
     }
@@ -404,6 +748,7 @@ function leasesOver(retire: (slot: number) => void) {
     return row;
   }
 
+  const free = () => POOLS - nextSlot + freeSlots.length - heldSlots;
   return {
     at: (key: number) => rows.get(key),
     awakeAt: (key: number) => {
@@ -412,17 +757,29 @@ function leasesOver(retire: (slot: number) => void) {
     },
     byIndex: (index: number) => indices[index],
     freeIndex: () => indices.indexOf(undefined),
-    confirming,
     packetGenerations: () => Uint32Array.from(indices, (row) => row?.generation ?? 0),
     get size() { return rows.size; },
     get awake() { return stepping; },
-    get free() { return POOLS - nextSlot + freeSlots.length; },
+    get free() { return free(); },
+    reserveSlots(keys: Iterable<number>) {
+      const missing = [...keys].filter((key) => !rows.has(key));
+      if (missing.length > Math.max(0, free() - WINDOW_TILES)) return undefined;
+      heldSlots += missing.length;
+      return {
+        commit(window: ReadonlySet<number>) {
+          heldSlots -= missing.length;
+          for (const key of missing) transition(key, { kind: 'claim', window: window.has(key) });
+        },
+        cancel() { heldSlots -= missing.length; },
+      };
+    },
     recycle: (slot: number) => freeSlots.push(slot),
     transition,
   };
 }
 
 export function create(root: TgpuRoot) {
+  const pageLedger = createPageLedger();
   const pools = root.createBuffer(PoolData).$usage('storage');
   const pool = pools.as('mutable');
   const raw = root.unwrap(pools);
@@ -431,10 +788,11 @@ export function create(root: TgpuRoot) {
   const pages = Uint32Array.from({ length: RECORD_PAGES }, (_, i) => i + 1);
   root.device.queue.writeBuffer(raw, firstFree, pages);
   const records = recordsOver(pool, pagesOver(root, pool));
+  const statusWords = d.sizeOf(PoolData.propTypes.status) / 4;
   const statuses = readback.create(root, pools, {
     bytes: true,
     offset: d.memoryLayoutOf(PoolData, (data) => data.status).offset,
-    size: d.sizeOf(PoolData.propTypes.status),
+    size: d.sizeOf(PoolData.propTypes.status) + d.sizeOf(PoolData.propTypes.reports),
     decode: (bytes) => new Uint32Array(bytes.slice(0)),
   });
   const room = readback.create(root, pools, {
@@ -450,8 +808,192 @@ export function create(root: TgpuRoot) {
     size: d.sizeOf(PoolData.propTypes.confirmed),
     decode: (bytes) => new Uint32Array(bytes.slice(0)),
   });
-  const retired = new Set<number>();
-  const leases = leasesOver((slot) => retired.add(slot));
+  const retired = new Map<number, number>();
+  const leases = leasesOver((slot, key) => retired.set(slot, key));
+  const admissions = admissionsOver(pageLedger, leases);
+  type Image = LayoutCredit & { version: number; retired?: boolean };
+  type Bed = { key: number; slot: number; index: number; serial: number; image: Image; reuse: boolean };
+  const images = new Map<number, Image>();
+  const pendingBeds = new Map<number, Bed>();
+  const latestBeds = new Map<number, Bed>();
+  let layoutEpoch = 0;
+  const live = new Set<number>();
+  const footprint = new Set<number>();
+  const lavaCredits = new Map<number, PageCredit>();
+  const departures = new Map<number, { slot: number; generation: number; image: Image | undefined }>();
+  const freeReports: number[] = [];
+  const returned: PageCredit[] = [];
+  let nextReport = 0;
+  let bedSerial = 0;
+  let published = 0;
+  let deferred = 0;
+  let superseded = 0;
+  let passiveArrivals = 0;
+  let heldBeds = 0;
+
+  function backingOf(key: number) {
+    const lease = leases.at(key);
+    const image = (lease && latestBeds.get(lease.slot)?.image) ?? images.get(key);
+    return image?.retired ? undefined : image;
+  }
+
+  function departed(key: number, slot: number, generation: number) {
+    departures.set(key, { slot, generation, image: backingOf(key) });
+  }
+
+  function receiveDepartures(done: (key: number, wet: number) => void) {
+    const packet = confirmations.take();
+    if (!packet) return;
+    for (const [key, departure] of departures) {
+      if (live.has(key) || leases.at(key)?.slot !== departure.slot) {
+        departures.delete(key);
+        continue;
+      }
+      const at = departure.slot * 2;
+      if (packet[at] !== departure.generation) continue;
+      departures.delete(key);
+      const wet = packet[at + 1]!;
+      if ((wet & 4) === 0) {
+        lavaCredits.get(key)?.release();
+        lavaCredits.delete(key);
+      }
+      if (departure.image && departure.image === backingOf(key)) {
+        if ((wet & 8) !== 0) {
+          departure.image.retired = true;
+          departure.image.credit.release();
+          images.delete(key);
+        } else departure.image.credit.shrink(wet >>> 4);
+      }
+      done(key, wet & 5);
+    }
+  }
+
+  function currentLayout(key: number) {
+    const image = backingOf(key);
+    const leaving = departures.get(key);
+    return image?.version === admissions.versionOf(key) && (!leaving || leaving.image !== image);
+  }
+
+  function sliceVersion(key: number) {
+    const pages = images.get(key)?.credit.pages ?? 0;
+    if (pages || backingOf(key)?.credit.pages || admissions.pendingBound(key) || admissions.boundOf(key)) return admissions.versionOf(key);
+    return 0;
+  }
+
+  function groundOnly(key: number) {
+    if (sliceVersion(key) !== 0) return false;
+    admissions.take(key)?.credit.release();
+    return true;
+  }
+
+  function coverWindow(keys: ReadonlySet<number>) {
+    let spaces = 0;
+    let unslotted = 0;
+    let changed = false;
+    const move = (key: number, owner: PageOwner) => {
+      const slot = leases.at(key)?.slot;
+      if (slot !== undefined) latestBeds.get(slot)?.image.credit.move(owner);
+      images.get(key)?.credit.move(owner);
+      lavaCredits.get(key)?.move(owner);
+    };
+    const open = (key: number) => {
+      const slot = leases.at(key);
+      const version = sliceVersion(key);
+      const bound = Math.max(admissions.boundOf(key), admissions.pendingBound(key), images.get(key)?.bound ?? 0);
+      if (spaces + bound > WINDOW_SPACES || (!slot && leases.free <= unslotted) || (version !== 0 && !currentLayout(key))) return false;
+      if (!lavaCredits.has(key)) {
+        const credit = pageLedger.reserve(1, 'window');
+        if (!credit) return false;
+        lavaCredits.set(key, credit);
+      }
+      move(key, 'window');
+      spaces += bound;
+      if (!slot) unslotted++;
+      return true;
+    };
+    for (const key of live) {
+      if (keys.has(key) && open(key)) continue;
+      live.delete(key);
+      if (!leases.at(key)) unslotted++;
+      move(key, 'far');
+      changed = true;
+    }
+    for (const key of keys) {
+      if (live.has(key)) continue;
+      if (open(key)) {
+        live.add(key);
+        changed = true;
+      } else if (!footprint.has(key)) passiveArrivals++;
+    }
+    footprint.clear();
+    for (const key of keys) footprint.add(key);
+    if (changed) for (const bed of pendingBeds.values()) bed.image.credit.move(live.has(bed.key) ? 'window' : 'far');
+    admissions.setWindow(live);
+    return changed;
+  }
+
+  function prepareBed(key: number, slot: number, version: number, window = admissions.ownsWindow(key)) {
+    const pending = latestBeds.get(slot);
+    const leaving = departures.get(key);
+    if (pending && pending.image !== leaving?.image && pending.image.version === version && !pending.image.retired) return undefined;
+    if (freeReports.length === 0 && nextReport === BED_REPORTS) return undefined;
+    const old = images.get(key);
+    const grant = admissions.take(key);
+    const bound = grant?.bound ?? admissions.boundOf(key);
+    if (grant) admissions.rememberBound(key, bound);
+    const reuse = !grant && !pending && old !== leaving?.image && old?.version === version;
+    let image = old;
+    if (!reuse) {
+      const credit = grant?.credit ?? pageLedger.reserve(pagesFor(bound), window ? 'window' : 'far');
+      if (!credit) {
+        heldBeds++;
+        return undefined;
+      }
+      image = { version, bound, credit, revision: grant?.revision ?? version };
+    }
+    const index = freeReports.pop() ?? nextReport++;
+    const serial = ++bedSerial;
+    const bed = { key, slot, index, serial, image: image!, reuse };
+    pendingBeds.set(index, bed);
+    latestBeds.set(slot, bed);
+    if (window && !reuse) layoutEpoch++;
+    return { index, serial, reuse, pages: image!.credit.pages };
+  }
+
+  function receiveBeds(done: (key: number, status: number) => void) {
+    const packet = statuses.take();
+    if (!packet) return;
+    for (const [index, bed] of pendingBeds) {
+      const slot = bed.slot;
+      const at = statusWords + bed.index * 2;
+      if (packet[at] !== bed.serial) continue;
+      const status = packet[at + 1]!;
+      pendingBeds.delete(index);
+      if (latestBeds.get(slot) === bed) latestBeds.delete(slot);
+      freeReports.push(index);
+      const row = leases.at(bed.key);
+      if (!row || row.slot !== slot) {
+        if (!bed.reuse) returned.push(bed.image.credit);
+        superseded++;
+        continue;
+      }
+      if (status === BED_PUBLISHED) {
+        if (!bed.reuse) {
+          const previous = images.get(bed.key);
+          if (previous) returned.push(previous.credit);
+          if (!bed.image.retired) images.set(bed.key, bed.image);
+        }
+        published++;
+      } else {
+        if (!bed.reuse && (admissions.versionOf(bed.key) !== bed.image.version || !admissions.restore(bed.key, bed.image))) {
+          bed.image.credit.release();
+        }
+        if (footprint.has(bed.key)) layoutEpoch++;
+        deferred++;
+      }
+      done(bed.key, status);
+    }
+  }
   const releaseJobs = root.createBuffer(d.arrayOf(d.u32, POOLS)).$usage('storage');
   const releases = releaseJobs.as('readonly');
   const releaseCount = root.createUniform(d.u32);
@@ -465,15 +1007,34 @@ export function create(root: TgpuRoot) {
       records.publish(slot, d.u32(0));
       pool.$.lava[slot] = 0;
       pool.$.written[slot] = 0;
+      pool.$.geometry[slot] = 0;
     }),
   });
   function recordReleased(pass: TgpuComputePass) {
-    if (!retired.size) return false;
+    if (!retired.size) return returned.length > 0;
     const count = retired.size;
-    root.device.queue.writeBuffer(root.unwrap(releaseJobs), 0, Uint32Array.from(retired));
+    root.device.queue.writeBuffer(root.unwrap(releaseJobs), 0, Uint32Array.from(retired.keys()));
     releaseCount.write(count);
     release.with(pass).dispatchWorkgroups(Math.ceil(count / 64));
-    for (const slot of retired) leases.recycle(slot);
+    for (const [slot, key] of retired) {
+      leases.recycle(slot);
+      const image = images.get(key);
+      if (image) returned.push(image.credit);
+      images.delete(key);
+      if (!live.has(key)) {
+        const lava = lavaCredits.get(key);
+        if (lava) returned.push(lava);
+        lavaCredits.delete(key);
+      }
+      latestBeds.delete(slot);
+    }
+    for (const [index, pending] of pendingBeds) {
+      if (!retired.has(pending.slot)) continue;
+      if (!pending.reuse) returned.push(pending.image.credit);
+      freeReports.push(index);
+      pendingBeds.delete(index);
+      superseded++;
+    }
     retired.clear();
     return true;
   }
@@ -482,17 +1043,34 @@ export function create(root: TgpuRoot) {
   const seas = root.createBuffer(d.arrayOf(d.u32, AWAKE)).$usage('storage');
   return {
     pools, beds, rims, seas, records, leases, release, recordReleased,
-    get hasRetired() { return retired.size > 0; },
-    takeBeds: () => statuses.take(),
+    admissions, pageLedger, prepareBed, receiveBeds,
+    live: live as ReadonlySet<number>,
+    coverWindow, currentLayout, sliceVersion, groundOnly,
+    get layoutEpoch() { return layoutEpoch; },
+    get passiveArrivals() { return passiveArrivals; },
+    get heldBeds() { return heldBeds; },
+    get hasRetired() { return retired.size > 0 || returned.length > 0; },
+    takeBeds: () => statuses.latest,
+    creditRecycled() {
+      for (const credit of returned) credit.release();
+      returned.length = 0;
+    },
+    bedReceipts: {
+      get published() { return published; },
+      get deferred() { return deferred; },
+      get superseded() { return superseded; },
+      get pending() { return pendingBeds.size; },
+    },
     get freeRecords() { return room.latest ?? RECORD_PAGES; },
-    takeConfirmations: () => confirmations.take(),
+    reserveEdit: admissions.reserveEdit,
+    departed, receiveDepartures,
     captureRoom: (frame: Frame) => room.capture(frame),
-    captureConfirmations(frame: Frame, pending: boolean) {
-      if (pending) confirmations.request();
+    captureConfirmations(frame: Frame) {
+      if (departures.size) confirmations.request();
       confirmations.capture(frame);
     },
     captureBeds(frame: Frame, changed: boolean) {
-      if (changed) statuses.request();
+      if (changed || pendingBeds.size > 0) statuses.request();
       statuses.capture(frame);
     },
     destroy() {

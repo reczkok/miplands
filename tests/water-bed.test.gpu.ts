@@ -23,6 +23,7 @@ it('holds a requested tile when its bed cannot publish all of its records', asyn
   const offset = d.memoryLayoutOf(terrain.pools.dataType, (data) => data.heap.free).offset;
   shot.root.device.queue.writeBuffer(shot.root.unwrap(terrain.pools), offset, new Uint32Array([0]));
   loam.put(x, ground + 2, z, Kind.stone);
+  for (let n = 0; n < 60 && loam.blocks.get(x, ground + 2, z) !== Kind.stone; n++) await shot.run(1);
   fluid.wake(bx, bz);
   await shot.run(16);
 

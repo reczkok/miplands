@@ -4,11 +4,11 @@ import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { sequence } from './blasts.ts';
 import { Edge, edgeOf, FILM, riseOf, WET } from './edges.ts';
 import { placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tileKey } from './bricks.ts';
-import { Kind, LEVEL, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { Kind, LEVEL, SEA, STOREYS, VOLUME } from './cells.ts';
 import { columnAt as generatedColumn, heightOf, stillOf, surfaceOf, volcanoNear, wetOf } from './land.ts';
 import { topOf } from './runs.ts';
 import { Flows, remapOver } from './interval-remap.ts';
-import { Lava, seaColumn, WINDOW_PAGES, WINDOW_SPACES, WINDOW_TILES } from './pools.ts';
+import { Lava, openToWater, seaColumn, WINDOW_SPACES, WINDOW_TILES } from './pools.ts';
 import { WATER } from './reach.ts';
 import { AWAKE, HANDLES, MARGIN, RESTS, SKY, SPAN, WATERS, type Terrain } from './terrain.ts';
 /**
@@ -134,6 +134,8 @@ const SHUT = 0xffffffff;
 const Tiles = d.struct({
   before: d.vec2i,
   after: d.vec2i,
+  reproject: d.vec2u,
+  versions: d.arrayOf(d.vec4u, (TILES * TILES) / 4),
   slots: d.arrayOf(d.vec4u, (2 * TILES * TILES) / 4),
   /** The awake index each tile of this window had as it came in, or `SHUT`. */
   awake: d.arrayOf(d.vec4u, (TILES * TILES) / 4),
@@ -629,7 +631,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const storing = root.createUniform(Stored);
   const handing = root.createUniform(Stored);
   const handGenerations = root.createUniform(d.arrayOf(d.vec4u, WINDOW_TILES / 4));
-  const handCounts = tgpu.workgroupVar(d.arrayOf(d.u32, COLUMNS));
   const handBlock = tgpu.workgroupVar(d.vec2u);
   const handWet = tgpu.workgroupVar(d.atomic(d.u32));
 
@@ -933,7 +934,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
   const unbacked = (local: d.v2i) => {
     'use gpu';
-    if (ringed.$.capped === 0 && pool.$.heap.capped === 0) return false;
+    if (ringed.$.capped === 0) return false;
     const tile = std.bitShiftRight(local, d.vec2u(SIDE_SHIFT));
     const index = d.u32(tile.y * TILES + tile.x);
     return ((ringed.$.slotted[index >>> 5] >>> (index & 31)) & 1) === 0;
@@ -1047,45 +1048,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const remapWindow = remapOver(windowBefore, windowAfter);
   const remapDeparture = remapOver(windowBefore, { read: records.read, setDepth: records.setDepth, setFlows: records.setMemory });
 
-  const listColumnRecords = (block: number, lid: number, source: d.Infer<typeof Cell>) => {
-    'use gpu';
-    const count = countOf(source.shelves);
-    let offset = d.u32(0);
-    for (let n = d.u32(0); n < lid; n++) offset += handCounts.$[n];
-    records.setEntry(block, lid, offset, count, source.ceiling);
-    const logical = records.firstIn(block, offset);
-    for (let k = d.u32(0); k < count; k++) {
-      const space = held.$.spaces[firstOf(source.shelves) + k];
-      const record = records.atRecord(logical, k);
-      const roof = std.select(d.u32(space.ceiling), d.u32(0xffff), space.ceiling >= SKY);
-      pool.$.words[record] = d.u32(space.floor) | (roof << 16);
-      records.setValue(record, 1, 0);
-      records.setValue(record, 2, space.floor);
-      records.setValue(record, 3, 1);
-      records.setFlows(record, 4, d.vec4f());
-      records.setFlows(record, 8, d.vec4f());
-    }
-  };
-  const countWindowRecords = (source: d.Infer<typeof Cell>, lid: number) => {
-    'use gpu';
-    const count = countOf(source.shelves);
-    handCounts.$[lid] = count;
-    if (count > 0 || source.ceiling < SKY) std.atomicOr(handWet.$, 2);
-    if (std.abs(source.water - source.rest) > WET) std.atomicOr(handWet.$, 1);
-    for (let k = d.u32(0); k < count; k++) {
-      if (held.$.spaces[firstOf(source.shelves) + k].water > WET) std.atomicOr(handWet.$, 1);
-    }
-  };
-  const takeWindowRecords = (slot: number, wet: number) => {
-    'use gpu';
-    const first = records.blockOf(slot);
-    if (first !== 0 || (wet & 3) !== 3) return first;
-    let total = d.u32(0);
-    for (let n = d.u32(0); n < COLUMNS; n++) total += handCounts.$[n];
-    return records.store.take(total);
-  };
-
-  /** Reserves a complete interval list and confirms rest against the departing columns themselves. */
+  /** Confirms rest against both the departing columns and the tile’s cold intervals. */
   const hand = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
@@ -1093,13 +1056,31 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const slot = d.u32(job.z);
       const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const source = held.$.columns[slotOf(job.xy * SIDE + local)];
-      countWindowRecords(source, lid);
+      if (std.abs(source.water - source.rest) > WET) std.atomicOr(handWet.$, 1);
       if (source.lava > 0 || source.rock > 0) std.atomicOr(handWet.$, 4);
+      const first = records.blockOf(slot);
+      if ((job.w & 2) !== 0) {
+        const entry = records.entryOf(first, lid);
+        const start = records.firstIn(first, entry.x);
+        for (let k = d.u32(0); k < records.countIn(entry.y); k++) {
+          const record = records.atRecord(start, k);
+          if (!records.windowCopy(record) && records.valueOf(record, 1) > 0) std.atomicOr(handWet.$, 1);
+        }
+        for (let k = d.u32(0); k < countOf(source.shelves); k++) {
+          if (held.$.spaces[firstOf(source.shelves) + k].water > 0) std.atomicOr(handWet.$, 1);
+        }
+      }
       std.workgroupBarrier();
       const wet = std.atomicLoad(handWet.$);
-      const first = records.blockOf(slot);
       if (lid === 0) {
-        const block = takeWindowRecords(slot, wet);
+        let block = first;
+        const discarded = block !== 0 && (job.w & 2) !== 0 && (wet & 1) === 0;
+        if (discarded) {
+          records.store.give(block);
+          records.publish(slot, d.u32(0));
+          pool.$.geometry[slot] = 0;
+          block = 0;
+        }
         let lava = pool.$.lava[slot];
         if ((wet & 4) !== 0) {
           if (lava === 0) lava = records.store.take(d.u32(1));
@@ -1109,7 +1090,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         }
         pool.$.lava[slot] = lava;
         handBlock.$ = d.vec2u(block, lava);
-        pool.$.confirmed[slot] = d.vec2u(handGenerations.$[wid.x >>> 2][wid.x & 3], wet & 5);
+        if ((job.w & 1) !== 0) {
+          const pages = records.store.count(block);
+          const flags = (wet & 5) | (d.u32(discarded) << 3);
+          pool.$.confirmed[slot] = d.vec2u(handGenerations.$[wid.x >>> 2][wid.x & 3], flags | (pages << 4));
+        }
       }
       const allocated = std.workgroupUniformLoad(handBlock.$);
       if (allocated.y !== 0) records.setLava(allocated.y, lid, Lava({
@@ -1117,19 +1102,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         rock: source.rock, built: source.built, heat: source.heat, glow: source.glow,
         out: source.lavaOut, before: source.before.y, flags: source.flags,
       }));
-      const block = allocated.x;
-      if (first !== 0 || block === 0) return;
-      listColumnRecords(block, lid, source);
-      if (lid === 0) records.publish(slot, block);
     }),
   });
-  const recordCapacity = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
-      'use gpu';
-      records.store.updateCapacity();
-    }),
-  });
-
   /**
    * Takes each slot whose column left the window for the one that came in: the column leaving
    * writes its water into its tile's slot in the pools, if it has one, and the column coming in
@@ -1142,7 +1116,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const thread = threadOf(id);
       const slot = id.y * VOLUME + id.x;
       const leaving = Cell(cell.$.columns[slot]);
-      if (std.all(std.eq(leaving.owner, thread.xy))) return;
+      const tile = std.bitShiftRight(thread.xy, d.vec2u(SIDE_SHIFT)) - tiled.$.after;
+      const n = d.u32(tile.y * TILES + tile.x);
+      const same = std.all(std.eq(leaving.owner, thread.xy));
+      const reproject = ((tiled.$.reproject[n >>> 5] >>> (n & 31)) & 1) !== 0;
+      const active = !unbacked(thread.zw);
+      if (same && !reproject && active === ((leaving.flags & OWNED) !== 0)) return;
       if ((leaving.flags & OWNED) !== 0) {
         const out = poolOf(leaving.owner, tiled.$.before, 0);
         if (out !== SHUT) {
@@ -1179,7 +1158,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       const ground = groundAt(thread.zw);
       const off = volcanoNear(d.vec2f(thread.xy) + 0.5);
-      let flags = d.u32(OWNED | ARRIVED);
+      let flags = std.select(d.u32(0), d.u32(OWNED | ARRIVED), active);
       if (off < HOT) flags |= HEATED;
       if (off < LAKE.reach) flags |= LAKED;
       const into = poolOf(thread.xy, tiled.$.after, 1);
@@ -1193,14 +1172,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const rest = restAt(thread.zw, ground, lava);
       let water = rest;
       if (into !== SHUT && pool.$.written[into] !== 0) water = pool.$.depths[into * COLUMNS + inTile(thread.xy)];
-      const tile = std.bitShiftRight(thread.xy, d.vec2u(SIDE_SHIFT)) - tiled.$.after;
-      const n = d.u32(tile.y * TILES + tile.x);
       const woke = tiled.$.awake[n >>> 2][n & 3];
       let waterOut = d.vec4f();
       let moved = d.vec4f();
       if (woke !== SHUT) {
         waterOut = d.vec4f(flowed.$[woke * COLUMNS + inTile(thread.xy)]);
         moved = d.vec4f(flowed.$[MOVED + woke * COLUMNS + inTile(thread.xy)]);
+      }
+      if (same && reproject) {
+        waterOut = d.vec4f(leaving.waterOut);
+        moved = d.vec4f(leaving.kept);
       }
       writeDepth(slot, water, lava, cooled.melt, 0, ground);
       cell.$.columns[slot] = Cell({
@@ -1236,7 +1217,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const openAt = (local: d.v2i, storey: number) => {
     'use gpu';
     const kind = terrain.voxelAt(d.vec3i(local.x, storey, local.y));
-    return kind === Kind.air || woody(kind);
+    return openToWater(kind);
   };
   /** Whether a run of open cells from `start`, a storey or -1 from under the volume's floor, is the ground's space. */
   const isGround = (start: number, floor: number, ground: number) => {
@@ -1270,13 +1251,27 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return d.vec2f(ceiling, d.f32(count));
   };
 
+  const readySlice = (column: d.v2i, local: d.v2i) => {
+    'use gpu';
+    const tile = std.bitShiftRight(local, d.vec2u(SIDE_SHIFT));
+    const index = d.u32(tile.y * TILES + tile.x);
+    const expected = tiled.$.versions[index >>> 2][index & 3];
+    if (expected === 0) return true;
+    const slot = poolOf(column, tiled.$.after, 1);
+    return slot !== SHUT && pool.$.geometry[slot] === expected;
+  };
+
   /** Counts the spaces every column of the window asks for, before `remap` lists them, and picks the half they go to. */
   const want = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       if (id.x === 0 && id.y === 0) shelfCount.$.toward = SPACES - cell.$.base;
       const thread = threadOf(id);
-      std.atomicAdd(shelfCount.$.wanted, d.u32(spacesIn(thread.zw, groundAt(thread.zw), terrain.where.$.floor).y));
+      if (unbacked(thread.zw)) return;
+      const slot = id.y * VOLUME + id.x;
+      if (readySlice(thread.xy, thread.zw)) {
+        std.atomicAdd(shelfCount.$.wanted, d.u32(spacesIn(thread.zw, groundAt(thread.zw), terrain.where.$.floor).y));
+      } else std.atomicAdd(shelfCount.$.wanted, countOf(cell.$.columns[slot].shelves));
     }),
   });
 
@@ -1303,8 +1298,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       if (!fits) return;
       const thread = threadOf(id);
+      if (unbacked(thread.zw)) return;
       const slot = id.y * VOLUME + id.x;
       const here = Cell(cell.$.columns[slot]);
+      if (!readySlice(thread.xy, thread.zw)) {
+        const count = countOf(here.shelves);
+        const first = shelfCount.$.toward + std.atomicAdd(shelfCount.$.listed, count);
+        for (let k = d.u32(0); k < count; k++) cell.$.spaces[first + k] = Space(cell.$.spaces[firstOf(here.shelves) + k]);
+        cell.$.columns[slot].shelves = first | (count << 17);
+        return;
+      }
       const ground = groundAt(thread.zw);
       const floor = terrain.where.$.floor;
       const listed = spacesIn(thread.zw, ground, floor);
@@ -1407,16 +1410,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const column = tile.xy * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const slot = d.u32(tile.z);
       const source = Cell(held.$.columns[slotOf(column)]);
-      countWindowRecords(source, lid);
-      std.workgroupBarrier();
-      const wet = std.atomicLoad(handWet.$);
-      const had = records.blockOf(slot);
-      if (lid === 0) handBlock.$ = d.vec2u(takeWindowRecords(slot, wet), 0);
-      const block = std.workgroupUniformLoad(handBlock.$).x;
-      if (had === 0 && block !== 0) {
-        listColumnRecords(block, lid, source);
-        if (lid === 0) records.publish(slot, block);
-      }
+      const block = records.blockOf(slot);
       if (lid === 0) pool.$.written[slot] = 1;
       pool.$.depths[slot * COLUMNS + lid] = source.water;
       pool.$.depths[RESTS + slot * COLUMNS + lid] = source.rest;
@@ -1448,7 +1442,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const differ = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ wid, lid }) => {
       'use gpu';
-      const local = d.vec2i(d.i32(wid.x % TILES), d.i32(std.intdiv(wid.x, TILES))) * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
+      const tile = d.vec2i(d.i32(wid.x % TILES), d.i32(std.intdiv(wid.x, TILES))) * SIDE;
+      if (unbacked(tile)) return;
+      const local = tile + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const here = held.$.columns[slotOf(cornerOf() + local)];
       if (std.abs(here.water - here.rest) > WET || here.lava > 0 || here.rock > 0) std.atomicOr(marking.$, 1);
       if (here.water > WET) std.atomicOr(marking.$, 2);
@@ -1858,7 +1854,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         for (let n = d.u32(0); n < poured.$.count; n++) {
           const pour = poured.$.items[n];
           const off = d.vec2f(thread.xy - pour.at);
-          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && intervalAt(slot, ground, pour.y) === d.i32(k)) held += paced.$.step * pour.water;
+          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water !== 0 && intervalAt(slot, ground, pour.y) === d.i32(k)) {
+            held = std.max(held + pouredStep(pour.water, pour.top, space.floor, held), 0);
+          }
         }
         if (held < WET) held -= paced.$.step * DRIES;
         cell.$.spaces[index].water = std.max(held, 0);
@@ -2142,7 +2140,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         for (let n = d.u32(0); n < poured.$.count; n++) {
           const pour = poured.$.items[n];
           const off = d.vec2f(column - pour.at);
-          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water > 0 && farIntervalAt(own, lid, pour.y) === d.i32(k)) held += paced.$.step * pour.water;
+          if (std.dot(off, off) <= pour.reach * pour.reach && pour.water !== 0 && farIntervalAt(own, lid, pour.y) === d.i32(k)) {
+            held = std.max(held + pouredStep(pour.water, pour.top, records.floorOf(record), held), 0);
+          }
         }
         if (held < WET) held -= paced.$.step * DRIES;
         held = std.max(held, 0);
@@ -2178,6 +2178,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const farFloorOf = (index: number, at: number, k: number) => {
     'use gpu';
     return farGapOf(farColumnOf(index, at), at, k, true).x;
+  };
+  /** The space at height `y` over a world column of the awake tile at `index`, as `spaceAt` gives the window's; -2 where its water is not laid. */
+  const farSpaceAt = (index: number, column: d.v2i, y: number) => {
+    'use gpu';
+    if (!hasBed(index, Awake(far.$.tiles[index]))) return d.vec3f(0, 0, -2);
+    const at = inTile(column);
+    const own = farColumnOf(index, at);
+    const k = farIntervalAt(own, at, y);
+    if (k < 0) return d.vec3f(0, 0, -1);
+    const space = farStanding(own, at, d.u32(k));
+    return d.vec3f(space.x, space.z - space.x, d.f32(k));
   };
   /** The face code and the adjoining column's place in its tile. */
   const farBesideOf = (index: number, at: number, side: number) => {
@@ -2458,10 +2469,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   };
   /**
    * The space at height `y` over a world column in the window, as drawn: its floor, its water, and
-   * its index as `intervalAt` counts them, 0 for the ground's and -1 where `y` is solid or outside.
+   * its index as `intervalAt` counts them, 0 for the ground's and -1 where `y` is solid; -2 where
+   * the column lies past the window.
    */
   const spaceAt = (column: d.v2i, y: number) => {
     'use gpu';
+    if (!within(column - cornerOf())) return d.vec3f(0, 0, -2);
     const ground = columnAt(column);
     if (ground.x < 0) return d.vec3f(0, 0, -1);
     if (ground.x <= y && y < ceilingOf(column)) return d.vec3f(ground.x, ground.y, 0);
@@ -2620,6 +2633,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     },
   });
   let churned: { x: number; z: number; churn: number; surface: number }[] = [];
+  /** How many times the window's depths have been read back. */
+  let readings = 0;
 
   function probeSlot(cx: number, cz: number) {
     if (!near) return undefined;
@@ -2694,6 +2709,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const tileBytes = tiled.buffer.arrayBuffer;
   const tileBefore = new Int32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.before).offset, 2);
   const tileAfter = new Int32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.after).offset, 2);
+  const tileVersions = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.versions).offset, WINDOW_TILES);
+  const tileReproject = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.reproject).offset, 2);
   const tileSlots = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.slots).offset, 2 * TILES * TILES);
   const tileAwake = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.awake).offset, TILES * TILES);
   const tileLeaving = new Uint32Array(tileBytes, d.memoryLayoutOf(Tiles, (tiles) => tiles.leaving).offset, TILES * TILES);
@@ -2703,15 +2720,18 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const stored = Array.from({ length: WINDOW_TILES }, () => d.vec4i());
   const handedTiles = Array.from({ length: WINDOW_TILES }, () => d.vec4i());
   const handedGenerations = Array.from({ length: WINDOW_TILES / 4 }, () => d.vec4u());
-  const exposed = new Set<number>();
+  const footprint = new Set<number>();
+  const preceding = new Set<number>();
   const moving = new Set<number>();
   let windowCap = false;
   let capacityDirty = true;
   let previousFree = -1;
   let previousRecords = -1;
+  let previousLayout = -1;
+  let previousFloor = Number.NaN;
 
   const activityReader = readback.create(root, packets, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
-  const { leases } = terrain.water;
+  const { leases, live, pageLedger, admissions } = terrain.water;
   let attemptId = 0;
   let bedReports: Uint32Array | undefined;
   const askBed = (bx: number, bz: number, index: number) => {
@@ -2825,7 +2845,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     past.slot = SHUT;
     past.generation = 0;
     if (inWindow(bx, bz)) {
-      past.code = (windowCap && !leases.at(tileKey(bx, bz)) ? FACE.sealed : FACE.window) << FACE_SHIFT;
+      past.code = (live.has(tileKey(bx, bz)) ? FACE.window : FACE.sealed) << FACE_SHIFT;
       return;
     }
     const row = leases.awakeAt(tileKey(bx, bz));
@@ -2857,7 +2877,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     sourcedTiles(pour, (bx, bz) => {
       const key = tileKey(bx, bz);
       if (inWindow(bx, bz)) {
-        if (windowCap && !leases.at(key)) grant = { kind: 'blocked', reason: 'window capacity' };
+        if (!live.has(key)) grant = { kind: 'blocked', reason: 'window capacity' };
       } else if (pour.water !== 0) {
         const row = leases.awakeAt(key);
         if (row?.state !== 'active') grant = { kind: 'blocked', reason: row ? 'bed pending' : 'queued' };
@@ -2881,6 +2901,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const row = leases.byIndex(index);
       if (row?.state !== 'active' || row.generation !== packet.generations[index]) continue;
       const [bx, bz] = placeOf(row.key);
+      if (inWindow(bx, bz)) continue;
       const moved = act[index * 2]! / MILLIONTHS;
       const marks = act[index * 2 + 1]!;
       // A head at a tile waiting for an entry keeps nothing awake: the tile asked, and the entry
@@ -2935,7 +2956,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       else {
         if (row.calm++ === 0) writes.add(key);
         if (row.calm >= SLEEPS && terrain.release(tx, tz)) {
-          exposed.add(key);
           capacityDirty = true;
           stats.released++;
         }
@@ -2952,14 +2972,11 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     if (!inWindow(bx, bz)) return;
     const key = tileKey(bx, bz);
     const had = terrain.claimedOf(bx, bz);
-    if (windowCap && had < 0 && !exposed.has(key)) return;
+    if (!live.has(key)) return;
     if (terrain.claim(bx, bz) < 0) stats.refused++;
     else {
       if (had < 0) stats.claimed++;
-      if (had < 0) {
-        exposed.delete(key);
-        capacityDirty = true;
-      }
+      if (had < 0) capacityDirty = true;
       if (leases.at(key)?.state !== 'window') leases.transition(key, { kind: 'window' });
       writes.add(key);
     }
@@ -3013,6 +3030,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     shelvesOf,
     shelfAt,
     farTileOf,
+    farSpaceAt,
     farSpacesOf,
     farFloorOf,
     farFallOver,
@@ -3087,6 +3105,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     inside: (column: d.v2i) => {
       'use gpu';
       return within(column - cornerOf());
+    },
+    /** Whether the live window owns this column's shelves, rather than its stored tile. */
+    ownsShelves: (column: d.v2i) => {
+      'use gpu';
+      const local = column - cornerOf();
+      return within(local) && !unbacked(local);
     },
 
     /**
@@ -3210,10 +3234,22 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
      */
     churning: () => churned,
 
-    /** Water depth at a column, as last read back, or undefined where unknown. */
-    waterAt(x: number, z: number) {
+    /** How many times the window's depths have been read back, which `waterAt` answers from. */
+    readings: () => readings,
+
+    /** Water depth as last read back, optionally on a specific floor. */
+    waterAt(x: number, z: number, floor?: number) {
       const cx = Math.floor(x);
       const cz = Math.floor(z);
+      if (floor !== undefined) {
+        const body = bodySlot(cx, cz);
+        if (body !== undefined) {
+          const interval = bodyInterval(body, floor + 0.5);
+          if (interval !== undefined && near![interval] === floor) return near![interval + 2]! - floor;
+        }
+        const depth = depthsAt(x, z);
+        return depth?.ground === floor ? depth.water : undefined;
+      }
       const probe = probeSlot(cx, cz);
       if (probe !== undefined) return near![probe];
       const at = depthSlot(cx, cz);
@@ -3283,6 +3319,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       if (taken) {
         read = taken;
         churned = churnedIn(taken);
+        readings++;
       }
       near = probeReader.take() ?? near;
       probePoint.column.x = Math.floor(x);
@@ -3328,81 +3365,119 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const nowX = (origin.x + MARGIN) / SIDE;
       const nowZ = (origin.y + MARGIN) / SIDE;
       const moved = !corner || corner[0] !== nowX || corner[1] !== nowZ;
-      const confirmed = terrain.water.takeConfirmations();
-      if (confirmed) for (const key of leases.confirming) {
-        const row = leases.at(key)!;
-        if (confirmed[row.slot * 2] !== row.generation) continue;
+      const reslice = terrain.floor !== previousFloor && Number.isFinite(previousFloor);
+      previousFloor = terrain.floor;
+      terrain.water.receiveDepartures((key, wet) => {
         const [bx, bz] = placeOf(key);
-        if (confirmed[row.slot * 2 + 1] === 0 && terrain.release(bx, bz)) stats.released++;
+        if (wet === 0 && terrain.release(bx, bz)) stats.released++;
         else terrain.watered(bx, bz);
         capacityDirty = true;
         farChanged = true;
-      }
-      let handingOff = 0;
+      });
+      const was = corner !== undefined;
+      const fromX = corner?.[0] ?? nowX;
+      const fromZ = corner?.[1] ?? nowZ;
       if (moved) {
-        const was = corner !== undefined;
-        const fromX = corner?.[0] ?? nowX;
-        const fromZ = corner?.[1] ?? nowZ;
         windowCorner[0] = nowX;
         windowCorner[1] = nowZ;
         corner = windowCorner;
-        for (let n = 0; n < TILES * TILES; n++) {
+        footprint.clear();
+        for (let n = 0; n < WINDOW_TILES; n++) {
+          const key = tileKey(nowX + n % TILES, nowZ + Math.floor(n / TILES));
+          footprint.add(key);
+          queue.delete(key);
+        }
+        moves++;
+      }
+      let handingOff = 0;
+      let admitting = moved || reslice;
+      let layoutsChanged = false;
+      const layout = terrain.water.layoutEpoch;
+      if (capacityDirty || admitting || terrain.edited.length || leases.free !== previousFree || pageLedger.epoch !== previousRecords || layout !== previousLayout) {
+        preceding.clear();
+        for (const key of live) preceding.add(key);
+        admitting = terrain.water.coverWindow(footprint) || admitting;
+        layoutsChanged = layout !== previousLayout || terrain.edited.length > 0;
+        ringWords[RING_SLOTTED] = ringWords[RING_SLOTTED + 1] = 0;
+        for (let n = 0; n < WINDOW_TILES; n++) {
+          const key = tileKey(nowX + n % TILES, nowZ + Math.floor(n / TILES));
+          if (live.has(key)) ringWords[RING_SLOTTED + (n >>> 5)]! |= 1 << (n & 31);
+        }
+        windowCap = live.size < WINDOW_TILES;
+        ringWords[RING_CAPPED] = Number(windowCap);
+        previousFree = leases.free;
+        previousRecords = pageLedger.epoch;
+        previousLayout = layout;
+        capacityDirty = false;
+        farChanged = true;
+      }
+      if (admitting || layoutsChanged) {
+        tileBefore[0] = fromX;
+        tileBefore[1] = fromZ;
+        tileAfter[0] = nowX;
+        tileAfter[1] = nowZ;
+        tileReproject.fill(0);
+        tileSlots.fill(SHUT, 0, WINDOW_TILES);
+        tileAwake.fill(SHUT);
+        tileLeaving.fill(SHUT);
+        for (let n = 0; n < WINDOW_TILES; n++) {
           const tx = n % TILES;
           const tz = Math.floor(n / TILES);
           const lx = fromX + tx;
           const lz = fromZ + tz;
           const leaves = lx < nowX || lz < nowZ || lx >= nowX + TILES || lz >= nowZ + TILES;
           const oldKey = tileKey(lx, lz);
-          let out = -1;
-          tileLeaving[n] = SHUT;
-          if (was && leaves) {
+          const losing = !live.has(oldKey);
+          const reproject = !losing && reslice && terrain.water.sliceVersion(oldKey) !== 0;
+          if (was && preceding.has(oldKey) && (losing || reproject)) {
             let old = leases.at(oldKey);
-            if (!old && exposed.has(oldKey)) {
-              const slot = terrain.claim(lx, lz);
-              if (slot < 0) throw new Error('A departing window tile has no reserved slot');
+            if (!old) {
+              if (terrain.claim(lx, lz) < 0) throw new Error('A departing window tile has no reserved slot');
               stats.claimed++;
-              old = leases.at(oldKey);
+              old = leases.at(oldKey)!;
             }
-            exposed.delete(oldKey);
-            if (old) {
-              out = old.slot;
-              leases.transition(oldKey, { kind: 'hand' });
-              if (moving.has(oldKey)) {
-                terrain.watered(lx, lz);
-                const index = wake(lx, lz);
-                if (index >= 0) {
-                  leases.byIndex(index)!.handed = true;
-                  tileLeaving[n] = index;
-                }
+            tileSlots[n] = old.slot;
+            if (losing) leases.transition(oldKey, { kind: 'hand' });
+            if (reproject) {
+              const into = (lz - nowZ) * TILES + lx - nowX;
+              tileReproject[into >>> 5]! |= 1 << (into & 31);
+            }
+            if (leaves && moving.delete(oldKey)) {
+              terrain.watered(lx, lz);
+              const index = wake(lx, lz);
+              if (index >= 0) {
+                leases.byIndex(index)!.handed = true;
+                tileLeaving[n] = index;
               }
-              const generation = leases.at(oldKey)!.generation;
-              const job = handedTiles[handingOff]!;
-              job.x = lx;
-              job.y = lz;
-              job.z = out;
-              handedGenerations[handingOff >>> 2]![handingOff & 3] = generation;
-              handingOff++;
             }
-            moving.delete(oldKey);
+            const generation = leases.at(oldKey)!.generation;
+            const job = handedTiles[handingOff]!;
+            job.x = lx;
+            job.y = lz;
+            job.z = old.slot;
+            job.w = losing ? (leases.awakeAt(oldKey) ? 1 : 3) : 0;
+            if (losing) terrain.water.departed(oldKey, old.slot, generation);
+            handedGenerations[handingOff >>> 2]![handingOff & 3] = generation;
+            handingOff++;
           }
-          tileSlots[n] = out >= 0 ? out : SHUT;
-          const into = terrain.claimedOf(nowX + tx, nowZ + tz);
-          tileSlots[TILES * TILES + n] = into >= 0 ? into : SHUT;
-          const key = tileKey(nowX + tx, nowZ + tz);
-          queue.delete(key);
-          const woke = leases.awakeAt(key);
-          tileAwake[n] = woke?.state === 'active' ? woke.index : SHUT;
-          if (woke) {
-            sleep(woke.index, true);
-            if (!woke.filled && !woke.encoded) terrain.release(nowX + tx, nowZ + tz);
-          } else if (leases.at(key)?.state === 'sleeping') leases.transition(key, { kind: 'window' });
         }
-        tileBefore[0] = fromX;
-        tileBefore[1] = fromZ;
-        tileAfter[0] = nowX;
-        tileAfter[1] = nowZ;
+        for (let n = 0; n < WINDOW_TILES; n++) {
+          const bx = nowX + n % TILES;
+          const bz = nowZ + Math.floor(n / TILES);
+          const key = tileKey(bx, bz);
+          tileVersions[n] = terrain.water.sliceVersion(key);
+          if (live.has(key) && !preceding.has(key)) {
+            const woke = leases.awakeAt(key);
+            if (woke) {
+              if (woke.state === 'active') tileAwake[n] = woke.index;
+              sleep(woke.index, true);
+              if (!woke.filled && !woke.encoded) terrain.release(bx, bz);
+            } else if (leases.at(key)?.state === 'sleeping') leases.transition(key, { kind: 'window' });
+          }
+          const slot = terrain.claimedOf(bx, bz);
+          tileSlots[WINDOW_TILES + n] = slot >= 0 ? slot : SHUT;
+        }
         tiled.buffer.write(tileBytes);
-        moves++;
       }
       // An edit wakes its tiles past the window and the eight about each, or lays an awake one's bed
       // and rims again
@@ -3426,28 +3501,6 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         copied = undefined;
       }
       serve();
-      const recordRoom = terrain.water.freeRecords;
-      if (capacityDirty || moved || terrain.edited.length || leases.free !== previousFree || recordRoom !== previousRecords) {
-        let unslotted = 0;
-        ringWords[RING_SLOTTED] = ringWords[RING_SLOTTED + 1] = 0;
-        for (let n = 0; n < WINDOW_TILES; n++) {
-          const key = tileKey(nowX + (n % TILES), nowZ + Math.floor(n / TILES));
-          if (leases.at(key)) ringWords[RING_SLOTTED + (n >>> 5)]! |= 1 << (n & 31);
-          else unslotted++;
-        }
-        windowCap = leases.free < unslotted || recordRoom < WINDOW_PAGES;
-        ringWords[RING_CAPPED] = Number(windowCap);
-        if (!windowCap) {
-          for (let n = 0; n < WINDOW_TILES; n++) {
-            const key = tileKey(nowX + (n % TILES), nowZ + Math.floor(n / TILES));
-            if (!leases.at(key)) exposed.add(key);
-          }
-        }
-        previousFree = leases.free;
-        previousRecords = recordRoom;
-        capacityDirty = false;
-        farChanged = true;
-      }
       if (windowCap) stats.windowCapFrames++;
       if (farChanged || moved) {
         high = 0;
@@ -3459,17 +3512,21 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
             tile.slot = SHUT;
             continue;
           }
+          const [bx, bz] = placeOf(row.key);
+          if (inWindow(bx, bz)) {
+            tile.slot = SHUT;
+            continue;
+          }
           high = index + 1;
           if (row.state === 'active') stepping++;
-          const [bx, bz] = placeOf(row.key);
           tile.tile.x = bx;
           tile.tile.y = bz;
           tile.slot = row.slot;
           tile.generation = row.bedKey;
         }
         for (let index = 0; index < high; index++) {
-          if (!leases.byIndex(index)?.encoded) continue;
           const tile = farTiles[index]!;
+          if (tile.slot === SHUT) continue;
           const { x: bx, y: bz } = tile.tile;
           tile.edited = terrain.touched(bx, bz) ? EDITED : 0;
           for (let side = 0; side < SIDE_OFFSETS.length; side++) {
@@ -3546,7 +3603,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       for (const key of writes) {
         const [tx, tz] = placeOf(key);
         const slot = terrain.claimedOf(tx, tz);
-        if (slot < 0 || !inWindow(tx, tz)) continue;
+        if (slot < 0 || !live.has(key)) continue;
         const tile = stored[writing++]!;
         tile.x = tx;
         tile.y = tz;
@@ -3555,10 +3612,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       }
       writes.clear();
       if (writing > 0) storing.write(stored);
-      const priming = farTiles.some((tile) => tile.fresh !== 0);
+      const priming = farTiles.some((tile) => tile.slot !== SHUT && tile.fresh !== 0);
       const packing = !copied && frame.time - packetAt >= PACKET;
       // The volume filled again or was edited: the spaces are listed anew into the other half
-      const relisting = terrain.raised !== raised;
+      const relisting = terrain.raised !== raised || admitting || layoutsChanged;
       raised = terrain.raised;
       if (relisting) root.unwrap(frame.encoder).clearBuffer(root.unwrap(shelfDraws), 16, 8);
       if (handingOff) {
@@ -3568,9 +3625,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       const pass = frame.encoder.beginComputePass();
       if (handingOff) {
         hand.with(pass).dispatchWorkgroups(handingOff);
-        recordCapacity.with(pass).dispatchWorkgroups(1);
       }
-      if (moved) admit.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
+      if (admitting) admit.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
+      if (handingOff) records.store.recycle.with(pass).dispatchWorkgroups(1);
       if (relisting) {
         want.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         remap.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
@@ -3586,10 +3643,9 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         move.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
         if (high > 0) farMove.with(pass).dispatchWorkgroups(high);
       }
-      if (priming) for (const tile of farTiles) tile.fresh = 0;
+      if (priming) for (const tile of farTiles) if (tile.slot !== SHUT) tile.fresh = 0;
       if (writing > 0) {
         store.with(pass).dispatchWorkgroups(writing);
-        recordCapacity.with(pass).dispatchWorkgroups(1);
       }
       if (packing) differ.with(pass).dispatchWorkgroups(TILES * TILES);
       probe.with(pass).dispatchWorkgroups(1);
@@ -3608,12 +3664,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       depthReader.capture(frame);
       activityReader.capture(frame);
       terrain.water.captureRoom(frame);
-      terrain.water.captureConfirmations(frame, leases.confirming.size > 0);
+      terrain.water.captureConfirmations(frame);
       probeReader.request();
       probeReader.capture(frame);
     },
 
-    initAsync: () => Promise.all([hand, recordCapacity, admit, want, remap, flow, accept, move, store, differ, probe, prime, seaRing, farFlow, farAccept, farMove].map((kernel) => kernel.initAsync())),
+    initAsync: () => Promise.all([hand, admit, want, remap, flow, accept, move, store, differ, probe, prime, seaRing, farFlow, farAccept, farMove].map((kernel) => kernel.initAsync())),
 
     destroy() {
       for (const made of [cells, shelfDraws, events, pours, depths, probes, middles, warmth, farFlows, activities, packets, ringSeas, eventReader, depthReader, probeReader, activityReader]) made.destroy();

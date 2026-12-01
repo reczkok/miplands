@@ -11,6 +11,7 @@ import { decide } from './reach.ts';
 import { say } from './stop.ts';
 import { texel } from './texel.ts';
 
+// What the page holds once, for as long as it stays: whether it is touched, its gestures and the texel
 const touch = matchMedia('(pointer: coarse)').matches;
 document.body.classList.toggle('touch', touch);
 // Safari zooms on a double tap or a pinch whatever touch-action says, unless its gestures are refused
@@ -21,7 +22,11 @@ const fit = () => document.documentElement.style.setProperty('--t', `${texel()}p
 fit();
 addEventListener('resize', fit);
 
-/** Mounts a new cover on `#loading`, made again where a cover that went took it: `words` say why the world loads again. */
+/**
+ * Mounts a new cover on `#loading`, made again where a cover that went took it: `words` say why the
+ * world loads again. What the cover listens to goes as it goes: `leave` ends it, as the cover is
+ * swept off or taken away.
+ */
 function mount(words?: string) {
   let screen = document.querySelector<HTMLElement>('#loading');
   if (!screen) {
@@ -30,15 +35,16 @@ function mount(words?: string) {
     document.body.append(screen);
   }
   const mounted = createHarbour(screen, `${import.meta.env.BASE_URL}harbour/`, texel);
+  const heard = new AbortController();
   // What the game is made with, in a corner while the world loads
-  screen.append(credit(() => texel() / 2));
+  screen.append(credit(() => texel() / 2, heard.signal));
   if (words !== undefined) {
     const told = document.createElement('p');
     told.className = 'again ink';
     told.textContent = words;
     screen.append(told);
   }
-  return mounted;
+  return Object.assign(mounted, { leave: () => heard.abort() });
 }
 let cover = mount();
 
@@ -57,18 +63,24 @@ export const loading = {
   /** Goes in once the world is ready: `enter` hands the world the input as the beam sweeps the cover off. */
   ready(enter: () => void) {
     document.body.classList.remove('loading');
+    cover.leave();
     cover.ready();
     enter();
   },
   /** Takes the cover away at once and goes in, as a profile or a recording asks. */
   skip() {
     document.body.classList.remove('loading');
+    cover.leave();
     cover.destroy();
   },
   /** Takes the cover away at once, as a stop does, so its message shows over the canvas. */
-  stop: () => cover.destroy(),
+  stop() {
+    cover.leave();
+    cover.destroy();
+  },
   /** Covers the world again with a new cover, which `words` head, as the page builds the world again on a new device. */
   show(words: string) {
+    cover.leave();
     cover.destroy();
     document.body.classList.add('loading');
     cover = mount(words);
