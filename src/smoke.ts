@@ -72,7 +72,9 @@ export const reduction = passes.drawing({
 
 /**
  * Lays the reduced smoke over the picture: each pixel takes the four reduced pixels round it, weighed by how near they lie and how closely their depth matches its own, so
- * smoke stays off what stands in front of it; where none matches, the closest in depth.
+ * smoke stays off what stands in front of it; where none matches, the closest in depth. Its taps
+ * stay on the reduced pixels drawn for the region this pass draws, which a world drawn at a share
+ * of the screen leaves short of the reduced textures' edge.
  */
 export const composite = passes.drawing({
   ...passes.fullScreen,
@@ -80,7 +82,7 @@ export const composite = passes.drawing({
   pixelOf: (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
     'use gpu';
     const own = distanceAt(std.textureLoad(behind.$.depth, d.vec2i(corner.position.xy), 0));
-    const last = d.vec2i(std.textureDimensions(reduced.$.puffs)) - 1;
+    const last = std.min(d.vec2i(std.textureDimensions(reduced.$.puffs)), d.vec2i(std.ceil(passes.viewport.$.size / REDUCE))) - 1;
     const at = corner.position.xy / REDUCE - 0.5;
     const base = d.vec2i(std.floor(at));
     const f = at - std.floor(at);

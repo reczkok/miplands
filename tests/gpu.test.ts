@@ -117,3 +117,64 @@ it("lists only the latest session's compiles after each loss, leaving no timer o
     vi.doUnmock('../src/stop.ts');
   }
 });
+
+it('keeps no more compiles pending than `?compile=` lets, however many are asked at once', async () => {
+  spies();
+  vi.stubGlobal('location', { search: '?compile=2' });
+  const gpu = await import('../src/gpu.ts');
+  const { device } = fakeDevice();
+  let pending = 0;
+  let most = 0;
+  const made: (() => void)[] = [];
+  vi.mocked(device.createRenderPipelineAsync).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        most = Math.max(most, ++pending);
+        made.push(() => (pending--, resolve({} as GPURenderPipeline)));
+      }),
+  );
+  const asked: Promise<unknown>[] = [];
+  gpu.begin(adapterOf(device), [], (root) => {
+    for (let n = 0; n < 6; n++) asked.push((root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({ label: `${n}` } as GPURenderPipelineDescriptor));
+    return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
+  }, { recovering: vi.fn(), stopped: vi.fn() });
+  await vi.waitFor(() => expect(asked).toHaveLength(6));
+  for (let settled = 0; settled < 6; settled++) {
+    await vi.waitFor(() => expect(made.length).toBeGreaterThan(settled));
+    made[settled]!();
+  }
+  await Promise.all(asked);
+  expect(most).toBe(2);
+});
+
+it('lists the compiles once none has settled for 25 s, not while every compile is pending and they settle steadily', async () => {
+  /** Loads with forty compiles asked at once, one settling each `every` ms, for a minute: whether the list showed. */
+  const listedFor = async (every: number) => {
+    vi.resetModules();
+    spies();
+    const listed = vi.fn();
+    vi.doMock('../src/stop.ts', () => ({ showing: () => listed.mock.calls.length > 0, list: listed, hide: vi.fn(), say: vi.fn() }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const gpu = await import('../src/gpu.ts');
+      const { device } = fakeDevice();
+      const made: (() => void)[] = [];
+      vi.mocked(device.createRenderPipelineAsync).mockImplementation(() => new Promise((resolve) => made.push(() => resolve({} as GPURenderPipeline))));
+      gpu.begin(adapterOf(device), [], (root) => {
+        for (let n = 0; n < 40; n++) void (root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({ label: `${n}` } as GPURenderPipelineDescriptor);
+        return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
+      }, { recovering: vi.fn(), stopped: vi.fn() });
+      await vi.waitFor(() => expect(made).toHaveLength(40));
+      for (let t = 0; t < 60_000; t += every) {
+        await vi.advanceTimersByTimeAsync(every);
+        made.shift()?.();
+      }
+      return listed.mock.calls.length > 0;
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock('../src/stop.ts');
+    }
+  };
+  expect(await listedFor(1_500)).toBe(false);
+  expect(await listedFor(30_000)).toBe(true);
+});

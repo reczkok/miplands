@@ -153,8 +153,10 @@ export interface Met {
 }
 
 /** The draw the face passes count their faces into. */
-const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firstVertex: d.u32, firstInstance: d.u32 });
-const EMPTY = { vertexCount: 6, instanceCount: 0, firstVertex: 0, firstInstance: 0 };
+/** An indirect draw, and after it the start of the first record refused room in the list, `NONE_CUT` if none. */
+const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firstVertex: d.u32, firstInstance: d.u32, cut: d.atomic(d.u32) });
+const NONE_CUT = 0xffffffff;
+const EMPTY = { vertexCount: 6, instanceCount: 0, firstVertex: 0, firstInstance: 0, cut: NONE_CUT };
 
 /**
  * What the ghost reads of the land on the GPU, as the CPU's blocks and brushes read it on theirs:
@@ -227,7 +229,7 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
   const [masked, maskRead] = [masks.as('mutable'), masks.as('readonly')];
   const boxes = root.createBuffer(Draw).$usage('storage', 'indirect');
   const boxed = boxes.as('mutable');
-  const NO_BOXES = { vertexCount: 36, instanceCount: 0, firstVertex: 6, firstInstance: 0 };
+  const NO_BOXES = { vertexCount: 36, instanceCount: 0, firstVertex: 6, firstInstance: 0, cut: NONE_CUT };
   /** Each tick's square of columns, one after another. */
   const columns = root.createBuffer(d.arrayOf(Column, COLUMNS * SEQUENCE)).$usage('storage');
   const met = columns.as('mutable');
@@ -714,19 +716,17 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
       std.workgroupBarrier();
       const many = std.atomicLoad(found.$);
       if (at === 0) {
-        // The faces go in the list where they all fit, else the column is walked. A workgroup takes
-        // its room only where it fits, never more to give back, so the list's count is always the
-        // faces written: a room taken and given back would let another's land past the count
-        listed.$ = FACES;
-        if (many <= STASH) {
-          let start = std.atomicLoad(counted.$.instanceCount);
-          while (start + many <= room) {
-            const taken = std.atomicCompareExchangeWeak(counted.$.instanceCount, start, start + many);
-            if (taken.exchanged) {
-              listed.$ = start;
-              break;
-            }
-            start = taken.old_value;
+        // The faces go in the list where they all fit, else the column is walked. Safari 27.2
+        // cannot compile a compare-exchange, so a refused room stays taken and every later one is
+        // refused too: the rooms given tile the list up to the first refused, where `settle` cuts
+        // the count, so it is always the faces written
+        listed.$ = std.select(d.u32(0), FACES, many > STASH);
+        if (many > 0 && many <= STASH) {
+          const start = std.atomicAdd(counted.$.instanceCount, many);
+          listed.$ = start;
+          if (start + many > room) {
+            std.atomicMin(counted.$.cut, start);
+            listed.$ = FACES;
           }
         }
       }
@@ -737,6 +737,14 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
         for (let n = at; n < many; n += 128) written.$[start + n] = d.vec4f(stash.$[n]);
         if (at === 0) recorded.$[slot].w = recorded.$[slot].z;
       } else if (at < MASK) masked.$[slot * MASK + at] = std.atomicLoad(gathered.$[at]);
+    }),
+  });
+
+  /** Cuts the list's count to the first room `facePass` refused, from one thread after it. */
+  const settle = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      std.atomicMin(counted.$.instanceCount, std.atomicLoad(counted.$.cut));
     }),
   });
 
@@ -1143,7 +1151,10 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
         }
       }
       // A record a column of each tick's square about its ring at most
-      if (walking) facePass.with(pass).dispatchWorkgroups(planned.count * (2 * planned.reach + 1) ** 2);
+      if (walking) {
+        facePass.with(pass).dispatchWorkgroups(planned.count * (2 * planned.reach + 1) ** 2);
+        settle.with(pass).dispatchWorkgroups(1);
+      }
       pass.end();
     },
 

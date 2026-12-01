@@ -1,7 +1,7 @@
 import { pigment } from './leaftile.ts';
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
-import { CEILING, DRAFT, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, TREE_SHIFT, turfy } from './cells.ts';
+import { CEILING, DRAFT, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, GROVE_LEAVES, leafKindOf, leafPlaceOf, leafy, SEA, TREE_SHIFT, turfy } from './cells.ts';
 import * as perlin from './perlin.ts';
 
 /** One tree may stand in each square of this many columns, its crown inside the square. */
@@ -1264,8 +1264,8 @@ const farTopOf = (tree: d.Infer<typeof Grove>, world: number) => {
   return top;
 };
 
-/** The trees' colours, by `Kind` from leaf, then bark. */
-const LEAVES = tgpu.const(d.arrayOf(d.vec3f, 5), [
+/** The trees' colours: their leaves' by their place in `GROVE_LEAVES`, then their wood's. */
+const LEAVES = tgpu.const(d.arrayOf(d.vec3f, GROVE_LEAVES.length + 1), [
   d.vec3f(0.042, 0.112, 0.024),
   d.vec3f(0.02, 0.072, 0.03),
   d.vec3f(0.095, 0.165, 0.035),
@@ -1303,7 +1303,7 @@ export const tonedTreeColorOf = (kind: number, square: d.v2f) => {
   randf.seed2(square + 0.5);
   const value = 1 + (randf.sample() - 0.5) * 0.24;
   const tone = perlin.sample((square * GROVE + SEED) / 160 + 7.7) * 0.12;
-  const color = LEAVES.$[std.select(std.select(kind - Kind.fir + 1, d.u32(0), kind === Kind.leaf), d.u32(4), kind === Kind.wood)];
+  const color = LEAVES.$[std.select(leafPlaceOf(kind), d.u32(GROVE_LEAVES.length), kind === Kind.wood)];
   return color * value * d.vec3f(1 + tone, 1, 1 - tone);
 };
 
@@ -1521,7 +1521,7 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
       }
       const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
       const turned = std.select(crown, d.u32(Kind.rust), fringe);
-      const leaf = std.select(turned - Kind.fir + 1, d.u32(0), turned === Kind.leaf);
+      const leaf = leafPlaceOf(turned);
       if (fits) tree = (tall - 3) | (leaf << 3) | (offset.x << 5) | (offset.y << 7) | (rise << 9);
       // A tree whose crown burnt off stands bare on the ash at its foot
       if (fits && grove.roll < growing * barren) kind = Kind.ash;
@@ -1635,11 +1635,6 @@ export const kindOf = tgpu.fn([d.u32], d.u32)((column) => {
   return (column >>> KIND_SHIFT) & KIND_MASK;
 });
 
-/** Whether a kind is leaves, which let some of the sky through. */
-export const leafy = (kind: number) => {
-  'use gpu';
-  return kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.rust) || kind === Kind.frond;
-};
 
 /** How dry a packed column's grass is, from 0 to 1. */
 export const dryOf = tgpu.fn([d.u32], d.f32)((column) => {
@@ -1858,7 +1853,7 @@ export const treeOf = tgpu.fn([d.u32], Tree)((column) => {
   const tall = d.i32(bits & 0x7);
   return Tree({
     tall: std.select(d.i32(0), tall + 3, tall > 0),
-    leaf: std.select(((bits >>> 3) & 0x3) + Kind.fir - 1, d.u32(Kind.leaf), ((bits >>> 3) & 0x3) === 0),
+    leaf: leafKindOf((bits >>> 3) & 0x3),
     offset: d.vec2i(d.i32((bits >>> 5) & 0x3), d.i32((bits >>> 7) & 0x3)),
     rise: d.i32(column) >> 28,
   });

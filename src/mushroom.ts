@@ -19,13 +19,16 @@ const N = 64;
 const LAYERS = 80;
 const UNDER = 2;
 const DIMS = d.vec3f(N, LAYERS, N);
-/** The most cubes facing the air it draws. */
-const MOST = 32_768;
+/**
+ * The most cubes facing the air it draws: as many as any moment of its life heaps. Its shape has
+ * no seed, so its cubes follow from its clock alone, and a sweep of the clock shows the most.
+ */
+export const MOST = 32_768;
 /**
  * A mushroom's life, and when it starts to thin, on its own clock: a larger one runs slower, as
  * `clockOf` gives, so it rises and hangs as long as its size calls for.
  */
-const LIFE = 14;
+export const LIFE = 14;
 const THINS = 7;
 /** The scale a mushroom's clock runs at a second a second. */
 const CLOCKED = 50;
@@ -272,6 +275,8 @@ export function create(root: TgpuRoot, { pool, box }: Boxes, heavy: Row) {
 
   return {
     renderer,
+    /** How many cubes with a face open to the air the last heap found, past `MOST` too, for tests. */
+    listed,
 
     /** The seconds since the last burst, while its mushroom stands. */
     get age() {

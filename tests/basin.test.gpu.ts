@@ -13,6 +13,7 @@ it('finds a sealed basin past 16,384, records all its sheets in frame one, and f
   const root = await gpuRoot();
   const fixture = root.createUniform(d.u32, 0);
   const water = root.createUniform(d.f32, 0);
+  const sleeping = root.createUniform(d.u32, 0);
   const faces = root.createBuffer(d.arrayOf(d.vec4f, 2 * WIDTH * WIDTH)).$usage('storage');
   const corner = () => {
     'use gpu';
@@ -44,9 +45,10 @@ it('finds a sealed basin past 16,384, records all its sheets in frame one, and f
       const x = d.i32(index % 16) - 4;
       const z = d.i32(index >>> 4) - 4;
       const live = x >= 0 && x < 8 && z >= 0 && z < 8;
-      return d.vec3i(x, z, live ? 0 : 1);
+      return d.vec3i(x, z, live || sleeping.$ !== 0 ? 0 : 1);
     },
     far: () => { 'use gpu'; return d.vec3f(5, water.$, 0); },
+    cold: () => { 'use gpu'; return d.vec3f(5, water.$, 0); },
     nearOutlet: () => { 'use gpu'; return false; },
     farOutlet: () => { 'use gpu'; return false; },
   }, faces.as('mutable'), 7);
@@ -75,10 +77,18 @@ it('finds a sealed basin past 16,384, records all its sheets in frame one, and f
     const sampled = basin.read()!;
     expect(answerOf(sampled).components[0]?.replaces).toBe(2);
     expect(settledOf(sampled).max[1]).toBe(0.25);
-    fixture.write(1);
-    mode = '';
+    sleeping.write(1);
     ticket = 3;
     loop.run(3 / 60);
+    await basin.draws.read();
+    const coldSample = basin.read()!;
+    expect(settledOf(coldSample).max[1]).toBe(0.25);
+    expect(answerOf(coldSample).state & State.cold).toBeTruthy();
+    sleeping.write(0);
+    fixture.write(1);
+    mode = '';
+    ticket = 4;
+    loop.run(4 / 60);
     const next = await basin.draws.read();
     expect(next.instanceCount).toBe(0);
     expect(answerOf(basin.read()!).state & State.open).toBeTruthy();
@@ -87,7 +97,7 @@ it('finds a sealed basin past 16,384, records all its sheets in frame one, and f
     for (let n = 0; n < 21; n++) {
       ticket++;
       const began = performance.now();
-      loop.run((n + 4) / 60);
+      loop.run((n + 5) / 60);
       await root.device.queue.onSubmittedWorkDone();
       if (n > 0) times.push(performance.now() - began);
     }

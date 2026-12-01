@@ -20,7 +20,7 @@ import { tally, type Tally } from './tally.ts';
 
 /** Phones' GPUs, as Chrome names their vendors and architectures: Adreno, Mali, Xclipse and PowerVR. */
 const PHONE_GPU = /^(qualcomm|arm|samsung|img-tec|imagination|mediatek)$|adreno|mali|valhall|bifrost|xclipse|powervr/i;
-/** With a compile pending this long, the list shows even without `?compile=debug`. */
+/** With compiles pending and none settled for this long, the list shows even without `?compile=debug`. */
 const STALLED = 25_000;
 /** How many frames apart the GPU's progress is checked. */
 const CHECKED = 30;
@@ -50,9 +50,12 @@ function diagnostics() {
     began: performance.now(),
     device: undefined as GPUDevice | undefined,
     pending: new Set<Pending>(),
+    /** When a compile last settled, or started with none pending: a stall is pending compiles and none settled since. */
+    moved: 0,
     finished: [] as { label: string; ms: number; bytes: number }[],
     created: 0,
-    failed: 0,
+    /** Each compile that failed, with its error. */
+    failed: [] as { label: string; message: string }[],
     /** The compiles as the first one a lost device failed found them. */
     atLoss: undefined as string[] | undefined,
     /** Bytes of the buffers and textures the device holds now, each by its label. */
@@ -146,8 +149,12 @@ function wake() {
   page.waiting = [];
   for (const resume of woken) resume();
 }
-async function turn(session: Diagnostics) {
+/** Waits for a turn and takes it in the step of its last look, so compiles asked together cannot all pass one free slot. */
+async function turn(session: Diagnostics, entry: Pending) {
   while (session.pending.size >= page!.inFlight || (page!.phone && document.hidden)) await new Promise<void>((resume) => page!.waiting.push(resume));
+  entry.since = performance.now();
+  if (session.pending.size === 0) session.moved = entry.since;
+  session.pending.add(entry);
 }
 
 /** What hears of each compile: as it is asked for, as it is granted its turn, and as it ends, made or failed, each by its own entry. */
@@ -166,9 +173,7 @@ export function observeCompiles(observer: CompileObserver) {
 async function compile<T>(session: Diagnostics, label: string, bytes: number, create: () => Promise<T>) {
   const entry = { label, since: 0 };
   for (const observer of observers) observer.ask(entry);
-  await turn(session);
-  entry.since = performance.now();
-  session.pending.add(entry);
+  await turn(session, entry);
   session.created++;
   for (const observer of observers) observer.start(entry);
   let ok = false;
@@ -178,11 +183,12 @@ async function compile<T>(session: Diagnostics, label: string, bytes: number, cr
     ok = true;
     return made;
   } catch (error) {
-    session.failed++;
+    session.failed.push({ label, message: error instanceof Error ? error.message : String(error) });
     if (isGpuLoss(error)) session.atLoss ??= [label, ...[...session.pending].filter((other) => other !== entry).map(({ label }) => label)];
     throw error;
   } finally {
     session.pending.delete(entry);
+    session.moved = performance.now();
     for (const observer of observers) observer.settle(entry, ok);
     wake();
   }
@@ -409,12 +415,12 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
   };
 }
 
-/** Lists the compiles once one has been pending past `STALLED`, unless the session settles first. */
+/** Lists the compiles once they have been pending with none settled for `STALLED`, unless the session settles first. */
 function stalled(session: Diagnostics) {
   setTimeout(function check() {
     if (session !== current || session.stopped || session.ready || screen.showing()) return;
     const now = performance.now();
-    if ([...session.pending].some(({ since }) => now - since > STALLED)) show(session);
+    if (session.pending.size > 0 && now - session.moved > STALLED) show(session);
     else setTimeout(check, 1000);
   }, 1000);
 }
@@ -427,7 +433,8 @@ function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostic
   const record = session ? describe(session) : [navigator.userAgent];
   if (stopped.why === 'error') {
     const message = stopped.error instanceof Error ? stopped.error.message : String(stopped.error);
-    return screen.say('Miplands stopped.', [message.slice(0, 400), ...record], [reload, ...(stopped.phase === 'warming' ? defaults : [])]);
+    const failed = session?.failed.flatMap(({ label, message }) => [`${label} failed:`, ...errorLines(message)]) ?? [];
+    return screen.say('Miplands stopped.', [...(failed.length ? failed : errorLines(message)), ...record], [reload, ...(stopped.phase === 'warming' ? defaults : [])]);
   }
   if (stopped.why === 'lost') {
     const { phase } = stopped.signature;
@@ -445,6 +452,17 @@ function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostic
   if (stopped.why === 'no adapter') return screen.say('The graphics device is gone.', ['The browser offers no WebGPU adapter now.', navigator.userAgent], [reload]);
 }
 
+/**
+ * What an error says went wrong, short enough for a screenshot. A browser's compile error carries
+ * the whole generated shader before what the compiler said, so it shows the compiler's `error:`
+ * lines with the source line under each, or else the error's last 400 characters.
+ */
+function errorLines(message: string) {
+  const lines = message.split('\n');
+  const errors = lines.flatMap((line, at) => (/: error: /.test(line) ? lines.slice(at, at + 2) : []));
+  return errors.length ? errors.slice(0, 8) : [message.length > 400 ? `…${message.slice(-400)}` : message];
+}
+
 /** Short lines for a screenshot: the adapter, the compiles, the browser and what the game was doing. */
 function describe(session: Diagnostics) {
   const { device, pending, finished, created, failed, atLoss, submits, told, doing, verbs, began } = session;
@@ -452,7 +470,7 @@ function describe(session: Diagnostics) {
   const info = device?.adapterInfo;
   const lines = info ? [`GPU: ${[info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ') || 'unnamed'}${off.size ? ` · ?gpu=${[...off].join(',')}` : ''}`] : [];
   const inFlight = page?.inFlight ?? Number.POSITIVE_INFINITY;
-  lines.push(`${((now - began) / 1000).toFixed(1)} s · compiled ${finished.length}/${created}${failed ? `, ${failed} failed` : ''}${inFlight === 1 ? ' serially' : Number.isFinite(inFlight) ? `, ${inFlight} at a time` : ''}`);
+  lines.push(`${((now - began) / 1000).toFixed(1)} s · compiled ${finished.length}/${created}${failed.length ? `, ${failed.length} failed` : ''}${inFlight === 1 ? ' serially' : Number.isFinite(inFlight) ? `, ${inFlight} at a time` : ''}`);
   const open = atLoss ?? [...pending].sort((a, b) => a.since - b.since).map(({ label, since }) => `${label} ${((now - since) / 1000).toFixed(1)} s`);
   lines.push(`${atLoss ? 'pending at the loss' : 'pending'}: ${open.slice(0, 6).join(', ') || 'none'}${open.length > 6 ? ` +${open.length - 6}` : ''}`);
   const slowest = [...finished].sort((a, b) => b.ms - a.ms).slice(0, 5);

@@ -1,7 +1,7 @@
 import { cameras, pipelines, readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuBuffer, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
-import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, SEA, STOREYS, TREE_SHIFT, turfy, VOLUME, woody } from './cells.ts';
+import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, kindInWord, leafy, SEA, STOREYS, TREE_SHIFT, turfy, VOLUME, withKindInWord, woody } from './cells.ts';
 import * as perlin from './perlin.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
@@ -9,7 +9,7 @@ import { VIEW } from './reach.ts';
 import { AWAKE, create as createPools, SKY, type WaterPools } from './pools.ts';
 import { row, type Row } from './rows.ts';
 import { bottomOf, create as createRuns, heapOf, type Store, topOf, wordsFor } from './runs.ts';
-import { ALPINE, bareSlopeAt, BURNT_REACH, Cell, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
+import { ALPINE, bareSlopeAt, BURNT_REACH, Cell, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
 export { AWAKE, POOLS, RECORD, RESTS, SKY } from './pools.ts';
 /** A column's far wet list can hold this many drawable spaces. */
@@ -418,7 +418,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const trunk = trunkOf((from + d.vec2i(d.i32(lid % OAKS_ACROSS), d.i32(std.intdiv(lid, OAKS_ACROSS)))) * GROVE);
       const oak = recipes.treeAt(trunk, uneditedAt(trunk));
       oaks.$[lid] = d.vec4i(oak);
-      if (oak.w !== 0) std.atomicMax(oaksTop.$, oak.y + d.i32(d.u32(oak.w) >>> recipesOf.TOP_SHIFT));
+      if (oak.w !== 0) std.atomicMax(oaksTop.$, oak.y + recipesOf.treeTopOf(oak.w));
     }
   };
   const blasts = root.createUniform(Blasts);
@@ -669,8 +669,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const top = heightOf(column);
       tops[k] = std.max(top, BEDROCK);
       // Under every column, a crater's and the sea's too, the world ends in bedrock
-      if (y < BEDROCK) word |= d.u32(Kind.bedrock) << d.u32(k * 8);
-      else if (y < top) word |= groundKind(kindOf(column), top - 1 - y) << d.u32(k * 8);
+      if (y < BEDROCK) word = withKindInWord(word, k, Kind.bedrock);
+      else if (y < top) word = withKindInWord(word, k, groundKind(kindOf(column), top - 1 - y));
     }
     const groves = grovesNear(corner + first);
     for (let n = 0; n < 4; n++) {
@@ -680,8 +680,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (treeOf(under).tall === 0 || recipes.replaces(under)) continue;
       for (let k = 0; k < 4; k++) {
         if (y < tops[k]) continue;
-        const kind = grownFrom((word >>> d.u32(k * 8)) & 0xff, first + d.vec2i(k, 0) + corner, y, trunk + corner, under);
-        word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (kind << d.u32(k * 8));
+        word = withKindInWord(word, k, grownFrom(kindInWord(word, k), first + d.vec2i(k, 0) + corner, y, trunk + corner, under));
       }
     }
     // The recipes' trees: wood over anything, leaves into air. A word under the ground in all four
@@ -697,9 +696,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     for (let k = 0; k < 4; k++) {
       if (y < tops[k]) continue;
       const grown = grows[k];
-      const have = (word >>> d.u32(k * 8)) & 0xff;
+      const have = kindInWord(word, k);
       if (grown === 0 || (have !== 0 && !barky(grown))) continue;
-      word = (word & ~(d.u32(0xff) << d.u32(k * 8))) | (grown << d.u32(k * 8));
+      word = withKindInWord(word, k, grown);
     }
     return word;
   };
@@ -756,7 +755,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const voxelAt = (p: d.v3i) => {
     'use gpu';
     const cell = d.u32(p.x + VOLUME * (p.z + VOLUME * p.y));
-    return (voxels.$.voxels[cell >>> 2] >>> ((cell & 3) * 8)) & 0xff;
+    return kindInWord(voxels.$.voxels[cell >>> 2], cell & 3);
   };
 
   /**

@@ -23,8 +23,6 @@ const STEPS = 450;
  */
 const EVERY = 4;
 const TRAVEL = 5.6e-4;
-/** The sun moving this far in a frame has jumped, as a skip of the hour does: every level traces again. */
-const JUMP = 0.01;
 /** The sun's disc is this wide, in radians: a shadow's edge softens with its caster's distance. */
 const DISC = 0.0093;
 /**
@@ -345,7 +343,8 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   let next = 0;
   let frames = 0;
   let travel = 0;
-  let first = true;
+  /** The generation every level last traced for. */
+  let warmAt = -1;
   /** The levels refilled since they were last traced. */
   let waiting = 0;
   /** The level a spread trace looks at first, so the finest, which a flight refills most, starves none. */
@@ -360,17 +359,18 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
     /**
      * Traces the levels the land filled again, on the next frame that fills none or when one fills
      * again, and the next in turn as `EVERY` and `TRAVEL` say, towards the sun, one a frame in turn,
-     * or all of them once the sun jumps or every level filled again. A level keeps its casters where
-     * it stood when traced, which still hold every column it serves. `refilled` has a bit per level; `towards` is the direction to the sun.
+     * or all of them on the first frame of a `generation` or once every level filled again. A level
+     * keeps its casters where it stood when traced, which still hold every column it serves.
+     * `refilled` has a bit per level; `towards` is the direction to the sun.
      */
-    record(frame: Frame, towards: ArrayLike<number>, refilled: number) {
+    record(frame: Frame, towards: ArrayLike<number>, refilled: number, generation: number) {
       const moved = Math.hypot(towards[0]! - sun[0]!, towards[1]! - sun[1]!, towards[2]! - sun[2]!);
       for (let axis = 0; axis < 3; axis++) sun[axis] = towards[axis]!;
       travel = Math.min(travel + moved, TRAVEL * LEVELS);
       const due = refilled === 0 || (waiting & refilled) !== 0 ? waiting : 0;
-      const all = first || moved > JUMP || refilled === levels;
+      const all = warmAt < generation || refilled === levels;
       let traced = all ? levels : due & levels;
-      first = false;
+      warmAt = generation;
       const turns = Math.max(Math.floor(travel / TRAVEL), ++frames >= EVERY ? 1 : 0);
       if (turns > 0) {
         for (let turn = 0; turn < turns; turn++) traced |= 1 << ((next + turn) % LEVELS);
@@ -405,6 +405,9 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
       trace.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
       pass.end();
     },
+
+    /** Each column's casters as the levels last traced them, for tests. */
+    casters,
 
     initAsync: () => trace.initAsync(),
 

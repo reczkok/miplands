@@ -165,7 +165,7 @@ it('keeps a fill request in flight while a sculpt ghost repaints the shared face
     ...land,
     ground: { ...land.ground, basin: {
       side: 32, tiles: 0, corner, window: corner, tile,
-      near: space, far: space,
+      near: space, far: space, cold: space,
       floor: () => { 'use gpu'; return d.i32(0); },
       missing: no, nearOutlet: no, farOutlet: no,
       origin: () => [0, 0], revision: () => '',

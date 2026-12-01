@@ -1,7 +1,7 @@
 import { type TgpuBuffer } from 'typegpu';
 import { expect, it } from 'vitest';
-import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
-import { heightOf, leafy, treeOf } from '../src/land.ts';
+import { Kind, kindInWord, leafy, STOREYS, VOLUME } from '../src/cells.ts';
+import { heightOf, treeOf } from '../src/land.ts';
 import { FOV, nearFor } from '../src/scene.ts';
 import { SPAN } from '../src/terrain.ts';
 import { depthsOf, savePng, stage } from './shoot.ts';
@@ -79,7 +79,7 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
         for (let x = 0; x < size[0]; x++) {
           const at = [lo[0]! + x, lo[1]! + y, lo[2]! + z];
           const cell = at[0]! - corner.x + VOLUME * (at[2]! - corner.y + VOLUME * (at[1]! - corner.z));
-          if (at[1]! - corner.z >= STOREYS || !leafy((voxels[cell >> 2]! >>> ((cell & 3) * 8)) & 0xff)) continue;
+          if (at[1]! - corner.z >= STOREYS || !leafy(kindInWord(voxels[cell >> 2]!, cell & 3))) continue;
           leaves[x + size[0] * (z + size[2] * y)] = 1;
           found[0]!++;
           for (let k = 0; k < 3; k++) [low[k], high[k]] = [Math.min(low[k]!, at[k]!), Math.max(high[k]!, at[k]! + 1)];

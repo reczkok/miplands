@@ -1,13 +1,5 @@
-/** Whether a kind is a tree's: its wood, bark or leaves. */
-export const woody = (kind: number) => {
-  'use gpu';
-  return kind === Kind.wood || kind === Kind.leaf || (kind >= Kind.fir && kind <= Kind.bark) || barky(kind) || kind === Kind.frond;
-};
-/** Whether a kind is a recipe tree's bark, which wraps its wood on every side, its ends too. */
-export const barky = (kind: number) => {
-  'use gpu';
-  return kind >= Kind.oakBark && kind <= Kind.palmBark;
-};
+import { d, tgpu } from 'typegpu';
+
 /** The sea's surface: a column lower than this stands in water. */
 export const SEA = 40;
 /** The water sits below a sea-level block's top, leaving a lip at the shore. */
@@ -70,20 +62,131 @@ export const Kind = {
   /** A dark grate that draws down the water over it while it stands. */
   drain: 27,
 } as const;
-/** Whether a kind is a spring or a drain, which pours while it stands. */
-export const welling = (kind: number) => kind === Kind.spring || kind === Kind.drain;
-/** The kind a heap or a brush lays for a kind: stone for a spring or a drain, which only stand one at a time. */
-export const laidOf = (kind: number) => (welling(kind) ? Kind.stone : kind);
-
+/** A class of kinds the land, the faces and the tools treat alike. */
+type Trait = 'woody' | 'barky' | 'leafy' | 'turfy' | 'floored' | 'layered' | 'rocky' | 'welling';
+/**
+ * Each kind's classes, by name, so that a kind's number never decides its class. Woody kinds are a
+ * tree's: wood, bark and leaves; barky ones a recipe tree's bark, which wraps its wood on every
+ * side; leafy ones leaves, which let some of the sky through. Turfy ground grows turf or trees,
+ * floored ground is the soft litter, moss, dirt and gravel woods and slopes lay, layered ground
+ * shows soil and then stone down a ring's side, rocky ground is the land's bare rocks besides
+ * stone, and welling kinds pour while they stand.
+ */
+export const TRAITS: { readonly [K in keyof typeof Kind]: readonly Trait[] } = {
+  air: [],
+  soil: ['layered'],
+  stone: ['layered'],
+  sand: ['layered'],
+  grass: ['turfy', 'layered'],
+  lamp: [],
+  wood: ['woody'],
+  leaf: ['woody', 'leafy'],
+  snow: ['layered'],
+  fir: ['woody', 'leafy'],
+  birch: ['woody', 'leafy'],
+  rust: ['woody', 'leafy'],
+  bark: ['woody'],
+  ash: ['rocky'],
+  clay: ['rocky'],
+  glass: ['rocky'],
+  basalt: ['rocky'],
+  oakBark: ['woody', 'barky'],
+  giantBark: ['woody', 'barky'],
+  palmBark: ['woody', 'barky'],
+  frond: ['woody', 'leafy'],
+  bedrock: [],
+  podzol: ['turfy', 'floored', 'layered'],
+  moss: ['turfy', 'floored', 'layered'],
+  coarse: ['turfy', 'floored', 'layered'],
+  gravel: ['floored', 'layered'],
+  spring: ['welling'],
+  drain: ['welling'],
+};
+/** The kinds with `trait`, a bit to a kind: 5-bit kinds fit one word. */
+const maskOf = (trait: Trait) =>
+  tgpu.const(d.u32, (Object.keys(TRAITS) as (keyof typeof Kind)[]).reduce((mask, name) => (TRAITS[name].includes(trait) ? mask | (1 << Kind[name]) : mask), 0) >>> 0);
+const WOODY = maskOf('woody');
+const BARKY = maskOf('barky');
+const LEAFY = maskOf('leafy');
+const TURFY = maskOf('turfy');
+const FLOORED = maskOf('floored');
+const LAYERED = maskOf('layered');
+const ROCKY = maskOf('rocky');
+const WELLING = maskOf('welling');
+/** Whether a kind is a tree's: its wood, bark or leaves. */
+export const woody = (kind: number) => {
+  'use gpu';
+  return ((WOODY.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is a recipe tree's bark, which wraps its wood on every side, its ends too. */
+export const barky = (kind: number) => {
+  'use gpu';
+  return ((BARKY.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is leaves, which let some of the sky through. */
+export const leafy = (kind: number) => {
+  'use gpu';
+  return ((LEAFY.$ >>> kind) & 1) !== 0;
+};
 /** Whether a kind is ground that grows turf or trees: grass, and the floors and dirt that vary it. */
 export const turfy = (kind: number) => {
   'use gpu';
-  return kind === Kind.grass || (kind >= Kind.podzol && kind <= Kind.coarse);
+  return ((TURFY.$ >>> kind) & 1) !== 0;
 };
 /** Whether a kind is one of the soft grounds woods and slopes lay: litter, moss, coarse dirt and gravel. */
 export const floored = (kind: number) => {
   'use gpu';
-  return kind >= Kind.podzol && kind <= Kind.gravel;
+  return ((FLOORED.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is ground that shows soil and then stone under it down a ring's side. */
+export const layered = (kind: number) => {
+  'use gpu';
+  return ((LAYERED.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is one of the land's bare rocks besides stone: ash, clay, glass and basalt. */
+export const rocky = (kind: number) => {
+  'use gpu';
+  return ((ROCKY.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is a spring or a drain, which pours while it stands. */
+export const welling = (kind: number) => {
+  'use gpu';
+  return ((WELLING.$ >>> kind) & 1) !== 0;
+};
+/** The kind a heap or a brush lays for a kind: stone for a spring or a drain, which only stand one at a time. */
+export const laidOf = (kind: number) => (welling(kind) ? Kind.stone : kind);
+
+/** The leaves a grove's tree grows, as a column's tree holds them in 2 bits: their place here. */
+export const GROVE_LEAVES = [Kind.leaf, Kind.fir, Kind.birch, Kind.rust] as const;
+const LEAF_KINDS = tgpu.const(d.arrayOf(d.u32, GROVE_LEAVES.length), [...GROVE_LEAVES]);
+const LEAF_PLACES = tgpu.const(
+  d.arrayOf(d.u32, 32),
+  Array.from({ length: 32 }, (_, kind) => Math.max(0, GROVE_LEAVES.indexOf(kind as (typeof GROVE_LEAVES)[number]))),
+);
+/** The place in `GROVE_LEAVES` of a grove tree's leaves, `kind`. */
+export const leafPlaceOf = (kind: number) => {
+  'use gpu';
+  return LEAF_PLACES.$[kind];
+};
+/** The grove tree's leaves at `place` in `GROVE_LEAVES`. */
+export const leafKindOf = (place: number) => {
+  'use gpu';
+  return LEAF_KINDS.$[place];
+};
+
+/**
+ * A word of the volume packs four cells' kinds along x, a byte each from the lowest: the cell
+ * `cell` of the volume sits in word `cell >>> 2` at `cell & 3`.
+ */
+export const kindInWord = (word: number, at: number) => {
+  'use gpu';
+  return (word >>> (d.u32(at) * 8)) & 0xff;
+};
+/** The word of four cells `word` with its cell at `at` made `kind`. */
+export const withKindInWord = (word: number, at: number, kind: number) => {
+  'use gpu';
+  const shift = d.u32(at) * 8;
+  return (word & ~(d.u32(0xff) << shift)) | (d.u32(kind) << shift);
 };
 
 /**

@@ -427,7 +427,7 @@ export function create(
         let from = d.f32(0);
         let wooded = d.f32(1);
         const before = eyeBefore();
-        const fresh = std.mix(1 - KEPT, 1, std.saturate(std.distance(ray.origin, before) / FRESH));
+        const fresh = std.max(std.mix(1 - KEPT, 1, std.saturate(std.distance(ray.origin, before) / FRESH)), whole.$);
         const step = std.fract(d.f32(held.$.frame % 4096) * GOLDEN_STEP);
         randf.seed2(d.vec2f(id.xy));
         for (let slice = 0; slice < FROXELS[2]; slice++) {
@@ -482,6 +482,13 @@ export function create(
 
   let hour: number = HOURS[2];
   let baked = Number.NaN;
+  /** How many times the light has jumped: the hour set, or the sun handing the light to the moon or back. */
+  let jumps = 0;
+  let sunUp: boolean | undefined;
+  /** Whether the air's volume this frame takes none of the last frame's, as after a jump; the generation it last did so for. */
+  const whole = root.createUniform(d.f32, 0);
+  let wholeNow = 0;
+  let warmAt = -1;
   const rebake = clock.cadence({ hz: 5 });
 
   /**
@@ -551,6 +558,13 @@ export function create(
     set hour(value: number) {
       hour = ((value % 24) + 24) % 24;
       baked = Number.NaN;
+      // The jump is this one, whichever light the new hour has
+      jumps++;
+      sunUp = undefined;
+    },
+    /** How many times the light has jumped, which the scene's generation counts. */
+    get jumps() {
+      return jumps;
     },
 
     /** Jumps to the next of dawn, noon, golden hour and night, and names it. */
@@ -564,6 +578,8 @@ export function create(
     update(frame: Frame) {
       hour = (hour + (frame.dt * 24) / DAY) % 24;
       const sun = sunAt(hour);
+      if (sunUp !== undefined && sun.y > DUSK !== sunUp) jumps++;
+      sunUp = sun.y > DUSK;
       if (sun.y > DUSK) {
         // The clouds take the land's sunlight, until around sunset each loses it in its own time
         const day = sun.y >= SHARP;
@@ -599,8 +615,14 @@ export function create(
       }
     },
 
-    /** Fills the air's volume for the frame, after the shadow's layers and before what the air lies over. */
-    record(frame: Frame) {
+    /**
+     * Fills the air's volume for the frame, after the shadow's layers and before what the air lies
+     * over: whole, keeping none of the last frame's, on the first frame of a `generation`.
+     */
+    record(frame: Frame, generation: number) {
+      const fresh = warmAt < generation ? 1 : 0;
+      warmAt = generation;
+      if (fresh !== wholeNow) whole.write((wholeNow = fresh));
       const pass = frame.encoder.beginComputePass();
       fillAir.with(pass).dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
       pass.end();
@@ -608,6 +630,9 @@ export function create(
     },
 
     initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync(), lightSheet.initAsync()]),
+
+    /** The air's volume as the last frame filled it, for tests. */
+    air: volumeTexture,
 
     destroy() {
       light.destroy();

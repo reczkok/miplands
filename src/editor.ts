@@ -1,12 +1,12 @@
 import { pipelines, readback } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { type Blocks } from './blocks.ts';
-import { applied, type Brick, IDENTITY, LEAVE, placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, type Tile, tileKey } from './bricks.ts';
-import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STOREYS, TREE_SHIFT, VOLUME } from './cells.ts';
+import { applied, type Brick, IDENTITY, placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tellsTrees, type Tile, tileKey } from './bricks.ts';
+import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, kindInWord, leafy, LEVEL, SEA, STOREYS, TREE_SHIFT, VOLUME, withKindInWord } from './cells.ts';
 import { WET } from './fluid.ts';
 import { remapOver } from './interval-remap.ts';
-import { BED_DEFERRED, BED_PUBLISHED, openToWater, PAGE_RECORDS, seaColumn, WINDOW_TILES } from './pools.ts';
-import { columnAt, GROVE, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
+import { BED_DEFERRED, BED_PUBLISHED, openToWater, packFloors, PAGE_RECORDS, seaColumn, WINDOW_TILES } from './pools.ts';
+import { columnAt, GROVE, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
 import { row } from './rows.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
@@ -236,10 +236,10 @@ export function create(
       let packed = cells.$.voxels[word];
       for (let c = d.u32(0); c < 4; c++) {
         const local = d.vec3u((id.x & 3) * 4 + c, id.z & (SIDE - 1), id.y & (SIDE - 1));
-        let kind = (packed >>> (c * 8)) & 0xff;
+        let kind = kindInWord(packed, c);
         if (opening !== SHUT && y >= openFrom(opening, local.x + SIDE * local.z)) kind = Kind.air;
         kind = applied(ruleIn(brick, local), kind);
-        packed = (packed & ~(d.u32(0xff) << (c * 8))) | (kind << (c * 8));
+        packed = withKindInWord(packed, c, kind);
       }
       cells.$.voxels[word] = packed;
     }),
@@ -352,8 +352,7 @@ export function create(
           let was = d.u32(Kind.air);
           if (y < BEDROCK) was = Kind.bedrock;
           else if (y < ground) was = groundKind(surface, ground - 1 - y);
-          else if (((rule ^ (rule >>> 5)) & LEAVE) !== 0) {
-            // The trees matter only to a rule that tells them from air
+          else if (tellsTrees(rule)) {
             for (let n = 0; n < 4; n++) {
               const grove = groveSlot(near.xy + d.vec2i(n & 1, n >> 1) * near.zw);
               // A grove's tree that a world oak stands for grows nothing of its own
@@ -848,6 +847,7 @@ export function create(
 
   /** Of a bed job's tile's four sides, those whose tile has a column that is not the generator's sea, a bit each. */
   const landSides = tgpu.workgroupVar(d.atomic(d.u32));
+  const bedFloors = tgpu.workgroupVar(d.arrayOf(d.f32, COLUMNS));
   /** How many spaces each of a bed job's columns has besides its ground's, and the block they go into and the one they leave. */
   const spaced = tgpu.workgroupVar(d.arrayOf(d.vec2u, COLUMNS));
   const blocked = tgpu.workgroupVar(d.vec2u);
@@ -1021,15 +1021,20 @@ export function create(
         pools.$.depths[slots.y * COLUMNS + lid] = rest;
         pools.$.depths[RESTS + slots.y * COLUMNS + lid] = rest;
       }
+      const floor = bedOf(column, slots.x * COLUMNS + lid);
+      const index = d.u32(job.index);
+      bedFloors.$[lid] = floor;
+      if (job.index >= 0) beds.$[index * COLUMNS + lid] = floor;
+      std.workgroupBarrier();
+      if ((lid & 1) === 0) {
+        pools.$.floors[(slots.y * COLUMNS + lid) >>> 1] = packFloors(floor, bedFloors.$[lid + 1]);
+      }
       if (lid === 0) {
         pools.$.written[slots.y] = 1;
         pools.$.geometry[slots.y] = job.version;
         pools.$.reports[job.grant.x] = d.vec2u(job.grant.y, BED_PUBLISHED);
       }
       if (job.index < 0) return;
-      const index = d.u32(job.index);
-      beds.$[index * COLUMNS + lid] = bedOf(column, slots.x * COLUMNS + lid);
-      std.workgroupBarrier();
       if (lid === 0) {
         if (job.known === 0) seaTiles.$[index] = ~std.atomicLoad(landSides.$) & 15;
         pools.$.status[index] = d.vec2u(job.generation, (job.attempt << 1) | 1);

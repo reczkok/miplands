@@ -404,8 +404,11 @@ const sidesOf = (onX: boolean, fall: d.v4f, left: d.v4f, right: d.v4f) => {
 };
 /** The floor a face's bits give the ground's space, under every other. */
 const GROUND = tgpu.const(d.f32, -1);
-/** The faces' draw, then how many faces the last listing left out, past `FACES`. */
-const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32) });
+/**
+ * The faces' draw, then how many faces the last listing left out, past `FACES`, and how many falls
+ * it found, over open edges or draining from one, each listed or left out.
+ */
+const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32), open: d.atomic(d.u32) });
 
 /**
  * Creates the falls: on each open side between two columns of the window, as `edgeOf` finds it,
@@ -550,6 +553,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       const foot = fluid.placeBeside(place, side);
       if (groundFall(foot, side).z > 0) cascade = CASCADE;
     }
+    std.atomicAdd(counts.$.open, 1);
     const slot = std.atomicAdd(counts.$.instanceCount, 1);
     if (slot >= FACES) {
       std.atomicSub(counts.$.instanceCount, 1);
@@ -861,17 +865,20 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     }),
     /** Lists the faces water falls over for `bodies`. */
     record(frame: Frame) {
-      draws.write({ vertexCount: PART * 3, instanceCount: 0, firstVertex: 0, firstInstance: 0, lost: 0 });
+      draws.write({ vertexCount: PART * 3, instanceCount: 0, firstVertex: 0, firstInstance: 0, lost: 0, open: 0 });
       const pass = frame.encoder.beginComputePass();
       list.with(pass).dispatchWorkgroups(KEEPS / 8, KEEPS / 8, 4);
       if (fluid.awakeCount > 0) listFar.with(pass).dispatchWorkgroups(fluid.awakeCount);
       pass.end();
       counted.capture(frame);
     },
-    /** How many faces fell when last read back, and how many more were left out, past what the list holds. */
+    /**
+     * How many faces fell when last read back, how many more were left out, past what the list
+     * holds, and how many falls the listing found, each one of those.
+     */
     get counts() {
       const words = counted.latest;
-      return { listed: words?.[1] ?? 0, lost: words?.[4] ?? 0 };
+      return { listed: words?.[1] ?? 0, lost: words?.[4] ?? 0, open: words?.[5] ?? 0 };
     },
     initAsync: () => Promise.all([list.initAsync(), listFar.initAsync()]).then(() => undefined),
     destroy() {

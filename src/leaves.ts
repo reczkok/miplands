@@ -6,6 +6,7 @@ import { type Faces, WOODS_NEAR } from './faces.ts';
 import { GROVE, treeColorOf } from './land.ts';
 import type { Terrain } from './terrain.ts';
 import * as foliage from './foliage.ts';
+import * as recipesOf from './recipes.ts';
 
 /** Leaves a second each recipe crown within `SHEDDING` cells of the eye drops in still air, and more in a gust's strongest. */
 const SHED = 2.5;
@@ -123,7 +124,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
       if (t >= faces.woods.read.$.near) return;
       const wood = faces.woods.read.$.nearTrees[t];
       const word = d.u32(wood.w);
-      const template = recipes.table.$.templates[word & 0xff];
+      const template = recipes.table.$.templates[recipesOf.treeTemplateOf(word)];
       const foot = d.vec3f(wood.xyz);
       const middle = foot + d.vec3f(0.5, d.f32(template.crown.x + template.crown.y) * 0.5, 0.5);
       if (std.distance(middle, cameras.current.$.position) > SHEDDING) return;
@@ -138,8 +139,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
       const seed = randf.sample();
       const dry = randf.sample();
       const tone = randf.sample();
-      const turned = recipes.turnedBounds(spot, spot, (word >>> 8) & 7);
-      const crown = treeColorOf((word >>> 11) & 0x1f, std.floor(foot.xz / GROVE));
+      const turned = recipes.turnedBounds(spot, spot, recipesOf.treeTurnOf(word));
+      const crown = treeColorOf(recipesOf.crownOf(word), std.floor(foot.xz / GROVE));
       falling.emit(
         Leaf({
           position: foot + turned.low,

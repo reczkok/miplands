@@ -1,7 +1,10 @@
 import { expect, it, onTestFinished } from 'vitest';
+import type { Shape } from '../src/blocks.ts';
+import { Mode, tileKey } from '../src/bricks.ts';
 import { planOf, type Tick } from '../src/brushes.ts';
 import { Kind, SEA, VOLUME } from '../src/cells.ts';
 import * as ghostOf from '../src/ghost.ts';
+import { SPAN } from '../src/terrain.ts';
 import { landed } from './shoot.ts';
 
 const wrap = (column: number) => ((column % VOLUME) + VOLUME) % VOLUME;
@@ -195,6 +198,7 @@ it('shows the water ghost on tiles past the window, asleep and awake', async () 
   expect(asleep, 'on the maps’ top').toEqual(Object.fromEntries(columnsOf(asleep).map(([x, z]) => [`${x},${z}`, blocks.top(x, z)!])));
 
   const [lx, lz] = find((x, z) => blocks.top(x, z)! < SEA - 1);
+  const sleepingRest = await sheetsOf(tickAt(lx, lz, true));
   for (let bz = (lz - 3) >> 4; bz <= (lz + 3) >> 4; bz++) for (let bx = (lx - 3) >> 4; bx <= (lx + 3) >> 4; bx++) fluid.wake(bx, bz);
   for (let n = 0; n < 60 && [(lx - 3) >> 4, (lx + 3) >> 4].some((bx) => terrain.poolOf(bx, lz >> 4) < 0); n++) await shot.run(1);
   await shot.run(4);
@@ -208,4 +212,81 @@ it('shows the water ghost on tiles past the window, asleep and awake', async () 
   );
   expect(columnsOf(drained).length, 'a sheet over the columns the drain reaches').toBeGreaterThan(20);
   expect(drained, 'on the lake’s surface in the awake tiles').toEqual(standing);
+  expect(sleepingRest, 'the generated lake has the same drain sheet before waking').toEqual(drained);
 }, 300_000);
+
+it('keeps the drain ghost on stored water beyond the finest map across wake', async () => {
+  const shot = await landed(160, 90);
+  onTestFinished(() => shot.destroy());
+  const { loam, root } = shot;
+  const { blocks, brushes, fluid, player, terrain } = loam;
+  player.update = () => {};
+  const x = 4104;
+  const z = -2040;
+  loam.holdAt([x, 246, z]);
+  await shot.run(22);
+  let lowest = Infinity;
+  let highest = 0;
+  for (let dz = -6; dz <= 6; dz++) for (let dx = -6; dx <= 6; dx++) {
+    const ground = blocks.ground(x + dx, z + dz);
+    lowest = Math.min(lowest, ground);
+    highest = Math.max(highest, ground);
+  }
+  const floor = highest + 2;
+  const slab = (min: Shape['min'], size: Shape['size']): Shape => ({
+    min, size, kind: Kind.stone, mode: Mode.all,
+    bits: new Uint32Array(Math.ceil(size[0] * size[1] * size[2] / 32)).fill(0xffffffff),
+  });
+  const deck = floor + 9;
+  const walls = (y: number) => [
+    slab([x - 6, y, z - 6], [13, 4, 1]),
+    slab([x - 6, y, z + 6], [13, 4, 1]),
+    slab([x - 6, y, z - 5], [1, 4, 11]),
+    slab([x + 6, y, z - 5], [1, 4, 11]),
+  ];
+  blocks.stamp([
+    slab([x - 6, lowest - 2, z - 6], [13, floor - lowest + 2, 13]),
+    ...walls(floor),
+    slab([x - 6, deck - 1, z - 6], [13, 1, 13]),
+    ...walls(deck),
+  ]);
+  for (let n = 0; n < 180 && blocks.working; n++) await shot.run(1);
+  expect(blocks.working).toBe(false);
+  await shot.run(8);
+  fluid.pour(x, z, { y: floor + 0.5, water: 55, seconds: 0.35, reach: 5, top: floor + 1.6 });
+  fluid.pour(x, z, { y: deck + 0.5, water: 55, seconds: 0.35, reach: 5, top: deck + 1.6 });
+  await shot.run(30);
+  loam.holdAt([x - 192, 246, z]);
+  await shot.run(15);
+  const bx = x >> 4;
+  const bz = z >> 4;
+  const key = tileKey(bx, bz);
+  for (let n = 0; n < 1000 && terrain.water.leases.awakeAt(key); n++) await shot.run(1);
+  expect(x).toBeGreaterThanOrEqual(terrain.origins[0]!.x + SPAN);
+  expect(terrain.water.live.has(key)).toBe(false);
+  expect(terrain.water.leases.at(key)?.state).toBe('sleeping');
+  const slot = terrain.poolOf(bx, bz);
+  expect(slot).toBeGreaterThanOrEqual(0);
+  loam.freezeWater();
+
+  const ghost = ghostOf.create(root, brushes.land.ground);
+  onTestFinished(() => ghost.destroy());
+  const sheets = async (on: number) => {
+    const tick: Tick = { brush: 'water', target: { x, y: on - 1, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: true, kind: Kind.stone };
+    ghost.plan(planOf([tick], brushes.land.player()));
+    const encoder = root.createCommandEncoder();
+    ghost.record(encoder);
+    encoder.submit();
+    return (await ghost.read())
+      .filter((row) => (row[3]! & 7) === 3)
+      .sort((a, b) => a[0]! - b[0]! || a[2]! - b[2]!);
+  };
+  const sleeping = [await sheets(floor), await sheets(deck)];
+  expect(terrain.water.leases.at(key)?.state, 'the preview leaves the tile asleep').toBe('sleeping');
+  fluid.wake(bx, bz);
+  for (let n = 0; n < 20 && terrain.water.leases.awakeAt(key)?.state !== 'active'; n++) await shot.run(1);
+  expect(terrain.water.leases.awakeAt(key)?.state).toBe('active');
+  const awake = [await sheets(floor), await sheets(deck)];
+  expect(awake.map((surface) => surface.length > 20)).toEqual([true, true]);
+  expect(sleeping).toEqual(awake);
+}, 60_000);

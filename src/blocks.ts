@@ -1,6 +1,6 @@
 import * as bricksOf from './bricks.ts';
 import { answerOf, type BrickReplacement, brickKey, CELLS, type Delta, LEAVE, lutOf, Mode, NOBODY, type OpeningReplacement, ruleOf, SIDE, type Source } from './bricks.ts';
-import { BEDROCK, CEILING, Kind, LEVEL, STOREYS, VOLUME, woody } from './cells.ts';
+import { BEDROCK, CEILING, Kind, LEVEL, STOREYS, VOLUME, withKindInWord, woody } from './cells.ts';
 
 export { Mode } from './bricks.ts';
 
@@ -831,9 +831,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
             out[at + 1] = 0xffffffff;
             out[at + 2] = 0;
           }
-          const shift = (cell & 3) * 8;
-          out[at + 1]! &= ~(0xff << shift);
-          out[at + 2] = (out[at + 2]! & ~(0xff << shift)) | ((delta.op! & LEAVE) << shift);
+          out[at + 1] = withKindInWord(out[at + 1]!, cell & 3, 0);
+          out[at + 2] = withKindInWord(out[at + 2]!, cell & 3, delta.op! & LEAVE);
         }
       });
       return { words: words.size, landed };

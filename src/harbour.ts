@@ -5,13 +5,15 @@
  * island's bob are the browser's own stepped animations; the blocks are painted on a frame only
  * while one lifts or lands, and nothing is painted once the beam has swept.
  *
- * The tower rises in build order, whichever compile settles: its share of the tower landed is the
- * share of the jobs asked for so far that have settled, and the jobs compiling hold the next groups
- * in the air. The crown belongs to no job. It lifts over its seat once the load has started every
+ * The tower rises in build order, whichever compile settles, as `progress` measures it: the share
+ * of its outline standing is the share of the jobs settled, and the next few jobs compiling hold
+ * their groups in the air over it.
+ * The crown belongs to no job. It lifts over its seat once the load has started every
  * job its first frames need, and lands once they have all compiled: it hangs while the last jobs
  * compile, whatever order they come in and however many there are.
  */
 import { BODY, CELL, CROWN, type Cell } from './harbour-model.ts';
+import { progress } from './harbour-progress.ts';
 import './harbour.css';
 
 /** The picture's size in its own texels. */
@@ -26,6 +28,14 @@ const SWEEP = 320;
 /** How long a lifted group rises, and a landed one drops, bounces and throws dust. */
 const LIFTING = 38;
 const LANDING = 154;
+
+/** How much of the tower's outline each group shows: the texels it covers that no group before it did. */
+const covered = new Set<number>();
+const OUTLINE = BODY.map((cells) => {
+  const before = covered.size;
+  for (const [x, y] of cells) for (let dy = 0; dy < CELL.h; dy++) for (let dx = 0; dx < CELL.w; dx++) covered.add((y + dy) * W + x + dx);
+  return covered.size - before;
+});
 
 /** A group of cells in the air from `born`, landed at `end`. */
 interface Group {
@@ -54,9 +64,10 @@ export interface Harbour {
 
 /**
  * Mounts the cover on `host`, its art from `assets`, a URL ending in a slash; `texel` is the HUD's
- * texel in CSS pixels, which the label is drawn at.
+ * texel in CSS pixels, which the label is drawn at, and `expected` how many compiles the last load
+ * asked for, which the tower is measured against until as many have been asked.
  */
-export function createHarbour(host: HTMLElement, assets: string, texel: () => number): Harbour {
+export function createHarbour(host: HTMLElement, assets: string, texel: () => number, expected?: number): Harbour {
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, name: string, parent: HTMLElement) => {
     const element = document.createElement(tag);
     element.className = `harbour-${name}`;
@@ -113,21 +124,16 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
   let [left, top, width, height] = [0, 0, 0, 0];
 
   // The jobs, and the tower they raise
-  const unsettled = new Set<object>();
-  const running = new Set<object>();
-  let asked = 0;
-  let settled = 0;
+  const jobs = progress(OUTLINE, expected);
   let all = false;
   let done = false;
   const groups: Group[] = [];
   let crown: Group | undefined;
-  /** The tower's groups for a share of the jobs asked so far, all of them once the load has compiled. */
-  const reach = (jobs: number) => (done ? BODY.length : asked === 0 ? 0 : Math.floor((BODY.length * jobs) / asked));
 
-  /** Brings the groups up to the jobs: those settled land, those compiling lift, and the crown follows the last jobs. */
+  /** Brings the groups up to the jobs: those settled land, those at the front lift, and the crown follows the last jobs. */
   const sync = (t: number) => {
-    const landed = reach(settled);
-    for (let n = groups.length; n < Math.max(landed, reach(settled + running.size)); n++) groups.push({ cells: BODY[n]!, crown: false, born: t });
+    const { landed, lifted } = jobs.reach();
+    for (let n = groups.length; n < lifted; n++) groups.push({ cells: BODY[n]!, crown: false, born: t });
     for (let n = 0; n < landed; n++) groups[n]!.end ??= t;
     if (!crown && all) crown = { cells: CROWN, crown: true, born: t };
     if (crown && crown.end === undefined && done) crown.end = t;
@@ -355,29 +361,26 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
 
   return {
     ask(job) {
-      if (unsettled.has(job)) return;
-      unsettled.add(job);
-      asked++;
+      jobs.ask(job);
       changed();
     },
     start(job) {
-      if (!unsettled.has(job)) return;
-      running.add(job);
+      jobs.start(job);
       changed();
     },
     settle(job) {
       // A compile that failed has ended too: one that stops the load takes the cover away with it
-      if (!unsettled.delete(job)) return;
-      running.delete(job);
-      settled++;
+      jobs.settle(job);
       changed();
     },
     asked() {
       all = true;
+      jobs.asked();
       changed();
     },
     compiled() {
       all = done = true;
+      jobs.compiled();
       changed();
     },
     ready() {

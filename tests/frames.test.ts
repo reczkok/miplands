@@ -207,18 +207,18 @@ it('records the brush ghost only while brush mode shows it', async () => {
   const live = recorded();
   // Off, nothing of brush mode; aimed at the sky, the ring alone; at the land, the ghost's pass and draw too
   expect(more(off, aimless)).toEqual({ draw: 1 });
-  expect(more(aimless, live)).toEqual({ 'begin-compute': 1, dispatch: 5, 'end-compute': 1, 'draw-indirect': 2 });
+  expect(more(aimless, live)).toEqual({ 'begin-compute': 1, dispatch: 6, 'end-compute': 1, 'draw-indirect': 2 });
   // A tick still going in keeps the ghost as it was, drawn but not built again, and the stroke's next
   // ticks, a new stroke's too, wait on it; once in, they come folded into one
   brushes.press(false);
   for (const tick of brushes.ticks(1 / 20, Kind.stone)) brushes.apply(tick);
   const work = blocks.work;
   blocks.work = () => {};
-  expect(more(live, recorded())).toEqual({ 'begin-compute': -1, dispatch: -5, 'end-compute': -1 });
+  expect(more(live, recorded())).toEqual({ 'begin-compute': -1, dispatch: -6, 'end-compute': -1 });
   expect(brushes.ticks(1, Kind.stone)).toEqual([]);
   brushes.lift();
   brushes.press(false);
-  expect([brushes.ticks(1, Kind.stone), more(live, recorded())]).toEqual([[], { 'begin-compute': -1, dispatch: -5, 'end-compute': -1 }]);
+  expect([brushes.ticks(1, Kind.stone), more(live, recorded())]).toEqual([[], { 'begin-compute': -1, dispatch: -6, 'end-compute': -1 }]);
   blocks.work = work;
   // The tick, held from its admission while the work stood still, asks it in a frame and goes in
   // in the next, the water answering in between

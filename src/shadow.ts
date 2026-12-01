@@ -89,25 +89,15 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   const Chosen = tgpu.bindGroupLayout({ layer: { uniform: d.u32 } });
   const chosen = Array.from({ length: MOVING }, (_, layer) => root.createBindGroup(Chosen, { layer: root.createUniform(d.u32, layer) }));
   const { lanes } = casting;
-  /** The casters' workgroups, in rows of at most a dispatch's 65,535 once a far View distance lists more. */
-  const groups = Math.ceil(casting.rows / lanes);
-  const wide = Math.min(groups, 32768);
-  const rowOf =
-    groups <= 65535
-      ? (id: d.v3u) => {
-          'use gpu';
-          return id.x;
-        }
-      : (id: d.v3u) => {
-          'use gpu';
-          return id.y * wide * lanes + id.x;
-        };
   const listCasters = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [lanes], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+    compute: tgpu.computeFn({
+      workgroupSize: [lanes],
+      in: { workgroup: d.builtin.workgroupId, lane: d.builtin.localInvocationIndex },
+    })(({ workgroup, lane }) => {
       'use gpu';
-      const row = rowOf(id);
+      const row = casting.row(workgroup, lane);
       let group = d.u32(1);
-      if (row < casting.rows) {
+      if (row !== casting.PAST) {
         const sphere = casting.bounds(row);
         const layer = sun.$.layers[Chosen.$.layer];
         const clip = (layer.clip * d.vec4f(sphere.xyz, 1)).xyz;
@@ -333,7 +323,8 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
      * filled again, `rebuilt` says whether the levels that cast moved or the volume's faces
      * changed, and `edited` whether edits or a landed shape changed the land. Either outdates every
      * layer, as does the eye moving `SLID` from where a layer was drawn, and layers that moved or
-     * are outdated draw again one a frame, after `FOLLOW` and `AGED` frames.
+     * are outdated draw again one a frame, after `FOLLOW` and `AGED` frames. The land's horizon
+     * traces whole on the first frame of a `generation`.
      */
     record(
       frame: Frame,
@@ -345,6 +336,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       refilled: number,
       rebuilt: boolean,
       edited: boolean,
+      generation: number,
     ) {
       const now = Math.floor(hour / step);
       let turned = 0;
@@ -417,7 +409,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         const y = Math.round(vec3.dot(aim.up, middle.origin) / texel) * texel;
         const z = Math.round(vec3.dot(aim.sun, middle.origin) / texel) * texel;
         place(MOVING, aim, x, y, z, AROUND);
-        horizon.record(frame, towards(hour), refilled);
+        horizon.record(frame, towards(hour), refilled, generation);
       }
       words[(MOVING + 1) * LAYER] = hour / step - now;
       flags[(MOVING + 1) * LAYER + 1] = later;
@@ -437,13 +429,16 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         at.eye[2] = from[2]!;
         if (layer < MOVING) {
           const pass = frame.encoder.beginComputePass();
-          listCasters.with(chosen[layer]!).with(pass).dispatchWorkgroups(wide, Math.ceil(groups / wide));
+          listCasters.with(chosen[layer]!).with(pass).dispatchWorkgroupsIndirect(casting.dispatch);
           casting.finish(pass);
           pass.end();
         }
         into.record(frame, layer === MOVING ? bodies : still, { layer });
       }
     },
+
+    /** The land's horizon casters as its levels last traced them, for tests. */
+    horizonCasters: horizon.casters,
 
     initAsync: () => Promise.all([into.initAsync(), horizon.initAsync(), listCasters.initAsync()]),
 

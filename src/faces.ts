@@ -13,11 +13,11 @@ import {
 } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type Configurable, type TgpuComputePass, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { barky, DRY_MASK, DRY_SHIFT, floored, Kind, SEA, STOREYS, VOLUME, woody } from './cells.ts';
+import { barky, DRY_MASK, DRY_SHIFT, floored, Kind, layered, leafy, rocky, SEA, STOREYS, VOLUME, woody } from './cells.ts';
 import { bladesAt, FAR_BLADES } from './grass.ts';
 import { COVER, REACH as PEBBLES } from './pebbles.ts';
 import type { Stands } from './stands.ts';
-import { broadleafOf, standColorOf, standing, standsAt, tonedTreeColorOf, ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, leafy, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeOf, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
+import { broadleafOf, standColorOf, standing, standsAt, tonedTreeColorOf, ALPINE, alpineToneOf, bareSlopeAt, clumpOf, FLOOR, GROVE, GULLIES, gulliesAt, PALM_TALL, STRATA, stratumOf, colorOf, heightOf, kept, kindOf, LAWN, lawnOf, Look, mixLooks, pebbleOf, roughnessOf, groveBox, SHAPE_BOXES, shapeBox, SNOW, snowLineAt, STEEP, strewnOf, surfaceOf, treeOf, trunkOf, turfOf, turnOf, unpackLook, Water } from './land.ts';
 import { groundKind, HANDLES, hiddenBy, LEVELS, levelReach, LOOKS, MARGIN, overhead, SPAN, STEP, type Terrain, WATERS } from './terrain.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { CROWN_CLOSING_TEXELS } from './leaftile.ts';
@@ -47,12 +47,12 @@ const EDGE = 0.55;
 export const QUARTERED = SMOOTH - 2;
 /** The most a corner moves, in its region's cells, as it smooths into the land and turns into the coarser level's: `FLANKS` of its own and of the coarser level's cells twice over. */
 export const TURNS = FLANKS * 3;
-/** Faces a page of a ring's list holds, and the most pages a tile holds: a tile's faces fill pages its region keeps free. */
+/** Faces a page of the rings' list holds: a ring's tile lists its faces into a chain of pages from the rings' one pool. */
 export const PAGE = 64;
-const TILE_PAGES = 32;
 /**
  * Faces each region can hold, the volume then each level's ring, and where its part of the list
- * starts. A face past its region's part is not listed but counted as lost. Rings 0 to 3 hold a
+ * starts. The volume's faces past its part are not listed but counted as lost; the rings' parts
+ * add up to one pool of pages that any ring's tiles take from. Rings 0 to 3 hold a
  * recipe oak's baked wood and crown boxes over a ring's worth of woods, level 3's the most: each
  * the densest woods' peak plus a quarter. The volume leaves room for the faces behind leaves, a
  * wood's twice its others, and for what the player builds and digs, its peak plus a quarter too.
@@ -66,10 +66,8 @@ export const STARTS = CAPACITIES.map((_, region) => CAPACITIES.slice(0, region).
 const LISTED = STARTS[REGIONS - 1]! + CAPACITIES[REGIONS - 1]!;
 const STARTS_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), STARTS);
 const CAPACITIES_AT = tgpu.const(d.arrayOf(d.u32, REGIONS), [...CAPACITIES]);
-/** Where each region's pages start, from level 0's ring's first, then the rings' pages in all. */
-export const PAGES_OF = [...STARTS.map((start) => Math.max(start - STARTS[1]!, 0) / PAGE), (LISTED - STARTS[1]!) / PAGE];
-const RING_PAGES = PAGES_OF[REGIONS]!;
-const PAGES_FROM = tgpu.const(d.arrayOf(d.u32, REGIONS + 1), PAGES_OF);
+/** The rings' pages, one pool from level 0's ring's first face: page `p` holds the faces from `STARTS[1] + p * PAGE`. */
+export const POOL_PAGES = (LISTED - STARTS[1]!) / PAGE;
 /** The regions that cast the sun's shadow: the volume and the three finest rings. */
 const CASTING = 4;
 /**
@@ -149,8 +147,6 @@ const NEAR_SHARE = WOODS_NEAR / WOODS_LANES;
 const TWIGS_FADE = [24, 32] as const;
 /** The highest a world tree's thin wood reaches over the land under it: an eye this far over the volume's reach sees none. */
 const TWIGS_OVER = 48;
-/** A listed near tree's word bit: it stands past the twigs' fade, so only its stem and carrying wood are drawn. */
-const CARRYING_ONLY = 1 << 16;
 /** How far a blob's one box reaches past the finest ring, as the rings' wood leaves room for it. */
 const MASS_REACH = d.vec3f(...recipesOf.MASS_REACH);
 /** No world tree's trunk: the faces listed find their crowns themselves. */
@@ -213,8 +209,25 @@ const [TILT, EDGE_ON] = [0.6, 0.05];
  * land's own top, and its least corner's height in 11.
  */
 const Face = d.struct({ x: d.i32, z: d.i32, shape: d.u32, shade: d.u32 });
-/** The faces a ring's tile of 8×8 cells listed: the pages they fill in its region, their bounds and the directions they face, a bit each. */
-const Cluster = d.struct({ low: d.vec3i, paged: d.u32, high: d.vec3i, count: d.u32, sides: d.u32, pages: d.arrayOf(d.u32, TILE_PAGES) });
+/**
+ * The faces a ring's tile of 8×8 cells listed: their bounds, how many, the directions they face, a
+ * bit each, and the first of the chain of pages they fill and its length; the world tile they
+ * belong to; the chain a new list replaced, for `retireTiles` to free; and whether the pool could
+ * not hold the tile's list whole, when it keeps its last list in place, or none where it moved.
+ */
+const Cluster = d.struct({
+  low: d.vec3i,
+  paged: d.u32,
+  high: d.vec3i,
+  count: d.u32,
+  at: d.vec2i,
+  sides: d.u32,
+  first: d.u32,
+  retired: d.u32,
+  retiredPaged: d.u32,
+  retiredCount: d.u32,
+  wanting: d.u32,
+});
 /** How many tiles a side, and in all, each ring's map holds. */
 const RING_SIDE = SPAN / 8;
 const RING_TILES = RING_SIDE * RING_SIDE;
@@ -229,8 +242,9 @@ const wrapRing =
         'use gpu';
         return ((along % RING_SIDE) + RING_SIDE) % RING_SIDE;
       };
-/** How many faces a ring's tile gathers before it lists them, and whether a kernel gathers them. */
+/** How many faces a ring's tile gathers before it lists them, the pages they fill, and whether a kernel gathers them. */
 const STAGE = 768;
+const STAGED_PAGES = STAGE / PAGE;
 /** How many world trees a ring's tile lists across its lanes. */
 const GROWN = 32;
 const NO_JOB = 0xffffffff;
@@ -239,17 +253,12 @@ const Grown = d.struct({ trunk: d.vec2i, foot: d.vec3i, top: d.i32, turn: d.u32,
 /** The cells a world tree's run covers before it reaches down to the land, and whether it is thin. */
 const RunCells = d.struct({ low: d.vec3i, size: d.vec3i, thin: d.u32 });
 const STAGED = tgpu.slot(false);
-/** The most runs of faces in view a frame opens, one workgroup each. */
-const VIEW_CHUNKS = 65535;
 /** The rings' faces in view are listed in this many groups. */
 const IN_VIEW_GROUPS = 6;
-/**
- * Faces each group of the rings' faces in view holds: all a frame can list, a page from each of
- * `VIEW_CHUNKS` runs, or every ring's face where the rings hold fewer.
- */
-export const IN_VIEW = Math.min(LISTED - STARTS[1]!, VIEW_CHUNKS * PAGE);
-/** The largest buffer the land binds, its list or its rings' faces in view, which a far View distance takes past WebGPU's default limits. */
-export const LARGEST_BINDING = Math.max(LISTED * d.sizeOf(Face), IN_VIEW_GROUPS * IN_VIEW * 4);
+/** Workgroups a row of a dispatch over the pool's pages, a workgroup a page, takes. */
+const WIDE = 32768;
+/** The largest buffer the land binds, its list, which a far View distance takes past WebGPU's default limits. */
+export const LARGEST_BINDING = LISTED * d.sizeOf(Face);
 const SIZE_MASK = 0xfff;
 export const DIRECTION_SHIFT = 24;
 /**
@@ -276,15 +285,21 @@ const leafTrunk = (shape: number, at: d.v2f) => {
 };
 const DRY_AT = 8;
 const KIND_AT = 11;
-const REGION_AT = 16;
+export const REGION_AT = 16;
 export const HEIGHT_AT = 21;
-/** A region's draw, and how many faces it lost to its capacity when last listed. */
+/**
+ * A region's draw; how many faces it lost when last listed, the volume's past its part and a
+ * ring's of the tiles the pool could not hold whole; how many tiles kept their last list; and the
+ * pool's pages a ring holds.
+ */
 const Draw = d.struct({
   vertexCount: d.atomic(d.u32),
   instanceCount: d.u32,
   firstVertex: d.u32,
   firstInstance: d.u32,
   lost: d.atomic(d.u32),
+  kept: d.atomic(d.u32),
+  pages: d.atomic(d.u32),
 });
 const DRAW = d.sizeOf(Draw);
 
@@ -393,6 +408,16 @@ const regionOf = (shade: number) => {
   'use gpu';
   return (shade >>> REGION_AT) & 0xf;
 };
+/** A face's shade's bits that hold the kind of its block, `kind`. */
+export const kindShade = (kind: number) => {
+  'use gpu';
+  return d.u32(kind) << KIND_AT;
+};
+/** The kind of a face's block, from its shade. */
+export const faceKindOf = (shade: number) => {
+  'use gpu';
+  return (shade >>> KIND_AT) & 0x1f;
+};
 /** Noise at a place, weighted by how much of it survives the pixel, and not sampled where none does. */
 const keptNoise = (at: d.v2f, weight: number) => {
   'use gpu';
@@ -474,7 +499,8 @@ const TINTS = tgpu.const(d.arrayOf(d.vec3f, REGIONS), [
 
 /**
  * What the faces show: `levels` 1 tints each level its own colour, 2 and 3 fill the bands between
- * levels with the finer or the coarser alone; `frame` counts the frames TAA blends; `drawn` is
+ * levels with the finer or the coarser alone, and from `CAPTURES.unculled` on it takes the coverage
+ * test's captures; `frame` counts the frames TAA blends; `drawn` is
  * the size of the picture drawn, in pixels, and `resolved` its width over the picture TAA
  * resolves, which turns a drawn pixel's measures into a shown one's; `world` the share of each
  * side of the preset's picture the world is drawn at, which turns a drawn pixel's measures into
@@ -484,6 +510,15 @@ const TINTS = tgpu.const(d.arrayOf(d.vec3f, REGIONS), [
  * the CPU, which keeps the far land's distance as exact as its depth; `twigs` 1 draws the recipe
  * trees' fine twigs, 0 only the wood that carries a mass.
  */
+/**
+ * The coverage test's captures of one frame, each changing one more thing than the last: every
+ * ring's faces in a drawn level listed whatever the view; the fades split at half, without the
+ * dither; and every level drawn whole where it fades, so a pixel empty in one and full in the next
+ * finds its cause.
+ */
+export const CAPTURES = { unculled: 4, split: 5, whole: 6 } as const;
+export type Capture = keyof typeof CAPTURES;
+
 export const Shown = d.struct({ levels: d.u32, frame: d.u32, drawn: d.vec2f, focal: d.f32, depths: d.vec2f, resolved: d.f32, twigs: d.u32, world: d.f32 });
 
 /**
@@ -622,7 +657,14 @@ export function create(
   const laneLow = tgpu.privateVar(d.vec3i, d.vec3i(0x7fffffff));
   const laneHigh = tgpu.privateVar(d.vec3i, d.vec3i(-0x7fffffff));
   const laneSides = tgpu.privateVar(d.u32);
-  const tilePages = tgpu.workgroupVar(d.arrayOf(d.u32, TILE_PAGES));
+  /**
+   * The tile's first pages, for its staged faces; where its pages lie on the pool's stack and how
+   * many it took, page `k` at `tileBase + tileTaken - 1 - k`; and how many faces they hold, all or none.
+   */
+  const tilePages = tgpu.workgroupVar(d.arrayOf(d.u32, STAGED_PAGES));
+  const tileBase = tgpu.workgroupVar(d.u32);
+  const tileTaken = tgpu.workgroupVar(d.u32);
+  const tileWanting = tgpu.workgroupVar(d.u32);
   const spanFits = tgpu.workgroupVar(d.u32);
   const lanesBefore = tgpu.workgroupVar(d.arrayOf(d.u32, 64));
   /** Whether this lane lists straight into its tile's pages, after the tile overflowed its stage, and its next place there. */
@@ -637,23 +679,24 @@ export function create(
   const grownJobs = tgpu.workgroupVar(d.arrayOf(Grown, GROWN));
   const grownCount = tgpu.workgroupVar(d.atomic(d.u32));
   const ownJob = tgpu.privateVar(d.u32, NO_JOB);
-  /**
-   * Each world tree's faces and this lane's share of others', so a tile that drops faces places
-   * them as each tree's own lane listed it alone, and drops the same ones.
-   */
-  const grownTotals = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), GROWN));
-  const sharedFaces = tgpu.privateVar(d.u32);
-  const serialTile = tgpu.workgroupVar(d.u32);
+  /** This lane's world tree's word, from the tile's first pass. */
   const ownWord = tgpu.privateVar(d.u32);
   const clusters = root.createBuffer(d.arrayOf(Cluster, 2 * LEVELS * RING_TILES)).$usage('storage');
   const clustersOut = clusters.as('mutable');
   const clustersRead = clusters.as('readonly');
   /**
-   * The rings' pages: how many each region keeps free, then each region's free pages, as pages
-   * from its first, then how many faces each page holds, 0 for a free one.
+   * The rings' one pool of pages: how many are free, the free ones' stack, then each page's faces,
+   * 0 for a free one, and the next page of its tile's chain; and the free count a tile was first
+   * refused at since the last settle, -1 if none.
    */
-  const Pages = d.struct({ free: d.arrayOf(d.atomic(d.i32), 16), stack: d.arrayOf(d.u32, RING_PAGES), fills: d.arrayOf(d.u32, RING_PAGES) });
-  const pagesBuffer = root.createBuffer(Pages).$usage('storage');
+  const Pages = d.struct({ free: d.atomic(d.i32), stack: d.arrayOf(d.u32, POOL_PAGES), fills: d.arrayOf(d.u32, POOL_PAGES), next: d.arrayOf(d.u32, POOL_PAGES), cut: d.atomic(d.i32) });
+  const pagesBuffer = root.createBuffer(Pages, {
+    free: POOL_PAGES,
+    stack: Array.from({ length: POOL_PAGES }, (_, n) => POOL_PAGES - 1 - n),
+    fills: Array.from({ length: POOL_PAGES }, () => 0),
+    next: Array.from({ length: POOL_PAGES }, () => 0),
+    cut: -1,
+  }).$usage('storage');
   const pages = pagesBuffer.as('mutable');
   /** Lists a ring's face into its tile's stage, or straight into its pages. */
   const stage = (region: number, corner: d.v3i, direction: number, size: d.v2i, made: d.Infer<typeof Face>) => {
@@ -661,7 +704,7 @@ export function create(
     if (placing.$ !== 0) {
       const at = placedAt.$;
       placedAt.$ += 1;
-      if (at < spanFits.$) faces.$[STARTS_AT.$[region] + tilePages.$[at >>> 6] * PAGE + (at & (PAGE - 1))] = Face(made);
+      if (at < spanFits.$) faces.$[STARTS[1]! + pages.$.stack[tileBase.$ + tileTaken.$ - 1 - (at >>> 6)] * PAGE + (at & (PAGE - 1))] = Face(made);
       return;
     }
     mine.$ += 1;
@@ -731,7 +774,7 @@ export function create(
       x: corner.x,
       z: corner.z,
       shape: sizes.x | (sizes.y << 12) | (std.select(direction, direction & 7, leafy(kind)) << DIRECTION_SHIFT) | (grove << GROVE_SHIFT),
-      shade: shade | (kind << KIND_AT) | (region << REGION_AT) | (d.u32(corner.y) << HEIGHT_AT),
+      shade: shade | kindShade(kind) | (region << REGION_AT) | (d.u32(corner.y) << HEIGHT_AT),
     });
     if (STAGED.$) {
       stage(region, corner, direction, size, made);
@@ -1190,10 +1233,7 @@ export function create(
     for (let j = d.u32(0); j < jobs; j++) {
       const job = Grown(grownJobs.$[j]);
       listedTrunk.$ = d.vec2i(job.trunk);
-      const before = mine.$;
       for (let n = lane; n < job.runs + job.count; n += d.u32(lanes)) grownItem(region, job, n, spacing);
-      sharedFaces.$ += mine.$ - before;
-      std.atomicAdd(grownTotals.$[j], mine.$ - before);
       listedTrunk.$ = d.vec2i(NO_TRUNK);
     }
   };
@@ -1219,11 +1259,11 @@ export function create(
       // The tile's lanes share the tree's boxes, as many trees as it has room for
       if (placing.$ === 0) {
         ownJob.$ = std.atomicAdd(grownCount.$, 1);
-        if (ownJob.$ < GROWN) grownJobs.$[ownJob.$] = grownJob(region, word & 0xff, footAt, (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, d.vec2i(trunk));
+        if (ownJob.$ < GROWN) grownJobs.$[ownJob.$] = grownJob(region, recipesOf.treeTemplateOf(word), footAt, recipesOf.treeTurnOf(word), recipesOf.crownOf(word), spacing, top, kind === Kind.ash, d.vec2i(trunk));
       }
-      if (ownJob.$ < GROWN && (placing.$ === 0 || serialTile.$ === 0)) return;
+      if (ownJob.$ < GROWN) return;
       listedTrunk.$ = d.vec2i(trunk);
-      grownBoxes(region, word & 0xff, footAt, (word >>> 8) & 7, (word >>> 11) & 0x1f, spacing, top, kind === Kind.ash, false);
+      grownBoxes(region, recipesOf.treeTemplateOf(word), footAt, recipesOf.treeTurnOf(word), recipesOf.crownOf(word), spacing, top, kind === Kind.ash, false);
       listedTrunk.$ = d.vec2i(NO_TRUNK);
     } else if (tree.tall > 0) {
       const offset = std.select(tree.offset, tree.offset * 2 + 1, spacing === GROVE);
@@ -1479,26 +1519,26 @@ export function create(
         const level = tile.z;
         if (((stale.$ >>> (level + 1)) & 1) === 0) return;
         // A level that only scrolled lists again only the tiles whose columns it did not keep
-        if (((stale.$ >>> (level + 17)) & 1) !== 0 && keepsTile(level, d.vec2i(tile.xy))) return;
+        const at = listed + level * 2 * RING_TILES + slotOf(level, d.vec2i(tile.xy));
+        if (((stale.$ >>> (level + 17)) & 1) !== 0) {
+          // A tile the pool could not hold whole lists again with its ring
+          if (lane === 0) tileWanting.$ = clustersOut.$[at].wanting;
+          if (std.workgroupUniformLoad(tileWanting.$) === 0 && keepsTile(level, d.vec2i(tile.xy))) return;
+        }
         if (lane === 0) {
           for (let k = 0; k < 3; k++) {
             std.atomicStore(stagedLow.$[k], 0x7fffffff);
             std.atomicStore(stagedHigh.$[k], -0x7fffffff);
           }
-          if (trees) {
-            std.atomicStore(grownCount.$, 0);
-            for (let j = 0; j < GROWN; j++) std.atomicStore(grownTotals.$[j], 0);
-          }
+          if (trees) std.atomicStore(grownCount.$, 0);
         }
         std.workgroupBarrier();
         const region = level + 1;
         // The cells list into the stage, and list again, placed, if the stage overflowed: from one
         // call, as phone compilers inline each call
-        let serial = d.u32(0);
         for (let pass = 0; pass < 2; pass++) {
           if (pass === 1) {
             lanesBefore.$[lane] = mine.$;
-            if (serial !== 0) lanesBefore.$[lane] = mine.$ - sharedFaces.$ + std.select(d.u32(0), std.atomicLoad(grownTotals.$[std.min(ownJob.$, GROWN - 1)]), ownJob.$ < GROWN);
             std.workgroupBarrier();
             if (lane === 0) {
               let sum = d.u32(0);
@@ -1513,7 +1553,7 @@ export function create(
             placedAt.$ = lanesBefore.$[lane];
           }
           if (lane < 64) ringCell(d.vec3u(id.xy, level));
-          if (trees && serial === 0) {
+          if (trees) {
             std.workgroupBarrier();
             listGrown(region, d.i32(1) << level, lane, lanes);
           }
@@ -1525,35 +1565,57 @@ export function create(
           std.atomicOr(stagedSides.$, laneSides.$);
           std.workgroupBarrier();
           if (lane === 0) {
-            // The tile takes whole pages off its region's free ones, as many as are left
+            // The tile takes all the pages its faces fill off the pool, or none and keeps its last list.
+            // Safari 27.2 cannot compile a compare-exchange, so a refused take stays subtracted and
+            // every later one is refused too: the takes given tile the stack down to the first
+            // refused one's top, which `settlePages` makes the free count again
             const total = std.atomicLoad(stagedCount.$);
-            const wanted = std.min(std.intdiv(total + PAGE - 1, PAGE), TILE_PAGES);
-            const top = std.atomicSub(pages.$.free[region], d.i32(wanted));
-            const got = d.u32(std.clamp(top, 0, d.i32(wanted)));
-            const fits = std.min(total, got * PAGE);
-            if (fits > 0) std.atomicAdd(counts.$[region].vertexCount, fits * 6);
-            if (total > fits) std.atomicAdd(counts.$[region].lost, total - fits);
+            const wanted = std.intdiv(total + PAGE - 1, PAGE);
+            let top = d.i32(0);
+            if (wanted > 0) top = std.atomicSub(pages.$.free, d.i32(wanted));
+            const taken = top >= d.i32(wanted);
+            if (!taken) std.atomicMax(pages.$.cut, top);
+            const origin = where.$.levels[level].xy;
+            clustersOut.$[at].at = d.vec2i(std.intdiv(origin.x, d.i32(8) << level), std.intdiv(origin.y, d.i32(8) << level)) + d.vec2i(tile.xy);
             stagedTotal.$ = total;
-            spanFits.$ = fits;
-            if (trees) serialTile.$ = std.select(d.u32(0), d.u32(1), total > fits);
-            const at = listed + level * 2 * RING_TILES + slotOf(level, d.vec2i(tile.xy));
-            const base = PAGES_FROM.$[region];
-            for (let k = d.u32(0); k < got; k++) {
-              const page = pages.$.stack[base + d.u32(top) - 1 - k];
-              tilePages.$[k] = page;
-              pages.$.fills[base + page] = std.min(fits - k * PAGE, PAGE);
-              clustersOut.$[at].pages[k] = page;
+            tileBase.$ = d.u32(top) - wanted;
+            tileTaken.$ = 0;
+            spanFits.$ = 0;
+            if (taken) {
+              tileTaken.$ = wanted;
+              spanFits.$ = total;
+              std.atomicAdd(counts.$[region].vertexCount, total * 6);
+              std.atomicAdd(counts.$[region].pages, wanted);
+              const cluster = clustersOut.$[at];
+              clustersOut.$[at].retired = cluster.first;
+              clustersOut.$[at].retiredPaged = cluster.paged;
+              clustersOut.$[at].retiredCount = cluster.count;
+              clustersOut.$[at].first = 0;
+              if (wanted > 0) clustersOut.$[at].first = pages.$.stack[d.u32(top) - 1];
+              clustersOut.$[at].low = d.vec3i(std.atomicLoad(stagedLow.$[0]), std.atomicLoad(stagedLow.$[1]), std.atomicLoad(stagedLow.$[2]));
+              clustersOut.$[at].high = d.vec3i(std.atomicLoad(stagedHigh.$[0]), std.atomicLoad(stagedHigh.$[1]), std.atomicLoad(stagedHigh.$[2]));
+              clustersOut.$[at].paged = wanted;
+              clustersOut.$[at].count = total;
+              clustersOut.$[at].sides = std.atomicLoad(stagedSides.$);
+              clustersOut.$[at].wanting = 0;
+            } else {
+              std.atomicAdd(counts.$[region].lost, total);
+              std.atomicAdd(counts.$[region].kept, 1);
+              clustersOut.$[at].wanting = 1;
             }
-            clustersOut.$[at].low = d.vec3i(std.atomicLoad(stagedLow.$[0]), std.atomicLoad(stagedLow.$[1]), std.atomicLoad(stagedLow.$[2]));
-            clustersOut.$[at].high = d.vec3i(std.atomicLoad(stagedHigh.$[0]), std.atomicLoad(stagedHigh.$[1]), std.atomicLoad(stagedHigh.$[2]));
-            clustersOut.$[at].paged = got;
-            clustersOut.$[at].count = fits;
-            clustersOut.$[at].sides = std.atomicLoad(stagedSides.$);
           }
           const total = std.workgroupUniformLoad(stagedTotal.$);
-          serial = std.workgroupUniformLoad(serialTile.$);
-          if (total <= STAGE && serial === 0) {
-            for (let i = lane; i < spanFits.$; i += d.u32(lanes)) faces.$[STARTS_AT.$[region] + tilePages.$[i >>> 6] * PAGE + (i & (PAGE - 1))] = Face(staged.$[i]);
+          // The lanes chain the tile's pages, as many as it took
+          const taken = std.workgroupUniformLoad(tileTaken.$);
+          for (let k = lane; k < taken; k += d.u32(lanes)) {
+            const page = pages.$.stack[tileBase.$ + taken - 1 - k];
+            if (k + 1 < taken) pages.$.next[page] = pages.$.stack[tileBase.$ + taken - 2 - k];
+            pages.$.fills[page] = std.min(total - k * PAGE, PAGE);
+            if (k < STAGED_PAGES) tilePages.$[k] = page;
+          }
+          std.workgroupBarrier();
+          if (total <= STAGE || taken === 0) {
+            for (let i = lane; i < spanFits.$; i += d.u32(lanes)) faces.$[STARTS[1]! + tilePages.$[i >>> 6] * PAGE + (i & (PAGE - 1))] = Face(staged.$[i]);
             break;
           }
         }
@@ -1562,22 +1624,23 @@ export function create(
   };
   const listLand = ringsOf(false);
   const listTrees = ringsOf(true);
-  /** Frees every page of the rings that list again whole, in a lane a page. */
-  const resetPages = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
-      const page = id.x;
-      if (page >= RING_PAGES) return;
-      let region = d.u32(1);
-      while (region < REGIONS - 1 && page >= PAGES_FROM.$[region + 1]) region++;
-      if (((stale.$ >>> region) & 1) === 0 || ((stale.$ >>> (region + 16)) & 1) !== 0) return;
-      const local = page - PAGES_FROM.$[region];
-      pages.$.stack[page] = local;
+  /** Gives back to the pool a chain of `paged` pages from `first`, and the ring's faces and pages they held. */
+  const giveBack = (region: number, first: number, paged: number, count: number) => {
+    'use gpu';
+    const top = d.u32(std.atomicAdd(pages.$.free, d.i32(paged)));
+    let page = first;
+    for (let k = d.u32(0); k < paged; k++) {
+      pages.$.stack[top + k] = page;
       pages.$.fills[page] = 0;
-      if (local === 0) std.atomicStore(pages.$.free[region], d.i32(PAGES_FROM.$[region + 1] - PAGES_FROM.$[region]));
-    }),
-  });
-  /** Empties the clusters of the tiles that list again, a lane each, giving a scrolled ring's tiles' pages back. */
+      page = pages.$.next[page];
+    }
+    std.atomicSub(counts.$[region].vertexCount, count * 6);
+    std.atomicSub(counts.$[region].pages, paged);
+  };
+  /**
+   * Empties, before the rings list, the clusters of a listing ring whose slot now holds another
+   * tile of the world, a lane each, as a scroll or a jump moved the ring.
+   */
   const freeTiles = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
@@ -1585,34 +1648,40 @@ export function create(
       if (index >= 2 * LEVELS * RING_TILES) return;
       const region = std.intdiv(index, 2 * RING_TILES) + 1;
       if (((stale.$ >>> region) & 1) === 0) return;
-      if (((stale.$ >>> (region + 16)) & 1) !== 0) {
-        // The tile in the world this slot holds, as the map now lies
-        const level = region - 1;
-        const origin = where.$.levels[level].xy;
-        const slot = d.vec2i(d.i32(index % RING_SIDE), d.i32(std.intdiv(index, RING_SIDE) % RING_SIDE));
-        const first = d.vec2i(std.intdiv(origin.x, d.i32(8) << level), std.intdiv(origin.y, d.i32(8) << level));
-        const tile = d.vec2i(wrapRing(slot.x - first.x), wrapRing(slot.y - first.y));
-        if (keepsTile(level, tile)) return;
-        const base = PAGES_FROM.$[region];
-        for (let k = d.u32(0); k < clustersOut.$[index].paged; k++) {
-          const page = clustersOut.$[index].pages[k];
-          pages.$.stack[base + d.u32(std.atomicAdd(pages.$.free[region], 1))] = page;
-          pages.$.fills[base + page] = 0;
-        }
-        std.atomicSub(counts.$[region].vertexCount, clustersOut.$[index].count * 6);
-      }
+      // The tile in the world this slot holds, as the map now lies
+      const level = region - 1;
+      const origin = where.$.levels[level].xy;
+      const slot = d.vec2i(d.i32(index % RING_SIDE), d.i32(std.intdiv(index, RING_SIDE) % RING_SIDE));
+      const first = d.vec2i(std.intdiv(origin.x, d.i32(8) << level), std.intdiv(origin.y, d.i32(8) << level));
+      const world = first + d.vec2i(wrapRing(slot.x - first.x), wrapRing(slot.y - first.y));
+      const cluster = clustersOut.$[index];
+      if (std.all(std.eq(cluster.at, world))) return;
+      giveBack(region, cluster.first, cluster.paged, cluster.count);
+      clustersOut.$[index].at = d.vec2i(world);
       clustersOut.$[index].paged = 0;
       clustersOut.$[index].count = 0;
       clustersOut.$[index].sides = 0;
     }),
   });
-  /** Leaves no region short of pages below none, after its tiles took more than it had. */
-  const sealPages = root.createComputePipeline({
+  /** Gives the pool back the pages taken past the first refused tile, from one thread after the rings list. */
+  const settlePages = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
-      for (let region = 1; region < REGIONS; region++) {
-        if (std.atomicLoad(pages.$.free[region]) < 0) std.atomicStore(pages.$.free[region], 0);
-      }
+      const cut = std.atomicExchange(pages.$.cut, -1);
+      if (cut >= 0) std.atomicStore(pages.$.free, cut);
+    }),
+  });
+  /** Gives back, after the rings list, the chains their tiles' new lists replaced, a lane a cluster. */
+  const retireTiles = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      const index = id.x;
+      if (index >= 2 * LEVELS * RING_TILES) return;
+      const cluster = clustersOut.$[index];
+      if (cluster.retiredPaged === 0 && cluster.retiredCount === 0) return;
+      giveBack(std.intdiv(index, 2 * RING_TILES) + 1, cluster.retired, cluster.retiredPaged, cluster.retiredCount);
+      clustersOut.$[index].retiredPaged = 0;
+      clustersOut.$[index].retiredCount = 0;
     }),
   });
 
@@ -1659,8 +1728,8 @@ export function create(
   /** How many of its runs a listed near tree draws: all, or past the twigs' fade its stem and carrying wood, which come first. */
   const listedRuns = (word: number) => {
     'use gpu';
-    const template = recipes.table.$.templates[word & 0xff];
-    return std.select(template.runs.y, std.min(template.boxed, template.runs.y), (word & CARRYING_ONLY) !== 0);
+    const template = recipes.table.$.templates[recipesOf.treeTemplateOf(word)];
+    return std.select(template.runs.y, std.min(template.boxed, template.runs.y), (word & recipesOf.CARRYING_ONLY) !== 0);
   };
   const listWoods = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [WOODS_LANES], in: { lid: d.builtin.localInvocationIndex } })(({ lid }) => {
@@ -1683,7 +1752,7 @@ export function create(
         // A felled tree's word is 0: nothing stands there to list
         const grown = recipes.wordOf(trunk, column);
         if (grown === 0) continue;
-        const word = d.i32(grown) | std.select(d.i32(CARRYING_ONLY), d.i32(0), fine);
+        const word = d.i32(grown) | std.select(d.i32(recipesOf.CARRYING_ONLY), d.i32(0), fine);
         const at = std.atomicAdd(nearCount.$, 1);
         woodsListing.$.nearTrees[at] = d.vec4i(trunk.x, heightOf(column) + tree.rise, trunk.y, word);
       }
@@ -1907,7 +1976,7 @@ export function create(
     // A corner rides the surface it lies on: a column's highest top smooths and slides, a lower top
     // or underside stays. A wall's top lies on its own block and its foot on the top over it in
     // front, or its own underside; a hung top keeps over its underside, a hung wall's top its foot
-    const kind = (face.shade >>> KIND_AT) & 0x1f;
+    const kind = faceKindOf(face.shade);
     const flat = flagged(face.shape, kind, FLAT);
     const hung = flagged(face.shape, kind, HUNG);
     // Past a grove's size a crown is the land's own raised column, so its sides stand as walls do
@@ -2020,6 +2089,7 @@ export function create(
    */
   const listedInView = (index: number, region: number) => {
     'use gpu';
+    if (shown.$.levels >= CAPTURES.unculled) return true;
     const box = boxOf(index);
     const reach = reachesOf(box);
     if (region < REGIONS - 1 && reach.x >= (FADE + FADING) * box.cell) return false;
@@ -2043,7 +2113,7 @@ export function create(
     const comesIn = std.select(reach.x * 2 < (FADE + FADING) * box.cell, reach.z < HANDOVER[1], region === 1);
     // Near stretches or a lake, at its level or the coarser one it slides and turns to, a face's
     // corners read them; a hung face stands on stretches
-    let rich = flagged(face.shape, (face.shade >>> KIND_AT) & 0x1f, HUNG);
+    let rich = flagged(face.shape, faceKindOf(face.shade), HUNG);
     const level = d.i32(region) - 1;
     for (let l = level; l < std.min(level + 2, LEVELS); l++) {
       for (let end = 0; end < 2; end++) {
@@ -2053,19 +2123,8 @@ export function create(
     }
     return std.select(d.u32(CLEAR), d.u32(FADES), fadesOut || comesIn) + std.select(d.u32(0), d.u32(RICHER), rich);
   };
-  /**
-   * The rings' faces the eye may see, listed again every frame by whether they fade: placing a
-   * corner reads the land around it, and most of each ring lies out of view.
-   */
-  const inView = liveLists.create(root, {
-    // `lean` keeps half, as no view sees half of them
-    capacity: IN_VIEW / (off.has('lean') ? 2 : 1),
-    groups: IN_VIEW_GROUPS,
-    label: 'rings in view',
-  });
-  const lanes = inView.workgroupSize;
-  if (lanes !== PAGE) throw new Error(`A run of the rings' faces in view is a page, ${PAGE} faces, not ${lanes}.`);
-  const groups = inView.groups;
+  /** The rings' faces in view, a group each kind of pipeline that draws them. */
+  const groups = IN_VIEW_GROUPS;
   /**
    * Whether any face of a ring's tile `index` may show to the eye: as `listedInView` asks of a
    * face, of the tile's bounds, and whether a direction the tile's faces face may face the eye.
@@ -2074,6 +2133,7 @@ export function create(
     'use gpu';
     const tile = clustersRead.$[index];
     if (tile.count === 0) return false;
+    if (shown.$.levels >= CAPTURES.unculled) return true;
     const cell = d.f32(d.u32(1) << (region - 1));
     const eye = cameras.current.$.position;
     const low = d.vec3f(tile.low);
@@ -2093,55 +2153,21 @@ export function create(
     const turns = d.vec3f(0, cell * TURNS, 0);
     return cameras.sees(cameras.current.$, (low + high) * 0.5, std.length(high - low + turns * 2) * 0.5 + cell);
   };
-  /** The runs of `lanes` faces of the tiles that may show, as a tile and its first face in the run, and how many. */
-  const viewChunks = root.createBuffer(d.arrayOf(d.vec2u, VIEW_CHUNKS)).$usage('storage');
+  /**
+   * The runs of `PAGE` faces of the tiles that may show, as a tile and the page of its faces the
+   * run lists, as many as the pool's pages, which no two tiles' chains share. Then their dispatch,
+   * a workgroup a run in rows of `WIDE`; how many there are and the most a frame has opened; and
+   * how many faces each group listed.
+   */
+  const viewChunks = root.createBuffer(d.arrayOf(d.vec2u, POOL_PAGES)).$usage('storage');
   const viewCount = root.createBuffer(d.atomic(d.u32)).$usage('storage');
-  const viewDispatch = root.createBuffer(d.vec3u).$usage('storage', 'indirect');
+  const viewPlan = root.createBuffer(d.struct({ dispatch: d.vec3u, chunks: d.u32, most: d.u32, counts: d.arrayOf(d.u32, groups) })).$usage('storage', 'indirect');
+  const viewCounted = readback.create(root, viewPlan, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
   const chunksOut = viewChunks.as('mutable');
   const chunksRead = viewChunks.as('readonly');
   const chunkCount = viewCount.as('mutable');
-  const dispatch = viewDispatch.as('mutable');
-  /** Opens the tiles that may show, a lane a tile, into runs of faces for `listInView`. */
-  const planInView = root.pipe(eye.inject()).createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
-      'use gpu';
-      const index = id.x;
-      if (index >= 2 * LEVELS * RING_TILES) return;
-      const region = std.intdiv(index, 2 * RING_TILES) + 1;
-      if (((drawn.$ >>> region) & 1) === 0 || !tileInView(index, region)) return;
-      const runs = std.intdiv(clustersRead.$[index].count + lanes - 1, lanes);
-      const first = std.atomicAdd(chunkCount.$, runs);
-      for (let run = d.u32(0); run < runs && first + run < VIEW_CHUNKS; run++) chunksOut.$[first + run] = d.vec2u(index, run * lanes);
-    }),
-  });
-  /** Dispatches a workgroup a run, and starts the next frame's count. */
-  const sealInView = root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
-      'use gpu';
-      dispatch.$ = d.vec3u(std.min(std.atomicLoad(chunkCount.$), VIEW_CHUNKS), 1, 1);
-      std.atomicStore(chunkCount.$, 0);
-    }),
-  });
-  /** Lists the rings' faces in view, a workgroup a run of a tile that may show. */
-  const listInView = root.pipe(eye.inject()).createComputePipeline({
-    compute: tgpu.computeFn({
-      workgroupSize: [lanes],
-      in: { workgroup: d.builtin.workgroupId, lane: d.builtin.localInvocationIndex },
-    })(({ workgroup, lane }) => {
-      'use gpu';
-      const chunk = chunksRead.$[workgroup.x];
-      const region = std.intdiv(chunk.x, 2 * RING_TILES) + 1;
-      const row = chunk.y + lane;
-      // A run is a page of the tile's faces
-      const index = STARTS_AT.$[region] + clustersRead.$[chunk.x].pages[chunk.y >>> 6] * PAGE + lane;
-      let group = d.u32(groups);
-      if (row < clustersRead.$[chunk.x].count && listedInView(index, region)) {
-        group = fadingOf(index);
-        if (group < RICHER && leafy((listed.$[index].shade >>> KIND_AT) & 0x1f)) group += LEAVES;
-      }
-      inView.list(group, index - STARTS[1]!);
-    }),
-  });
+  const planOut = viewPlan.as('mutable');
+  const planRead = viewPlan.as('readonly');
   /**
    * Draws each group of the rings' faces in view in runs of `CHUNK` faces, four corners a face
    * that its two triangles share by index, rather than an instance a face.
@@ -2152,18 +2178,126 @@ export function create(
     .$usage('index');
   const viewDraws = root.createBuffer(d.arrayOf(d.u32, groups * 5), Array.from({ length: groups * 5 }, (_, word) => (word % 5 === 0 ? CHUNK * 6 : 0))).$usage('storage', 'indirect');
   const viewRuns = viewDraws.as('mutable');
-  const viewSlots = inView.slots.as('mutable');
+  /**
+   * The rings' faces in view, listed again every frame by whether they fade: placing a corner
+   * reads the land around it, and most of each ring lies out of view. One list holds every
+   * group's, as a face lists in one group at most: its first `groups` words where each group
+   * starts, then the groups, each rounded up to whole runs. `listInView` counts each group's faces
+   * and keeps each face's group and place in it, and `placeInView` writes them where the group
+   * starts.
+   */
+  const viewList = root.createBuffer(d.arrayOf(d.u32, groups + POOL_PAGES * PAGE + groups * CHUNK)).$usage('storage');
+  const viewSlots = viewList.as('mutable');
+  const viewSlotsRead = viewList.as('readonly');
+  /** Each of the pool's faces' group and place in it, below `PLACE_BITS`, or `NOT_LISTED`. */
+  const viewPlaces = root.createBuffer(d.arrayOf(d.u32, POOL_PAGES * PAGE)).$usage('storage');
+  const placesOut = viewPlaces.as('mutable');
+  const placesRead = viewPlaces.as('readonly');
+  const PLACE_BITS = 29;
+  const PLACE_MASK = (1 << PLACE_BITS) - 1;
+  const NOT_LISTED = 0xffffffff;
+  const viewGroups = root.createBuffer(d.arrayOf(d.atomic(d.u32), groups)).$usage('storage');
+  const groupCounts = viewGroups.as('mutable');
+  /** Opens the tiles that may show, a lane a tile, into runs of faces for `listInView`. */
+  const planInView = root.pipe(eye.inject()).createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      const index = id.x;
+      if (index >= 2 * LEVELS * RING_TILES) return;
+      const region = std.intdiv(index, 2 * RING_TILES) + 1;
+      if (((drawn.$ >>> region) & 1) === 0 || !tileInView(index, region)) return;
+      const runs = clustersRead.$[index].paged;
+      const first = std.atomicAdd(chunkCount.$, runs);
+      let page = clustersRead.$[index].first;
+      for (let run = d.u32(0); run < runs; run++) {
+        chunksOut.$[first + run] = d.vec2u(index, page);
+        page = pages.$.next[page];
+      }
+    }),
+  });
+  /** Dispatches a workgroup a run, and starts the next frame's count. */
+  const sealInView = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      const chunks = std.atomicLoad(chunkCount.$);
+      planOut.$.dispatch = d.vec3u(std.min(chunks, WIDE), std.intdiv(chunks + WIDE - 1, WIDE), 1);
+      planOut.$.chunks = chunks;
+      planOut.$.most = std.max(planOut.$.most, chunks);
+      std.atomicStore(chunkCount.$, 0);
+    }),
+  });
+  /** Each group's faces a workgroup lists, and where they start in the group. */
+  const localCounts = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), groups));
+  const localBase = tgpu.workgroupVar(d.arrayOf(d.u32, groups));
+  /** Counts the rings' faces in view by group, a workgroup a run of a tile that may show. */
+  const listInView = root.pipe(eye.inject()).createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [PAGE],
+      in: { workgroup: d.builtin.workgroupId, lane: d.builtin.localInvocationIndex },
+    })(({ workgroup, lane }) => {
+      'use gpu';
+      const at = workgroup.y * WIDE + workgroup.x;
+      if (at >= planRead.$.chunks) return;
+      const chunk = chunksRead.$[at];
+      const region = std.intdiv(chunk.x, 2 * RING_TILES) + 1;
+      // A run is a page of the tile's faces
+      const row = chunk.y * PAGE + lane;
+      const index = STARTS[1]! + row;
+      let group = d.u32(groups);
+      if (lane < pages.$.fills[chunk.y] && listedInView(index, region)) {
+        group = fadingOf(index);
+        if (group < RICHER && leafy(faceKindOf(listed.$[index].shade))) group += LEAVES;
+      }
+      let local = d.u32(0);
+      if (group < groups) local = std.atomicAdd(localCounts.$[group], 1);
+      std.workgroupBarrier();
+      if (lane < groups) localBase.$[lane] = std.atomicAdd(groupCounts.$[lane], std.atomicLoad(localCounts.$[lane]));
+      std.workgroupBarrier();
+      let place = d.u32(NOT_LISTED);
+      if (group < groups) place = (group << PLACE_BITS) | (localBase.$[group] + local);
+      placesOut.$[row] = place;
+    }),
+  });
+  /** Starts each group where the one before it ends, a whole run past its faces, and starts the next frame's counts. */
+  const countInView = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      let start = d.u32(groups);
+      for (let group = d.u32(0); group < groups; group++) {
+        const count = std.atomicLoad(groupCounts.$[group]);
+        std.atomicStore(groupCounts.$[group], 0);
+        const runs = std.intdiv(count + CHUNK - 1, CHUNK);
+        planOut.$.counts[group] = count;
+        viewRuns.$[group * 5 + 1] = runs;
+        viewSlots.$[group] = start;
+        start += runs * CHUNK;
+      }
+    }),
+  });
+  /** Writes each face in view where its group starts, a workgroup a run. */
+  const placeInView = root.createComputePipeline({
+    compute: tgpu.computeFn({
+      workgroupSize: [PAGE],
+      in: { workgroup: d.builtin.workgroupId, lane: d.builtin.localInvocationIndex },
+    })(({ workgroup, lane }) => {
+      'use gpu';
+      const at = workgroup.y * WIDE + workgroup.x;
+      if (at >= planRead.$.chunks) return;
+      const row = chunksRead.$[at].y * PAGE + lane;
+      const place = placesRead.$[row];
+      if (place === NOT_LISTED) return;
+      viewSlots.$[viewSlots.$[place >>> PLACE_BITS] + (place & d.u32(PLACE_MASK))] = row;
+    }),
+  });
   /** Marks a row of a group's last run past its faces, which draws nothing. */
   const PAST = 0xffffffff;
-  const countInView = root.createComputePipeline({
+  const padInView = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       const group = id.y;
-      const count = std.min(inView.count(group), inView.capacity);
-      const runs = std.intdiv(count + CHUNK - 1, CHUNK);
-      if (id.x === 0) viewRuns.$[group * 5 + 1] = runs;
+      const count = planRead.$.counts[group];
       const row = count + id.x;
-      if (row < runs * CHUNK && row < inView.capacity) viewSlots.$[group * inView.capacity + row] = PAST;
+      if (row < std.intdiv(count + CHUNK - 1, CHUNK) * CHUNK) viewSlots.$[viewSlots.$[group] + row] = PAST;
     }),
   });
   /** A corner's place on its face, of the four its run shares by index. */
@@ -2185,7 +2319,7 @@ export function create(
   /** The ring's face in view of `group` a corner belongs to, and the corner's place on it. */
   const viewCorner = (group: number, vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    return listedCorner(inView.slot(group, instanceIndex * CHUNK + (vertexIndex >>> 2)), vertexIndex);
+    return listedCorner(viewSlotsRead.$[viewSlotsRead.$[group] + instanceIndex * CHUNK + (vertexIndex >>> 2)], vertexIndex);
   };
   /**
    * The volume's faces draw in runs too, past its count marked `PAST` in their shape: the run
@@ -2512,7 +2646,7 @@ export function create(
   /** Whether a pixel of the volume at `uv` on its face falls in a hole of its leaf block's tile, closed as far as `closing`. */
   const holeAt = (corner: d.Infer<typeof Corner>, uv: d.v2f, closing: number) => {
     'use gpu';
-    const kind = (corner.shade >>> KIND_AT) & 0x1f;
+    const kind = faceKindOf(corner.shade);
     if (!leafy(kind) || depthOf(corner.shape, corner.shade, kind) >= INNER) return false;
     const sampleAt = crownUv(worldOf(corner), uv, d.vec3f(towards(directionOf(corner.shape))));
     return std.textureSampleLevel(patterns.$, pixelated.$, sampleAt, CROWN_LAYER, 0).y > closing + 1 / 512;
@@ -2562,7 +2696,7 @@ export function create(
     let smoothing = std.saturate(3 - (cell * (1 + parent)) / footprint) * std.select(handing(handReachFrom(at)), d.f32(1), region > 0);
     // A step's riser thinner than a pixel or two shades as the slope it makes, or a gentle slope
     // in shade draws its contour lines, shimmering as they come and go
-    let kind = (corner.shade >>> KIND_AT) & 0x1f;
+    let kind = faceKindOf(corner.shade);
     const riser = d.f32(upOf(corner.shape));
     if (riser > 0 && !leafHere(kind)) smoothing = std.max(smoothing, std.saturate(RISER - riser / footprint));
     const sized = smoothing;
@@ -2581,7 +2715,7 @@ export function create(
     const tilted = std.normalize(d.vec3f(look.normal.x * smoothed, look.normal.y, look.normal.z * smoothed));
     const normal = std.normalize(std.select(std.mix(facing, look.normal, smoothing), std.mix(tilted, look.normal, sized), tilting));
     // A ring's side shows what a column holds under its top: soil, then stone
-    if (kind < Kind.lamp || kind === Kind.snow || floored(kind)) {
+    if (layered(kind)) {
       const below = belowOf(corner);
       if (below > 4) kind = Kind.stone;
       else if (below > 1 && (kind === Kind.grass || floored(kind))) kind = Kind.soil;
@@ -2590,7 +2724,7 @@ export function create(
     // Far off, tops and sides blend into the land they make, and a cliff's tall sides take on
     // the far land's rock, strata and snow; where they take it whole the block's own material is
     // not worked out, nor its pattern once the pattern's bump has faded but for a lamp's glow
-    const earthen = kind < Kind.lamp || kind === Kind.snow || (kind >= Kind.ash && kind <= Kind.basalt) || floored(kind);
+    const earthen = layered(kind) || rocky(kind);
     const cliff = std.select(d.f32(0), std.saturate(footprint * 2 - 0.5), axis !== 1 && earthen);
     const FAR_SHARE = std.max(smoothing, cliff);
     const bumping = std.saturate(1.5 - footprint * 6);
@@ -2644,7 +2778,7 @@ export function create(
       if ((corner.shade & GROUND) !== 0) {
         // A snowfield's look holds the ground under it, for the far land to lay its own snow over
         color = std.select(look.color, colorOf(Kind.snow), kind === Kind.snow);
-        if (kind >= Kind.ash && kind <= Kind.basalt) color = colorOf(kind);
+        if (rocky(kind)) color = colorOf(kind);
         if (kind === Kind.grass) {
           // Turf near the eye lies bare under the blades, darker in their shade where the lawn is
           // thick; out where they thin away it takes on the colour they gave the lawn
@@ -2859,14 +2993,17 @@ export function create(
   const dropped = (corner: d.Infer<typeof Corner>, out: number, into: number) => {
     'use gpu';
     const pattern = patternAt(corner.position.xy);
-    return pattern < shownFade(out) || pattern >= shownFade(into);
+    return pattern < shownFade(out, false) || pattern >= shownFade(into, true);
   };
-  /** A fade as the `levels` view shows it. */
-  const shownFade = (fade: number) => {
+  /** A fade as the `levels` view shows it, as a level fades out or, `into`, in. */
+  const shownFade = (fade: number, into: boolean) => {
     'use gpu';
-    if (shown.$.levels === 2) return std.select(d.f32(0), 1, fade >= 1);
-    if (shown.$.levels === 3) return std.select(d.f32(0), 1, fade > 0);
-    return fade;
+    const levels = shown.$.levels;
+    if (levels < 2 || levels === CAPTURES.unculled) return fade;
+    if (levels === 2) return std.select(d.f32(0), 1, fade >= 1);
+    if (levels === 3) return std.select(d.f32(0), 1, fade > 0);
+    if (levels === CAPTURES.split) return std.select(d.f32(0), 1, fade >= 0.5);
+    return std.select(d.f32(0), 1, into);
   };
   /** The threshold a pixel's fades share on this frame. */
   const patternAt = (pixel: d.v2f) => {
@@ -2925,8 +3062,8 @@ export function create(
     if (fadeOf(octave + 1, reachFrom(alongRay(pixel, aheadOf(land)))) >= 1) octave += 1;
     if (octave < 0) return d.vec2i(0, 0);
     if (octave >= LEVELS - 1) return d.vec2i(LEVELS - 1, LEVELS - 1);
-    const faded = shownFade(fadedAt(octave, from, pixel, land));
-    return d.vec2i(octave + std.select(d.i32(0), 1, faded >= 1), octave + std.select(d.i32(0), 1, faded > 0));
+    const faded = fadedAt(octave, from, pixel, land);
+    return d.vec2i(octave + std.select(d.i32(0), 1, shownFade(faded, false) >= 1), octave + std.select(d.i32(0), 1, shownFade(faded, true) > 0));
   };
   const handing = (reach: number) => {
     'use gpu';
@@ -2955,7 +3092,7 @@ export function create(
     const least = d.vec3i(face.x, d.i32(face.shade >>> HEIGHT_AT), face.z);
     const reach = handReachFrom(d.vec3f(least) + 0.5);
     // A face behind leaves shows only through their holes, which have closed past `CUT`
-    const kind = (face.shade >>> KIND_AT) & 0x1f;
+    const kind = faceKindOf(face.shade);
     const behind = depthOf(face.shape, face.shade, kind) > 0 && reach >= CUT[1] + 1;
     if (face.shape === PAST || behind || std.select(reach >= HANDOVER[0], reach < HANDOVER[0] - 2, band)) return nowhere();
     return at(vertexIndex, instanceIndex);
@@ -3011,7 +3148,7 @@ export function create(
       near: world - cameras.current.$.position,
       across: uv,
       shape: direction << DIRECTION_SHIFT,
-      shade: OPEN | (kind << KIND_AT) | (d.u32(std.max(world.y, 0)) << HEIGHT_AT),
+      shade: OPEN | kindShade(kind) | (d.u32(std.max(world.y, 0)) << HEIGHT_AT),
       trunk: std.select(d.vec2f(), grain, !leafy(kind)),
     });
   };
@@ -3035,17 +3172,17 @@ export function create(
     const t = woodOf(instanceIndex);
     const wood = woodsRead.$.nearTrees[t];
     const word = d.u32(wood.w);
-    const template = recipes.table.$.templates[word & 0xff];
+    const template = recipes.table.$.templates[recipesOf.treeTemplateOf(word)];
     const index = instanceIndex - woodsRead.$.nearFirst[t];
     const run = recipes.table.$.runs[template.runs.x + index];
-    const turned = recipes.turnedBounds(run.low, run.high, (word >>> 8) & 7);
+    const turned = recipes.turnedBounds(run.low, run.high, recipesOf.treeTurnOf(word));
     const foot = d.vec3f(wood.xyz);
     const middle = foot + (turned.low + turned.high) * 0.5;
     randf.seed3(std.floor(middle * 4));
     const gone = std.mix(TWIGS_FADE[0], TWIGS_FADE[1], randf.sample());
     const eye = cameras.current.$.position;
     const away = d.vec3f(middle.x - eye.x, std.max(eye.y - middle.y, 0), middle.z - eye.z);
-    const shown = ((word >>> 11) & 0x1f) === Kind.frond || index < template.boxed || std.length(away) < gone;
+    const shown = recipesOf.crownOf(word) === Kind.frond || index < template.boxed || std.length(away) < gone;
     return twigCorner(vertexIndex, foot, turned.low, turned.high, run.radius < recipesOf.FULL && shown, run.kind);
   };
 
@@ -3099,7 +3236,53 @@ export function create(
    * The near rings' faces that cast into one layer of the sun's shadow, listed again before each
    * layer draws: a layer holds a small part of the rings, and every face drawn runs its corners.
    */
-  const castersIn = liveLists.create(root, { capacity: STARTS[CASTING]! - STARTS[1]!, label: 'casters in layer' });
+  // As many as the pool holds, the most casting faces there can be, where a live list holds that
+  // many: its compaction runs 256 rows a workgroup along one dimension. Past that, at a far View,
+  // the list is a budget, and `capacity` reports what a layer lost.
+  const castersIn = liveLists.create(root, {
+    capacity: Math.min(POOL_PAGES * PAGE, root.device.limits.maxComputeWorkgroupsPerDimension * 256),
+    label: 'casters in layer',
+  });
+  if (castersIn.workgroupSize !== PAGE) throw new Error(`A workgroup of the casters is a page, ${PAGE} faces, not ${castersIn.workgroupSize}.`);
+  /**
+   * The near rings' filled pages, listed again whenever they list, and the casters' dispatch over
+   * them, a workgroup a page in rows of `WIDE`, with how many there are; and the most casters
+   * a layer has listed and the most it has lost past the list's capacity.
+   */
+  const castPages = root.createBuffer(d.arrayOf(d.u32, POOL_PAGES)).$usage('storage');
+  const castCount = root.createBuffer(d.atomic(d.u32)).$usage('storage');
+  const castPlan = root.createBuffer(d.struct({ dispatch: d.vec3u, pages: d.u32, listed: d.u32, lost: d.u32 })).$usage('storage', 'indirect');
+  const castCounted = readback.create(root, castPlan, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
+  const castPagesOut = castPages.as('mutable');
+  const castPagesRead = castPages.as('readonly');
+  const castCounter = castCount.as('mutable');
+  const castPlanOut = castPlan.as('mutable');
+  const castPlanRead = castPlan.as('readonly');
+  /** Lists the filled pages of the near rings' tiles, a lane a tile. */
+  const listCastingPages = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      const index = id.x;
+      if (index >= 2 * (CASTING - 1) * RING_TILES) return;
+      const paged = clustersRead.$[index].paged;
+      if (paged === 0) return;
+      const first = std.atomicAdd(castCounter.$, paged);
+      let page = clustersRead.$[index].first;
+      for (let k = d.u32(0); k < paged; k++) {
+        castPagesOut.$[first + k] = page;
+        page = pages.$.next[page];
+      }
+    }),
+  });
+  const sealCasting = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      const listedPages = std.atomicLoad(castCounter.$);
+      castPlanOut.$.dispatch = d.vec3u(std.min(listedPages, WIDE), std.intdiv(listedPages + WIDE - 1, WIDE), 1);
+      castPlanOut.$.pages = listedPages;
+      std.atomicStore(castCounter.$, 0);
+    }),
+  });
   /** Draws the listed casters in runs, as the rings' faces in view draw. */
   const castDraw = root.createBuffer(d.arrayOf(d.u32, 5), [CHUNK * 6, 0, 0, 0, 0]).$usage('storage', 'indirect');
   const castRuns = castDraw.as('mutable');
@@ -3107,9 +3290,14 @@ export function create(
   const countCasters = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      const count = std.min(castersIn.count(0), castersIn.capacity);
+      const wanted = castersIn.count(0);
+      const count = std.min(wanted, castersIn.capacity);
       const runs = std.intdiv(count + CHUNK - 1, CHUNK);
-      if (id.x === 0) castRuns.$[1] = runs;
+      if (id.x === 0) {
+        castRuns.$[1] = runs;
+        castPlanOut.$.listed = std.max(castPlanOut.$.listed, wanted);
+        castPlanOut.$.lost = std.max(castPlanOut.$.lost, wanted - count);
+      }
       const row = count + id.x;
       if (row < runs * CHUNK && row < castersIn.capacity) castSlots.$[row] = PAST;
     }),
@@ -3121,10 +3309,7 @@ export function create(
   const castBounds = (row: number) => {
     'use gpu';
     const index = STARTS[1]! + row;
-    let region = d.u32(1);
-    while (region < CASTING - 1 && index >= STARTS_AT.$[region + 1]) region++;
-    const local = index - STARTS_AT.$[region];
-    if ((local & (PAGE - 1)) >= pages.$.fills[PAGES_FROM.$[region] + (local >>> 6)] || castsFiner(index, d.i32(region))) return d.vec4f(0, 0, 0, -1);
+    if ((row & (PAGE - 1)) >= pages.$.fills[row >>> 6] || castsFiner(index, d.i32(regionOf(listed.$[index].shade)))) return d.vec4f(0, 0, 0, -1);
     const box = boxOf(index);
     return d.vec4f(box.low + box.extent * 0.5, std.length(box.extent) * 0.5 + box.cell * TURNS);
   };
@@ -3171,7 +3356,7 @@ export function create(
   /** Whether a face is a tree's: its wood or its leaves. */
   const treeFace = (shade: number) => {
     'use gpu';
-    const kind = (shade >>> KIND_AT) & 0x1f;
+    const kind = faceKindOf(shade);
     return leafy(kind) || woody(kind);
   };
   /** The coverage test's mark for a fragment of `region`: 1 in the channel of its place among each four. */
@@ -3207,6 +3392,8 @@ export function create(
       firstVertex: STARTS[region]! * 6,
       firstInstance: 0,
       lost: 0,
+      kept: 0,
+      pages: 0,
     })),
   );
 
@@ -3234,13 +3421,38 @@ export function create(
       return Array.from({ length: REGIONS }, (_, region) => words?.[(region * DRAW) / 4 + 4] ?? 0);
     },
     /**
-     * Every region's faces from where `STARTS` says, for tests that read what was listed: the
-     * volume's as many as `counts` read, a ring's in pages of `PAGE` from `PAGES_OF`, each holding
-     * as many as its fill in `pages`.
+     * The lists' room as last read back: each region's faces, the faces it lost and, for a ring,
+     * the tiles that kept their last list and the pool's pages it holds; the pool's pages in use
+     * of all it has; the most runs of the rings' faces in view a frame opened, of the pool's
+     * pages, which holds them all; and the most casters a layer of the sun's shadow listed and
+     * lost, of the room its list has.
+     */
+    get capacity() {
+      const words = counted.latest;
+      const regions = Array.from({ length: REGIONS }, (_, region) => {
+        const at = (region * DRAW) / 4;
+        return { faces: (words?.[at] ?? 0) / 6, lost: words?.[at + 4] ?? 0, kept: words?.[at + 5] ?? 0, pages: words?.[at + 6] ?? 0 };
+      });
+      const cast = castCounted.latest;
+      return {
+        regions,
+        pool: { used: regions.reduce((sum, region) => sum + region.pages, 0), pages: POOL_PAGES },
+        inView: { most: viewCounted.latest?.[4] ?? 0, room: POOL_PAGES },
+        casters: { listed: cast?.[4] ?? 0, lost: cast?.[5] ?? 0, room: castersIn.capacity },
+      };
+    },
+    /**
+     * Every region's faces, for tests that read what was listed: the volume's from `STARTS[0]`, as
+     * many as `counts` read, and the rings' in the pool's pages of `PAGE` from `STARTS[1]`, each
+     * holding as many as its fill in `pages`, a face's region in its shade.
      */
     list,
-    /** The rings' free pages, 16 words, then their stack and each page's fill, a word a page. */
+    /** The rings' pool: its free pages, a word, then their stack, each page's fill and each page's next, a word a page, then its cut. */
     pages: pagesBuffer,
+    /** Each ring's tiles' lists, as `Cluster` holds one, for tests that rewrite the pool's chains. */
+    clusters,
+    /** The runs of the rings' faces in view the last frame opened, a tile and a page each. */
+    viewChunks,
     waterAt,
     /** The volume's faces near the eye. */
     /**
@@ -3444,14 +3656,21 @@ export function create(
     ] as const,
     /**
      * The near rings' casters, which a layer of the sun's shadow lists before it draws `casters`:
-     * a kernel of `lanes` a workgroup over `rows` tests each row's sphere from `bounds`, below 0 for
-     * one that casts nothing, and its `side`'s normal, calls `list` once in every invocation, with
-     * group 0 for a row that casts into the layer and 1 for one that doesn't, and `finish` records after it.
+     * a kernel of `lanes` a workgroup, dispatched indirectly from `dispatch`, takes its lane's
+     * `row`, `PAST` for none, tests the row's sphere from `bounds`, below 0 for one that casts
+     * nothing, and its `side`'s normal, calls `list` once in every invocation, with group 0 for a
+     * row that casts into the layer and 1 for one that doesn't, and `finish` records after it.
      */
     casting: {
       list: castersIn.list,
       lanes: castersIn.workgroupSize,
-      rows: castersIn.capacity,
+      dispatch: castPlan,
+      row: (workgroup: d.v3u, lane: number) => {
+        'use gpu';
+        const at = workgroup.y * WIDE + workgroup.x;
+        return std.select(castPagesRead.$[std.min(at, POOL_PAGES - 1)] * PAGE + lane, d.u32(PAST), at >= castPlanRead.$.pages);
+      },
+      PAST,
       bounds: castBounds,
       side: (row: number) => {
         'use gpu';
@@ -3510,6 +3729,9 @@ export function create(
         else rect.x = rect.y = rect.z = rect.w = 0;
       }
       touched &= ~whole;
+      // A ring whose tiles the pool last could not hold whole lists them again
+      const words = counted.latest;
+      for (let region = 1; region < REGIONS; region++) if (words?.[(region * DRAW) / 4 + 5]) touched |= (1 << region) & ~whole;
       regions |= touched;
       partial |= touched;
       if (regions !== 0) {
@@ -3527,15 +3749,22 @@ export function create(
       }
       if (shown !== drawnNow) drawn.write((drawnNow = shown));
       for (let region = 0; region < REGIONS; region++) {
-        if ((regions >> region) & 1) draws.patch({ [region]: (partial >> region) & 1 ? { lost: 0 } : { vertexCount: 0, lost: 0 } });
+        // A ring's tiles give back their own faces as they list again
+        if ((regions >> region) & 1) draws.patch({ [region]: region > 0 ? { lost: 0, kept: 0 } : { vertexCount: 0, lost: 0 } });
       }
       const pass = frame.encoder.beginComputePass();
-      if ((regions & ~partial) >> 1) resetPages.with(pass).dispatchWorkgroups(Math.ceil(RING_PAGES / 64));
       if (regions >> 1) freeTiles.with(pass).dispatchWorkgroups((2 * LEVELS * RING_TILES) / 64);
       if (regions & 1) listVolume.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8, STOREYS / 4);
       if (regions >> 1) listLand.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, LEVELS);
       if ((regions >> 1) & ((1 << TREE_LEVELS) - 1)) listTrees.with(pass).dispatchWorkgroups(SPAN / 8, SPAN / 8, TREE_LEVELS);
-      if (regions >> 1) sealPages.with(pass).dispatchWorkgroups(1);
+      if (regions >> 1) {
+        settlePages.with(pass).dispatchWorkgroups(1);
+        retireTiles.with(pass).dispatchWorkgroups((2 * LEVELS * RING_TILES) / 64);
+      }
+      if (regions & ((1 << CASTING) - 2)) {
+        listCastingPages.with(pass).dispatchWorkgroups((2 * (CASTING - 1) * RING_TILES) / 64);
+        sealCasting.with(pass).dispatchWorkgroups(1);
+      }
       // The near list rebuilds when the volume or either of the two finest rings relists
       if (regions & 0b111) listWoods.with(pass).dispatchWorkgroups(1);
       if ((regions | wet) >> 1) {
@@ -3544,20 +3773,25 @@ export function create(
       }
       planInView.with(pass).dispatchWorkgroups((2 * LEVELS * RING_TILES) / 64);
       sealInView.with(pass).dispatchWorkgroups(1);
-      listInView.with(pass).dispatchWorkgroupsIndirect(viewDispatch);
-      inView.finish(pass);
-      countInView.with(pass).dispatchWorkgroups(CHUNK / 64, groups);
+      listInView.with(pass).dispatchWorkgroupsIndirect(viewPlan);
+      countInView.with(pass).dispatchWorkgroups(1);
+      placeInView.with(pass).dispatchWorkgroupsIndirect(viewPlan);
+      padInView.with(pass).dispatchWorkgroups(CHUNK / 64, groups);
       padVolume.with(pass).dispatchWorkgroups(CHUNK / 64);
       pass.end();
       if (regions === 0) return;
       counted.request();
       counted.capture(frame);
+      castCounted.request();
+      castCounted.capture(frame);
+      viewCounted.request();
+      viewCounted.capture(frame);
     },
 
-    initAsync: () => Promise.all([listVolume.initAsync(), listLand.initAsync(), listTrees.initAsync(), resetPages.initAsync(), freeTiles.initAsync(), sealPages.initAsync(), markTiles.initAsync(), spreadTiles.initAsync(), planInView.initAsync(), sealInView.initAsync(), listInView.initAsync(), inView.initAsync(), countInView.initAsync(), padVolume.initAsync(), castersIn.initAsync(), countCasters.initAsync(), listWoods.initAsync()]),
+    initAsync: () => Promise.all([listVolume.initAsync(), listLand.initAsync(), listTrees.initAsync(), freeTiles.initAsync(), settlePages.initAsync(), retireTiles.initAsync(), listCastingPages.initAsync(), sealCasting.initAsync(), markTiles.initAsync(), spreadTiles.initAsync(), planInView.initAsync(), sealInView.initAsync(), listInView.initAsync(), countInView.initAsync(), placeInView.initAsync(), padInView.initAsync(), padVolume.initAsync(), castersIn.initAsync(), countCasters.initAsync(), listWoods.initAsync()]),
 
     destroy() {
-      for (const made of [list, draws, marks, spread, counted, texture, inView, castersIn, castDraw, viewDraws, chunkIndices, volumeRuns, clusters, pagesBuffer, viewChunks, viewCount, viewDispatch, woods, twigDraws]) made.destroy();
+      for (const made of [list, draws, marks, spread, counted, texture, viewList, viewPlaces, castersIn, castDraw, viewDraws, chunkIndices, volumeRuns, clusters, pagesBuffer, castPages, castCount, castPlan, castCounted, viewChunks, viewCount, viewPlan, viewCounted, viewGroups, woods, twigDraws]) made.destroy();
     },
   };
 }

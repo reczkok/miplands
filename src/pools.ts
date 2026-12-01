@@ -270,7 +270,11 @@ type PageCredit = NonNullable<ReturnType<ReturnType<typeof createPageLedger>['re
 type LayoutCredit = { revision: number; bound: number; credit: PageCredit };
 const pagesFor = (bound: number) => Math.ceil(bound / PAGE_RECORDS);
 
-function admissionsOver(pageLedger: ReturnType<typeof createPageLedger>, leases: ReturnType<typeof leasesOver>) {
+function admissionsOver(
+  pageLedger: ReturnType<typeof createPageLedger>,
+  leases: ReturnType<typeof leasesOver>,
+  backingBound: (key: number) => number,
+) {
   let tileAt: (key: number) => Tile | undefined = () => undefined;
   const cached = new WeakMap<Tile, { edits: number; bound: number }>();
   const tentative = new Map<number, LayoutCredit>();
@@ -311,9 +315,11 @@ function admissionsOver(pageLedger: ReturnType<typeof createPageLedger>, leases:
     for (const [bx, bz, open] of draft.openings) replace(tileKey(bx, bz)).open = open;
     const bounds = new Map<number, number>();
     for (const [key, tile] of tiles) bounds.set(key, boundFor(key, tile));
+    // Check both images. Once admitted, a live tile keeps its bed while the paid replacement waits.
     let spaces = 0;
     for (const key of window) {
-      spaces += Math.max(bounds.get(key) ?? 0, boundOf(key), tentative.get(key)?.bound ?? 0, committed.get(key)?.bound ?? 0);
+      spaces += Math.max(bounds.get(key) ?? 0, boundOf(key), tentative.get(key)?.bound ?? 0,
+        committed.get(key)?.bound ?? 0, backingBound(key));
     }
     if (spaces > WINDOW_SPACES) return { kind: 'refused', reason: 'window-spaces' };
     const slots = leases.reserveSlots(bounds.keys());
@@ -391,9 +397,16 @@ function admissionsOver(pageLedger: ReturnType<typeof createPageLedger>, leases:
   };
 }
 
+const LeaseDirectory = d.struct({
+  count: d.u32,
+  /** Sorted by tile x then z. Each entry holds those coordinates, the slot and the awake index. */
+  tiles: d.arrayOf(d.vec4i, POOLS),
+});
+
 const PoolData = d.struct({
   depths: d.arrayOf(d.f32, 2 * RESTS),
-  heap: d.struct({ free: d.atomic(d.u32), retired: d.atomic(d.u32), refused: d.atomic(d.u32) }),
+  /** The free pages, the retired ones, the takes refused, and the free count a take was first refused at since the last settle, -1 if none. */
+  heap: d.struct({ free: d.atomic(d.i32), retired: d.atomic(d.u32), refused: d.atomic(d.u32), cut: d.atomic(d.i32) }),
   /** The resident bed generation and the most recent attempt, with success in its low bit. */
   status: d.arrayOf(d.vec2u, AWAKE),
   reports: d.arrayOf(d.vec2u, BED_REPORTS),
@@ -402,7 +415,15 @@ const PoolData = d.struct({
   lava: d.arrayOf(d.u32, POOLS),
   confirmed: d.arrayOf(d.vec2u, POOLS),
   words: d.arrayOf(d.u32, ARENA + PAGE_WORDS * RECORD_PAGES),
+  /** Adjacent ground heights, the even column in the low 16 bits. */
+  floors: d.arrayOf(d.u32, RESTS / 2),
+  directory: LeaseDirectory,
 });
+export const packFloors = (even: number, odd: number) => {
+  'use gpu';
+  return d.u32(even) | (d.u32(odd) << 16);
+};
+
 const pageAt = (page: number) => {
   'use gpu';
   return ARENA + (page - 1) * PAGE_WORDS;
@@ -421,25 +442,31 @@ function pagesOver(root: TgpuRoot, pool: TgpuMutable<typeof PoolData>) {
   const take = (count: number) => {
     'use gpu';
     const needed = std.max(d.u32(1), (count + PAGE_RECORDS - 1) >>> PAGE_SHIFT);
-    for (;;) {
-      const free = std.atomicLoad(pool.$.heap.free);
-      if (needed > free) {
-        std.atomicAdd(pool.$.heap.refused, 1);
-        return d.u32(0);
-      }
-      const start = free - needed;
-      const reserved = std.atomicCompareExchangeWeak(pool.$.heap.free, free, start);
-      if (!reserved.exchanged) continue;
-      const anchor = pool.$.words[FREE + start];
-      const header = pageAt(anchor);
-      pool.$.words[header] = needed;
-      for (let n = d.u32(1); n < needed; n += 2) {
-        let links = pool.$.words[FREE + start + n];
-        if (n + 1 < needed) links |= pool.$.words[FREE + start + n + 1] << 16;
-        pool.$.words[header + LINKS + ((n - 1) >>> 1)] = links;
-      }
-      return anchor;
+    // Safari 27.2 cannot compile a compare-exchange, so a refused take stays subtracted and every
+    // later one is refused too: the takes given tile the stack down to the first refused one's
+    // top, which `settle` makes the free count again before any return or read
+    const top = std.atomicSub(pool.$.heap.free, d.i32(needed));
+    if (top < d.i32(needed)) {
+      std.atomicMax(pool.$.heap.cut, top);
+      std.atomicAdd(pool.$.heap.refused, 1);
+      return d.u32(0);
     }
+    const start = d.u32(top) - needed;
+    const anchor = pool.$.words[FREE + start];
+    const header = pageAt(anchor);
+    pool.$.words[header] = needed;
+    for (let n = d.u32(1); n < needed; n += 2) {
+      let links = pool.$.words[FREE + start + n];
+      if (n + 1 < needed) links |= pool.$.words[FREE + start + n + 1] << 16;
+      pool.$.words[header + LINKS + ((n - 1) >>> 1)] = links;
+    }
+    return anchor;
+  };
+  /** Gives the heap back the pages taken past the first refused take, from one thread after the takes. */
+  const settle = () => {
+    'use gpu';
+    const cut = std.atomicExchange(pool.$.heap.cut, -1);
+    if (cut >= 0) std.atomicStore(pool.$.heap.free, cut);
   };
   const count = (anchor: number) => {
     'use gpu';
@@ -455,18 +482,20 @@ function pagesOver(root: TgpuRoot, pool: TgpuMutable<typeof PoolData>) {
   const recycle = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [256], in: { lid: d.builtin.localInvocationIndex } })(({ lid }) => {
       'use gpu';
+      if (lid === 0) settle();
+      std.storageBarrier();
       const retired = std.atomicLoad(pool.$.heap.retired);
       for (let n = lid; n < retired; n += 256) {
         const anchor = pool.$.words[RETIRED + n];
         const needed = pool.$.words[pageAt(anchor)];
-        const start = std.atomicAdd(pool.$.heap.free, needed);
+        const start = d.u32(std.atomicAdd(pool.$.heap.free, d.i32(needed)));
         for (let page = d.u32(0); page < needed; page++) pool.$.words[FREE + start + page] = pageOf(anchor, page);
       }
       std.workgroupBarrier();
       if (lid === 0) std.atomicStore(pool.$.heap.retired, 0);
     }),
   });
-  return { take, give, recycle, pageOf, count };
+  return { take, give, settle, recycle, pageOf, count };
 }
 
 export const Lava = d.struct({
@@ -675,7 +704,7 @@ type LeaseEvent =
 
 const awake = (lease: Lease | undefined): lease is AwakeLease => lease?.state === 'requested' || lease?.state === 'active';
 
-function leasesOver(retire: (slot: number, key: number) => void) {
+function leasesOver(retire: (slot: number, key: number) => void, changed: () => void) {
   const rows = new Map<number, Lease>();
   const indices = new Array<AwakeLease | undefined>(AWAKE).fill(undefined);
   const freeSlots: number[] = [];
@@ -685,7 +714,8 @@ function leasesOver(retire: (slot: number, key: number) => void) {
   let stepping = 0;
 
   function transition(key: number, event: LeaseEvent): Lease | undefined {
-    let row = rows.get(key);
+    const before = rows.get(key);
+    let row = before;
     switch (event.kind) {
       case 'claim': {
         if (row || (freeSlots.length === 0 && nextSlot === POOLS)) return row;
@@ -742,15 +772,22 @@ function leasesOver(retire: (slot: number, key: number) => void) {
         if (!row || awake(row)) return row;
         retire(row.slot, key);
         rows.delete(key);
+        changed();
         return undefined;
     }
-    if (row) rows.set(key, row);
+    if (row) {
+      rows.set(key, row);
+      const oldIndex = awake(before) ? before.index : -1;
+      const index = awake(row) ? row.index : -1;
+      if (!before || oldIndex !== index) changed();
+    }
     return row;
   }
 
   const free = () => POOLS - nextSlot + freeSlots.length - heldSlots;
   return {
     at: (key: number) => rows.get(key),
+    keys: () => rows.keys(),
     awakeAt: (key: number) => {
       const row = rows.get(key);
       return awake(row) ? row : undefined;
@@ -783,7 +820,8 @@ export function create(root: TgpuRoot) {
   const pools = root.createBuffer(PoolData).$usage('storage');
   const pool = pools.as('mutable');
   const raw = root.unwrap(pools);
-  root.device.queue.writeBuffer(raw, d.memoryLayoutOf(PoolData, (data) => data.heap.free).offset, new Uint32Array([RECORD_PAGES]));
+  root.device.queue.writeBuffer(raw, d.memoryLayoutOf(PoolData, (data) => data.heap.free).offset, new Int32Array([RECORD_PAGES]));
+  root.device.queue.writeBuffer(raw, d.memoryLayoutOf(PoolData, (data) => data.heap.cut).offset, new Int32Array([-1]));
   const firstFree = d.memoryLayoutOf(PoolData, (data) => data.words).offset + FREE * 4;
   const pages = Uint32Array.from({ length: RECORD_PAGES }, (_, i) => i + 1);
   root.device.queue.writeBuffer(raw, firstFree, pages);
@@ -809,13 +847,65 @@ export function create(root: TgpuRoot) {
     decode: (bytes) => new Uint32Array(bytes.slice(0)),
   });
   const retired = new Map<number, number>();
-  const leases = leasesOver((slot, key) => retired.set(slot, key));
-  const admissions = admissionsOver(pageLedger, leases);
+  let directoryChanged = false;
+  const leases = leasesOver((slot, key) => retired.set(slot, key), () => { directoryChanged = true; });
+  const directoryOffset = d.memoryLayoutOf(PoolData, (data) => data.directory).offset;
+  const directoryHeader = d.memoryLayoutOf(LeaseDirectory, (data) => data.tiles).offset / 4;
+  const directoryWords = new Int32Array(d.sizeOf(LeaseDirectory) / 4);
+  const place: [number, number] = [0, 0];
+  function uploadLeases() {
+    if (!directoryChanged) return;
+    directoryChanged = false;
+    const keys = [...leases.keys()].sort((a, b) => a - b);
+    directoryWords[0] = keys.length;
+    let at = directoryHeader;
+    for (const key of keys) {
+      const row = leases.at(key)!;
+      const [x, z] = placeOf(key, place);
+      directoryWords[at++] = x;
+      directoryWords[at++] = z;
+      directoryWords[at++] = row.slot;
+      directoryWords[at++] = awake(row) ? row.index : -1;
+    }
+    root.device.queue.writeBuffer(raw, directoryOffset, directoryWords, 0, at);
+  }
+  const leaseAt = (tile: d.v2i) => {
+    'use gpu';
+    let first = d.u32(0);
+    let last = pool.$.directory.count;
+    while (first < last) {
+      const mid = (first + last) >>> 1;
+      const row = pool.$.directory.tiles[mid];
+      if (std.all(std.eq(row.xy, tile))) {
+        return d.vec2i(row.zw);
+      }
+      if (row.x < tile.x || (row.x === tile.x && row.y < tile.y)) {
+        first = mid + 1;
+      } else {
+        last = mid;
+      }
+    }
+    return d.vec2i(-1);
+  };
   type Image = LayoutCredit & { version: number; retired?: boolean };
   type Bed = { key: number; slot: number; index: number; serial: number; image: Image; reuse: boolean };
   const images = new Map<number, Image>();
   const pendingBeds = new Map<number, Bed>();
   const latestBeds = new Map<number, Bed>();
+  const pendingByTile = new Map<number, Set<Bed>>();
+  const backingBound = (key: number) => {
+    let bound = images.get(key)?.bound ?? 0;
+    const pending = pendingByTile.get(key);
+    if (pending) for (const bed of pending) bound = Math.max(bound, bed.image.bound);
+    return bound;
+  };
+  const admissions = admissionsOver(pageLedger, leases, backingBound);
+  const forgetBed = (bed: Bed) => {
+    pendingBeds.delete(bed.index);
+    const pending = pendingByTile.get(bed.key)!;
+    pending.delete(bed);
+    if (pending.size === 0) pendingByTile.delete(bed.key);
+  };
   let layoutEpoch = 0;
   const live = new Set<number>();
   const footprint = new Set<number>();
@@ -896,11 +986,13 @@ export function create(root: TgpuRoot) {
       images.get(key)?.credit.move(owner);
       lavaCredits.get(key)?.move(owner);
     };
+    const windowBound = (key: number) => Math.max(admissions.boundOf(key), admissions.pendingBound(key), backingBound(key));
     const open = (key: number) => {
       const slot = leases.at(key);
       const version = sliceVersion(key);
-      const bound = Math.max(admissions.boundOf(key), admissions.pendingBound(key), images.get(key)?.bound ?? 0);
+      const bound = windowBound(key);
       if (spaces + bound > WINDOW_SPACES || (!slot && leases.free <= unslotted) || (version !== 0 && !currentLayout(key))) return false;
+      // Every live tile already owns its lava page, including lava created after admission.
       if (!lavaCredits.has(key)) {
         const credit = pageLedger.reserve(1, 'window');
         if (!credit) return false;
@@ -912,9 +1004,13 @@ export function create(root: TgpuRoot) {
       return true;
     };
     for (const key of live) {
-      if (keys.has(key) && open(key)) continue;
-      live.delete(key);
+      // Retained tiles already own their slots and pages. Edit admission covers both slice bounds.
       if (!leases.at(key)) unslotted++;
+      if (keys.has(key)) {
+        spaces += windowBound(key);
+        continue;
+      }
+      live.delete(key);
       move(key, 'far');
       changed = true;
     }
@@ -955,6 +1051,9 @@ export function create(root: TgpuRoot) {
     const serial = ++bedSerial;
     const bed = { key, slot, index, serial, image: image!, reuse };
     pendingBeds.set(index, bed);
+    let sameTile = pendingByTile.get(key);
+    if (!sameTile) pendingByTile.set(key, (sameTile = new Set()));
+    sameTile.add(bed);
     latestBeds.set(slot, bed);
     if (window && !reuse) layoutEpoch++;
     return { index, serial, reuse, pages: image!.credit.pages };
@@ -968,7 +1067,7 @@ export function create(root: TgpuRoot) {
       const at = statusWords + bed.index * 2;
       if (packet[at] !== bed.serial) continue;
       const status = packet[at + 1]!;
-      pendingBeds.delete(index);
+      forgetBed(bed);
       if (latestBeds.get(slot) === bed) latestBeds.delete(slot);
       freeReports.push(index);
       const row = leases.at(bed.key);
@@ -1032,7 +1131,7 @@ export function create(root: TgpuRoot) {
       if (!retired.has(pending.slot)) continue;
       if (!pending.reuse) returned.push(pending.image.credit);
       freeReports.push(index);
-      pendingBeds.delete(index);
+      forgetBed(pending);
       superseded++;
     }
     retired.clear();
@@ -1042,10 +1141,11 @@ export function create(root: TgpuRoot) {
   const rims = root.createBuffer(d.arrayOf(d.vec2f, AWAKE * 4 * SIDE)).$usage('storage');
   const seas = root.createBuffer(d.arrayOf(d.u32, AWAKE)).$usage('storage');
   return {
-    pools, beds, rims, seas, records, leases, release, recordReleased,
+    pools, beds, rims, seas, records, leases, leaseAt, uploadLeases, release, recordReleased,
     admissions, pageLedger, prepareBed, receiveBeds,
     live: live as ReadonlySet<number>,
     coverWindow, currentLayout, sliceVersion, groundOnly,
+    publishedLayout: (key: number) => images.get(key)?.version === admissions.versionOf(key),
     get layoutEpoch() { return layoutEpoch; },
     get passiveArrivals() { return passiveArrivals; },
     get heldBeds() { return heldBeds; },

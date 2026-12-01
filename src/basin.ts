@@ -25,6 +25,8 @@ export interface Ground {
   /** Tile coordinates and 0 for absent, 1 for ready, 2 for pending. */
   readonly tile: (index: number) => d.v3i;
   readonly far: (index: number, column: d.v2i, y: number) => d.v3f;
+  /** Stored or generated water of a sleeping tile, for measuring a running fill. */
+  readonly cold: (column: d.v2i, y: number) => d.v3f;
   readonly nearOutlet: (column: d.v2i, level: number) => boolean;
   readonly farOutlet: (index: number, column: d.v2i, level: number) => boolean;
   revision(): string;
@@ -286,8 +288,10 @@ export function create(root: TgpuRoot, ground: Ground, faces: TgpuMutable<d.Wgsl
   const farAt = (at: d.v2i, y: number) => {
     'use gpu';
     const index = indexOf(at - ground.corner());
-    if (index === UNSEEN || indexed.$[index] === 0) return d.vec3f(0, 0, -2);
-    return ground.far(indexed.$[index] - 1, at, y);
+    if (index === UNSEEN) return d.vec3f(0, 0, -2);
+    const awake = indexed.$[index];
+    if (awake === 0) return ground.cold(at, y);
+    return ground.far(awake - 1, at, y);
   };
   const sample = [ground.near, farAt].map((read, side) => root.createComputePipeline({ compute: tgpu.computeFn({ workgroupSize: [STEP], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
     'use gpu';

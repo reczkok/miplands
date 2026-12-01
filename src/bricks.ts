@@ -33,16 +33,26 @@ export function ruleOf(kind: number, mode: number) {
   return answers(kind, kind, kind);
 }
 
-/** The answers for air, a tree's kind and other kinds start at bits 0, 5 and 10. */
-const shiftOf = (kind: number) => {
+/** A rule's answer at `slot`: 0 for air, 1 for a tree's kind, 2 for anything else. */
+const answerAt = (rule: number, slot: number) => {
+  'use gpu';
+  return (rule >>> (slot * 5)) & LEAVE;
+};
+const slotOf = (kind: number) => {
   'use gpu';
   if (kind === Kind.air) return d.u32(0);
-  if (woody(kind)) return d.u32(5);
-  return d.u32(10);
+  if (woody(kind)) return d.u32(1);
+  return d.u32(2);
 };
+/** What a rule makes of a cell of `kind`: a kind, or `LEAVE`. */
 export const answerOf = (rule: number, kind: number) => {
   'use gpu';
-  return (rule >>> shiftOf(kind)) & LEAVE;
+  return answerAt(rule, slotOf(kind));
+};
+/** Whether a rule tells a tree's cells from air, so that what grows there matters to it. */
+export const tellsTrees = (rule: number) => {
+  'use gpu';
+  return answerAt(rule, d.u32(0)) !== answerAt(rule, d.u32(1));
 };
 export const applied = (rule: number, kind: number) => {
   'use gpu';
@@ -55,8 +65,8 @@ export const applied = (rule: number, kind: number) => {
 export function compose(first: number, then: number) {
   let rule = 0;
   for (let c = 0; c < 3; c++) {
-    const made = (first >>> (5 * c)) & LEAVE;
-    const next = made === LEAVE ? (then >>> (5 * c)) & LEAVE : answerOf(then, made);
+    const made = answerAt(first, c);
+    const next = made === LEAVE ? answerAt(then, c) : answerOf(then, made);
     rule |= (next === LEAVE ? made : next) << (5 * c);
   }
   return rule;

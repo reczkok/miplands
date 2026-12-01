@@ -44,7 +44,6 @@ const FAR_EDGE = 14_800;
 const FAR_N = 1024;
 const FAR_STRAY = 8;
 const FAR_SNAP = 8;
-const FAR_MOST = [200_000, 200_000] as const;
 /**
  * The bands each far level lists, out of which the eye strays no further than their margin
  * before the level gathers again: the fine level's by distance, the coarse level's by distance
@@ -60,8 +59,13 @@ const FAR_STEPS = 6;
 const BAKED_REACH = [7000, 7800] as const;
 /** The land's shadow's reach. */
 const SHADOW_REACH = [2700, 3200] as const;
-/** The most cubes facing the air the field lists. */
-const MOST = 80_000;
+/**
+ * The most the field lists: cubes facing the air, and the fine and the coarse level's columns.
+ * Each is a budget: past it the rest go unlisted until the next gather, and `capacity` reports
+ * them.
+ */
+export const ROOMS = { cubes: 80_000, fine: 200_000, coarse: 200_000 } as const;
+export type Rooms = { readonly [K in keyof typeof ROOMS]: number };
 /** The wind the field drifts with, in cells a second. */
 const WIND = [3.2, 1.4] as const;
 
@@ -453,7 +457,10 @@ const DIMS = d.vec3f(N, LAYERS, N);
  * set of instances whose renderer shades them from the field's volume, and the share of the sun
  * they let through to the land under them. Where the land's shadow lies rides in `weather`.
  */
-export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & UniformFlag, { pool, box }: Boxes) {
+/** Creates the field, its lists as big as `rooms` says. */
+export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & UniformFlag, { pool, box }: Boxes, rooms: Rooms = ROOMS) {
+  const MOST = rooms.cubes;
+  const FAR_MOST = [rooms.fine, rooms.coarse] as const;
   const field = root.createUniform(Field);
   const fieldOf = field;
   /** Each column's layers as bits, a texel column each. */
@@ -557,12 +564,13 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   const shadowsIn = shadows.createView(d.texture2d(d.f32));
   const tiled = root.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
   const ROWS = SHADOW_TEXELS / BANDS;
-  /** Bakes the `i`th texel of this frame's band of the land's shadow map. */
+  /** Bakes the `i`th texel of this frame's band of the land's shadow map, or of all of it on a frame that bakes whole. */
   const bakeShadow = (i: number) => {
     'use gpu';
     {
       const at = fieldOf.$;
-      const texel = d.vec2u(i & (SHADOW_TEXELS - 1), at.band * ROWS + (i >>> SHADOW_SHIFT));
+      const row = i >>> SHADOW_SHIFT;
+      const texel = d.vec2u(i & (SHADOW_TEXELS - 1), std.select(at.band * ROWS + row, row, at.all === 1));
       const low = d.vec2f(at.low) * CUBE;
       const span = d.f32(N * CUBE);
       // The window's point the texel holds, at the floor's level
@@ -1146,6 +1154,8 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
 
   let drift: readonly [number, number] = [0, 0];
   let band = 0;
+  /** The generation the bakes last went whole for. */
+  let warmAt = -1;
   const growing = Math.ceil(N / 4 / 8);
   const gathering = N / 8;
 
@@ -1156,9 +1166,20 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
     veil,
     /** Each column's layers as bits, for tests to look the field over. */
     columns,
+    /** The land's shadow map, for tests. */
+    shadows,
     /** How many cubes face the air, as last read back. */
     get count() {
       return tally.latest ?? 0;
+    },
+    /**
+     * Each list's room, as last read back: the cubes facing the air, and the fine and the coarse
+     * level's columns, each with what its list lost past its room and the room it has.
+     */
+    get capacity() {
+      const room = (wanted: number, most: number) => ({ wanted, lost: Math.max(0, wanted - most), room: most });
+      const [fine, coarse] = farTally.latest ?? [0, 0];
+      return { cubes: room(tally.latest ?? 0, MOST), fine: room(fine, FAR_MOST[0]), coarse: room(coarse, FAR_MOST[1]) };
     },
 
     /** How far the wind has carried the field, in cells along x and z, as of the last frame recorded. */
@@ -1185,9 +1206,12 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
 
     /**
      * Moves the field with the wind and the eye at `eye`, grows the columns it scrolls in, bakes a
-     * band of the land's shadow for the light towards `sun` and lists what each pass may see.
+     * band of the land's shadow and the sun's depths for the light towards `sun`, all of them on
+     * the first frame of a `generation`, and lists what each pass may see.
      */
-    record(frame: Frame, sun: d.v3f, eye: readonly number[]) {
+    record(frame: Frame, sun: d.v3f, eye: readonly number[], generation: number) {
+      const whole = warmAt < generation;
+      warmAt = generation;
       drift = [WIND[0] * frame.time, WIND[1] * frame.time];
       const own = [eye[0]! - drift[0], eye[1]!, eye[2]! - drift[1]] as const;
       const column = [Math.floor(own[0] / CUBE), Math.floor(own[2] / CUBE)] as const;
@@ -1202,9 +1226,9 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       const coarseScrolls = coarse !== coarseWas;
       const baking = sun.y >= SHADOW_SUN;
       const lit = sun.y > 0.01;
-      const sunGroups = lit ? (SUN_TEXELS * LAYERS * (was ? SUN_ROWS : SUN_TEXELS)) / BAKE_LANES : 0;
-      const farSunGroups = lit ? (FAR_SUN_TEXELS * FAR_SUN_GROUPS * 4 * (was ? FAR_SUN_ROWS : FAR_SUN_TEXELS)) / BAKE_LANES : 0;
-      const shadowGroups = baking ? (SHADOW_TEXELS * ROWS) / BAKE_LANES : 0;
+      const sunGroups = lit ? (SUN_TEXELS * LAYERS * (whole ? SUN_TEXELS : SUN_ROWS)) / BAKE_LANES : 0;
+      const farSunGroups = lit ? (FAR_SUN_TEXELS * FAR_SUN_GROUPS * 4 * (whole ? FAR_SUN_TEXELS : FAR_SUN_ROWS)) / BAKE_LANES : 0;
+      const shadowGroups = baking ? (SHADOW_TEXELS * (whole ? SHADOW_TEXELS : ROWS)) / BAKE_LANES : 0;
       const split = [1, 1 + sunGroups, 1 + sunGroups + farSunGroups, 1 + sunGroups + farSunGroups + shadowGroups] as const;
       field.write({
         drift: d.vec3f(drift[0], 0, drift[1]),
@@ -1214,7 +1238,7 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         fineWas: d.vec2i(...(fineWas ?? fine)),
         coarse: d.vec2i(...coarse),
         coarseWas: d.vec2i(...(coarseWas ?? coarse)),
-        all: was ? 0 : 1,
+        all: whole ? 1 : 0,
         band,
         split: d.vec4u(...split),
         sun: d.vec3f(sun.x, sun.y, sun.z),

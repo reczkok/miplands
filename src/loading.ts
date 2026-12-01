@@ -22,6 +22,11 @@ const fit = () => document.documentElement.style.setProperty('--t', `${texel()}p
 fit();
 addEventListener('resize', fit);
 
+/** Where the count of compiles the last load asked for before its first frames is kept, which the next tower is measured against. */
+const KEPT = 'loam.compiles';
+/** The compiles this cover has heard asked for. */
+let asked = 0;
+
 /**
  * Mounts a new cover on `#loading`, made again where a cover that went took it: `words` say why the
  * world loads again. What the cover listens to goes as it goes: `leave` ends it, as the cover is
@@ -34,7 +39,12 @@ function mount(words?: string) {
     screen.id = 'loading';
     document.body.append(screen);
   }
-  const mounted = createHarbour(screen, `${import.meta.env.BASE_URL}harbour/`, texel);
+  let expected: number | undefined;
+  try {
+    expected = Number(localStorage.getItem(KEPT)) || undefined;
+  } catch {}
+  asked = 0;
+  const mounted = createHarbour(screen, `${import.meta.env.BASE_URL}harbour/`, texel, expected);
   const heard = new AbortController();
   // What the game is made with, in a corner while the world loads
   screen.append(credit(() => texel() / 2, heard.signal));
@@ -51,7 +61,10 @@ let cover = mount();
 /** The cover's side of the load, which the page tells of each compile and of the world's first frame. */
 export const loading = {
   /** A compile was asked for. */
-  ask: (job: object) => cover.ask(job),
+  ask(job: object) {
+    asked++;
+    cover.ask(job);
+  },
   /** A compile was granted its turn. */
   start: (job: object) => cover.start(job),
   /** A compile ended. */
@@ -59,7 +72,12 @@ export const loading = {
   /** The load's list has started every compile its first frames need. */
   asked: () => cover.asked(),
   /** Every compile the first frames need has ended. */
-  compiled: () => cover.compiled(),
+  compiled() {
+    try {
+      localStorage.setItem(KEPT, String(asked));
+    } catch {}
+    cover.compiled();
+  },
   /** Goes in once the world is ready: `enter` hands the world the input as the beam sweeps the cover off. */
   ready(enter: () => void) {
     document.body.classList.remove('loading');

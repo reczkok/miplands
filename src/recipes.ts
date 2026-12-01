@@ -66,8 +66,38 @@ const SQUARE = 1 << SQUARE_SHIFT;
 const MAX_TREES = 32;
 /** A stamp holds a cell in two bits, sixteen to a word: air, wood, leaf, or a leaf the dents may take. */
 const [WOODEN, LEAFY, DENTED] = [1, 2, 3];
-/** Where `treeAt` packs a template's top over its foot into a tree word. */
+/** How many templates a tree's word can name, in its 8 bits. */
+export const TEMPLATES = 1 << 8;
+/**
+ * A tree's word packs its template in 8 bits, its turn and mirror over that in 3 and its leaves'
+ * kind in 5. A listed near tree sets `CARRYING_ONLY`, and `treeAt` packs its template's top over
+ * its foot from `TOP_SHIFT`.
+ */
+export const treeWordOf = (template: number, turn: number, leaves: number) => {
+  'use gpu';
+  return d.u32(template) | (d.u32(turn) << 8) | (d.u32(leaves) << 11);
+};
+/** A listed near tree's word bit: it stands past the twigs' fade, so only its stem and carrying wood are drawn. */
+export const CARRYING_ONLY = 1 << 16;
 export const TOP_SHIFT = 17;
+export const treeTemplateOf = (word: number) => {
+  'use gpu';
+  return word & 0xff;
+};
+export const treeTurnOf = (word: number) => {
+  'use gpu';
+  return (word >>> 8) & 7;
+};
+/** The kind of a tree's leaves, its crown, from its word. */
+export const crownOf = (word: number) => {
+  'use gpu';
+  return (word >>> 11) & 0x1f;
+};
+/** A tree's template's top over its foot, from the word `treeAt` gives. */
+export const treeTopOf = (word: number) => {
+  'use gpu';
+  return d.i32(d.u32(word) >>> TOP_SHIFT);
+};
 /**
  * The world's oaks: three sizes by `zoned`'s heights, 4 and 5, 6 and 7, and 8 and over, each in
  * `OAK_SEEDS` templates. A grove's square picks its seed so that no two neighbours share one.
@@ -732,11 +762,11 @@ interface Built2 {
  * start at clusters far apart and move to their clusters' middles. Then the farthest rings' boxes:
  * those kept apart again, and one round the rest.
  */
-const farBoxesOf = (clusters: Built['clusters']) => {
+export const farBoxesOf = (clusters: Built['clusters']) => {
   const apart = clusters.filter((cluster) => cluster.apart);
   const leaves = clusters.filter((cluster) => !cluster.apart);
   const gap = (a: V3, b: V3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-  const middles: V3[] = [leaves[0]!.centre];
+  const middles: V3[] = leaves.slice(0, 1).map((cluster) => cluster.centre);
   const nearest = (at: V3) => Math.min(...middles.map((middle) => gap(middle, at)));
   while (middles.length < Math.min(FAR_BOXES - apart.length, leaves.length)) middles.push(leaves.reduce((best, cluster) => (nearest(cluster.centre) > nearest(best.centre) ? cluster : best)).centre);
   let groups: Built['clusters'][] = [];
@@ -751,7 +781,7 @@ const farBoxesOf = (clusters: Built['clusters']) => {
     return { centre: low.map((v, k) => (v + high[k]!) / 2) as V3, half: low.map((v, k) => (high[k]! - v) / 2) as V3, box: false, kind: group[0]!.kind };
   };
   const kept = apart.map((cluster) => around([cluster]));
-  return { near: [...kept, ...groups.filter((group) => group.length).map(around)], farthest: [...kept, around(leaves)] };
+  return { near: [...kept, ...groups.filter((group) => group.length).map(around)], farthest: [...kept, ...[leaves].filter((rest) => rest.length).map(around)] };
 };
 
 /** A box from `low` to `high`, a leaf box as a ring draws it. */
@@ -1069,6 +1099,7 @@ export const libraryOf = (planted: readonly Planted[]) => {
   for (const [bucket, size] of SPIRE_SIZES.entries()) {
     for (let n = 0; n < SPIRE_SEEDS; n++) templates.push(templateOf(spire(0x6d3 + bucket * 0x29 + n * 0x1f7, size)));
   }
+  if (templates.length > TEMPLATES) throw new Error(`A tree's word names ${TEMPLATES} templates, not the library's ${templates.length}.`);
   return { templates, OAKS };
 };
 
@@ -1172,7 +1203,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
     const row = templateRows[id]!;
     const { built, clear } = templates[id]!;
     const leaf = built.clusters[0]?.kind ?? Kind.leaf;
-    table.push({ foot: d.vec3i(tree.at[0], 0, tree.at[1]), word: id | (leaf << 11), low: row.low, high: row.high, clusters: row.clusters, crownTop: row.crown.y, clear });
+    table.push({ foot: d.vec3i(tree.at[0], 0, tree.at[1]), word: treeWordOf(id, 0, leaf), low: row.low, high: row.high, clusters: row.clusters, crownTop: row.crown.y, clear });
   }
 
   const footprints = table.map(({ foot, clear }) => ({
@@ -1351,15 +1382,15 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
    */
   const kindIn = (word: number, foot: d.v3i, cell: d.v3i) => {
     'use gpu';
-    const template = word & 0xff;
-    const code = codeAt(template, unturned(cell - foot, (word >>> 8) & 7));
+    const template = treeTemplateOf(word);
+    const code = codeAt(template, unturned(cell - foot, treeTurnOf(word)));
     if (code === 0) return d.u32(0);
     if (code === WOODEN) return read.$.templates[template].wood;
     if (code === DENTED) {
       randf.seed3(std.floor(d.vec3f(cell) * 0.5) + 0.37);
       if (randf.sample() < 0.22) return d.u32(0);
     }
-    return (word >>> 11) & 0x1f;
+    return crownOf(word);
   };
 
   /**
@@ -1390,7 +1421,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
       template = d.u32(SPIRES) + d.u32(pick * 1.99) * SPIRE_SEEDS + d.u32((((square.x * 5 + square.y * 3) % SPIRE_SEEDS) + SPIRE_SEEDS) % SPIRE_SEEDS);
     }
     const leaves = std.select(tree.leaf, d.u32(Kind.frond), template >= PALMS && template < SPIRES);
-    return template | (turn << 8) | (leaves << 11);
+    return treeWordOf(template, turn, leaves);
   };
   /** Whether a grove's tree, of the packed column `under`, gives way to a world recipe tree. */
   const replaces = (under: number) => {
@@ -1424,7 +1455,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
     'use gpu';
     const word = wordOf(trunk, under);
     if (word === 0) return d.vec4i(trunk.x, 0, trunk.y, 0);
-    return d.vec4i(trunk.x, heightOf(under), trunk.y, d.i32(word | (d.u32(read.$.templates[word & 0xff].high.y) << TOP_SHIFT)));
+    return d.vec4i(trunk.x, heightOf(under), trunk.y, d.i32(word | (d.u32(read.$.templates[treeTemplateOf(word)].high.y) << TOP_SHIFT)));
   };
 
   /**
@@ -1440,7 +1471,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
     for (let n = 0; n < 25; n++) {
       const oak = oakNear(square + d.vec2i(n % 5, std.intdiv(n, 5)) - 2);
       const rise = cell.y - oak.y;
-      if (oak.w === 0 || rise < LOWEST || rise >= d.i32(d.u32(oak.w) >>> TOP_SHIFT)) continue;
+      if (oak.w === 0 || rise < LOWEST || rise >= treeTopOf(oak.w)) continue;
       for (let k = 0; k < 4; k++) {
         if (barky(kinds[k])) continue;
         const grown = kindIn(d.u32(oak.w), oak.xyz, cell + d.vec3i(k, 0, 0));

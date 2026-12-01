@@ -4,7 +4,7 @@ import { BEDROCK, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '..
 import { heightOf } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { DIRECTION_SHIFT, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, PAGES_OF, REGIONS, ROOF, STARTS } from '../src/faces.ts';
+import { DIRECTION_SHIFT, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, POOL_PAGES, REGION_AT, REGIONS, ROOF, STARTS } from '../src/faces.ts';
 import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
 import { landed, stage } from './shoot.ts';
@@ -235,10 +235,12 @@ async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number
     staged.destroy();
     return words;
   };
-  const [first, pages] = [PAGES_OF[region]!, PAGES_OF[region + 1]! - PAGES_OF[region]!];
-  const fills = await read(root.unwrap(loam.faces.pages), (16 + PAGES_OF[REGIONS]! + first) * 4, pages * 4);
-  const words = await read(root.unwrap(loam.faces.list), STARTS[region]! * 16, pages * PAGE * 16);
-  const rows = Array.from(fills).flatMap((fill, page) => Array.from({ length: fill }, (_, k) => page * PAGE + k));
+  // The pool's pages hold every ring's faces, a face's region in its shade
+  const fills = await read(root.unwrap(loam.faces.pages), (1 + POOL_PAGES) * 4, POOL_PAGES * 4);
+  const words = await read(root.unwrap(loam.faces.list), STARTS[1]! * 16, POOL_PAGES * PAGE * 16);
+  const rows = Array.from(fills)
+    .flatMap((fill, page) => Array.from({ length: fill }, (_, k) => page * PAGE + k))
+    .filter((n) => ((words[n * 4 + 3]! >>> REGION_AT) & 0xf) === region);
   return rows.map((n) => {
     const [x, z, shape, shade] = [words[n * 4]! | 0, words[n * 4 + 1]! | 0, words[n * 4 + 2]!, words[n * 4 + 3]!];
     return { x, z, y: shade >>> HEIGHT_AT, direction: (shape >>> DIRECTION_SHIFT) & 7, flags: (shape >>> DIRECTION_SHIFT) & ~7 & 0xff, size: [(shape & 0xfff) + 1, ((shape >>> 12) & 0xfff) + 1] };

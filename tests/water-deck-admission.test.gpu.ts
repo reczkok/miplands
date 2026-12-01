@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { Mode, SIDE } from '../src/bricks.ts';
+import { Mode, SIDE, tileKey } from '../src/bricks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
 import { recordIn } from '../src/pools.ts';
 import { landed } from './shoot.ts';
@@ -79,4 +79,53 @@ it('keeps new deck space and existing water across an immediate reslice and depa
   const back = await column();
   expect(back.map(({ floor }) => floor)).toContain(y + 17);
   expect(back.find(({ floor }) => floor === y + 1)?.water).toBeCloseTo(was, 5);
+}, 40_000);
+
+it('keeps a paid edit live while its replacement bed waits to be encoded', async () => {
+  const { shot, loam, fluid, terrain, x, z, ground, deck, column } = await deckScene(onTestFinished);
+  const { water } = terrain;
+  const y = ground + 4;
+  deck(y);
+  await shot.run(8);
+  fluid.pour(x, z, { reach: 2, y: y + 1.5, water: 14, seconds: 0.4 });
+  await shot.run(8);
+  loam.freezeWater();
+  const depth = (await column()).find(({ floor }) => floor === y + 1)!.water;
+  expect(depth).toBeGreaterThan(0.01);
+
+  const bx = Math.floor(x / SIDE);
+  const bz = Math.floor(z / SIDE);
+  const key = tileKey(bx, bz);
+  const prepare = water.prepareBed;
+  let held = false;
+  water.prepareBed = (tile, ...args) => {
+    if (tile !== key) return prepare(tile, ...args);
+    held = true;
+    return undefined;
+  };
+  onTestFinished(() => { water.prepareBed = prepare; });
+
+  deck(y + 8);
+  for (let n = 0; n < 30 && !held; n++) await shot.run(1);
+  expect(held).toBe(true);
+  expect(loam.blocks.get(x, y + 8, z)).toBe(Kind.stone);
+  expect(water.live.has(key), 'a paid revision keeps its tile open during bed scheduling').toBe(true);
+  const outlet = fluid.stream(x, z, { water: 1, seconds: 1 })!;
+  expect(outlet.state.kind).toBe('granted');
+  outlet.stop();
+  const previousFloor = terrain.floor;
+  loam.holdAt([x, 278, z]);
+  await shot.run(1);
+  expect(terrain.floor).not.toBe(previousFloor);
+  expect(water.live.has(key)).toBe(true);
+  const before = await column();
+  expect(before.find(({ floor }) => floor === y + 1)?.water).toBeCloseTo(depth, 5);
+  expect(before.some(({ floor }) => floor === y + 9)).toBe(false);
+
+  water.prepareBed = prepare;
+  await shot.run(8);
+  const after = await column();
+  expect(after.some(({ floor }) => floor === y + 9)).toBe(true);
+  expect(after.find(({ floor }) => floor === y + 1)?.water).toBeCloseTo(depth, 5);
+  expect(water.live.has(key)).toBe(true);
 }, 40_000);

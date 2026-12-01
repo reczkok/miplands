@@ -23,7 +23,7 @@ export type Water = (typeof WATER_STEPS)[number];
  * `fluid.STORAGE_BUFFERS`. A test keeps them equal.
  */
 export const NEEDS = {
-  view: { 1: 100_661_760, 1.5: 169_869_312, 2: 298_319_872 },
+  view: { 1: 78_118_912, 1.5: 169_869_312, 2: 298_319_872 },
   water: { 1: 8, 2: 8, 4: 9 },
 } as const satisfies { view: Record<View, number>; water: Record<Water, number> };
 
