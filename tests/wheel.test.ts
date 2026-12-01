@@ -47,7 +47,7 @@ it('picks a pace from where a thumb is along the slider', () => {
   expect([-3, 0, 2].map(playerOf.paceWords)).toEqual(['1/8×', '1×', '4×']);
 
   // Each pace up doubles flight's speed, within the slider's ends
-  const player = playerOf.create({ solid: () => false, wet: () => false });
+  const player = playerOf.create({ solid: () => false, water: () => null });
   const flying = player.speed;
   player.setPace(2);
   expect(player.speed).toBe(flying * 4);

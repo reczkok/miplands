@@ -128,6 +128,9 @@ export function eachMarked(shape: Shape, visit: (x: number, y: number, z: number
 }
 
 const REACH = 2 ** 20;
+/** Offsets of a brick's cells in the CPU volume. */
+const brickOffsets = Uint32Array.from({ length: CELLS }, (_, cell) => cell % SIDE + VOLUME * (((cell >> 4) % SIDE) + VOLUME * (cell >> 8)));
+
 /** The highest cell edited is kept for square chunks of this many columns. */
 const CHUNK = 128;
 const chunkKey = (x: number, z: number) => (Math.floor(x / CHUNK) + REACH) * 2 * REACH + Math.floor(z / CHUNK) + REACH;
@@ -217,13 +220,24 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     const rule = ruleOf(shape.kind, shape.mode);
     const [y0, y1] = [Math.max(my, BEDROCK), Math.min(my + sy, CEILING)];
     const [xs, xe, zs, ze] = [Math.max(mx, bx * SIDE), Math.min(mx + sx, (bx + 1) * SIDE), Math.max(mz, bz * SIDE), Math.min(mz + sz, (bz + 1) * SIDE)];
+    const run = xe - xs;
+    const mask = (1 << run) - 1;
+    const bx0 = xs - bx * SIDE;
     for (let by = Math.floor(y0 / SIDE); by * SIDE < y1; by++) {
       let count = 0;
       for (let y = Math.max(y0, by * SIDE); y < Math.min(y1, (by + 1) * SIDE); y++) {
+        const layer = (y - by * SIDE) * SIDE * SIDE;
         for (let z = zs; z < ze; z++) {
-          for (let x = xs; x < xe; x++) {
-            if (!marks(shape, x - mx, y - my, z - mz)) continue;
-            marked[count++] = x - bx * SIDE + SIDE * (z - bz * SIDE + SIDE * (y - by * SIDE));
+          const bit = stampIndex(xs - mx, y - my, z - mz, sx, sz);
+          const word = bit >> 5;
+          const shift = bit & 31;
+          let row = shape.bits[word]! >>> shift;
+          if (shift + run > 32) row |= shape.bits[word + 1]! << (32 - shift);
+          row &= mask;
+          const first = layer + (z - bz * SIDE) * SIDE + bx0;
+          while (row !== 0) {
+            marked[count++] = first + 31 - Math.clz32(row & -row);
+            row &= row - 1;
           }
         }
       }
@@ -373,10 +387,23 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       }
     } else if (delta.op === undefined) renew = true;
     else {
+      const y0 = delta.by * SIDE;
+      if (x0 + SIDE <= cornerX || z0 + SIDE <= cornerZ || x0 >= cornerX + VOLUME || z0 >= cornerZ + VOLUME || y0 + SIDE <= floor || y0 >= floor + STOREYS) return;
       const lut = lutOf(delta.op);
-      for (const cell of delta.cells) {
-        const [x, y, z] = [x0 + (cell % SIDE), delta.by * SIDE + (cell >> 8), z0 + ((cell >> 4) % SIDE)];
-        if (within(x, y, z)) voxels[voxelOf(x, y, z)] = lut[voxels[voxelOf(x, y, z)]!]!;
+      if (x0 >= cornerX && x0 + SIDE <= cornerX + VOLUME && z0 >= cornerZ && z0 + SIDE <= cornerZ + VOLUME && y0 >= floor && y0 + SIDE <= floor + STOREYS) {
+        const base = voxelOf(x0, y0, z0);
+        for (const cell of delta.cells) {
+          const at = base + brickOffsets[cell]!;
+          voxels[at] = lut[voxels[at]!]!;
+        }
+      } else {
+        for (const cell of delta.cells) {
+          const [x, y, z] = [x0 + (cell % SIDE), y0 + (cell >> 8), z0 + ((cell >> 4) % SIDE)];
+          if (within(x, y, z)) {
+            const at = voxelOf(x, y, z);
+            voxels[at] = lut[voxels[at]!]!;
+          }
+        }
       }
     }
   }

@@ -14,8 +14,7 @@ function field(floor = 10, walls = (_x: number, _y: number, _z: number) => false
     get,
     set: (x: number, y: number, z: number, kind: number) => void edits.set(`${x},${y},${z}`, kind),
     solid: (x: number, y: number, z: number) => get(x, y, z) !== Kind.air,
-    wet: (x: number, y: number, z: number) =>
-      y < sea && get(Math.floor(x), Math.floor(y), Math.floor(z)) === Kind.air,
+    water: (x: number, y: number, z: number) => (y < sea && get(Math.floor(x), Math.floor(y), Math.floor(z)) === Kind.air ? sea : null),
   };
 }
 

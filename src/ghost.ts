@@ -50,6 +50,13 @@ const SLOTS = BRICKS * BRICKS * LAYERS;
 /** Words of a brick's cells a bit each. */
 const PLANE = SIDE ** 3 / 32;
 
+/** Width-two indices, four per byte, projected onto each possible wood-answer mask. */
+const woodBits = Array.from({ length: 16 }, (_, answers) => Uint8Array.from({ length: 256 }, (_, packed) => {
+  let bits = 0;
+  for (let cell = 0; cell < 4; cell++) bits |= ((answers >>> ((packed >>> (2 * cell)) & 3)) & 1) << cell;
+  return bits;
+}));
+
 /** What a ghost face shows: cells added or taken away, water to come or to go, and a level. */
 export const Tone = { add: 1, remove: 2, water: 3, drain: 4, level: 5 } as const;
 /** The brushes a plan draws, by its `tool`. */
@@ -996,15 +1003,27 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
           const brick = bricks.brick(bx, by, bz);
           tags.write(new Int32Array([bx, by, bz, brick ? 1 : 0]), { startOffset: slot * 16 });
           if (!brick) continue;
-          // A bit where the cell's rule answers wood with a kind of its own
-          const decides = (rule: number) => ((rule >>> 5) & LEAVE) !== LEAVE;
+          // Each palette entry either decides the fate of grown wood, or leaves it alone.
           const { width, palette, words } = brick;
-          if (width === 0) bits.fill(decides(palette[0]!) ? 0xffffffff : 0);
-          else {
+          const decides = (rule: number) => ((rule >>> 5) & LEAVE) !== LEAVE;
+          const answers = palette.map(decides);
+          if (width !== 16 && answers.every((answer) => answer === answers[0])) {
+            bits.fill(answers[0] ? 0xffffffff : 0);
+          } else if (width === 1) {
+            if (answers[0]) for (let word = 0; word < PLANE; word++) bits[word] = ~words[word]!;
+            else bits.set(words);
+          } else if (width === 2) {
+            const lookup = woodBits[answers.reduce((pattern, answer, index) => pattern | (Number(answer) << index), 0)]!;
+            const pack = (word: number) => lookup[word & 255]! | (lookup[(word >>> 8) & 255]! << 4) |
+              (lookup[(word >>> 16) & 255]! << 8) | (lookup[word >>> 24]! << 12);
+            for (let word = 0; word < PLANE; word++) bits[word] = pack(words[word * 2]!) | (pack(words[word * 2 + 1]!) << 16);
+          } else {
             bits.fill(0);
+            const mask = (1 << width) - 1;
             for (let cell = 0; cell < SIDE ** 3; cell++) {
-              const index = (words[(cell * width) >>> 5]! >>> ((cell * width) & 31)) & ((1 << width) - 1);
-              if (decides(width === 16 ? index : palette[index]!)) bits[cell >>> 5]! |= 1 << (cell & 31);
+              const bit = cell * width;
+              const index = (words[bit >>> 5]! >>> (bit & 31)) & mask;
+              if (width === 16 ? decides(index) : answers[index]) bits[cell >>> 5]! |= 1 << (cell & 31);
             }
           }
           placed.write(bits, { startOffset: slot * PLANE * 4 });

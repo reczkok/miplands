@@ -26,6 +26,7 @@ export const FIELDS = [
   'falls',
   'fallsLost',
   'awake',
+  'played',
 ] as const;
 /** The longest recording, in seconds, and the most frames it keeps, at up to 240 a second. */
 const LONGEST = 600;
@@ -176,6 +177,8 @@ export function create(scene: Loam, page: { width: () => number; height: () => n
       row[base + 12] = falls.listed;
       row[base + 13] = falls.lost;
       row[base + 14] = falls.awake;
+      // The gameplay seconds the frame advanced, which a frame over `CATCHUP` long cuts short
+      row[base + 15] = scene.clock.dt;
       frames++;
       if (frames < ROOM && frame.time - started!.time < LONGEST) return;
       this.on = false;

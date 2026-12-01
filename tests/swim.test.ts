@@ -7,7 +7,7 @@ function pool(high: number) {
   const solid = (x: number, y: number, _z: number) => y < 10 || (x >= 5 && y < 20 + high);
   return {
     solid,
-    wet: (x: number, y: number, z: number) => y < 20 - DRAFT && !solid(Math.floor(x), Math.floor(y), Math.floor(z)),
+    water: (x: number, y: number, z: number) => (y < 20 - DRAFT && !solid(Math.floor(x), Math.floor(y), Math.floor(z)) ? 20 - DRAFT : null),
   };
 }
 

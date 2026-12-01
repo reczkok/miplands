@@ -8,7 +8,7 @@ function run(player: playerOf.Player, seconds: number) {
 
 /** A body on a floor at 10, facing -z, with a wall across z -20. */
 function walker() {
-  const player = playerOf.create({ solid: (_x, y, z) => y < 10 || z < -20, wet: () => false });
+  const player = playerOf.create({ solid: (_x, y, z) => y < 10 || z < -20, water: () => null });
   player.position.splice(0, 3, 0.5, 10, 0.5);
   return player;
 }
@@ -17,7 +17,7 @@ function walker() {
 function floater(current?: readonly [number, number, number]) {
   const player = playerOf.create({
     solid: (_x, y) => y < 10,
-    wet: (_x, y) => y >= 10 && y < 20 - DRAFT,
+    water: (_x, y) => (y >= 10 && y < 20 - DRAFT ? 20 - DRAFT : null),
     current: () => current,
   });
   player.position.splice(0, 3, 0.5, 15, 0.5);

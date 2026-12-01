@@ -160,9 +160,8 @@ let enter: (() => void) | undefined;
 let touching = false;
 let thumbs: ReturnType<typeof touchOf.create> | undefined;
 let playing = false;
-/** The body's height last frame and what it did, for the hints. */
-let lastY = Number.NaN;
-let was = { gliding: false, flying: false, dived: false };
+/** Whether the glide has dived since the wings opened, for the hints. */
+let dived = false;
 /** The hour a day begins, the days begun, the hour last frame and the wisps told of. */
 const DAWN = 6;
 let days = 1;
@@ -645,16 +644,16 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
         }
 
-        // What the body does now, for the hints: wings and flight counted as they start, a dive once a glide
+        // What the body does now, for the hints: wings and flight counted as the body tells they start, a dive once a glide
         const body = scene.player;
-        const sinking = (lastY - body.position[1]) / Math.max(frame.dt, 1e-4);
-        lastY = body.position[1];
-        if (body.gliding && !was.gliding) used('wings');
-        if (body.flying && !was.flying) used('fly');
-        const dived = body.gliding && (was.dived || body.tuck > 0.5);
-        if (dived && !was.dived) used('dive');
-        was = { gliding: body.gliding, flying: body.flying, dived };
-        const falling = !body.grounded && !body.gliding && !body.flying && !body.swimming && sinking > 5;
+        for (const event of body.events) {
+          if (event.told === 'wingsOpened') used('wings');
+          if (event.told === 'flightOn') used('fly');
+        }
+        const diving = body.gliding && (dived || body.tuck > 0.5);
+        if (diving && !dived) used('dive');
+        dived = diving;
+        const falling = body.can.wings;
         // Nothing is taught, and no teaching time passes, while the book or the prompt to turn the phone covers the cue
         const { prompt, step } = hints.update(frame.dt, {
           playing: playing && settings.hints && !ui.reading && !upright(),

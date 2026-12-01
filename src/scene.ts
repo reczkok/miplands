@@ -113,6 +113,11 @@ const BIG = {
   shaping: 1,
   carving: 4,
 };
+/**
+ * The most a frame advances what simulates, in seconds: the player, charges, bursts, creatures,
+ * wells, the water and the hour. Time past it in one frame is dropped, never carried.
+ */
+export const CATCHUP = 0.1;
 /** How far, in cells, the view shakes at most, and how fast a shake dies. */
 const SHAKE = { reach: 0.35, dies: 5 };
 /** How wide a mound the raise tool heaps. */
@@ -349,12 +354,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     return Math.max(rise, air.updraft(x, y, z));
   };
-  /** The water surface over a submerged point, including the sea past the readback. */
-  const waterSurface = (x: number, y: number, z: number) => {
-    const surface = fluid.surfaceAtPoint(x, y, z);
-    if (surface !== undefined) return surface;
-    return blocks.wet(x, y, z) ? LEVEL : null;
-  };
   /** The drift in the player's interval, with any falls landing in the ground interval. */
   const current = (x: number, y: number, z: number): [number, number, number] | undefined => {
     const drift = fluid.currentAt(x, y, z);
@@ -375,15 +374,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const mapped = terrain.heightAt(x, z);
     return blocks.holds(cx, cz) ? Math.max(blocks.roof(cx, cz) ?? 0, mapped ?? 0) : mapped;
   };
+  /** The water's interval at the feet, dry where it says so; past its window the sea in the volume, and nothing where neither answers. */
+  const waterAt = (x: number, y: number, z: number) => {
+    const top = fluid.surfaceAtPoint(x, y, z);
+    if (top !== undefined) return top;
+    return blocks.holds(Math.floor(x), Math.floor(z)) ? (blocks.wet(x, y, z) ? LEVEL : null) : undefined;
+  };
   const player = playerOf.create(
     {
       solid,
-      wet: (x, y, z) => waterSurface(x, y, z) !== null,
-      waterDepth: (x, y, z) => (waterSurface(x, y, z) ?? y) - y,
+      water: waterAt,
       current,
       updraft,
       surface: skimmed,
       firm: (x, y, z) => solid(x, y, z) && !woody(blocks.get(x, y, z)),
+      roof: (x, z) => (blocks.holds(x, z) ? blocks.roof(x, z) : blocks.top(x, z)),
     },
   );
   let editor: ReturnType<typeof editorOf.create> | undefined;
@@ -872,6 +877,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** Where the volume is held instead of round the eye, as a shot from afar asks. */
   let holding: readonly number[] | undefined;
   const paused = (frame: Frame): Frame => Object.create(frame, { dt: { value: 0 } });
+  /** Whether the session is playable: until then no gameplay time passes. */
+  let playable = options.after === undefined;
+  void gate.then(() => (playable = true));
+  /** The gameplay clock: the seconds played so far, which stamp what the body does, and the last frame's share of them. */
+  const clock = { time: 0, dt: 0 };
+  /** A frame as what simulates sees it: at most `CATCHUP` long, and none of it before the session is playable. */
+  const played = (frame: Frame): Frame => Object.create(frame, { dt: { value: playable ? Math.min(frame.dt, CATCHUP) : 0 } });
   /** How many times faster than its own the hour runs. */
   let pace = 1;
   let bobbing = options.bob ?? true;
@@ -1134,8 +1146,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return landing < 1 && Math.hypot(charge.velocity[0]!, rise - blastsOf.GRAVITY * landing, charge.velocity[2]!) > blastsOf.IMPACT;
   }
   let cpu = 0;
-  /** The feet's place, how fast they rose and what they stood on, gliding or swam in the last frame. */
-  const feet = { x: 0, y: 0, z: 0, rising: 0, grounded: true, swimming: false, gliding: false };
 
   /** Hangs a warm light over each of the largest pools of lava, as bright as the pool is wide. */
   function glowOverPools() {
@@ -1192,26 +1202,24 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   /**
-   * The motes the player's feet kick up: dust off the ground they land on or jump from, a slide's
-   * trail, and a splash and a ring where they meet water.
+   * The motes the player's feet kick up, from what the body told: dust off the ground it lands on
+   * or jumps from, a splash and a ring where it meets water, and a slide's trail while it slides.
+   * Nothing is kicked up in flight.
    */
-  function kickUp(dt: number, was: Readonly<typeof feet>) {
-    const [x, y, z] = player.position as [number, number, number];
-    const [fx, fz] = [Math.floor(x), Math.floor(z)];
-    const ground = blocks.ground(fx, fz);
-    const kind = blocks.get(fx, ground - 1, fz);
-    const down = Math.max(0, -was.rising);
-    const slide = Math.hypot(x - was.x, z - was.z) / Math.max(dt, 1e-4);
-    if (player.swimming && !was.swimming) {
-      const surface = waterSurface(x, y, z);
-      if (surface !== null) motes.splash([x, surface, z], down);
-    } else if (player.grounded && !was.grounded && !player.swimming) {
-      motes.landed([x, y, z], was.gliding ? Math.max(down, slide) : down, kind);
-    } else if (!player.grounded && was.grounded && feet.rising > 0) {
-      motes.tookOff([x, y, z], kind);
-    } else if (player.grounded && slide > 0) {
-      motes.slid([x, y, z], slide, kind, slide * dt);
+  function kickUp(dt: number) {
+    let told = false;
+    for (const event of player.events) {
+      if (event.from === 'fly' && event.to === 'fly') continue;
+      if (event.told === 'enteredWater') motes.splash(event.at, event.speed);
+      else if (event.told === 'landed') motes.landed(event.at, event.from === 'glide' ? Math.max(event.speed, event.slide) : event.speed, blocks.get(...event.cell));
+      else if (event.told === 'tookOff' && event.cause === 'jump') motes.tookOff(event.at, blocks.get(...event.cell));
+      else continue;
+      told = true;
     }
+    const { slide, position } = player;
+    if (told || slide === 0) return;
+    const [x, , z] = position.map(Math.floor) as [number, number, number];
+    motes.slid(position, slide, blocks.get(x, blocks.ground(x, z) - 1, z), slide * dt);
   }
 
   /**
@@ -1341,24 +1349,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   function recordFrame(frame: Frame) {
+    const play = played(frame);
+    const { dt } = play;
+    clock.dt = dt;
+    clock.time += dt;
     // Flight needs only the terrain's read-back land, not the blocks
-    if (!blocks.ready && player.flying) player.update(frame.dt);
+    if (!blocks.ready && player.flying) player.update(dt);
     if (blocks.ready) {
       if (!started) {
         const [x, , z] = player.position.map(Math.floor) as [number, number, number];
         player.position[1] = blocks.ground(x, z);
       }
       started = true;
-      const was = { ...feet };
-      player.update(frame.dt);
-      const [, y] = player.position;
-      feet.rising = (y! - feet.y) / Math.max(frame.dt, 1e-4);
-      kickUp(frame.dt, was);
-      [feet.x, feet.y, feet.z] = player.position as [number, number, number];
-      feet.grounded = player.grounded;
-      feet.swimming = player.swimming;
-      feet.gliding = player.gliding;
-      blasts.update(frame.dt);
+      player.update(dt);
+      kickUp(dt);
+      blasts.update(dt);
       for (const charge of blasts.burning) {
         if (!charge.big) effects.fizz(charge.position);
         else {
@@ -1368,10 +1373,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         }
       }
     }
-    spreadBursts(frame.dt);
+    spreadBursts(dt);
     for (let n = flashes.length - 1; n >= 0; n--) {
       const flash = flashes[n]!;
-      flash.left -= frame.dt;
+      flash.left -= dt;
       const fading = flash.heat ? heatOf(flash.fades - flash.left) : (flash.left / flash.fades) ** 3;
       if (flash.left > 0) lamps.write(flash.row, { intensity: flash.intensity * fading });
       else {
@@ -1392,9 +1397,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     eye[0] = player.position[0];
     eye[1] = player.position[1] + player.eyeHeight;
     eye[2] = player.position[2];
-    stilts.update(frame.dt, eye);
-    bodies.update(frame.dt, eye);
-    const caught = wisps.update(frame.dt, player.position);
+    stilts.update(dt, eye);
+    bodies.update(dt, eye);
+    const caught = wisps.update(dt, player.position);
     if (caught) {
       player.boost();
       const course = player.gliding ? player.velocity : playerOf.facing(player.yaw, 0).map((v) => v * 6);
@@ -1457,8 +1462,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     ahead[1] = eye[1] + dy;
     ahead[2] = eye[2] + dz;
     if (brushes.on) brushes.show(eye, direction, surface.width, surface.height);
-    brushes.settle(frame.dt);
-    sources.update(frame.dt, player.position);
+    brushes.settle(dt);
+    sources.update(dt, player.position);
     const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
     const near = nearFor(clearance);
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
@@ -1477,11 +1482,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     shown.patch(showing);
 
     effects.trail(eye, gliding ? velocity : calm, player.surge);
-    birds.update(frame.dt, eye[0], eye[2]);
-    effects.record(frame, player.position, eye, dark);
-    motes.record(frame);
-    if (leafy && rows.leaves.ready) leaves?.record(frame);
-    day.update(frozen.hour ? paused(frame) : hastened(frame));
+    birds.update(dt, eye[0], eye[2]);
+    effects.record(play, player.position, eye, dark);
+    motes.record(play);
+    if (leafy && rows.leaves.ready) leaves?.record(play);
+    day.update(frozen.hour ? paused(frame) : hastened(play));
     if (--canopyIn <= 0) {
       canopyIn = CANOPY.every;
       shaded = canopyOver(eye);
@@ -1504,7 +1509,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       poolsIn = POOL_LIGHT.every;
       glowOverPools();
     }
-    sprayOverFalls(frame.dt, eye);
+    sprayOverFalls(dt, eye);
     lamps.flush();
     for (const [cause, cells] of changing) blocks.place(cells, { source: { cause, edit: 0, stroke: 0 } });
     changing.clear();
@@ -1533,7 +1538,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       strips = new Uint32Array(terrainOf.LEVELS).fill(2 ** (terrainOf.SPAN / terrainOf.STRIP) - 1);
     }
     if (moved || stale || scrolled) streamed = { at: performance.now(), moved, stale, scrolled };
-    fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[1]!, player.position[2]!);
+    fluid.record(frozen.water ? paused(frame) : play, told, player.position[0]!, player.position[1]!, player.position[2]!);
     faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2], touched);
     caustics.record(frame);
     stands.record(frame, eye[0], eye[2]);
@@ -1596,6 +1601,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     brushes,
     /** Whether the water and the hour stand still. */
     frozen: frozen as Readonly<typeof frozen>,
+    /** The gameplay clock, which every frame advances by at most `CATCHUP`. */
+    clock: clock as Readonly<typeof clock>,
+    /** The charges on their way or burning, and the big bursts spreading, for tests. */
+    charges: blasts.burning,
+    bursts: bursts as readonly { readonly age: number }[],
     /** Sets a big charge off at once on the cell at a point, as one landing there does, as a shot from afar asks. */
     setOffBig(at: readonly number[]) {
       const charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
