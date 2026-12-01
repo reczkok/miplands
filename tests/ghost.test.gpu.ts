@@ -342,21 +342,6 @@ it('shows what a frame of ticks leaves where a column goes down and up again thr
   made.destroy();
 }, 300_000);
 
-it("lays every sheet of the most a fill's basins hold", async () => {
-  // Four basins, one each side of the column aimed at, each as many columns as a basin may hold
-  const made = await world();
-  const { ghost } = made;
-  const laid = new Map<number, readonly [number, number, number]>();
-  const keyOf = (x: number, z: number) => (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
-  for (let basin = 0; basin < 4; basin++) for (let n = 0; n < ghostOf.BASIN; n++) laid.set(keyOf(basin * 1000 + (n % 128), n >> 7), [basin * 1000 + (n % 128), n >> 7, 40 + basin]);
-  ghost.clear();
-  for (const _ of ghost.sheets(laid, keyOf, ghostOf.Tone.level));
-  ghost.send();
-  const listed = await ghost.read();
-  expect({ shown: ghost.count, listed: listed.length, bottoms: listed.filter(([, , , code]) => (code & 7) === 3).length }).toEqual({ shown: 2 * laid.size, listed: 2 * laid.size, bottoms: laid.size });
-  made.destroy();
-}, 120_000);
-
 /** The ghost a plan builds, drawn from `eye` towards `at` into a picture 256 pixels square: each pixel's coverage, its alpha. */
 async function pictureOf(root: Awaited<ReturnType<typeof world>>['root'], ghost: ReturnType<typeof ghostOf.create>, plan: ghostOf.Plan, eye: readonly number[], at: readonly number[]) {
   const side = 256;

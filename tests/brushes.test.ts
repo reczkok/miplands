@@ -1,5 +1,6 @@
-import type { Frame } from '@typegpu/kit';
+import { frames, type Frame } from '@typegpu/kit';
 import { recordingRoot } from '@typegpu/kit/testing';
+import { d } from 'typegpu';
 import { expect, it } from 'vitest';
 import * as blocksOf from '../src/blocks.ts';
 import * as brushesOf from '../src/brushes.ts';
@@ -152,61 +153,46 @@ it('keeps the player and brush priorities when a ray enters at a corner', () => 
   expect(hit).toEqual({ x: 1, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: true });
 });
 
-/** A room on the deck: a wall two cells high about five columns by five. */
-function room(blocks: blocksOf.Blocks) {
-  const cells: blocksOf.Cell[] = [];
-  for (let z = 24; z <= 30; z++) for (let x = 94; x <= 100; x++) if (x === 94 || x === 100 || z === 24 || z === 30) for (const y of [62, 63]) cells.push([x, y, z, Kind.stone]);
-  blocks.place(cells);
-  blocks.work();
-}
-
-it('lets a basin’s answer go when a dig opens the basin, so the fill there finds the land past it', () => {
-  const { root } = recordingRoot();
+it('keeps a fill request in flight while a sculpt ghost repaints the shared faces', async () => {
+  const { root, log } = recordingRoot();
   const blocks = worldBlocks();
-  room(blocks);
-  const brushes = brushesOf.create(root, landOf(blocks));
+  const land = landOf(blocks);
+  const corner = () => { 'use gpu'; return d.vec2i(); };
+  const tile = () => { 'use gpu'; return d.vec3i(); };
+  const space = () => { 'use gpu'; return d.vec3f(); };
+  const no = () => { 'use gpu'; return false; };
+  const brushes = brushesOf.create(root, {
+    ...land,
+    ground: { ...land.ground, basin: {
+      side: 32, tiles: 0, corner, window: corner, tile,
+      near: space, far: space,
+      floor: () => { 'use gpu'; return d.i32(0); },
+      missing: no, nearOutlet: no, farOutlet: no,
+      origin: () => [0, 0], revision: () => '',
+    } },
+  });
+  await brushes.initFill();
   brushes.toggle();
   brushes.choose('fill');
-  const frame = { dt: 1 / 60 } as Frame;
-  const aimed = () => {
-    brushes.show([96.5, 63.5, 27.5], [-1, 0, 0], 64, 36);
-    do brushes.record(frame);
-    while (brushes.laying);
-    return brushes.describe();
-  };
-  expect(aimed()).toMatch(/25 columns/);
-  // A gap dug through the far wall, which the search read, opens the room onto the deck, past the columns a fill takes
-  blocks.place([[100, 62, 27, Kind.air], [100, 63, 27, Kind.air]], { source: { cause: 'dig', edit: 1, stroke: 0 } });
-  blocks.work();
-  expect(aimed()).toMatch(/too big/);
-  brushes.destroy();
-  root.destroy();
-});
-
-it('fills a basin pressed while its search runs once it ends, and finds one past the budget too big', () => {
-  const { root } = recordingRoot();
-  const blocks = worldBlocks();
-  room(blocks);
-  let streams = 0;
-  const land: Land = { ...landOf(blocks), stream: () => void streams++ };
-  const brushes = brushesOf.create(root, land);
-  brushes.toggle();
-  brushes.choose('fill');
-  const frame = { dt: 1 / 60 } as Frame;
-  // Aimed at the room's wall from inside it, the press starts the search and fills only as it ends
-  brushes.show([96.5, 63.5, 27.5], [-1, 0, 0], 64, 36);
-  brushes.press(false);
-  for (const tick of brushes.ticks(1 / 20, Kind.stone)) brushes.apply(tick);
-  expect([brushes.laying, streams]).toEqual([true, 0]);
-  for (let n = 0; n < 100 && brushes.laying; n++) brushes.settle(1 / 60);
-  expect(streams).toBe(2);
-  brushes.lift();
-  // The low land beside the terrace, under its top, runs on past the columns a fill takes
-  const wall = faceNear(land, 0, 59, 30);
-  brushes.show([wall.x + 3.5, wall.y + 0.5, wall.z + 0.5], [-1, 0, 0], 64, 36);
-  do brushes.record(frame);
-  while (brushes.laying);
-  expect(brushes.describe()).toMatch(/too big/);
-  brushes.destroy();
-  root.destroy();
+  brushes.show([64.5, 120, 64.5], [0, -1, 0], 64, 36);
+  const tick: Tick = { brush: 'fill', target: brushes.target, radius: 6, strength: 1, inverse: false, kind: Kind.stone };
+  expect(brushes.apply(tick)).toBe(true);
+  brushes.choose('sphere');
+  const loop = frames.create(root, (frame) => brushes.record(frame));
+  try {
+    function run(time: number) {
+      const from = log.events.length;
+      loop.run(time);
+      return log.events.slice(from).filter((event) => event === 'dispatch').length;
+    }
+    const first = run(0);
+    expect(brushes.plan).toBeDefined();
+    expect(brushes.laying).toBe(true);
+    expect(run(1 / 60)).toBeLessThan(first);
+    expect(run(2 / 60)).toBe(run(3 / 60));
+  } finally {
+    loop.destroy();
+    brushes.destroy();
+    root.destroy();
+  }
 });

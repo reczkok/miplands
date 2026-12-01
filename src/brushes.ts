@@ -1,7 +1,8 @@
 import { cameras, type Frame as Recording, passes } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { type Blocks, Mode, type Rewrite, type Shape, stampIndex, type Unadmitted } from './blocks.ts';
-import { boxOf, brickKey, CELLS, compose, type Delta, IDENTITY, meets, SIDE } from './bricks.ts';
+import * as basinOf from './basin.ts';
+import { brickKey, CELLS, compose, type Delta, IDENTITY, SIDE } from './bricks.ts';
 import { BEDROCK, CEILING, Kind } from './cells.ts';
 import type { Fluid } from './fluid.ts';
 import * as ghostOf from './ghost.ts';
@@ -34,8 +35,6 @@ const STRENGTHS = [0.1, 0.25, 0.5, 0.75, 1] as const;
 const START = { radius: 6, strength: 1 };
 /** Points around the ring that marks the face aimed at. */
 const POINTS = 48;
-/** The milliseconds a frame gives the fill's search for its basins, which answers the aim in that frame when they are small. */
-const SEARCH = 2;
 /** Rows or cells a brush's or a ghost's work runs between yields. */
 const BATCH = 512;
 /** The most ticks a fast stroke spaces along its path between two frames' aims, one each half radius: as many as a ghost shows. */
@@ -44,7 +43,6 @@ const SPACED = ghostOf.SEQUENCE;
 const FLOW = 8;
 /** How long a water stroke's pour runs past its last tick, so a slow frame does not break it and a lost lift ends it. */
 const LINGERS = 3 / TICKS;
-const { BASIN } = ghostOf;
 /**
  * How fast the fill brush pours or drains the columns it fills from, in cells a second; the most
  * seconds it runs; how near its level, in cells, every column of the basin the CPU knows must stand
@@ -317,21 +315,6 @@ function marker(min: readonly [number, number, number], size: readonly [number, 
 
 /** The level a fill aimed at a face fills to: the top of the cell aimed at, or under a roof its underside. */
 const levelOf = ({ y, ny }: Target) => (ny < 0 ? y : y + 1);
-
-/** A run of columns a fill fills, with their ground, and its lowest. */
-interface Basin {
-  readonly columns: Map<number, readonly [x: number, z: number, ground: number]>;
-  readonly lowest: readonly [x: number, z: number, ground: number];
-}
-
-/** A column's key in the maps of columns. */
-const columnKey = (x: number, z: number) => (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
-
-/** The offsets of the columns within `reach` of a column. */
-function* disc(reach: number) {
-  const most = Math.floor(reach);
-  for (let dz = -most; dz <= most; dz++) for (let dx = -most; dx <= most; dx++) if (dx * dx + dz * dz <= reach * reach) yield [dx, dz] as const;
-}
 
 /**
  * The columns a column brush's tick reaches: the rows of the frame of the face it aims at, about
@@ -680,27 +663,20 @@ interface Sequence {
   readonly spots: ReadonlyMap<string, number>;
 }
 
-/** The box of columns a search has read so far, which grows as it reads. */
-type Read = [x0: number, y0: number, z0: number, x1: number, y1: number, z1: number];
+type FillAt = Omit<basinOf.Aim, 'ticket'>;
+type FillRequest = { readonly aim: basinOf.Aim; readonly revision: string; readonly fills: number };
+type FillAnswer = ReturnType<typeof basinOf.answerOf>;
+type Fill = basinOf.Running & { readonly streams: Stream[] };
+type Preview = { readonly at: 'none' } | { readonly at: 'live'; readonly plan: ghostOf.Plan };
 
-/**
- * The fill's answer for the column it would start from and its level: still searching, a batch
- * a frame, with whether a press waits on it; the closed basins it would fill, with their columns;
- * open, where it spills over; or over budget, where a basin runs past the columns a fill takes.
- * Each holds the box of the columns its search read, which a change to the land there drops it by.
- */
-type Answer = { readonly key: string; readonly level: number; readonly read: Box } & (
-  | { readonly is: 'searching'; readonly at: readonly [x: number, z: number]; readonly search: Generator<void, Answer>; pressed: boolean }
-  | { readonly is: 'closed'; readonly basins: readonly Basin[]; readonly columns: number }
-  | { readonly is: 'open' | 'overBudget' }
-);
+function fillResult(state: number) {
+  if (state & basinOf.State.open) return 'spills over, aim lower';
+  if (state & basinOf.State.beyond) return 'beyond loaded land';
+  if (state & basinOf.State.waiting) return 'water backing pending';
+  if (state & basinOf.State.cold) return 'outside active water';
+  return 'no basin beside aim';
+}
 
-/**
- * What the ghost shows, made again from the aim, the settings and the stroke every frame no land
- * tick is queued: nothing; the plan the GPU builds a brush's ticks from; or a fill's answer, whose
- * level shows once closed.
- */
-type Preview = { readonly at: 'none' } | { readonly at: 'live'; readonly plan: ghostOf.Plan } | { readonly at: 'basin'; readonly answer: Answer };
 const NOTHING: Preview = { at: 'none' };
 
 /**
@@ -714,8 +690,19 @@ export function create(root: TgpuRoot, land: Land) {
   const ghost = ghostOf.create(root, land.ground);
   let stroke: Stroke = { is: 'idle' };
   let preview: Preview = NOTHING;
-  /** The fill's answer where it last aimed, while it aims or presses. */
-  let answer: Answer | undefined;
+  const basin = ghost.basin;
+  const basinGround = land.ground.basin;
+  let field = '';
+  let basinFacesDirty = false;
+  let nextTicket = 0;
+  let request: FillRequest | undefined;
+  let answer: FillAnswer | undefined;
+  let pending: FillAt | undefined;
+  let fillVersion = 0;
+  let aimedHere = false;
+  let sampling = 0;
+  let sampleWanted = false;
+  let sampleVersion = 0;
   /** The kind adding lays, as the last frame's ticks were asked for. */
   let adding: number = Kind.stone;
   const shown = { points, size: d.vec4f(), color: d.vec4f() };
@@ -761,12 +748,9 @@ export function create(root: TgpuRoot, land: Land) {
   let stream: Stream | undefined;
   /** What the last fill did, for the readout. */
   let filled = '';
-  /** The fills that run: the basin's columns with their ground, its level, its pours and the seconds it has run. */
-  const fills: { columns: Map<number, readonly [number, number, number]>; level: number; streams: Stream[] }[] = [];
+  const fills = new Map<number, Fill>();
   let looked = 0;
-
-  const reads = readsOf(land);
-  const { topAt, meet } = reads;
+  const { meet } = readsOf(land);
 
   /** Lays the ring's points about a centre, flat across the plane square to the axis `normal`, a little off it. */
   function loop([x, y, z]: readonly number[], reach: number, [nx, ny, nz]: readonly number[]) {
@@ -783,65 +767,13 @@ export function create(root: TgpuRoot, land: Land) {
     }
   }
 
-  /**
-   * Searches for the basins a fill from the column `x, z` would fill to `level`, then lays their
-   * level and sends it, a batch at a time.
-   */
-  function* search(key: string, x: number, z: number, level: number, read: Read): Generator<void, Answer> {
-    const { basins, over } = yield* basinsAt(x, z, level, read);
-    if (basins.length === 0) return { is: over ? 'overBudget' : 'open', key, level, read };
-    const sheets = new Map<number, readonly [number, number, number]>();
-    for (const { columns } of basins) {
-      for (const [at, [cx, cz]] of columns) {
-        sheets.set(at, [cx, cz, level]);
-        if (sheets.size % 1024 === 0) yield;
-      }
-    }
-    ghost.clear();
-    yield* ghost.sheets(sheets, columnKey, ghostOf.Tone.level);
-    ghost.send();
-    return { is: 'closed', key, level, basins, columns: sheets.size, read };
+  function fillAt(aim: Target): FillAt {
+    const [x, , z] = openOf(aim);
+    return { x, z, level: levelOf(aim) };
   }
 
-  /** A search for the fill's answer from the column `x, z` to `level`, which has read its columns' whole height. */
-  const searching = (x: number, z: number, level: number, pressed = false): Answer => {
-    const key = `${x},${z},${level}`;
-    const read: Read = [x, -Infinity, z, x + 1, Infinity, z + 1];
-    return { is: 'searching', key, at: [x, z], level, read, search: search(key, x, z, level, read), pressed };
-  };
-
-  /**
-   * Runs the fill's search for this frame's share, and fills what it found if a press waits on
-   * it: so a press never searches all at once in the frame it comes. A press's search runs in
-   * `settle`, brush mode shown or not; the aim's in the ghost's `record`.
-   */
-  function advance() {
-    if (answer?.is !== 'searching') return;
-    const { pressed } = answer;
-    const began = performance.now();
-    while (answer.is === 'searching' && performance.now() - began < SEARCH) {
-      const step = answer.search.next();
-      if (step.done) answer = step.value;
-    }
-    if (pressed && answer.is !== 'searching') pour(answer);
-  }
-
-  /** Lets the fill's answer go, which the land changed under or the ghost no longer shows: a press waiting on its search waits on a new one. */
-  function forget() {
-    answer = answer?.is === 'searching' && answer.pressed ? searching(...answer.at, answer.level, true) : undefined;
-  }
-
-  /** Whether a press waits on the fill's search. */
-  const pressed = () => answer?.is === 'searching' && answer.pressed;
-
-  /** The fill's answer where it aims: the one it has, or one it starts, unless a press waits on another; searched for this frame's share. */
-  function answerAt(): Answer {
-    sync();
-    const [x, , z] = openOf(target);
-    const level = levelOf(target);
-    if (answer?.key !== `${x},${z},${level}` && !pressed()) answer = searching(x, z, level);
-    if (!pressed()) advance();
-    return (answer ??= searching(x, z, level));
+  function matches(at: FillAt, revision: string) {
+    return request?.revision === revision && request.fills === fillVersion && request.aim.x === at.x && request.aim.z === at.z && request.aim.level === at.level;
   }
 
   /** How far a held sphere sinks into its plane a tick. */
@@ -909,7 +841,7 @@ export function create(root: TgpuRoot, land: Land) {
     if (!target.found) return NOTHING;
     const brush = NAMES[chosen]!;
     const held = stroke.is === 'held' ? stroke : undefined;
-    if (brush === 'fill') return held ? NOTHING : { at: 'basin', answer: answerAt() };
+    if (brush === 'fill') return NOTHING;
     const { x, y, z, nx, ny, nz } = target;
     if (!held) return { at: 'live', plan: planOf([{ brush, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: inverseOf(brush, false), kind: adding }], land.player()) };
     const { ticks } = sequenceFor(held, dt);
@@ -972,7 +904,6 @@ export function create(root: TgpuRoot, land: Land) {
   function sync() {
     journal.take((deltas) => {
       for (const delta of deltas) {
-        if (answer && meets(answer.read, boxOf(delta))) forget();
         if (delta.by < 0 || delta.cause === 'undo' || delta.cause === 'redo') continue;
         if (delta.cause === 'tick') {
           const kept = keptOf(delta.stroke);
@@ -1072,139 +1003,58 @@ export function create(root: TgpuRoot, land: Land) {
     if (!stream?.move(x, z, at)) stream = land.stream(x, z, at);
   }
 
-  /**
-   * The basins a surface at `level` fills by a column: each run of columns, joined side to side,
-   * whose ground lies under the level, from the column and those beside it. Each gives its columns
-   * and its lowest; one past `BASIN` columns is left out, `over` saying so, as is one the maps hold
-   * no land for, which is open.
-   */
-  function* basinsAt(x0: number, z0: number, level: number, read: Read): Generator<void, { basins: Basin[]; over: boolean }> {
-    const keyOf = columnKey;
-    const topAt = (x: number, z: number, y: number) => {
-      read[0] = Math.min(read[0], x);
-      read[2] = Math.min(read[2], z);
-      read[3] = Math.max(read[3], x + 1);
-      read[5] = Math.max(read[5], z + 1);
-      return reads.topAt(x, z, y);
-    };
-    const seen = new Set<number>();
-    const basins: Basin[] = [];
-    let popped = 0;
-    let over = false;
-    for (const [sx, sz] of [[x0, z0], [x0 + 1, z0], [x0 - 1, z0], [x0, z0 + 1], [x0, z0 - 1]] as const) {
-      const ground = topAt(sx, sz, level - 1);
-      if (seen.has(keyOf(sx, sz)) || ground === undefined || ground >= level) continue;
-      const columns = new Map([[keyOf(sx, sz), [sx, sz, ground] as const]]);
-      seen.add(keyOf(sx, sz));
-      const lowest: [number, number, number] = [sx, sz, ground];
-      const frontier: [number, number][] = [[sx, sz]];
-      let [open, big] = [false, false];
-      while (frontier.length && !open && !big) {
-        const [x, z] = frontier.pop()!;
-        for (const [nx, nz] of [[x + 1, z], [x - 1, z], [x, z + 1], [x, z - 1]] as const) {
-          const key = keyOf(nx, nz);
-          if (seen.has(key)) continue;
-          const under = topAt(nx, nz, level - 1);
-          if (under === undefined) open = true;
-          if (under === undefined || under >= level) continue;
-          seen.add(key);
-          columns.set(key, [nx, nz, under]);
-          frontier.push([nx, nz]);
-          if (under < lowest[2]) lowest.splice(0, 3, nx, nz, under);
-          if (columns.size > BASIN) big = true;
-        }
-        if (++popped % 16 === 0) yield;
+  function end(slot: number) {
+    const fill = fills.get(slot);
+    if (!fill) return;
+    for (const stream of fill.streams) stream.stop();
+    fills.delete(slot);
+    fillVersion++;
+  }
+
+  function pour(found: FillAnswer, level: number, corner: readonly [number, number]) {
+    for (const slot of fills.keys()) if (found.components.some(({ replaces }) => (replaces & (1 << slot)) !== 0)) end(slot);
+    const retained: number[] = [];
+    for (const { x, z, ground, reach } of found.components) {
+      let slot = 0;
+      while (slot < basinOf.SLOTS && fills.has(slot)) slot++;
+      const streams = slot < basinOf.SLOTS ? [FILL.rate, -FILL.rate].flatMap((water) =>
+        land.stream(x + 0.5, z + 0.5, { seconds: FILL.seconds, reach, water, y: ground + 0.5, top: level }) ?? [],
+      ) : [];
+      retained.push(streams.length ? slot : basinOf.SLOTS);
+      if (streams.length) {
+        fills.set(slot, { slot, corner, level, streams });
+        fillVersion++;
       }
-      over ||= big && !open;
-      if (!open && !big) basins.push({ columns, lowest });
     }
-    return { basins, over };
-  }
-
-  /**
-   * Fills each closed basin beside the column before the face aimed at up to the aimed cell's top,
-   * or drains it down to there where its water stands higher: from the answer the ghost found, or
-   * once a search for one ends.
-   */
-  function fillTo({ target }: Tick) {
-    sync();
-    const [x, , z] = openOf(target);
-    const level = levelOf(target);
-    if (answer?.key !== `${x},${z},${level}`) answer = searching(x, z, level);
-    if (answer.is === 'searching') answer.pressed = true;
-    else pour(answer);
-  }
-
-  /**
-   * Fills the basins of an answer from their lowest columns and those about them that the basin
-   * holds, and lets the answer go, so its level is found again over the water.
-   */
-  function pour(found: Exclude<Answer, { is: 'searching' }>) {
-    answer = undefined;
-    if (found.is !== 'closed') {
-      filled = found.is === 'open' ? 'spills over, aim lower' : 'too big to fill';
-      return;
-    }
-    const { basins, level } = found;
-    const keyOf = columnKey;
-    let started = 0;
-    for (const { columns, lowest } of basins) {
-      const [x, z, ground] = lowest;
-      // A new level takes over from the fills running in the basin
-      for (let n = fills.length - 1; n >= 0; n--) if (fills[n]!.columns.has(keyOf(x, z))) end(n);
-      let reach = 0.5;
-      while (reach < 3 && [...disc(reach + 1)].every(([dx, dz]) => columns.has(keyOf(x + dx, z + dz)))) reach++;
-      // One pour fills up to the level and one draws down to it, so the water sloshing past it either way comes back
-      const streams = [FILL.rate, -FILL.rate].flatMap((rate) => land.stream(x + 0.5, z + 0.5, { seconds: FILL.seconds, reach, water: rate, y: ground + 0.5, top: level }) ?? []);
-      if (streams.length) fills.push({ columns, level, streams });
-      started += streams.length;
-    }
-    filled = started ? `${found.columns} columns` : 'too many pours';
-  }
-
-  /** Ends the `n`th fill's pours and forgets it. */
-  function end(n: number) {
-    for (const stream of fills[n]!.streams) stream.stop();
-    fills.splice(n, 1);
+    filled = retained.some((slot) => slot < basinOf.SLOTS) ? `${found.count} columns` : 'too many pours';
+    return retained;
   }
 
   return {
-    /**
-     * Runs the search a fill's press waits on, while no land tick is queued, and pours once it
-     * ends. Ends a granted fill when the sampled basin reaches its level or its streams end.
-     */
     settle(dt: number) {
       sync();
-      if (pressed() && (stroke.is === 'idle' || stroke.queued === 0)) advance();
-      if (fills.length === 0) return;
-      if ((looked += dt) < FILL.every) return;
-      looked = 0;
-      for (let n = fills.length - 1; n >= 0; n--) {
-        const { columns, level, streams } = fills[n]!;
-        if (streams.every((stream) => stream.state.kind === 'ended')) {
-          end(n);
-          continue;
+      const packet = basin?.read();
+      if (packet) {
+        if (packet[0] === request?.aim.ticket) answer = basinOf.answerOf(packet);
+        const sample = basinOf.settledOf(packet);
+        if (sampling !== 0 && sample.ticket === sampling) {
+          sampling = 0;
+          if (sampleVersion === fillVersion) for (const [slot, fill] of fills) {
+            if (sample.max[slot]! < FILL.near && !fill.streams.some((stream) => stream.state.kind === 'blocked')) end(slot);
+          }
         }
-        if (streams.some((stream) => stream.state.kind === 'blocked')) continue;
-        let [known, off] = [0, 0];
-        for (const [x, z, ground] of columns.values()) {
-          const water = land.waterAt(x, z, ground);
-          if (water === undefined) continue;
-          known++;
-          off = Math.max(off, Math.abs(ground + water - level));
-        }
-        if (known === columns.size && off < FILL.near) end(n);
       }
+      for (const [slot, fill] of fills) if (fill.streams.every((stream) => stream.state.kind === 'ended')) end(slot);
+      if (fills.size === 0) {
+        looked = 0;
+        sampleWanted = false;
+      }
+      else if ((looked += dt) >= FILL.every && sampling === 0) sampleWanted = true;
     },
-
-    /** How many faces of the fill's level show. */
-    get ghostFaces() {
-      return ghost.count;
-    },
-    /** Whether the ghost shows this frame: a brush's live plan, or a fill's closed basins. */
-    get ghostShows() {
-      return preview.at === 'live' || ghost.count > 0;
-    },
+    initFill: () => basin?.initAsync(),
+    get needsFillFrame() { return pending !== undefined || fills.size > 0; },
+    get ghostFaces() { return aimedHere ? 2 * (answer?.count ?? 0) : 0; },
+    get ghostShows() { return preview.at === 'live' || aimedHere; },
     /** The face the brush aims at, as the last `show` found it. */
     get target(): Readonly<Target & { found: boolean }> {
       return target;
@@ -1220,19 +1070,52 @@ export function create(root: TgpuRoot, land: Land) {
      */
     record(frame: Recording) {
       if (stroke.is !== 'idle' && stroke.queued > 0) return;
-      preview = previewOf(frame.dt);
-      // The fill's level goes once the ghost shows something else, unless a press waits on it
-      if (preview.at !== 'basin' && stroke.is !== 'held' && !pressed()) answer = undefined;
-      // A fill's level shows from when its answer closes until the aim moves off it
-      if (preview.at === 'live') {
-        const { stroke: known } = preview.plan;
-        if (known !== 0) edit!.columns.changed((columns, bare) => ghost.know(known, columns, bare));
-        ghost.plan(preview.plan);
-      } else if (preview.at === 'none' || preview.answer.is !== 'closed') ghost.plan(undefined);
-      if (preview.at !== 'live') return;
+      preview = on ? previewOf(frame.dt) : NOTHING;
+      aimedHere = !!basin && on && target.found && NAMES[chosen] === 'fill' && stroke.is !== 'held';
+      ghost.showBasin(aimedHere);
+      let retained: number[] | undefined;
+      if (basin && basinGround && (aimedHere || pending || sampleWanted || sampling !== 0)) {
+        const revision = basinGround.revision();
+        if (pending && matches(pending, revision) && answer?.ticket === request?.aim.ticket && answer) {
+          if (answer.state === basinOf.State.closed) retained = pour(answer, pending.level, basinGround.origin());
+          else filled = fillResult(answer.state);
+          pending = undefined;
+        }
+        const wanted = pending ?? (aimedHere ? fillAt(target) : undefined);
+        let aim: basinOf.Aim | undefined;
+        let cold = false;
+        const repaint = aimedHere && basinFacesDirty;
+        if (wanted && (!matches(wanted, revision) || repaint)) {
+          const layout = `${revision}/${wanted.level}`;
+          cold = layout !== field;
+          field = layout;
+          aim = { ...wanted, ticket: ++nextTicket };
+          request = { aim, revision, fills: fillVersion };
+          answer = undefined;
+          basinFacesDirty = false;
+        }
+        let sample = 0;
+        if (sampleWanted && sampling === 0 && fills.size > 0) {
+          sample = sampling = ++nextTicket;
+          sampleVersion = fillVersion;
+          looked = 0;
+          sampleWanted = false;
+        }
+        if (aim || retained || sample) basin.record(frame, aim, cold, [...fills.values()], retained, sample, repaint);
+        else basin.capture(frame);
+      }
+      if (preview.at !== 'live') {
+        ghost.plan(undefined);
+        return;
+      }
+      const { stroke: known } = preview.plan;
+      if (known !== 0) edit!.columns.changed((columns, bare) => ghost.know(known, columns, bare));
+      ghost.plan(preview.plan);
       ghost.mirror(blocks.bricks, blocks.corner);
       ghost.record(frame);
+      basinFacesDirty = true;
     },
+
     /** How many faces the ghost last drew, and the faces, read back: for tests and timing. */
     ghostDrawn: () => ghost.drawn(),
     ghostRead: () => ghost.read(),
@@ -1240,11 +1123,11 @@ export function create(root: TgpuRoot, land: Land) {
     land,
     /** How many fills run. */
     get filling() {
-      return fills.length;
+      return fills.size;
     },
     /** Whether the fill's answer where it aims is still being searched for. */
     get laying() {
-      return answer?.is === 'searching';
+      return (aimedHere || pending !== undefined) && answer === undefined;
     },
 
     /** The chosen brush's name. */
@@ -1314,8 +1197,6 @@ export function create(root: TgpuRoot, land: Land) {
       if (stroke.is === 'held') {
         const left = stroke.plane ?? stroke.left;
         stroke = stroke.queued > 0 ? { is: 'settling', queued: stroke.queued, left } : { is: 'idle', left };
-        // Its level went while held, and is searched for again, unless a press waits on it
-        if (!pressed()) answer = undefined;
       }
       edit = undefined;
       keeping = undefined;
@@ -1375,7 +1256,11 @@ export function create(root: TgpuRoot, land: Land) {
      */
     apply(tick: Tick): boolean {
       if (tick.brush === 'water') return (pourOn(tick), true);
-      if (tick.brush === 'fill') return (fillTo(tick), true);
+      if (tick.brush === 'fill') {
+        if (!basin) return false;
+        pending = fillAt(tick.target);
+        return true;
+      }
       if (land.refused()) return false;
       const brush = BRUSHES.find((each) => each.name === tick.brush);
       if (!brush) return false;
@@ -1430,7 +1315,9 @@ export function create(root: TgpuRoot, land: Land) {
      * columns of the basins it would fill, none where the water would spill; or nothing in reach.
      */
     get aimed() {
-      return { found: target.found, level: answer?.level ?? levelOf(target), columns: answer?.is === 'closed' ? answer.columns : 0 };
+      const at = fillAt(target);
+      const found = request?.aim.x === at.x && request.aim.z === at.z && request.aim.level === at.level ? answer : undefined;
+      return { found: target.found, level: at.level, columns: found?.count ?? 0, status: found ? (found.count ? '' : fillResult(found.state)) : 'searching' };
     },
 
     /** Does the last stroke undone again, if any, and says whether there was one. */
@@ -1449,7 +1336,7 @@ export function create(root: TgpuRoot, land: Land) {
       const wide = (value: number | string, width: number) => String(value).padStart(width);
       const brush =
         NAMES[chosen] === 'fill'
-          ? `fill to ${wide(levelOf(target), 3)} · ${answer?.is === 'closed' ? `${wide(answer.columns, 5)} columns` : answer?.is === 'searching' ? 'searching    ' : answer?.is === 'overBudget' ? 'too big      ' : 'spills over  '}${filled ? ` · last ${filled}` : ''}`
+          ? `fill to ${wide(levelOf(target), 3)} · ${this.aimed.columns ? `${wide(this.aimed.columns, 5)} columns` : this.aimed.status}${filled ? ` · last ${filled}` : ''}`
           : `${NAMES[chosen]!.padEnd(6)} r ${wide(radius.toFixed(1), 4)} s ${strength.toFixed(2)}`;
       if (!target.found) return `${brush} · no land in reach`;
       const column = meet(x, z, y, UP);

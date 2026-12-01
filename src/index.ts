@@ -297,9 +297,9 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         /** What the fill would do where the eye lands, in words. */
         const resultOf = () => {
           if (brushes.brush !== 'fill') return '';
-          const { found, level, columns } = brushes.aimed;
+          const { found, level, columns, status } = brushes.aimed;
           if (!found) return 'No land in reach';
-          return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : 'Water spills here. Aim lower.';
+          return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : status;
         };
         const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
           KeyF: ['toggleFlying', () => player.toggleFlying()],

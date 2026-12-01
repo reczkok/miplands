@@ -22,6 +22,8 @@ import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
 import { boxOf } from './bricks.ts';
+import { openToWater } from './pools.ts';
+import { bottomOf, topOf } from './runs.ts';
 import * as bodiesOf from './bodies.ts';
 import * as stiltsOf from './stilts.ts';
 import * as brushesOf from './brushes.ts';
@@ -41,7 +43,7 @@ import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
 import { row, type Rows } from './rows.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, CEILING, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, laidOf, LEVEL, NEAR, SEA, VOLUME, welling, woody } from './cells.ts';
+import { barky, CEILING, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, laidOf, LEVEL, NEAR, SEA, STOREYS, VOLUME, welling, woody } from './cells.ts';
 import * as ghostOf from './ghost.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
@@ -554,6 +556,38 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // The ghost reads the volume and, past it, level 0's map, then coarser ones, as the blocks and `landAt` do
   const volumeRead = terrain.volume.as('readonly');
   const mapsRead = terrain.maps.as('readonly');
+  const basinCorner = () => {
+    'use gpu';
+    return d.vec2i(terrain.where.$.levels[0].xy);
+  };
+  const basinFloor = (xz: d.v2i, y: number) => {
+    'use gpu';
+    if (y < 0 || y >= CEILING) return d.i32(-1);
+    const origin = volumeRead.$.origin;
+    const row = xz - origin.xy;
+    const cy = d.i32(y) - origin.z;
+    if (std.all(std.ge(row, d.vec2i())) && std.all(std.lt(row, d.vec2i(VOLUME))) && cy >= 0 && cy < STOREYS) {
+      const at = d.u32(row.x + VOLUME * (row.y + VOLUME * cy));
+      const kind = (volumeRead.$.voxels[at >>> 2] >>> ((at & 3) * 8)) & 0xff;
+      return std.select(d.i32(-1), d.i32(0), openToWater(kind));
+    }
+    const local = xz - basinCorner();
+    const at = d.u32(local.y * terrainOf.SPAN + local.x);
+    const block = mapsRead.$[terrainOf.HANDLES + at];
+    if (block === 0) {
+      const top = d.i32(mapsRead.$[at] & HEIGHT_MASK);
+      return std.select(d.i32(-1), top, y >= top);
+    }
+    let floor = d.i32(0);
+    const count = mapsRead.$[block] & 0xffff;
+    for (let k = d.u32(0); k < count; k++) {
+      const run = mapsRead.$[block + 1 + k];
+      if (y < bottomOf(run)) break;
+      if (y < topOf(run)) return d.i32(-1);
+      floor = d.i32(topOf(run));
+    }
+    return floor;
+  };
   const ground: ghostOf.Ground = {
     origin: () => {
       'use gpu';
@@ -586,6 +620,24 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     tiles: terrainOf.AWAKE,
     tileOf: fluid.farTileOf,
     farSpace: fluid.farSpaceAt,
+    basin: {
+      side: terrainOf.SPAN,
+      tiles: terrainOf.AWAKE,
+      corner: basinCorner,
+      window: fluid.cornerOf,
+      floor: basinFloor,
+      missing: (xz) => {
+        'use gpu';
+        return ground.top(xz) === ghostOf.NONE;
+      },
+      near: fluid.basinNear,
+      tile: fluid.basinTile,
+      far: fluid.farSpaceAt,
+      nearOutlet: fluid.basinNearOutlet,
+      farOutlet: fluid.basinFarOutlet,
+      origin: () => [terrain.origins[0]!.x, terrain.origins[0]!.y],
+      revision: () => `${blocks.bricks.revision}/${terrain.raised}/${terrain.water.layoutEpoch}/${fluid.basinLayout}`,
+    },
   };
   const brushes = brushesOf.create(root, {
     ground,
@@ -866,7 +918,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   void gate.then(() => {
     void terrain.later();
     void effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid]);
-    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync()]));
+    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), brushes.initFill()]));
   });
 
   player.position.splice(0, 3, ...spawn.position);
@@ -1570,7 +1622,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     glow.record(frame);
     adapted.record(frame);
     final.record(frame, surface.view(frame));
-    if (brushes.on && rows.preview.ready) brushes.record(frame);
+    if ((brushes.on || brushes.needsFillFrame) && rows.preview.ready) brushes.record(frame);
     overlay.record(frame, brushes.on && rows.preview.ready ? (brushes.ghostShows ? ghosted : ringed) : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
     if (budget) timing?.capture(frame);
   }

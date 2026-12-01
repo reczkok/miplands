@@ -1,6 +1,7 @@
 import { cameras, type Frame, frames, passes } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuCommandEncoder, type TgpuRoot } from 'typegpu';
 import { SIDE, SIDE_SHIFT } from './bricks.ts';
+import * as basinOf from './basin.ts';
 import { BEDROCK, CEILING, Kind, STOREYS, VOLUME, woody } from './cells.ts';
 import { AXES, cornerOf, sidesOf, towards } from './faces.ts';
 import { cellsOf, columnCell, ditherAt, held, LEAVE, meanOf, raised, reaches, noiseAt, share, sheet, smoothed, spanned, sphere, toneOf, UNIT, WALK, WIDEST } from './rules.ts';
@@ -19,20 +20,13 @@ import { cellsOf, columnCell, ditherAt, held, LEAVE, meanOf, raised, reaches, no
  * past them, each record's box, where each pixel walks the column along its ray and shows the
  * faces of the cells it meets in order. So the ghost shows every face, at the face list's cost
  * until it fills. The water brush lays a sheet a column instead, on the space its stream pours
- * into or drains there as the water picks it, and the fill's level one on the CPU, which the
- * drawing draws as faces.
+ * into or drains there as the water picks it. A fill's sheets come from its GPU basin mask.
  */
 
 /** The most ticks a plan shows together: a frame's sequence, folded or spaced along a fast stroke. */
 export const SEQUENCE = 4;
-/** The most columns a basin the fill brush fills holds; one that runs on past them is open. */
-export const BASIN = 16384;
-/**
- * The most faces the list holds: past them a column's faces are walked. It holds two sheets a
- * column of the water's square or of a fill's basins, four at most, one beside each side of the
- * column aimed at.
- */
-export const FACES = 2 * 4 * BASIN;
+/** The sculpt face list's capacity before it starts walking columns. */
+export const FACES = 131072;
 /** The most columns' records a plan makes: a column of the sequence's balls or squares about its ring at most. */
 const RECORDS = SEQUENCE * (2 * WIDEST + 1) ** 2;
 /** Words of a column's record's mask: two bits for each of its 128 blocks, whether a cell of it shows a face across the column and along it. */
@@ -183,6 +177,7 @@ export interface Ground {
   readonly space: (xz: d.v2i, y: number) => d.v3f;
   /** How many tiles past the window the water keeps awake at most, by index. */
   readonly tiles: number;
+  readonly basin?: basinOf.Ground;
   /** An awake tile's place in tiles, and 1 where its water is laid, else 0, by its index. */
   readonly tileOf: (index: number) => d.v3i;
   /** The space at height `y` over a column of the awake tile at `index`, as `space` gives the window's. */
@@ -213,10 +208,13 @@ const Seen = d.struct({ color: d.vec4f });
  */
 export function create(root: TgpuRoot, ground: Ground, room = FACES) {
   /** The faces the ghost lists: each its cell, and its direction, tone and outlined sides packed in `w`; and their draw. */
-  const faces = root.createBuffer(d.arrayOf(d.vec4f, FACES)).$usage('storage');
+  const faceCapacity = Math.max(FACES, 2 * (ground.basin?.side ?? 0) ** 2);
+  const faces = root.createBuffer(d.arrayOf(d.vec4f, faceCapacity)).$usage('storage');
   const [read, written] = [faces.as('readonly'), faces.as('mutable')];
   const draws = root.createBuffer(Draw).$usage('storage', 'indirect');
   const counted = draws.as('mutable');
+  const basin = ground.basin && basinOf.create(root, ground.basin, written, Tone.level);
+  let basinShown = false;
   /**
    * The columns' records: each its place `u, v` and the cells from `k0` to `k1` its faces lie on,
    * none where the list holds its faces; their blocks that show a face, across and along the
@@ -254,14 +252,6 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
   let walking = false;
   /** The plan the GPU builds the ghost from, if any. */
   let planned: Plan | undefined;
-  /** The fill's sheets the CPU lays: each face's cell, and its direction, tone and outlined sides packed in `w`; those laid, and those sent. */
-  const laid = new Float32Array(FACES * 4);
-  let count = 0;
-  let shown = 0;
-  const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) => {
-    if (count >= FACES) return;
-    laid.set([x, y, z, direction | (tone << 3) | (edges << 6)], count++ * 4);
-  };
   /** The place of the brick each slot of the mirror holds. */
   const sent = new Float64Array(SLOTS).fill(Number.NaN);
   const bits = new Uint32Array(PLANE);
@@ -1100,12 +1090,11 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
      * sheets go.
      */
     plan(next: Plan | undefined) {
-      if (!next && (planned || shown)) {
+      if (!next && planned) {
         draws.write(EMPTY);
         boxes.write(NO_BOXES);
       }
       planned = next;
-      shown = 0;
       if (!next) return;
       plan.write(next);
       // A column of the stroke another took the place of goes back where a tick's square needs it
@@ -1122,44 +1111,8 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
       upload();
     },
 
-    /** How many faces of the fill's sheets show. */
-    get count() {
-      return shown;
-    },
-    /** Forgets the fill's sheets laid so far. */
-    clear() {
-      count = 0;
-    },
-    /**
-     * Lays a sheet over each column of a fill's basins at its level, outlined where the column
-     * beside holds none at that height: a top and, for the eye under it, a bottom.
-     */
-    *sheets(laid: ReadonlyMap<number, readonly [x: number, z: number, height: number]>, keyOf: (x: number, z: number) => number, tone: number) {
-      let n = 0;
-      for (const [x, z, height] of laid.values()) {
-        if (++n % 256 === 0) yield;
-        let edges = 0;
-        // A top's sides run along z, then x
-        [[0, 1], [1, 0]].forEach(([dx, dz], side) => {
-          for (const [bit, sign] of [[0, -1], [1, 1]] as const) {
-            const beside = laid.get(keyOf(x + sign * dx!, z + sign * dz!));
-            if (!beside || Math.abs(beside[2] - height) > 0.01) edges |= 1 << (side * 2 + bit);
-          }
-        });
-        face(x, height - 1, z, 2, tone, edges);
-        // The bottom's sides run along x, then z
-        face(x, height, z, 3, tone, ((edges & 3) << 2) | (edges >> 2));
-      }
-    },
-    /** Sends the fill's sheets laid, which frames draw from then on in place of a plan's. */
-    send() {
-      planned = undefined;
-      if (count > 0) root.device.queue.writeBuffer(root.unwrap(faces), 0, laid, 0, count * 4);
-      shown = count;
-      draws.write({ ...EMPTY, instanceCount: shown });
-      boxes.write(NO_BOXES);
-      walking = false;
-    },
+    basin,
+    showBasin(show: boolean) { basinShown = show; },
 
     /** Records the passes that build the ghost from its plan, if it has one. */
     record(target: Frame | TgpuCommandEncoder) {
@@ -1196,7 +1149,7 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
 
     /** How many faces the last frame listed, and how many columns' records it walks, read back: for tests and timing, never a frame. */
     async drawn() {
-      const [listed, walked] = (await Promise.all([draws.read(), boxes.read()])) as { instanceCount: number }[];
+      const [listed, walked] = (await Promise.all([(basinShown && basin ? basin.draws : draws).read(), boxes.read()])) as { instanceCount: number }[];
       return { faces: listed!.instanceCount, walked: walked!.instanceCount };
     },
     /** Where the last frame's first tick moves each column it changes, in parts, read back: for tests, never a frame. */
@@ -1213,7 +1166,7 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
      */
     async read() {
       const { faces: drawn, walked } = await this.drawn();
-      if (drawn > FACES || walked > RECORDS) throw new Error(`the ghost has ${drawn} faces and ${walked} records, past the ${FACES} and ${RECORDS} its lists hold`);
+      if (drawn > (basinShown ? faceCapacity : FACES) || walked > RECORDS) throw new Error(`the ghost has ${drawn} faces and ${walked} records, past the ${FACES} and ${RECORDS} its lists hold`);
       const list = ((await faces.read()) as d.v4f[]).slice(0, drawn).map(({ x, y, z, w }) => [x, y, z, w] as const);
       if (!walking || walked === 0) return list;
       // Counted into a list of one, then listed into a list of their number
@@ -1260,7 +1213,7 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
           const kept = std.select(d.f32(0), d.f32(1), instanceIndex < RECORDS && record.w > record.z);
           return Face({ position: cameras.current.$.viewProjection * d.vec4f(world, 1) * kept, across, edges: d.vec4f(), tone: 0, world, record: d.f32(instanceIndex) });
         }
-        const record = read.$[std.min(instanceIndex, FACES - 1)];
+        const record = read.$[std.min(instanceIndex, faceCapacity - 1)];
         const code = d.u32(record.w);
         const direction = code & 7;
         const tone = (code >>> 3) & 7;
@@ -1271,7 +1224,7 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
         // Sheets stand up off their plane whichever way they face
         const world = record.xyz + out + std.select(normal, d.vec3f(0, 1, 0), tone >= Tone.water) * LIFTS.$[tone];
         // Faces past the most the buffer holds are left out
-        const kept = std.select(d.f32(0), d.f32(1), instanceIndex < FACES);
+        const kept = std.select(d.f32(0), d.f32(1), instanceIndex < faceCapacity);
         return Face({ position: cameras.current.$.viewProjection * d.vec4f(world, 1) * kept, across, edges: edgesOf(code >>> 6), tone: d.f32(tone), world, record: -1 });
       },
       pixelOf: (face) => {
@@ -1292,12 +1245,16 @@ export function create(root: TgpuRoot, ground: Ground, room = FACES) {
       translucent: true,
       primitive: { cullMode: 'back' },
       draw: (pass) => {
-        pass.drawIndirect(draws);
-        pass.drawIndirect(boxes);
+        if (basinShown && basin) pass.drawIndirect(basin.draws);
+        else {
+          pass.drawIndirect(draws);
+          pass.drawIndirect(boxes);
+        }
       },
     }),
 
     destroy() {
+      basin?.destroy();
       for (const made of [faces, draws, records, masks, boxes, columns, knowns, tags, placed]) made.destroy();
     },
   };

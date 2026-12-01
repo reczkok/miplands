@@ -2486,6 +2486,45 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     return d.vec3f(0, 0, -1);
   };
 
+  const basinNear = (column: d.v2i, y: number) => {
+    'use gpu';
+    const local = column - cornerOf();
+    if (!within(local) || unbacked(local) || !readySlice(column, local)) return d.vec3f(0, 0, -2);
+    const space = spaceAt(column, y);
+    if (space.z < 0) return space;
+    if (space.z === 0) return d.vec3f(space.x, held.$.columns[slotOf(column)].water, 0);
+    const shelf = held.$.spaces[firstOf(held.$.columns[slotOf(column)].shelves) + d.u32(space.z) - 1];
+    return d.vec3f(shelf.floor, shelf.water, space.z);
+  };
+  const basinTile = (index: number) => {
+    'use gpu';
+    const tile = Awake(far.$.tiles[index]);
+    if (tile.slot === SHUT) return d.vec3i();
+    return d.vec3i(tile.tile, std.select(d.i32(2), d.i32(1), hasBed(index, tile)));
+  };
+  const basinNearOutlet = (column: d.v2i, level: number) => {
+    'use gpu';
+    for (let side = d.u32(0); side < 4; side++) {
+      const at = column + SIDES.$[side];
+      const local = at - cornerOf();
+      if (within(local)) continue;
+      const n = ringAt(at);
+      if (faceKind(ringed.$.codes[n].x) === FACE.sea && ringSea.$[n] !== 0 && heightOf(map.$[mapped(local)]) < level) return true;
+    }
+    return false;
+  };
+  const basinFarOutlet = (index: number, column: d.v2i, level: number) => {
+    'use gpu';
+    const tile = Awake(far.$.tiles[index]);
+    const local = column - tile.tile * SIDE;
+    for (let side = d.u32(0); side < 4; side++) {
+      if (faceKind(awakeFace(tile, index, local + SIDES.$[side], side)) !== FACE.sea || ((seaSides.$[index] >>> side) & 1) === 0) continue;
+      const along = std.select(local.x, local.y, side < 2);
+      if (rim.$[index * 4 * SIDE + side * SIDE + d.u32(along)].x < d.f32(level)) return true;
+    }
+    return false;
+  };
+
   /**
    * About a corner where four columns meet, the height a quad over the space on `floor` with its
    * surface at `surface` meets it at, of the water in the spaces open to it, the ground's and the
@@ -2758,15 +2797,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   const sendChanged = (buffer: { write(data: ArrayBuffer, options: { startOffset: number; endOffset: number }): void }, words: Uint32Array, sent: Uint32Array) => {
     let first = 0;
     while (first < words.length && words[first] === sent[first]) first++;
-    if (first === words.length) return;
+    if (first === words.length) return false;
     let last = words.length - 1;
     while (words[last] === sent[last]) last--;
     sent.set(words.subarray(first, last + 1), first);
     buffer.write(words.buffer as ArrayBuffer, { startOffset: first * 4, endOffset: (last + 1) * 4 });
+    return true;
   };
   const past = { code: FACE.sealed << FACE_SHIFT, slot: SHUT, generation: 0 };
   /** Whether the awake tiles changed since the GPU last took them, the indices it steps and the window's moves. */
   let farChanged = false;
+  let basinLayout = 0;
   let high = 0;
   let moves = 0;
   /**
@@ -2988,6 +3029,8 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     surfaceAt,
     ceilingOf,
     spaceAt,
+    basinNear, basinTile, basinNearOutlet, basinFarOutlet,
+    get basinLayout() { return basinLayout; },
     warmthAt,
     /** The window's corner, in world columns. */
     cornerOf,
@@ -3350,6 +3393,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           if ((report & 1) !== 0 && bedReports[index * 2] === row.bedKey) {
             const fresh = row.state === 'requested';
             leases.transition(row.key, { kind: 'done', attempt: row.attempt });
+            basinLayout++;
             if (fresh) terrain.watered(bx, bz);
           } else {
             stats.refused++;
@@ -3548,7 +3592,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
           farWords[at + EDITED_AT] = tile.edited;
           farWords[at + GENERATION_AT] = tile.generation;
         });
-        sendChanged(far.buffer, farWords, farSent);
+        if (sendChanged(far.buffer, farWords, farSent)) basinLayout++;
         for (let n = 0; n < AROUND * AROUND; n++) {
           const bx = nowX + (n % AROUND) - 1;
           const bz = nowZ + Math.floor(n / AROUND) - 1;
@@ -3560,7 +3604,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         }
         ringWords[RING_EDITED] = ringWords[RING_EDITED + 1] = 0;
         for (let n = 0; n < TILES * TILES; n++) if (terrain.touched(nowX + (n % TILES), nowZ + Math.floor(n / TILES))) ringWords[RING_EDITED + (n >>> 5)]! |= 1 << (n & 31);
-        sendChanged(ringed.buffer, ringWords, ringSent);
+        if (sendChanged(ringed.buffer, ringWords, ringSent)) basinLayout++;
         stats.awake = leases.awake;
         stats.stepping = stepping;
         farChanged = false;
