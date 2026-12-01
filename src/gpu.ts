@@ -1,60 +1,31 @@
 /**
- * The game's GPU device, watched from its creation: its pipeline compiles are recorded, paced on
- * a phone's GPU, one at a time with `?compile=serial` and listed over the loading screen with
- * `?compile=debug`. A lost GPU process reloads the page once; a second loss, or a load that fails,
- * stops on a message that names the compiles still pending, the adapter and the browser, so one
- * screenshot tells where it stopped. A session that ends badly, by a loss, an error or a tab that
- * dies while it plays, leaves a record the next load names under the loading screen.
+ * The game's device session and its GPU devices, each watched from its creation: its pipeline
+ * compiles are recorded, paced on a phone's GPU, one at a time with `?compile=serial` and listed
+ * over the loading screen with `?compile=debug`. A lost device builds the world again on a new
+ * one in the page, as `machine.ts` allows; a loss past that, or anything else that fails, stops on
+ * a message that names the compiles still pending, the adapter, the browser and what the game was
+ * doing, so one screenshot tells where it stopped.
+ *
+ * Each generation of the session keeps its own record of compiles, allocations and frames. What
+ * the page holds once, the wrapped pass encoders and the pacer's wake, is taken by the first and
+ * kept; importing this file reads, writes and listens to nothing.
  */
 import { tgpu, type TgpuRoot } from 'typegpu';
-import { LARGEST_BINDING } from './faces.ts';
-import { STORAGE_BUFFERS } from './fluid.ts';
-import { calmer, graphicsWereReset, keepGraphics, nearer, resetGraphics, VIEW } from './reach.ts';
+import { type Event, NEGOTIATING, RECOVERIES, type State, transition } from './machine.ts';
+import { graphicsChosen, holds, loadDefaultGraphics, required } from './reach.ts';
+import { isGpuLoss } from './rows.ts';
+import * as screen from './stop.ts';
 import { featuresOf, off } from './suspects.ts';
+import { tally, type Tally } from './tally.ts';
 
-const asked = new URLSearchParams(location.search).get('compile');
-/** Each pipeline compiles alone, so a compile that takes the GPU process down is the one left pending. */
-const SERIAL = asked === 'serial';
-const DEBUG = asked === 'debug' || SERIAL;
-/**
- * Android's Chrome compiles every pipeline in one GPU process, and a phone's driver, with a
- * hundred and eighty pending at once, is a peak that a driver crash or Android reclaiming a
- * background Chrome's GPU process turns into a lost device: there a compile waits while this many
- * are pending, and while the page is hidden. `?compile=<n>` sets how many anywhere, `all` none.
- * A phone is known by its GPU, as Chrome's desktop mode sends a desktop user agent, or by Android
- * in the user agent where the adapter names no vendor.
- */
-let phone = /Android/i.test(navigator.userAgent);
 /** Phones' GPUs, as Chrome names their vendors and architectures: Adreno, Mali, Xclipse and PowerVR. */
 const PHONE_GPU = /^(qualcomm|arm|samsung|img-tec|imagination|mediatek)$|adreno|mali|valhall|bifrost|xclipse|powervr/i;
-const inFlight = () => (SERIAL ? 1 : asked === 'all' ? Number.POSITIVE_INFINITY : Number(asked) >= 1 ? Math.floor(Number(asked)) : phone ? 4 : Number.POSITIVE_INFINITY);
-let IN_FLIGHT = inFlight();
 /** With a compile pending this long, the list shows even without `?compile=debug`. */
 const STALLED = 25_000;
-/** The page reloads once a tab session after a lost GPU process, which a reload serves from a fresh one. */
-const RELOADED = 'loam.gpu-reload';
-/** How the last session ended badly, and the beat a live session leaves, which a clean exit removes. */
-const LAST = 'loam.last-stop';
-const ALIVE = 'loam.alive';
-const BEAT = 5000;
+/** How many frames apart the GPU's progress is checked. */
+const CHECKED = 30;
 
-interface Pending {
-  label: string;
-  since: number;
-}
-const began = performance.now();
-const pending = new Set<Pending>();
-const finished: { label: string; ms: number; bytes: number }[] = [];
-let created = 0;
-let failed = 0;
-let device: GPUDevice | undefined;
-/** The compiles as the first one a lost device failed found them. */
-let atLoss: string[] | undefined;
-let stopped = false;
-let ready = false;
-/** What the game tells of itself for a record, such as its quality, and what it is doing now. */
-const told: Record<string, string | number> = {};
-/** What the game is doing, as short words, for a record. */
+/** What the game is doing, as short words, for the stop screen. */
 export interface Doing {
   /** Where the player is, and how they move: on foot, flying at a pace, gliding or swimming. */
   place?: string;
@@ -67,100 +38,158 @@ export interface Doing {
   streaming?: string;
   busy?: string;
 }
-let doing: (() => Doing) | undefined;
-/** The last verbs the player used, each with its second. */
-const verbs: string[] = [];
+
+interface Pending {
+  label: string;
+  since: number;
+}
+
+/** One session's record: its device, its compiles, what it allocated and what its frames did. */
+function diagnostics() {
+  return {
+    began: performance.now(),
+    device: undefined as GPUDevice | undefined,
+    pending: new Set<Pending>(),
+    finished: [] as { label: string; ms: number; bytes: number }[],
+    created: 0,
+    failed: 0,
+    /** The compiles as the first one a lost device failed found them. */
+    atLoss: undefined as string[] | undefined,
+    /** Bytes of the buffers and textures the device holds now, each by its label. */
+    held: { buffers: 0, uniforms: 0, textures: 0, by: new Map() } as Tally,
+    /** What the device held as a loss tore it down, in megabytes. */
+    heldAtLoss: undefined as { buffers: number; textures: number } | undefined,
+    /**
+     * The frames submitted, the last one the GPU is known to have finished and when, and each
+     * pipeline the frames set: in how many, and in which last. A pipeline that few frames set, set
+     * lately, is a burst the loss may have come in.
+     */
+    submits: { made: 0, done: 0, doneAt: 0 },
+    set: new Map<string, { frames: number; last: number }>(),
+    /** What the game tells of itself, such as its quality, and asks of what it is doing now. */
+    told: {} as Record<string, string | number>,
+    doing: undefined as (() => Doing) | undefined,
+    /** The last verbs the player used, each with its second. */
+    verbs: [] as string[],
+    stopped: false,
+    ready: false,
+  };
+}
+type Diagnostics = ReturnType<typeof diagnostics>;
+
+/** The page's side, taken by the first session and kept: what the address asks, the pacer and the wrapped pass encoders. */
+interface Page {
+  /** `?compile=`. */
+  readonly asked: string | null;
+  readonly serial: boolean;
+  readonly debug: boolean;
+  /** Whether the GPU is a phone's, which paces compiles. */
+  phone: boolean;
+  /** How many compiles may be pending at once. */
+  inFlight: number;
+  /** The compiles waiting for a turn, each woken to look again. */
+  waiting: (() => void)[];
+}
+let page: Page | undefined;
+/** The session the page's wrappers count into, the latest. */
+let current: Diagnostics | undefined;
+/** What hears of each compile, whichever session it is in. */
+const observers = new Set<CompileObserver>();
+
 /**
- * The frames submitted, the last one the GPU is known to have finished and when, and each
- * pipeline the frames set: in how many, and in which last. A pipeline that few frames set, set
- * lately, is a burst the loss may have come in.
+ * Android's Chrome compiles every pipeline in one GPU process, and a phone's driver, with a
+ * hundred and eighty pending at once, is a peak that a driver crash or Android reclaiming a
+ * background Chrome's GPU process turns into a lost device: there a compile waits while this many
+ * are pending, and while the page is hidden. `?compile=<n>` sets how many anywhere, `all` none.
+ * A phone is known by its GPU, as Chrome's desktop mode sends a desktop user agent, or by Android
+ * in the user agent where the adapter names no vendor.
  */
-const submits = { made: 0, done: 0, doneAt: 0 };
-const set = new Map<string, { frames: number; last: number }>();
-const CHECKED = 30;
+function inFlight(asked: string | null, phone: boolean) {
+  if (asked === 'serial') return 1;
+  if (asked === 'all') return Number.POSITIVE_INFINITY;
+  if (Number(asked) >= 1) return Math.floor(Number(asked));
+  return phone ? 4 : Number.POSITIVE_INFINITY;
+}
 
-/** Bytes of the buffers and textures the device holds now, each by its label. */
-const held = { buffers: 0, textures: 0, by: new Map<string, number>() };
-
-/** A lost GPU process, as the page learns of it: from `device.lost`, or first from a compile Dawn cancelled. */
-const INSTANCE_GONE = 'A valid external Instance reference no longer exists';
-export function isGpuLoss(error: unknown): boolean {
-  if (typeof GPUPipelineError !== 'undefined' && error instanceof GPUPipelineError) return error.reason === 'internal';
-  if (!(error instanceof Error)) return String(error).includes(INSTANCE_GONE);
-  if (error.message.includes(INSTANCE_GONE) || error.message.includes('device was lost')) return true;
-  if (error instanceof AggregateError && error.errors.some(isGpuLoss)) return true;
-  return error.cause !== undefined && isGpuLoss(error.cause);
+/** Takes what the page holds once, the first time a session begins. */
+function install(): Page {
+  if (page) return page;
+  const asked = new URLSearchParams(location.search).get('compile');
+  const phone = /Android/i.test(navigator.userAgent);
+  const taken: Page = { asked, serial: asked === 'serial', debug: asked === 'debug' || asked === 'serial', phone, inFlight: inFlight(asked, phone), waiting: [] };
+  page = taken;
+  document.addEventListener('visibilitychange', wake);
+  // Each pass's pipelines, counted once a frame into the session that submits
+  for (const Pass of [GPUComputePassEncoder, GPURenderPassEncoder] as const) {
+    const setPipeline = Pass.prototype.setPipeline as (this: GPUComputePassEncoder | GPURenderPassEncoder, pipeline: never) => undefined;
+    Pass.prototype.setPipeline = function (this: GPUComputePassEncoder | GPURenderPassEncoder, pipeline: GPUComputePipeline | GPURenderPipeline) {
+      if (current) {
+        const { set, submits } = current;
+        const label = pipeline.label || 'unnamed';
+        const seen = set.get(label);
+        if (!seen) set.set(label, { frames: 1, last: submits.made });
+        else if (seen.last !== submits.made) {
+          seen.frames++;
+          seen.last = submits.made;
+        }
+      }
+      return setPipeline.call(this, pipeline as never);
+    } as never;
+  }
+  return taken;
 }
 
 /** Wakes the compiles waiting for a turn, which look again. */
-let waiting: (() => void)[] = [];
-const wake = () => {
-  const woken = waiting;
-  waiting = [];
+function wake() {
+  if (!page) return;
+  const woken = page.waiting;
+  page.waiting = [];
   for (const resume of woken) resume();
-};
-document.addEventListener('visibilitychange', wake);
-const turn = async () => {
-  while (pending.size >= IN_FLIGHT || (phone && document.hidden)) await new Promise<void>((resume) => waiting.push(resume));
-};
+}
+async function turn(session: Diagnostics) {
+  while (session.pending.size >= page!.inFlight || (page!.phone && document.hidden)) await new Promise<void>((resume) => page!.waiting.push(resume));
+}
 
-/** Runs one compile of the device into the record, once it has a turn. */
-async function compile<T>(label: string, bytes: number, create: () => Promise<T>) {
-  await turn();
-  const entry = { label, since: performance.now() };
-  pending.add(entry);
-  created++;
+/** What hears of each compile: as it is asked for, as it is granted its turn, and as it ends, made or failed, each by its own entry. */
+export interface CompileObserver {
+  ask(entry: { readonly label: string }): void;
+  start(entry: { readonly label: string }): void;
+  settle(entry: { readonly label: string }, ok: boolean): void;
+}
+/** Tells `observer` of every compile from now on, until the returned function is called. */
+export function observeCompiles(observer: CompileObserver) {
+  observers.add(observer);
+  return () => void observers.delete(observer);
+}
+
+/** Runs one compile of the session's device into its record, once it has a turn. */
+async function compile<T>(session: Diagnostics, label: string, bytes: number, create: () => Promise<T>) {
+  const entry = { label, since: 0 };
+  for (const observer of observers) observer.ask(entry);
+  await turn(session);
+  entry.since = performance.now();
+  session.pending.add(entry);
+  session.created++;
+  for (const observer of observers) observer.start(entry);
+  let ok = false;
   try {
     const made = await create();
-    finished.push({ label, ms: performance.now() - entry.since, bytes });
+    session.finished.push({ label, ms: performance.now() - entry.since, bytes });
+    ok = true;
     return made;
   } catch (error) {
-    failed++;
-    if (isGpuLoss(error)) atLoss ??= [label, ...[...pending].filter((other) => other !== entry).map(({ label }) => label)];
+    session.failed++;
+    if (isGpuLoss(error)) session.atLoss ??= [label, ...[...session.pending].filter((other) => other !== entry).map(({ label }) => label)];
     throw error;
   } finally {
-    pending.delete(entry);
+    session.pending.delete(entry);
+    for (const observer of observers) observer.settle(entry, ok);
     wake();
   }
 }
 
-/** Bytes a texel of a format takes, for the tally: 4 for any format not listed. */
-const TEXEL: Partial<Record<GPUTextureFormat, number>> = {
-  depth16unorm: 2,
-  r8unorm: 1,
-  r8uint: 1,
-  rg8unorm: 2,
-  r16float: 2,
-  r16uint: 2,
-  rgba16float: 8,
-  rgba16uint: 8,
-  rg32float: 8,
-  rg32uint: 8,
-  rgba32float: 16,
-  rgba32uint: 16,
-  depth32float: 4,
-};
-const extentOf = (size: GPUExtent3DStrict) => (Symbol.iterator in size ? [...size] : [size.width, size.height ?? 1, size.depthOrArrayLayers ?? 1]);
-
-/** Counts the bytes a buffer or texture holds into the tally until it is destroyed. */
-function tally<T extends { destroy(): undefined }>(made: T, kind: 'buffers' | 'textures', label: string, bytes: number) {
-  held[kind] += bytes;
-  held.by.set(label, (held.by.get(label) ?? 0) + bytes);
-  const destroy = made.destroy.bind(made);
-  let gone = false;
-  made.destroy = () => {
-    if (!gone) {
-      gone = true;
-      held[kind] -= bytes;
-      held.by.set(label, (held.by.get(label) ?? 0) - bytes);
-    }
-    return destroy();
-  };
-  return made;
-}
-
-/** Records the device's async compiles through `compile`, with the WGSL each reads, and what it allocates. */
-function watch(watched: GPUDevice) {
+/** Records the device's async compiles through `compile`, with the WGSL each reads, its submits and what it allocates. */
+function watch(session: Diagnostics, watched: GPUDevice) {
   const bytes = new WeakMap<GPUShaderModule, number>();
   const createShaderModule = watched.createShaderModule.bind(watched);
   watched.createShaderModule = (descriptor) => {
@@ -172,10 +201,11 @@ function watch(watched: GPUDevice) {
     [...new Set(stages.map((stage) => stage?.module))].reduce((sum, module) => sum + ((module && bytes.get(module)) ?? 0), 0);
   const render = watched.createRenderPipelineAsync.bind(watched);
   watched.createRenderPipelineAsync = (descriptor) =>
-    compile(descriptor.label ?? 'unnamed', sizeOf([descriptor.vertex, descriptor.fragment]), () => render(descriptor));
+    compile(session, descriptor.label ?? 'unnamed', sizeOf([descriptor.vertex, descriptor.fragment]), () => render(descriptor));
   const compute = watched.createComputePipelineAsync.bind(watched);
-  watched.createComputePipelineAsync = (descriptor) => compile(descriptor.label ?? 'unnamed', sizeOf([descriptor.compute]), () => compute(descriptor));
+  watched.createComputePipelineAsync = (descriptor) => compile(session, descriptor.label ?? 'unnamed', sizeOf([descriptor.compute]), () => compute(descriptor));
 
+  const { submits } = session;
   const submit = watched.queue.submit.bind(watched.queue);
   watched.queue.submit = (buffers) => {
     submit(buffers);
@@ -187,37 +217,12 @@ function watch(watched: GPUDevice) {
       });
     }
   };
-  // Each pass's pipelines, counted once a frame
-  for (const Pass of [GPUComputePassEncoder, GPURenderPassEncoder] as const) {
-    const setPipeline = Pass.prototype.setPipeline as (this: GPUComputePassEncoder | GPURenderPassEncoder, pipeline: never) => undefined;
-    Pass.prototype.setPipeline = function (this: GPUComputePassEncoder | GPURenderPassEncoder, pipeline: GPUComputePipeline | GPURenderPipeline) {
-      const label = pipeline.label || 'unnamed';
-      const seen = set.get(label);
-      if (!seen) set.set(label, { frames: 1, last: submits.made });
-      else if (seen.last !== submits.made) {
-        seen.frames++;
-        seen.last = submits.made;
-      }
-      return setPipeline.call(this, pipeline as never);
-    } as never;
-  }
-
-  const createBuffer = watched.createBuffer.bind(watched);
-  watched.createBuffer = (descriptor) => tally(createBuffer(descriptor), 'buffers', descriptor.label ?? 'buffer', descriptor.size);
-  const createTexture = watched.createTexture.bind(watched);
-  watched.createTexture = (descriptor) => {
-    const [width = 1, height = 1, layers = 1] = extentOf(descriptor.size);
-    let texels = 0;
-    for (let level = 0; level < (descriptor.mipLevelCount ?? 1); level++) {
-      texels += Math.max(1, width >> level) * Math.max(1, height >> level) * (descriptor.dimension === '3d' ? Math.max(1, layers >> level) : layers);
-    }
-    const size = texels * (TEXEL[descriptor.format] ?? 4) * (descriptor.sampleCount ?? 1);
-    return tally(createTexture(descriptor), 'textures', descriptor.label ?? 'texture', size);
-  };
+  session.held = tally(watched);
 }
 
 /** The device's buffers and textures in megabytes, and the largest by label. */
-export function allocations(top = 24) {
+export function allocations(top = 24, session = current) {
+  const held = session?.held ?? { buffers: 0, textures: 0, by: new Map<string, number>() };
   const mb = (bytes: number) => Math.round(bytes / 1e5) / 10;
   return {
     buffers: mb(held.buffers),
@@ -226,25 +231,26 @@ export function allocations(top = 24) {
   };
 }
 
-/** Notes what the game is, such as its quality, for a record of how a session ended. */
+/** Notes what the game is, such as its quality, for the stop screen. */
 export function tell(facts: Record<string, string | number>) {
-  Object.assign(told, facts);
+  if (current) Object.assign(current.told, facts);
 }
 
-/** Asks `what` what the game is doing, such as where the player is, each time a record is written. */
+/** Asks `what` what the game is doing, such as where the player is, when the stop screen is written. */
 export function watchGame(what: () => Doing) {
-  doing = what;
+  if (current) current.doing = what;
 }
 
-/** Notes a verb the player used, the last few kept for a record. */
+/** Notes a verb the player used, the last few kept for the stop screen. */
 export function did(verb: string) {
+  if (!current) return;
+  const { verbs, began } = current;
   verbs.push(`${verb} ${((performance.now() - began) / 1000).toFixed(1)}`);
   if (verbs.length > 8) verbs.shift();
 }
 
 /** The pipelines fewer than half the frames set, set within the last ten seconds or so, latest first. */
-function bursts() {
-  const { made } = submits;
+function bursts({ submits: { made }, set }: Diagnostics) {
   return [...set]
     .filter(([, { frames, last }]) => frames < made / 2 && made - last < 600)
     .sort((a, b) => b[1].last - a[1].last)
@@ -252,285 +258,242 @@ function bursts() {
     .map(([label, { last }]) => `${label} ${made - last}`);
 }
 
-const store = {
-  read<T>(key: string): T | undefined {
-    try {
-      const text = localStorage.getItem(key);
-      return text === null ? undefined : (JSON.parse(text) as T);
-    } catch {
-      return undefined;
-    }
-  },
-  write(key: string, value: unknown) {
-    try {
-      localStorage.setItem(key, JSON.stringify(value));
-    } catch {
-      // Without storage the next load names nothing
-    }
-  },
-  remove(key: string) {
-    try {
-      localStorage.removeItem(key);
-    } catch {
-      // As above
-    }
-  },
-};
+/** A generation of the session: one device and the world built on it. */
+export interface Generation {
+  /** Counts from 1, and up by one with each world built again after a lost device. */
+  readonly number: number;
+  /** Resolves once the world is playable, which what compiles behind the load waits for. */
+  readonly playable: Promise<void>;
+  /** Tells the session the world compiled and adopted its first volume. */
+  ready(): void;
+  /** Hands the session an error the load or the frames met: a lost device builds the world again, anything else stops. */
+  fail(error: unknown): void;
+}
+/** A generation's world as its host holds it, which the session destroys once its device is lost. */
+export interface Hosted {
+  destroy(): void;
+  /** Runs `fn` after the calls sent before it, rejecting once the world is destroyed. */
+  run(fn: () => void): Promise<unknown>;
+}
+/** Builds a generation's world on `root`. */
+export type Build = (root: TgpuRoot, generation: Generation) => Hosted | Promise<Hosted>;
+/** What the page shows as the session moves: the cover again while the world is built again, and the stop. */
+export interface Cover {
+  recovering(): void;
+  stopped(): void;
+}
 
-/** What a session was doing when it was last seen: for a record, and for the beat. */
-function snapshot() {
-  const info = device?.adapterInfo;
-  const memory = (performance as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
-  const canvas = document.querySelector('canvas');
-  const now = performance.now();
-  const open = [...pending].sort((a, b) => a.since - b.since);
+/** A generation alive on its device. */
+interface Live {
+  readonly number: number;
+  readonly session: Diagnostics;
+  readonly device: GPUDevice;
+  readonly root: TgpuRoot;
+  readonly playable: () => void;
+  hosting?: Promise<Hosted | undefined>;
+}
+
+/** The labels of the compiles pending now, the longest waited on first. */
+const pendingOf = (session: Diagnostics) => [...session.pending].sort((a, b) => a.since - b.since).map(({ label }) => label);
+
+/**
+ * Runs the page's device session from `adapter`, which the loading screen negotiated the reach
+ * with: each generation asks it for a device with the features the game can use, and builds the
+ * world on it. A lost device tears the world down, frees the device, and builds the world again
+ * on a new one in the page, as `machine.ts` allows; anything else stops on what stopped it. A View
+ * distance past today's asks for the adapter's largest buffers, which the land's list of faces
+ * outgrows the default's 128 MiB in; the farthest Water step asks for a storage buffer past the
+ * default's 8 a stage.
+ */
+export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeatureName[], build: Build, cover: Cover) {
+  const taken = install();
+  if (taken.debug) Object.assign(window, { loamGpu: { allocations } });
+  let state: State = NEGOTIATING;
+  let live: Live | undefined;
+
+  const send = (event: Event) => {
+    const from = state;
+    state = transition(from, event);
+    if (state !== from) void enter(state);
+  };
+
+  /** Builds the world of generation `number` on a new device from `adapter`. */
+  async function warm(number: number) {
+    const session = diagnostics();
+    current = session;
+    const fail = (error: unknown) => {
+      if (isGpuLoss(error)) session.atLoss ??= pendingOf(session);
+      send(isGpuLoss(error) ? { type: 'loss', generation: number, ...(session.atLoss?.[0] && { pending: session.atLoss[0] }) } : { type: 'error', generation: number, error });
+    };
+    let playable!: () => void;
+    const generation: Generation = { number, playable: new Promise<void>((resolve) => (playable = resolve)), ready: () => send({ type: 'ready', generation: number }), fail };
+    try {
+      const device = await adapter.requestDevice({ requiredFeatures: featuresOf(optionalFeatures).filter((feature) => adapter.features.has(feature)), requiredLimits: required(adapter.limits) });
+      const root = tgpu.initFromDevice({ device });
+      session.device = device;
+      const { vendor, architecture } = device.adapterInfo;
+      taken.phone ||= PHONE_GPU.test(vendor) || PHONE_GPU.test(architecture);
+      taken.inFlight = inFlight(taken.asked, taken.phone);
+      watch(session, device);
+      const alive: Live = { number, session, device, root, playable };
+      live = alive;
+      void device.lost.then(({ reason, message }) => {
+        if (reason !== 'destroyed') fail(new Error(`The GPU device was lost: ${message}`));
+      });
+      if (taken.debug) show(session);
+      else stalled(session);
+      alive.hosting = Promise.resolve(build(root, generation));
+      await alive.hosting;
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  /** Destroys the lost generation's world, its root and its device, and tells why the device went. */
+  async function tear({ number, session, root, device, hosting }: Live) {
+    const { buffers, textures } = allocations(0, session);
+    session.heldAtLoss = { buffers, textures };
+    const hosted = await hosting?.catch(() => undefined);
+    try {
+      if (hosted) {
+        hosted.destroy();
+        // A call sent after the destroy is dropped once the world is destroyed
+        await hosted.run(() => {}).catch(() => {});
+      }
+      root.destroy();
+    } catch {
+      // A lost device fails what still reaches it: the world goes with the device all the same
+    }
+    device.destroy();
+    const { reason } = await device.lost;
+    send({ type: 'torn', generation: number, reason });
+  }
+
+  /** Asks for a new adapter once the page shows, which must hold the reach the page loaded with. */
+  async function recover() {
+    cover.recovering();
+    if (document.hidden) await new Promise<void>((shown) => document.addEventListener('visibilitychange', function seen() {
+      if (document.hidden) return;
+      document.removeEventListener('visibilitychange', seen);
+      shown();
+    }));
+    const next = await navigator.gpu.requestAdapter().catch(() => null);
+    if (!next) return send({ type: 'refused' });
+    if (!holds(next.limits)) return send({ type: 'refused', message: 'The GPU now offered cannot hold the land’s reach that the page loaded with.' });
+    adapter = next;
+    send({ type: 'adapter' });
+  }
+
+  async function enter(now: State) {
+    if (now.state === 'warming') return warm(now.generation);
+    if (now.state === 'playable') {
+      live!.session.ready = true;
+      live!.playable();
+      if (!taken.debug) screen.hide();
+      return;
+    }
+    if (now.state === 'lost') return tear(live!);
+    if (now.state === 'recovering') return recover();
+    if (now.state === 'stopped') {
+      cover.stopped();
+      halt(now, live?.session ?? current);
+    }
+  }
+
+  send({ type: 'adapter' });
   return {
-    at: new Date().toISOString(),
-    seconds: Math.round((now - began) / 1000),
-    playing: ready,
-    visible: !document.hidden,
-    gpu: info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ') : undefined,
-    pending: open.map(({ label, since }) => `${label} ${((now - since) / 1000).toFixed(1)} s`).slice(0, 6),
-    last: finished.at(-1)?.label,
-    compiled: `${finished.length}/${created}`,
-    ...told,
-    ...doing?.(),
-    flags: off.size ? [...off].join(',') : undefined,
-    verbs: verbs.length ? verbs.join(', ') : undefined,
-    submitted: device ? `${submits.made}, done ${submits.done}${submits.doneAt ? ` ${((now - submits.doneAt) / 1000).toFixed(1)} s ago` : ''}` : undefined,
-    bursts: device ? bursts().join(', ') : undefined,
-    resolution: canvas ? `${canvas.width}×${canvas.height}` : undefined,
-    heap: memory ? `${Math.round(memory.usedJSHeapSize / 1e6)}/${Math.round(memory.jsHeapSizeLimit / 1e6)} MB` : undefined,
-    allocated: device ? `buffers ${allocations().buffers} MB, textures ${allocations().textures} MB` : undefined,
+    /** The session's state, as tests read it. */
+    get state() {
+      return state;
+    },
   };
 }
-type Snapshot = ReturnType<typeof snapshot>;
-interface Ending extends Partial<Snapshot> {
-  /** How it ended: a lost device, an error, or a tab gone while it was last seen. */
-  end: 'lost' | 'error' | 'gone';
-  quality?: string | number;
-  reason?: string;
-  message?: string;
-}
 
-/** The record the last session left, a beat it left without a clean exit read as a tab that died. */
-const last: Ending | undefined = (() => {
-  const stopped = store.read<Ending>(LAST);
-  const beat = store.read<Snapshot>(ALIVE);
-  store.remove(ALIVE);
-  if (beat && (!stopped?.at || stopped.at < beat.at)) return { ...beat, end: 'gone' };
-  return stopped;
-})();
-const lastLine = (record: Ending) =>
-  record.end === 'gone'
-    ? `Last session ended without a word after ${record.seconds} s${record.visible ? ', while it showed' : ', in the background'}`
-    : `Last session stopped: ${[record.reason, record.message].filter(Boolean).join(', ').slice(0, 160)}`;
-/** The lines of the last session's record, for the panel and the stop screen. */
-const lastDetails = (record: Ending) => [
-  lastLine(record),
-  `  ${record.at ?? ''} · ${record.seconds ?? '?'} s · ${record.playing ? 'playing' : 'loading'} · ${record.compiled ?? ''}${record.last ? ` · last compiled ${record.last}` : ''}`,
-  ...(record.pending?.length ? [`  pending: ${record.pending.join(', ')}`] : []),
-  `  ${[record.quality && `quality ${record.quality}`, record.resolution, record.heap && `heap ${record.heap}`, record.allocated].filter(Boolean).join(' · ')}`,
-  ...(record.gpu ? [`  GPU: ${record.gpu}${record.flags ? ` · ?gpu=${record.flags}` : ''}`] : []),
-  ...[
-    [record.place, record.moving, record.scale && `drawn ${record.scale}`],
-    [record.frames && `frames ${record.frames} ms`],
-    [record.verbs && `verbs ${record.verbs}`],
-    [record.streaming && `streaming ${record.streaming}`, record.busy],
-    [record.submitted && `submitted ${record.submitted}`],
-    [record.bursts && `bursts ${record.bursts}`],
-  ]
-    .map((parts) => parts.filter(Boolean).join(' · '))
-    .filter(Boolean)
-    .map((line) => `  ${line}`),
-];
-
-/** Records how this session ended badly, for the next load. */
-let remembered = false;
-function remember(end: Ending['end'], reason?: string, message?: string) {
-  if (remembered) return;
-  remembered = true;
-  store.write(LAST, { ...snapshot(), end, reason, message: message?.slice(0, 400) } satisfies Ending);
-  store.remove(ALIVE);
-}
-
-/** The quiet line under the loading screen's plot that names how the last session ended. */
-if (last) {
-  const line = document.createElement('p');
-  line.className = 'ink';
-  line.textContent = lastLine(last);
-  line.style.cssText = 'margin:0;max-width:90vw;font-size:12px;line-height:1.3;opacity:.55;text-align:center;overflow-wrap:anywhere';
-  document.querySelector('#loading')?.append(line);
-}
-
-/**
- * Asks for the device with the features the game can use, watching its loss from now: a loss
- * stops the page and reloads it once. A View distance past today's asks for the adapter's largest
- * buffers, which the land's list of faces outgrows the default's 128 MiB in, and falls back to today's on a
- * GPU without room for them; the farthest Water step asks for a storage buffer past the default's
- * 8 a stage, and falls back to 2× without it.
- */
-export async function requestRoot(optionalFeatures: readonly GPUFeatureName[]): Promise<TgpuRoot> {
-  const adapter = VIEW > 1 || STORAGE_BUFFERS > 8 ? await navigator.gpu.requestAdapter() : undefined;
-  const limits = adapter?.limits;
-  if (limits && VIEW > 1 && Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) < LARGEST_BINDING) return nearer();
-  if (limits && limits.maxStorageBuffersPerShaderStage < STORAGE_BUFFERS) return calmer();
-  const requiredLimits = limits && {
-    ...(VIEW > 1 && { maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize, maxBufferSize: limits.maxBufferSize }),
-    ...(STORAGE_BUFFERS > 8 && { maxStorageBuffersPerShaderStage: STORAGE_BUFFERS }),
-  };
-  const root = await tgpu.init({ device: { optionalFeatures: featuresOf(optionalFeatures), ...(requiredLimits && { requiredLimits }) } });
-  device = root.device;
-  const { vendor, architecture } = device.adapterInfo;
-  phone ||= PHONE_GPU.test(vendor) || PHONE_GPU.test(architecture);
-  IN_FLIGHT = inFlight();
-  watch(device);
-  void device.lost.then(({ reason, message }) => {
-    if (reason === 'destroyed') return;
-    // The loss's own reason, over what a compile it cancelled said first
-    remembered = false;
-    remember('lost', reason, message);
-    stop(new Error(`The GPU device was lost: ${message}`));
-  });
-  // A beat while the page lives, which a clean exit removes: one left behind is a tab that died
-  const beat = () => {
-    if (!stopped) store.write(ALIVE, snapshot());
-  };
-  beat();
-  setInterval(beat, BEAT);
-  document.addEventListener('visibilitychange', beat);
-  addEventListener('pagehide', () => store.remove(ALIVE));
-  if (DEBUG) {
-    show();
-    Object.assign(window, { loamGpu: { allocations, snapshot } });
-  } else setTimeout(function stalled() {
-    if (stopped || ready || panel.isConnected) return;
+/** Lists the compiles once one has been pending past `STALLED`, unless the session settles first. */
+function stalled(session: Diagnostics) {
+  setTimeout(function check() {
+    if (session !== current || session.stopped || session.ready || screen.showing()) return;
     const now = performance.now();
-    if ([...pending].some(({ since }) => now - since > STALLED)) show();
-    else setTimeout(stalled, 1000);
+    if ([...session.pending].some(({ since }) => now - since > STALLED)) show(session);
+    else setTimeout(check, 1000);
   }, 1000);
-  return root;
 }
 
-let markLoaded!: () => void;
-/** Resolves once the world has loaded, which what compiles behind it waits for. */
-export const whenLoaded = new Promise<void>((resolve) => (markLoaded = resolve));
-
-/** Marks the world loaded: a later loss may reload once again, and the last session's record is read. */
-export function loaded() {
-  ready = true;
-  markLoaded();
-  try {
-    sessionStorage.removeItem(RELOADED);
-  } catch {
-    // Without storage a loss stops on its message
+/** Stops on the screen with what stopped the session, its record and the keys that load the page again. */
+function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostics | undefined) {
+  if (session) session.stopped = true;
+  const reload: screen.Key = { label: 'Reload', press: () => location.reload() };
+  const defaults: screen.Key[] = graphicsChosen() ? [{ label: 'Load with default graphics', press: loadDefaultGraphics }] : [];
+  const record = session ? describe(session) : [navigator.userAgent];
+  if (stopped.why === 'error') {
+    const message = stopped.error instanceof Error ? stopped.error.message : String(stopped.error);
+    return screen.say('Miplands stopped.', [message.slice(0, 400), ...record], [reload, ...(stopped.phase === 'warming' ? defaults : [])]);
   }
-  keepGraphics();
-  store.remove(LAST);
-  if (!DEBUG) panel.remove();
+  if (stopped.why === 'lost') {
+    const { phase } = stopped.signature;
+    return screen.say(
+      phase === 'warming' ? 'The graphics device stopped while building the world.' : 'The graphics device stopped.',
+      [
+        stopped.repeated ? 'It stopped at the same point as the time before.' : `It stopped ${RECOVERIES + 1} times since the page loaded.`,
+        'If it stops again, open the address with ?compile=serial and send a screenshot.',
+        ...record,
+      ],
+      [reload, ...(phase === 'warming' ? defaults : [])],
+    );
+  }
+  if (stopped.why === 'short') return screen.say('Miplands cannot load again here.', [stopped.message, navigator.userAgent], [reload]);
+  if (stopped.why === 'no adapter') return screen.say('The graphics device is gone.', ['The browser offers no WebGPU adapter now.', navigator.userAgent], [reload]);
 }
 
-/** Reloads the page once a tab session, when it shows, after a lost GPU process; false once it has. */
-function reloadOnce() {
-  try {
-    if (sessionStorage.getItem(RELOADED) !== null) return false;
-    sessionStorage.setItem(RELOADED, '1');
-  } catch {
-    return false;
-  }
-  const reloadWhenShown = () => {
-    if (document.hidden) return;
-    document.removeEventListener('visibilitychange', reloadWhenShown);
-    location.reload();
-  };
-  document.addEventListener('visibilitychange', reloadWhenShown);
-  reloadWhenShown();
-  return true;
-}
-
-/**
- * Stops on an error the load or the frames met: a lost GPU process reloads the page once, a load
- * that fails loads it again once with the default graphics, and otherwise the page says what
- * stopped, over the loading screen.
- */
-export function stop(error: unknown) {
-  if (stopped) return;
-  const lost = isGpuLoss(error);
-  const message = error instanceof Error ? error.message : String(error);
-  remember(lost ? 'lost' : 'error', lost ? 'lost' : error instanceof Error ? error.name : 'error', message);
-  stopped = true;
-  if (lost && reloadOnce()) {
-    say('The graphics device stopped. Reloading…', []);
-    return;
-  }
-  if (!lost && !ready && resetGraphics()) {
-    say('Miplands stopped. Reloading with the default graphics…', []);
-    return;
-  }
-  say(lost ? 'The graphics device stopped while building the world.' : 'Miplands stopped.', [
-    ...(!lost && !ready && graphicsWereReset() ? ['the graphics settings were reset, and it still stopped'] : []),
-    lost ? 'Reload to try again. If it stops again, open the address with ?compile=serial and send a screenshot.' : message.slice(0, 400),
-    ...describe(),
-  ]);
-}
-
-/** Short lines for a screenshot: the adapter, the compiles, the browser and how the last session ended. */
-function describe() {
+/** Short lines for a screenshot: the adapter, the compiles, the browser and what the game was doing. */
+function describe(session: Diagnostics) {
+  const { device, pending, finished, created, failed, atLoss, submits, told, doing, verbs, began } = session;
   const now = performance.now();
   const info = device?.adapterInfo;
   const lines = info ? [`GPU: ${[info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ') || 'unnamed'}${off.size ? ` · ?gpu=${[...off].join(',')}` : ''}`] : [];
-  lines.push(`${((now - began) / 1000).toFixed(1)} s · compiled ${finished.length}/${created}${failed ? `, ${failed} failed` : ''}${IN_FLIGHT === 1 ? ' serially' : Number.isFinite(IN_FLIGHT) ? `, ${IN_FLIGHT} at a time` : ''}`);
+  const inFlight = page?.inFlight ?? Number.POSITIVE_INFINITY;
+  lines.push(`${((now - began) / 1000).toFixed(1)} s · compiled ${finished.length}/${created}${failed ? `, ${failed} failed` : ''}${inFlight === 1 ? ' serially' : Number.isFinite(inFlight) ? `, ${inFlight} at a time` : ''}`);
   const open = atLoss ?? [...pending].sort((a, b) => a.since - b.since).map(({ label, since }) => `${label} ${((now - since) / 1000).toFixed(1)} s`);
   lines.push(`${atLoss ? 'pending at the loss' : 'pending'}: ${open.slice(0, 6).join(', ') || 'none'}${open.length > 6 ? ` +${open.length - 6}` : ''}`);
   const slowest = [...finished].sort((a, b) => b.ms - a.ms).slice(0, 5);
   if (slowest.length) lines.push(`slowest: ${slowest.map(({ label, ms }) => `${label} ${(ms / 1000).toFixed(1)} s`).join(', ')}`);
-  if (device) lines.push(`allocated: buffers ${allocations().buffers} MB, textures ${allocations().textures} MB`);
+  const held = session.heldAtLoss ?? allocations(0, session);
+  if (device) lines.push(`allocated${session.heldAtLoss ? ' at the loss' : ''}: buffers ${held.buffers} MB, textures ${held.textures} MB`);
+  const memory = (performance as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
+  const canvas = document.querySelector('canvas');
+  const game = doing?.() ?? {};
+  lines.push(
+    ...[
+      [told.quality !== undefined && `quality ${told.quality}`, canvas && `${canvas.width}×${canvas.height}`, memory && `heap ${Math.round(memory.usedJSHeapSize / 1e6)}/${Math.round(memory.jsHeapSizeLimit / 1e6)} MB`],
+      [game.place, game.moving, game.scale && `drawn ${game.scale}`],
+      [game.frames && `frames ${game.frames} ms`],
+      [verbs.length && `verbs ${verbs.join(', ')}`],
+      [game.streaming && `streaming ${game.streaming}`, game.busy],
+      [device && `submitted ${submits.made}, done ${submits.done}${submits.doneAt ? ` ${((now - submits.doneAt) / 1000).toFixed(1)} s ago` : ''}`],
+      [device && bursts(session).length && `bursts ${bursts(session).join(', ')}`],
+    ]
+      .map((parts) => parts.filter(Boolean).join(' · '))
+      .filter(Boolean),
+  );
   lines.push(navigator.userAgent);
-  if (last) lines.push('', ...lastDetails(last));
   return lines;
 }
 
 /** The pipeline waited on longest, or the last one finished, as the panel's heading names it. */
-function waitedOn() {
+function waitedOn({ pending, finished, created }: Diagnostics) {
   const now = performance.now();
   const oldest = [...pending].sort((a, b) => a.since - b.since)[0];
   if (oldest) return `Compiling ${oldest.label} · ${((now - oldest.since) / 1000).toFixed(1)} s (${finished.length}/${created})`;
   return `Compiled ${finished.length}/${created}${finished.length ? ` · last ${finished.at(-1)!.label}` : ''}`;
 }
 
-/** The panel over the loading screen, small, at its bottom, which a tap hides while it only lists. */
-const panel = document.createElement('div');
-panel.style.cssText =
-  'position:fixed;left:0;right:0;bottom:0;z-index:100;padding:10px 14px calc(10px + env(safe-area-inset-bottom));' +
-  'background:rgba(8,10,14,.88);color:#dfe6ee;font:12px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;pointer-events:auto';
-const heading = document.createElement('b');
-heading.style.cssText = 'display:block;font:600 16px/1.35 system-ui,sans-serif;margin-bottom:6px;color:#fff';
-const body = document.createElement('div');
-panel.append(heading, body);
-panel.addEventListener('pointerdown', (event) => {
-  event.stopPropagation();
-  if (!stopped) panel.remove();
-});
-
-function show() {
-  if (!panel.isConnected) document.body.append(panel);
+/** Lists the session's compiles over the loading screen, four times a second, until it stops or a tap hides them. */
+function show(session: Diagnostics) {
   const update = () => {
-    if (stopped || !panel.isConnected) return;
-    heading.textContent = waitedOn();
-    body.textContent = describe().join('\n');
-    setTimeout(update, 250);
+    if (session.stopped) return;
+    screen.list(waitedOn(session), describe(session));
+    setTimeout(() => screen.showing() && update(), 250);
   };
   update();
 }
 
-function say(title: string, lines: string[]) {
-  heading.textContent = title;
-  body.textContent = lines.join('\n');
-  // A stop fills the screen, its words in the middle
-  panel.style.top = '0';
-  panel.style.display = 'flex';
-  panel.style.flexDirection = 'column';
-  panel.style.justifyContent = 'center';
-  panel.style.overflow = 'auto';
-  if (!panel.isConnected) document.body.append(panel);
-}

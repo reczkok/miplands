@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { Mode } from '../src/blocks.ts';
 import { Kind, VOLUME } from '../src/cells.ts';
+import { recordIn } from '../src/pools.ts';
 import { MARGIN } from '../src/terrain.ts';
 import { landed } from './shoot.ts';
 
@@ -197,10 +198,11 @@ it('keeps the water standing on a deck as the window leaves it and comes back', 
         }
         continue;
       }
-      const block = words[loam.terrain.claimedOf(Math.floor(cx / 16), Math.floor(cz / 16))]!;
-      const entry = words[block + 1 + (cz & 15) * 16 + (cx & 15)]!;
-      for (let k = 0; k < ((entry >>> 12) & 0x3f); k++) {
-        const record = block + 1 + 256 + ((entry & 0xfff) + k) * 12;
+      const slot = loam.terrain.claimedOf(Math.floor(cx / 16), Math.floor(cz / 16));
+      const column = (cz & 15) * 16 + (cx & 15);
+      for (let k = 0; ; k++) {
+        const record = recordIn(words, slot, column, k);
+        if (record === undefined) break;
         if ((words[record]! & 0xffff) !== deck + 1) continue;
         bits[0] = words[record + 1]!;
         far += float[0]!;

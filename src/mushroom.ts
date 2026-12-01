@@ -4,6 +4,7 @@ import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { WIND } from './air.ts';
 import type { Boxes } from './boxes.ts';
 import { CUBE, lightWith, marchOf } from './clouds.ts';
+import type { Row } from './rows.ts';
 
 /**
  * The mushroom a big charge raises, heaped from the clouds' 16-cell cubes and lit as they are: a
@@ -99,8 +100,8 @@ const fireOf = (heat: number) => {
   return fire * (heat * heat * 60 + heat * 2.5);
 };
 
-/** Creates the mushroom: `burst` raises one, `record` heaps its cubes for the frame, and `renderer` draws them. */
-export function create(root: TgpuRoot, { pool, box }: Boxes) {
+/** Creates the mushroom: `burst` raises one, `record` heaps its cubes for the frame once `heavy` is ready, and `renderer` draws them. */
+export function create(root: TgpuRoot, { pool, box }: Boxes, heavy: Row) {
   const shape = root.createUniform(Shape);
   /** Each cube's share of cloud and its heat. */
   const volume = root.createTexture({ size: [N, LAYERS, N], dimension: '3d', format: 'rgba8unorm' }).$usage('storage', 'sampled');
@@ -266,7 +267,6 @@ export function create(root: TgpuRoot, { pool, box }: Boxes) {
 
   let now = 0;
   let burst: { origin: readonly number[]; scale: number; at: number } | undefined;
-  let compiled = false;
   /** Whether the renderer has culled every cube since the last mushroom went. */
   let empty = false;
 
@@ -287,7 +287,7 @@ export function create(root: TgpuRoot, { pool, box }: Boxes) {
     record(frame: Frame, eye: readonly number[]) {
       now += frame.dt;
       const t = burst ? now - burst.at : -1;
-      const alive = compiled && burst !== undefined && t >= 0 && t <= lastsOf(burst.scale);
+      const alive = heavy.ready && burst !== undefined && t >= 0 && t <= lastsOf(burst.scale);
       if (!alive) {
         if (empty) return;
         root.unwrap(frame.encoder).clearBuffer(root.unwrap(listed));
@@ -338,10 +338,7 @@ export function create(root: TgpuRoot, { pool, box }: Boxes) {
       pass.end();
     },
 
-    initAsync: () =>
-      Promise.all([fill.initAsync?.(), gather.initAsync?.()]).then(() => {
-        compiled = true;
-      }),
+    initAsync: () => Promise.all([fill.initAsync?.(), gather.initAsync?.()]),
 
     destroy() {
       set.destroy();

@@ -1,6 +1,7 @@
 import { offscreenSurface, recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
 import { createScene } from '../src/scene.ts';
+import { settled } from '../src/rows.ts';
 
 /**
  * The generator's heavy functions, by name and the start of their WGSL parameters, as other
@@ -73,7 +74,7 @@ it('calls the generator once in each kernel', async () => {
   };
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
   const loam = await createScene(root, surface);
-  await loam.later;
+  await settled(loam.rows);
 
   const copies = Object.fromEntries(
     Object.entries(kernels)
@@ -96,6 +97,7 @@ it('calls the generator once in each kernel', async () => {
     listWoods: trees,
     fillVolume: trees,
     scrollVolume: trees,
+    seaRing: column,
   });
   // Each Perlin sample writes out one lattice gradient, its hashing and its random generator's
   // steps, where `perlin2d.sample` wrote four: a sample more in the ground adds one to each kernel
@@ -112,6 +114,7 @@ it('calls the generator once in each kernel', async () => {
     listWoods: 101,
     fillVolume: 101,
     scrollVolume: 101,
+    seaRing: 216,
   });
   loam.destroy();
   surface.destroy();

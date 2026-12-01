@@ -38,8 +38,10 @@ import { surfaceOf, wetOf } from './land.ts';
 import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
+import { row, type Rows } from './rows.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, CEILING, Kind, laidOf, NEAR, SEA, welling, woody } from './cells.ts';
+import { barky, CEILING, HEIGHT_MASK, Kind, KIND_MASK, KIND_SHIFT, laidOf, LEVEL, NEAR, SEA, VOLUME, welling, woody } from './cells.ts';
+import * as ghostOf from './ghost.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
 import * as sheetOf from './sheet.ts';
@@ -256,8 +258,8 @@ export interface Options {
   /** Tells the player something, as a line on the screen. Default nothing. */
   readonly tell?: (words: string) => void;
   /**
-   * What the pipelines the first frames never use wait for before they compile, such as the world
-   * loaded, so they leave the load to itself. Default nothing.
+   * What the rows wait for before they compile what the first frames never use, such as the
+   * session becoming playable, so they leave the load to itself. Default nothing.
    */
   readonly after?: Promise<unknown>;
   readonly stats?: boolean;
@@ -302,12 +304,21 @@ export interface Options {
   readonly pooled?: number;
   /** Plants the recipe bench and starts the player there. */
   readonly treeBench?: boolean;
+  /**
+   * Where the player starts and which way they face, as a world built again after a lost device
+   * keeps it, kept off the ground's top. Default the spawn, or the bench's, on the ground there.
+   */
+  readonly place?: { readonly position: readonly [number, number, number]; readonly yaw: number; readonly pitch: number };
   /** Lights each puff of a big charge's plume once, as at its middle, rather than at every pixel. Default off. */
   readonly flatPuffs?: boolean;
   /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
   readonly aim?: boolean;
   /** Hears how far each stage of the load has come, from 0 to 1, as the loading screen shows it. Default nothing. */
   readonly progress?: (stage: 'trees' | 'shaders', share: number) => void;
+  /** Called once the load's list has started every pipeline its first frames need. */
+  readonly asked?: () => void;
+  /** Called once every pipeline the first frames need has compiled. */
+  readonly compiled?: () => void;
   /**
    * Omits fine twigs and vines or falling leaves. Carrying wood remains visible.
    */
@@ -332,37 +343,29 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     }
     // Molten lava's heat lifts wings hard high over it
-    const ground = blocks.ground(Math.floor(x), Math.floor(z));
     const lava = fluid.depthsAt(x, z);
-    if (lava && lava.lava > LAVA_THERMAL.deep && y - ground < THERMAL.height) {
-      rise = Math.max(rise, LAVA_THERMAL.rise * lava.melt * (1 - (y - ground) / THERMAL.height));
+    if (lava && lava.lava > LAVA_THERMAL.deep && y - lava.ground < THERMAL.height) {
+      rise = Math.max(rise, LAVA_THERMAL.rise * lava.melt * (1 - (y - lava.ground) / THERMAL.height));
     }
     return Math.max(rise, air.updraft(x, y, z));
   };
-  /**
-   * Whether a point is in water: in the window, under the water a column holds and over its ground,
-   * the stretch the water lies on, so a cave under a lake is air and a deck over one is dry, or in
-   * the water of one of its other spaces, as a tunnel flooded under the lake; out of it, in the sea.
-   */
-  const wet = (x: number, y: number, z: number) => {
-    if (fluid.inShelf(x, y, z)) return true;
-    const depths = fluid.depthsAt(x, z);
-    if (!depths) return blocks.wet(x, y, z);
-    const ground = depths.ground ?? blocks.ground(Math.floor(x), Math.floor(z));
-    return depths.water > fluidOf.WET && y >= ground && y < ground + depths.lava + depths.water;
+  /** The water surface over a submerged point, including the sea past the readback. */
+  const waterSurface = (x: number, y: number, z: number) => {
+    const surface = fluid.surfaceAtPoint(x, y, z);
+    if (surface !== undefined) return surface;
+    return blocks.wet(x, y, z) ? LEVEL : null;
   };
-  /**
-   * How fast the water runs at a column, as the probe about the player last read it, and how hard
-   * the falls landing about it pour down.
-   */
-  const current = (x: number, z: number): [number, number, number] | undefined => {
-    const drift = fluid.driftAt(x, z);
+  /** The drift in the player's interval, with any falls landing in the ground interval. */
+  const current = (x: number, y: number, z: number): [number, number, number] | undefined => {
+    const drift = fluid.currentAt(x, y, z);
     if (!drift) return undefined;
     let churn = 0;
-    for (const spot of fluid.churning()) {
-      if (Math.abs(spot.x - x) < POURS.reach && Math.abs(spot.z - z) < POURS.reach) churn = Math.max(churn, spot.churn);
+    if (drift.ground) {
+      for (const spot of fluid.churning()) {
+        if (Math.abs(spot.x - x) < POURS.reach && Math.abs(spot.z - z) < POURS.reach) churn = Math.max(churn, spot.churn);
+      }
     }
-    return [drift[0], -Math.min(POURS.top, churn * POURS.speed), drift[1]];
+    return [drift.x, -Math.min(POURS.top, churn * POURS.speed), drift.z];
   };
   /** The cells, and out of the volume the land up to its height as the levels' maps were last read. */
   const solid = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY));
@@ -375,7 +378,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const player = playerOf.create(
     {
       solid,
-      wet,
+      wet: (x, y, z) => waterSurface(x, y, z) !== null,
+      waterDepth: (x, y, z) => (waterSurface(x, y, z) ?? y) - y,
       current,
       updraft,
       surface: skimmed,
@@ -384,7 +388,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   );
   let editor: ReturnType<typeof editorOf.create> | undefined;
   const benched = options.treeBench;
-  const spawn = benched ? recipesOf.BENCH_SPAWN : SPAWN;
+  const spawn = options.place ?? (benched ? recipesOf.BENCH_SPAWN : SPAWN);
   const planted = benched ? recipesOf.BENCH : [];
   const recipes = recipesOf.create(root, planted, await recipesOf.bake(planted, (share) => options.progress?.('trees', share)));
   const terrain = terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes);
@@ -524,23 +528,55 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const surface = std.max(still, flowing);
     return d.vec2f(std.max(held.x, surface), std.select(d.f32(0), d.f32(1), surface > held.x));
   };
-  /** Falling leaves, made when a preset first asks for them and kept, drawn while `leafy`. */
+  /** Falling leaves, made when a preset first asks for them and kept, drawn while `leafy` once their row is ready. */
   let leafy = !options.without?.includes('leaves');
   let leaves = leafy ? leavesOf.create(root, view, faces, terrain, time, restAt) : undefined;
-  /** The leaves a later preset asked for, compiling. */
-  let growing: Promise<void> | undefined;
   const stilts = stiltsOf.create({ landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt }, (x, y, z, size) =>
     bodies.ripple(x, y, z, size),
   );
   const bodies = bodiesOf.create(root, stilts);
   const wisps = wispsOf.create(root, terrain);
+  // The ghost reads the volume and, past it, level 0's map, then coarser ones, as the blocks and `landAt` do
+  const volumeRead = terrain.volume.as('readonly');
+  const mapsRead = terrain.maps.as('readonly');
+  const ground: ghostOf.Ground = {
+    origin: () => {
+      'use gpu';
+      const origin = volumeRead.$.origin;
+      return d.vec3i(origin.x, origin.z, origin.y);
+    },
+    voxel: (local) => {
+      'use gpu';
+      const cell = d.u32(local.x + VOLUME * (local.z + VOLUME * local.y));
+      return (volumeRead.$.voxels[cell >>> 2] >>> ((cell & 3) * 8)) & 0xff;
+    },
+    top: (xz) => {
+      'use gpu';
+      for (let level = d.u32(0); level < terrainOf.LEVELS; level++) {
+        const cell = std.bitShiftRight(xz - terrain.where.$.levels[level].xy, d.vec2u(level));
+        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(terrainOf.SPAN)))) return d.i32(mapsRead.$[(level * terrainOf.SPAN + d.u32(cell.y)) * terrainOf.SPAN + d.u32(cell.x)] & HEIGHT_MASK);
+      }
+      return d.i32(ghostOf.NONE);
+    },
+    // The kind of the land's top from level 2 out, as `terrain.surfaceAt` reads it
+    surface: (xz) => {
+      'use gpu';
+      for (let level = d.u32(2); level < terrainOf.LEVELS; level++) {
+        const cell = std.bitShiftRight(xz - terrain.where.$.levels[level].xy, d.vec2u(level));
+        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(terrainOf.SPAN)))) return d.i32((mapsRead.$[(level * terrainOf.SPAN + d.u32(cell.y)) * terrainOf.SPAN + d.u32(cell.x)] >>> KIND_SHIFT) & KIND_MASK);
+      }
+      return d.i32(-1);
+    },
+    space: fluid.spaceAt,
+  };
   const brushes = brushesOf.create(root, {
+    ground,
     blocks,
     solid,
     kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
     waterAt: fluid.waterAt,
     stream: fluid.stream,
-    clear: (x, y, z) => player.overlaps(x, y, z),
+    player: () => player.cells,
     refused,
     changed: putOutTaken,
     // The volume here follows the bricks put back from a volume the GPU copies out anew
@@ -696,8 +732,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let shells: passes.Drawn | undefined;
   let mushroom: passes.Drawn | undefined;
   let fallen = leaves && aloft.add(leaves.drawing);
+  /** What the first frames do without, each compiled behind them once the rows may start. */
+  const rows: Rows = {
+    edits: terrain.rows.edits!,
+    tiles: terrain.rows.tiles,
+    heavy: effects.rows.heavy,
+    preview: row('brush preview'),
+    // The leaves the load compiled are ready with it; those a later preset asks for compile then
+    leaves: row('leaves', { ready: leaves !== undefined }),
+    look: row('plume look'),
+  };
   const sort = () => {
-    const shown = leafy && fallen ? [...floating, fallen] : floating;
+    const shown = leafy && fallen && rows.leaves.ready ? [...floating, fallen] : floating;
     return [shown, shells && mushroom ? [...shown, shells, mushroom] : shown] as const;
   };
   let [airborne, heavyAirborne] = sort();
@@ -776,10 +822,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     settings: { vignette: 0.22, glowIntensity: 0.1 },
   });
 
+  // The list starts its items in order, so this last one starts once every other has started
+  const asked = { initAsync: async () => options.asked?.() };
   const compiling = options.stats ? performance.now() : 0;
-  await pipelines.compile([...(banks ? [banks] : []), terrain, fluid, falls, caustics, stands, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, plumeDepth, plumePass, plumeOver, aa, glow, adapted, final, overlay], {
+  await pipelines.compile([...(banks ? [banks] : []), terrain, fluid, falls, caustics, stands, sea, faces, grass, shadow, sheet, day, effects, motes, ...(leaves ? [leaves] : []), nearest, fades, scene, ...(fadeProbe ? [fadeProbe] : []), boxed, over, level, aloft, smoke, plumeDepth, plumePass, plumeOver, aa, glow, adapted, final, overlay, asked], {
     onProgress: (share) => options.progress?.('shaders', share),
   });
+  options.compiled?.();
   const compiled = options.stats ? performance.now() - compiling : 0;
 
   // What the first frames never draw or dispatch compiles behind them, the editor's laying first:
@@ -787,31 +836,23 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   plumes[Number(flatPuffs)] = plumePass.add(effects.plumes[Number(flatPuffs)]);
   const smoked = [smoke.add(effects.dust)];
   let plume = plumes[Number(flatPuffs)]!;
+  /** The plume's look the load compiled; the other is the look row's. */
+  const loadedLook = Number(flatPuffs);
   shells = aloft.add(effects.shells);
   mushroom = aloft.add(effects.mushroom.renderer);
   [airborne, heavyAirborne] = sort();
   const ring = overlay.add(brushes.drawing);
   const ghost = overlay.add(brushes.ghost);
-  const ringed = [...rushing, ghost, ring];
-  let ringReady = false;
-  /** A compile behind the frames that failed, which the next frame throws. */
-  let failedLater: unknown;
-  const later = Promise.resolve(options.after)
-    .then(() =>
-      Promise.all([
-        terrain.later(),
-        effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid]),
-        Promise.all([ring.initAsync(), ghost.initAsync()]).then(() => {
-          ringReady = true;
-        }),
-      ]),
-    )
-    .then(
-    () => undefined,
-    (error: unknown) => {
-      failedLater = error;
-    },
-  );
+  // Brush mode draws the ring, and the ghost under it while it shows
+  const ringed = [...rushing, ring];
+  const ghosted = [...rushing, ghost, ring];
+  /** Resolves once the rows may compile, as the session says. */
+  const gate = Promise.resolve(options.after);
+  void gate.then(() => {
+    void terrain.later();
+    void effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid]);
+    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync()]));
+  });
 
   player.position.splice(0, 3, ...spawn.position);
   player.face(spawn.yaw, spawn.pitch);
@@ -826,7 +867,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let bobbing = options.bob ?? true;
   const hastened = (frame: Frame): Frame => (pace === 1 ? frame : Object.create(frame, { dt: { value: frame.dt * pace } }));
   let levels = false;
-  let started = false;
+  /** Whether the player stands where the first ready frame put them: on the ground under the spawn, or at the place given. */
+  let started = options.place !== undefined;
   /** Whether the next frame lists every ring's faces and the far water again whole, as a probe of stale lists asks. */
   let relisting = false;
   /** Lamps' lights, by their cell. */
@@ -1091,9 +1133,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         continue;
       }
       const share = Math.min(1, pool.columns / POOL_LIGHT.full);
-      const [x, z] = [Math.floor(pool.x), Math.floor(pool.z)];
       const light = {
-        position: [pool.x, blocks.ground(x, z) + (fluid.depthsAt(x, z)?.lava ?? 0) + POOL_LIGHT.height, pool.z] as [number, number, number],
+        position: [pool.x, pool.y + POOL_LIGHT.height, pool.z] as [number, number, number],
         color: [1, 0.36, 0.06] as [number, number, number],
         intensity: POOL_LIGHT.intensity * share,
         range: POOL_LIGHT.reach * (1 + 2 * Math.sqrt(share)),
@@ -1124,11 +1165,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
    */
   function sprayOverFalls(dt: number, eye: readonly number[]) {
     const churning = fluid.churning();
-    for (const { x, z, churn } of churning) {
+    for (const { x, z, churn, surface } of churning) {
       if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
       const strength = Math.min(1, churn / SPRAY.full);
       const [cx, cz] = [Math.floor(x), Math.floor(z)];
-      const foot = [x, blocks.ground(cx, cz) + (fluid.waterAt(x, z) ?? 0), z];
+      const foot = [x, surface, z];
       motes.fall(foot, strength, dt, awayFrom(cx, Math.floor(foot[1]!) + 2, cz));
       let crowd = 0;
       for (const other of churning) if (Math.abs(other.x - x) <= SPRAY.crowd && Math.abs(other.z - z) <= SPRAY.crowd) crowd++;
@@ -1148,9 +1189,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const down = Math.max(0, -was.rising);
     const slide = Math.hypot(x - was.x, z - was.z) / Math.max(dt, 1e-4);
     if (player.swimming && !was.swimming) {
-      // The sea's water lies outside the fluid's: its surface is the sea's
-      const surface = Math.max(ground + (fluid.waterAt(x, z) ?? 0), ground < SEA ? SEA : -Infinity);
-      motes.splash([x, surface, z], down);
+      const surface = waterSurface(x, y, z);
+      if (surface !== null) motes.splash([x, surface, z], down);
     } else if (player.grounded && !was.grounded && !player.swimming) {
       motes.landed([x, y, z], was.gliding ? Math.max(down, slide) : down, kind);
     } else if (!player.grounded && was.grounded && feet.rising > 0) {
@@ -1252,14 +1292,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     for (const [x, y, z] of warm.values()) if (blocks.get(x, y, z) !== Kind.lamp) shine(x, y, z, Kind.air);
   }
 
+  const editHasRoom = () => terrain.roomy && fluid.roomy;
+
   /** Whether the player may not change the land yet, or the water store is too full for it, telling them so. */
   function refused() {
     // Until laying compiles an edit would reach the volume alone, under the maps' land as it was
-    if (!terrain.laying) {
+    if (!rows.edits.ready) {
       options.tell?.('The land is still getting ready');
       return true;
     }
-    if (terrain.roomy && fluid.roomy) return false;
+    if (editHasRoom()) return false;
     options.tell?.('The water store is full: the land takes no more changes');
     return true;
   }
@@ -1280,9 +1322,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   /**
-   * Keeps each spring and drain pouring while its block stands, near or far: a pour that ended or
-   * was dropped starts again, and a block a dig, a shape or an undo took ends its pour. It looks
-   * over them twice a second.
+   * Checks springs and drains twice a second. A standing block can wait for its bed and start
+   * another pour after one ends. Digging out or undoing the block ends the pour.
    */
   function tend(dt: number) {
     if (wells.size === 0 || (tended += dt) < WELLS.every) return;
@@ -1317,7 +1358,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   function recordFrame(frame: Frame) {
-    if (failedLater !== undefined) throw failedLater;
     // Flight needs only the terrain's read-back land, not the blocks
     if (!blocks.ready && player.flying) player.update(frame.dt);
     if (blocks.ready) {
@@ -1449,7 +1489,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     birds.update(frame.dt, eye[0], eye[2]);
     effects.record(frame, player.position, eye, dark);
     motes.record(frame);
-    if (leafy) leaves?.record(frame);
+    if (leafy && rows.leaves.ready) leaves?.record(frame);
     day.update(frozen.hour ? paused(frame) : hastened(frame));
     if (--canopyIn <= 0) {
       canopyIn = CANOPY.every;
@@ -1475,7 +1515,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     sprayOverFalls(frame.dt, eye);
     lamps.flush();
-    blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, frame.dt * 100)));
+    // A queued stamp or restore may outlive the room available when it was asked for.
+    if (blocks.working && terrain.roomy) {
+      blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, frame.dt * 100)));
+    }
     // A volume that moved holds more of the big craters, whose trees are swept again
     if (blocks.adopted !== adopted) {
       adopted = blocks.adopted;
@@ -1499,7 +1542,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       strips = new Uint32Array(terrainOf.LEVELS).fill(2 ** (terrainOf.SPAN / terrainOf.STRIP) - 1);
     }
     if (moved || stale || scrolled) streamed = { at: performance.now(), moved, stale, scrolled };
-    fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[2]!, (wet & 0b10) !== 0);
+    fluid.record(frozen.water ? paused(frame) : frame, told, player.position[0]!, player.position[1]!, player.position[2]!);
     faces.record(frame, stale, scrolled, wet, eye[0], eye[1], eye[2], touched);
     caustics.record(frame);
     stands.record(frame, eye[0], eye[2]);
@@ -1531,7 +1574,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     glow.record(frame);
     adapted.record(frame);
     final.record(frame, surface.view(frame));
-    overlay.record(frame, brushes.on && ringReady ? ringed : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
+    if (brushes.on && rows.preview.ready) brushes.record(frame);
+    overlay.record(frame, brushes.on && rows.preview.ready ? (brushes.ghostShows ? ghosted : ringed) : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
     if (budget) timing?.capture(frame);
   }
 
@@ -1551,7 +1595,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     effects,
     day,
     wisps,
-    put,
+    put(x: number, y: number, z: number, kind: number) {
+      if (editHasRoom()) put(x, y, z, kind);
+      else options.tell?.('The water store is full: the land takes no more changes');
+    },
     /** The low cloud, when it drifts over the land. */
     banks,
     /** Brush mode's tools, which index.ts drives. */
@@ -1709,16 +1756,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       choose();
       showing.twigs = preset.without?.includes('twigs') ? 0 : 1;
       leafy = !preset.without?.includes('leaves');
-      // The frames record and draw the leaves only once they are kept here, after they compiled
+      // The frames record and draw the leaves only once their row is ready; the scene owns them from now
       if (leafy && !leaves) {
-        growing ??= (async () => {
-          const made = leavesOf.create(root, view, faces, terrain, time, restAt);
-          const drawn = aloft.add(made.drawing);
-          await pipelines.compile([made, aloft]);
-          [leaves, fallen] = [made, drawn];
-        })();
-        await growing;
+        leaves = leavesOf.create(root, view, faces, terrain, time, restAt);
+        fallen = aloft.add(leaves.drawing);
       }
+      const made = leaves;
+      if (leafy && made) await rows.leaves.start(() => gate.then(() => pipelines.compile([made, aloft])));
       [airborne, heavyAirborne] = sort();
     },
 
@@ -1736,15 +1780,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       timeBudget();
     },
 
-    /** Lights each puff of a big charge's plume once, or at every pixel, compiling the other the first time. */
+    /** Lights each puff of a big charge's plume once, or at every pixel, compiling the other look the first time; a look that fails keeps the loaded one. */
     async setFlatPuffs(flat: boolean) {
       flatPuffs = flat;
       const at = Number(flat);
-      if (!plumes[at]) {
-        plumes[at] = plumePass.add(effects.plumes[at]!);
-        await plumes[at].initAsync();
+      if (at !== loadedLook) {
+        const other = (plumes[at] ??= plumePass.add(effects.plumes[at]!));
+        await rows.look.start(() => gate.then(() => other.initAsync()));
       }
-      if (flatPuffs === flat) plume = plumes[at]!;
+      if (flatPuffs === flat && (at === loadedLook || rows.look.ready)) plume = plumes[at]!;
     },
 
     /** Turns TAA off or on again, and says which. */
@@ -1765,8 +1809,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
 
     /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
-    /** Resolves once what compiles behind the first frames has: edits lay, blasts smoke and the brushes' ring shows. */
-    later,
+    /** What compiles behind the first frames, each its own row: edits lay, blasts smoke and the brushes' ring shows. */
+    rows,
     /** The terrain's last streaming and the work still going on, as short words for a record. */
     doing: () => ({
       streaming: `moved ${streamed.moved.toString(2)}, stale ${streamed.stale.toString(2)}, scrolled ${streamed.scrolled} ${((performance.now() - streamed.at) / 1000).toFixed(1)} s ago`,
@@ -1809,7 +1853,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : recordFrame,
 
     destroy() {
-      for (const made of [banks, timing, glow, adapted, aa, level, over, boxed, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, boxes, effects, motes, leaves, lamps, faces, sea, caustics, stands, falls, fluid, terrain, recipes, gradients]) {
+      for (const made of [banks, timing, glow, adapted, aa, level, over, boxed, aloft, smoke, plumeDepth, plumePass, plumeOver, overlay, fadeProbe, scene, fades, nearest, screen, day, sheet, shadow, bodies, wisps, birds, boxes, effects, motes, leaves, lamps, faces, sea, caustics, stands, falls, fluid, terrain, recipes, gradients, brushes, grass]) {
         made?.destroy();
       }
     },

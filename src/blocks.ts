@@ -287,6 +287,10 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     roof,
     /** The land's height at any column, as the levels' maps were last read. */
     top: landAt,
+    /** The volume's least corner, `x, y, z`: its corner column and its floor. */
+    get corner() {
+      return [cornerX, floor, cornerZ] as const;
+    },
     /** How many volumes the blocks took from the GPU, which a change to says the volume moved. */
     get adopted() {
       return adopted;

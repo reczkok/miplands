@@ -1,14 +1,16 @@
 import { brackenPictures } from './bracken.ts';
 import * as web from '@typegpu/kit/web';
+import type { TgpuRoot } from 'typegpu';
 import { Kind, laidOf } from './cells.ts';
 import * as hintsOf from './hints.ts';
 import * as gpu from './gpu.ts';
 import * as optionsOf from './options.ts';
 import { VIEW, VIEWS, WATER, WATER_STEPS } from './reach.ts';
+import * as rowsOf from './rows.ts';
 import { KINDS, patterns } from './cubes.ts';
-import { loading, type Stacked } from './loading.ts';
+import { loading, negotiated } from './loading.ts';
 import { paced } from './pace.ts';
-import { createScene, QUALITY } from './scene.ts';
+import { createScene, type Loam, QUALITY } from './scene.ts';
 import * as sessionOf from './session.ts';
 import { BRUSH_NAMES, inverseOf, toolOf } from './tools.ts';
 import * as touchOf from './touch.ts';
@@ -20,12 +22,21 @@ const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight
 const canvas = document.querySelector('canvas')!;
 const readout = document.querySelector<HTMLElement>('#readout')!;
 const query = new URLSearchParams(location.search);
-loading.stage('trees');
-/** The device, asked for while the patterns load, its loss watched from now. */
-const rooted = gpu.requestRoot(['indirect-first-instance', 'timestamp-query']).catch((error: unknown) => {
-  gpu.stop(error);
-  throw error;
-});
+// The loading cover lands a block for each compile
+gpu.observeCompiles({ ask: (entry) => loading.ask(entry), start: (entry) => loading.start(entry), settle: (entry) => loading.settle(entry) });
+/** Resolves once the page's side below is made, which each generation's world is built after. */
+let made!: () => void;
+const prepared = new Promise<void>((resolve) => (made = resolve));
+// The first device is asked for while the patterns load; a lost one builds the world again under a new cover, and a stop takes the cover away
+gpu.begin(
+  negotiated(),
+  ['indirect-first-instance', 'timestamp-query'],
+  async (root, generation) => {
+    await prepared;
+    return host(root, generation);
+  },
+  { recovering: () => loading.show('The graphics device stopped. Building the world again…'), stopped: () => loading.stop() },
+);
 /** Whether the page runs from the home screen, which fills the screen without asking. */
 const installed = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
 /**
@@ -64,7 +75,8 @@ const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
 };
 const settings = optionsOf.load(fixed);
-gpu.tell({ quality: settings.quality, view: VIEW, water: WATER, budget: settings.budget, world: settings.world });
+// The settings show the reach the page runs at, which the adapter's limits may have lowered from the saved
+Object.assign(settings, { view: VIEW, water: WATER });
 let fps = settings.fps;
 /** How many times smaller per side the world is drawn than shown. */
 const smallerOf = (preset: (typeof QUALITY)[keyof typeof QUALITY]) => preset.upscale / ('share' in preset ? preset.share : 1);
@@ -107,7 +119,7 @@ let hints = hintsOf.create(
 const used = (verb: hintsOf.Verb) => hints.use(verb);
 /** The keys that do a verb the hints teach. */
 const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'water', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
-/** Choosing a block, which a tapped cube does as keys 1 to 9 do; the scene sets it once attached. */
+/** Choosing a block, which a picked cube does as keys 1 to 9 do; the scene sets it once attached. */
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
 let resume = () => {};
@@ -121,6 +133,8 @@ let pick = (_brush: string) => {};
 let upright = () => false;
 /** Sets flight's pace, which a thumb slides; the scene sets it once attached. */
 let pace = (_pace: number) => {};
+/** Does what a key does, as More's items ask, once attached. */
+let run = (_code: string, _shift: boolean) => {};
 /** The last wheel event, as `?wheel` tells it in the readout. */
 let wheeled = '';
 /** Writes the frames a second the game draws on the settings' pages, once they are made. */
@@ -129,20 +143,20 @@ let rate = (_fps: number) => {};
 let timed = { frames: 0, seconds: 0 };
 /** The last frames' times in milliseconds, for a record of a lost device. */
 const lately: number[] = [];
-const ui = uiOf.create(patterned, {
+const ui = uiOf.create({
   choose: (kind) => choose(kind),
   pick: (brush) => pick(brush),
   pace: (to) => pace(to),
+  run: (code, shift) => run(code, shift),
   opened: () => release(),
-  // A click, a tap or H that closes the book is a gesture that may take the pointer back; Esc is not one
+  // A click, a tap or H that closes the book or More is a gesture that may take the pointer back; Esc is not one
   closed: (gesture) => gesture && resume(),
 });
 ui.select(Kind.soil);
 /** The hours of the evening, when skipping to the morning is offered. */
 const DUSK = [18, 20.5] as const;
 /** Goes into the world from the loading screen, once attached. */
-let enter: ((stacked: Stacked[], kind: number) => void) | undefined;
-let readied = false;
+let enter: (() => void) | undefined;
 /** Whether play is by touch, the thumbs' controls then, and whether the view is in play. */
 let touching = false;
 let thumbs: ReturnType<typeof touchOf.create> | undefined;
@@ -162,489 +176,564 @@ let said = { words: '', until: 0 };
 const turns = wheelOf.create();
 const sizings = wheelOf.create();
 const strengths = wheelOf.create();
+/** The world in play, while one is attached, which the settings change. */
+let world: Loam | undefined;
+/**
+ * What a world built again after a lost device keeps of the last: where the player stood and
+ * faced, how they moved, the hour and its pace, the block and the brush in hand. The water starts
+ * fresh. Block edits come back once dive ②'s edit journal lands: its replay into the new world
+ * belongs beside where this is restored, in `attach`.
+ */
+let kept:
+  | {
+      readonly place: { readonly position: readonly [number, number, number]; readonly yaw: number; readonly pitch: number };
+      readonly flying: boolean;
+      readonly pace: number;
+      readonly hour: number;
+      readonly hastened: number;
+      readonly kind: number;
+      readonly brush: { readonly on: boolean; readonly name: string; readonly radius: number; readonly strength: number };
+    }
+  | undefined;
 
-web.host(
-  createScene,
-  { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', bob: settings.bob, after: gpu.whenLoaded, tell: (words: string) => ui.tell(words), progress: (stage, share) => loading.stage(stage, share) },
-  {
-    canvas,
-    schedule: paced(() => fps),
-    root: await rooted,
-    size: profiling ? { width: profiledWidth, height: profiledHeight } : undefined,
-
-    attach(stage) {
-      const { scene } = stage;
-      if (load) load.scene = performance.now();
-      const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
-      session = recorder;
-      Object.assign(window, { loam: stage });
-      if (profiling && watching && timing) {
-        Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
-      }
-      const abort = new AbortController();
-      const listen = { signal: abort.signal };
-      const locked = () => document.pointerLockElement === canvas;
-      /** Whether the keys act: the pointer locked at a desk, or always once touched. */
-      const live = () => locked() || touching;
-
-      const { brushes, player } = scene;
-      gpu.watchGame(() => {
-        const { budgeted } = scene.stats();
-        return {
-          place: player.position.map(Math.round).join(', '),
-          moving: player.flying ? `flying at pace ${player.pace}, ${Math.round(player.speed)} cells/s` : player.gliding ? 'gliding' : player.swimming ? 'swimming' : 'on foot',
-          scale: budgeted === undefined ? undefined : `${Math.round(budgeted * 100)}%`,
-          frames: lately.join(' '),
-          ...scene.doing(),
-        };
-      });
-      const lift = () => {
-        if (!brushes.stroking) return;
-        recorder.act('lift');
-        brushes.lift();
-      };
-      // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
-      scene.pace = Number(query.get('speed') ?? 1) || 1;
-      /** A brush's name as the HUD says it. */
-      const named = (brush: string) => `${toolOf(brush).name} brush`;
-      /** Names the tool in hand over the bar. */
-      held = () => ui.tool(brushes.on ? brushes.brush : undefined, brushes.on ? resultOf() : '');
-      pick = (brush) => {
-        if (!brushes.on || brushes.brush === brush) return;
-        lift();
-        ui.tell(named(brushes.choose(brush)));
-        held();
-      };
-      /** What the fill would do where the eye lands, in words; for the other brushes their size, and the strength of those it changes. */
-      const resultOf = () => {
-        if (brushes.brush !== 'fill') return `size ${Math.round(brushes.radius)} · strength ${Math.round(brushes.strength * 100)}%`;
-        const { found, level, columns } = brushes.aimed;
-        if (!found) return 'No land in reach';
-        return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : 'Water spills here. Aim lower.';
-      };
-      const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
-        KeyF: ['toggleFlying', () => player.toggleFlying()],
-        KeyT: ['skip', () => ui.tell(scene.day.skip())],
-        KeyG: ['throwCharge', () => scene.throwCharge()],
-        KeyB: ['setCharge', () => scene.setCharge()],
-        KeyM: ['throwBig', () => scene.throwBig()],
-        KeyQ: ['raise', () => scene.raise()],
-        KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn ${Math.round(100 / upscale)}%`)],
-        KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
-        KeyL: ['toggleLevels', () => scene.toggleLevels()],
-        KeyN: ['freezeWater', () => ui.tell(scene.freezeWater() ? 'Water still' : 'Water runs')],
-        KeyJ: ['freezeHour', () => ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs')],
-        Tab: ['toggleBrushes', () => {
-          lift();
-          ui.tell(brushes.toggle() ? named(brushes.brush) : 'Blocks');
-          held();
-        }],
-      };
-      pace = (to) => {
-        player.setPace(to);
-        used('speed');
-      };
-      choose = (kind) => {
-        recorder.act('select', kind);
-        scene.select(kind);
-        ui.select(kind);
-      };
-      /** Digs, or places with `inverse`, or starts a brush stroke, the brush's second with `inverse`; false for a stroke, which a held press does not repeat. */
-      const use = (inverse: boolean) => {
-        if (brushes.on) {
-          gpu.did('brush');
-          brushes.press(inverseOf(brushes.brush, inverse));
-          return false;
-        }
-        gpu.did(inverse ? 'place' : 'dig');
-        recorder.act(inverse ? 'place' : 'dig');
-        // Only a dig or a place at a cell in reach counts as tried
-        const reached = player.aim.found;
-        if (inverse) scene.place();
-        else scene.dig();
-        if (reached) used(inverse ? 'place' : 'dig');
-        return true;
-      };
-      /** What a key does as it goes down, from the keyboard or a thumb. */
-      const press = (code: string, shift = false) => {
-        // - and = slow and speed flight
-        if ((code === 'Minus' || code === 'Equal') && player.flying) pace(player.pace + (code === 'Equal' ? 1 : -1));
-        if (code === 'BracketLeft' || code === 'BracketRight') {
-          scene.pace = Math.min(64, scene.pace * (code === 'BracketRight' ? 2 : 0.5));
-          return ui.tell(scene.pace === 1 ? 'Time at its own pace' : `Time ×${scene.pace}`);
-        }
-        const command = actions[code];
-        if (command) {
-          const [act, run] = command;
-          recorder.act(act);
-          gpu.did(act);
-          run();
-        }
-        const verb = VERBS[code];
-        if (verb && (verb !== 'brushes' || brushes.on)) used(verb);
-        // R takes the water brush, and from it the fill
-        if (code === 'KeyR') {
-          lift();
-          if (!brushes.on) {
-            recorder.act('toggleBrushes');
-            brushes.toggle();
-          }
-          ui.tell(named(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water')));
-          held();
-        }
-        // Comma and Period size the brush; with Shift they set its strength, Comma going round from the weakest to full
-        if (brushes.on && (code === 'Comma' || code === 'Period')) {
-          brushes.turn(code === 'Period' ? 1 : -1, shift ? 'strength' : 'radius', shift && code === 'Comma');
-          held();
-        }
-        if (brushes.on && code === 'KeyX') {
-          lift();
-          ui.tell(named(brushes.cycle()));
-          held();
-        }
-        // Undo takes back land strokes only, and says so, never a pour
-        if (brushes.on && code === 'KeyZ') {
-          lift();
-          recorder.act(shift ? 'redo' : 'undo');
-          const done = shift ? brushes.redo() : brushes.undo();
-          ui.tell(done ? (shift ? 'Land stroke redone' : 'Land stroke undone') : shift ? 'No land stroke to redo' : 'No land stroke to undo');
-        }
-      };
-      canvas.addEventListener(
-        'mousedown',
-        (event) => {
-          if (touching) return;
-          if (!locked()) resume();
-          else if (event.button === 0 || event.button === 2) use(event.button === 2);
-        },
-        listen,
-      );
-      document.addEventListener('mouseup', lift, listen);
-      canvas.addEventListener('contextmenu', (event) => event.preventDefault(), listen);
-      /** Turns the view by a mouse's movement or a drag, as fast as the settings say, upside down if inverted. */
-      const look = (dx: number, dy: number) => player.turn(dx * settings.look, dy * settings.look * (settings.invert ? -1 : 1));
-      document.addEventListener(
-        'mousemove',
-        (event) => {
-          if (locked()) look(event.movementX, event.movementY);
-        },
-        listen,
-      );
-      /** A wheel event's mouse notches, as `wheelOf.notchesOf` reads them, told in the readout under `?wheel`. */
-      const notchesOfEvent = (event: WheelEvent) => {
-        // wheelDeltaY is not in the standard, but Chrome, Safari and Firefox give it
-        const { wheelDeltaY, wheelDeltaX } = event as WheelEvent & { wheelDeltaY?: number; wheelDeltaX?: number };
-        const sideways = event.deltaY === 0;
-        const notches = wheelOf.notchesOf(sideways ? event.deltaX : event.deltaY, sideways ? wheelDeltaX : wheelDeltaY, event.deltaMode);
-        if (wheelShown) wheeled = `wheel: ${notches ? 'mouse' : 'trackpad'}, deltaY ${event.deltaY}, deltaX ${event.deltaX}, wheelDeltaY ${wheelDeltaY}, wheelDeltaX ${wheelDeltaX}, mode ${event.deltaMode} · `;
-        return notches;
-      };
-      canvas.addEventListener(
-        'wheel',
-        (event) => {
-          if (brushes.on) {
-            event.preventDefault();
-            // Shift turns the wheel sideways on some systems; up grows a brush, down shrinks it
-            const step = (event.shiftKey ? strengths : sizings).scroll(event.deltaY || event.deltaX, notchesOfEvent(event));
-            if (step) {
-              brushes.turn(-step, event.shiftKey ? 'strength' : 'radius');
-              held();
-            }
-            return;
-          }
-          // Down picks the next block in the hotbar, up the one before, as the number keys do
-          event.preventDefault();
-          const step = live() ? turns.scroll(event.deltaY, notchesOfEvent(event)) : 0;
-          if (step) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], step));
-        },
-        { ...listen, passive: false },
-      );
-      /** When the pointer last left play, whose Esc may still arrive as a key after the book opened for it. */
-      let unlocked = -Infinity;
-      document.addEventListener(
-        'keydown',
-        (event) => {
-          // The book owns the keys while it is open: none reaches the world
-          if (ui.reading) {
-            if (!(event.code === 'Escape' && performance.now() - unlocked < 300)) ui.key(event);
-            return;
-          }
-          if (event.code === 'KeyH' && !event.repeat) return ui.book(true, 'ways');
-          // Esc opens the settings, from the start screen too; in play the browser also lets go of the pointer
-          if (event.code === 'Escape' && !event.repeat) return ui.book(true, 'graphics');
-          if (event.code === 'KeyP' && !event.repeat) ui.bare();
-          if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
-          if (!live()) return;
-          if (event.code === 'Tab') event.preventDefault();
-          if (MOVES.includes(event.code)) {
-            event.preventDefault();
-            player.keys.add(event.code);
-            if (player.flying && event.code.startsWith('Alt')) used('speed');
-          }
-          if (event.repeat) return;
-          press(event.code, event.shiftKey);
-          // The number keys pick a brush while brushes are on, else a block
-          const digit = Number(event.key);
-          if (brushes.on && digit >= 1 && digit <= BRUSH_NAMES.length) pick(BRUSH_NAMES[digit - 1]!);
-          else if (!brushes.on && digit >= 1 && digit <= KINDS.length) choose(KINDS[digit - 1]!);
-        },
-        listen,
-      );
-      document.addEventListener('keyup', (event) => player.keys.delete(event.code), listen);
-      /** Ends a stroke and lets go of the keys, the stick and every thumb held. */
-      const letGo = () => {
-        lift();
-        player.keys.clear();
-        player.stick.fill(0);
-        thumbs?.cancel();
-      };
-      window.addEventListener('blur', letGo, listen);
-      release = () => {
-        letGo();
-        if (locked()) document.exitPointerLock();
-      };
-      document.addEventListener(
-        'pointerlockchange',
-        () => {
-          letGo();
-          // Leaving play at a desk, as Esc does, opens the settings, unless the book opened first and
-          // let go of the pointer, whose page it keeps; going back in closes the book
-          if (playing && !locked() && !ui.reading) {
-            unlocked = performance.now();
-            ui.book(true, 'graphics');
-          }
-          if (locked()) ui.book(false);
-          playing = locked();
-          if (playing) hints.begin();
-          ui.playing(playing);
-        },
-        listen,
-      );
-      // Turning the phone lets go of every thumb and stroke; the block, the tool and the hand stay
-      const portrait = matchMedia('(orientation: portrait)');
-      portrait.addEventListener('change', () => touching && letGo(), listen);
-      /** Whether the phone stands upright, which the prompt to turn it covers. */
-      upright = () => touching && portrait.matches;
-
-      // Thumbs: on a phone or a tablet from the start, or anywhere from the first touch
-      const layer = document.querySelector<HTMLElement>('#touch')!;
-      const thumbsOn = () => {
-        if (touching) return;
-        touching = true;
-        ui.touched();
-        layer.hidden = false;
-        thumbs = touchOf.create(layer, {
-          move(right, forward) {
-            player.stick.splice(0, 2, right, forward);
-            if (right || forward) used('walk');
-          },
-          turn: look,
-          hold: (code, down) => (down ? player.keys.add(code) : player.keys.delete(code)),
-          use,
-          lift,
-          run: (code, shift) => press(code, shift),
-        }, [document.querySelector<HTMLElement>('#corner')!]);
-        layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
-        fit();
-      };
-      /** Sizes the thumbs' buttons and puts the stick on its side, as the settings say. */
-      const fit = () => {
-        layer.style.setProperty('--s', String(settings.buttons));
-        thumbs?.setStickSide(settings.stick);
-        ui.hand(settings.stick);
-      };
-      /** Asks for the pointer from the gesture that called, which a browser may refuse. */
-      resume = () => {
-        if (!touching) Promise.resolve(canvas.requestPointerLock() as Promise<void> | undefined).catch(() => {});
-      };
-      ({ rate } = optionsOf.create(
-        ui.settings,
-        patterned,
-        settings,
-        new Set((Object.keys(fixed) as optionsOf.Name[]).filter((name) => fixed[name] !== undefined)),
-        { world: `${Math.round(settings.world * 100)}%`, budget: settings.budget ? `${settings.budget} ms` : 'Off', fps: settings.fps ? String(settings.fps) : 'Max' },
-        (name) => {
-          if (name === 'quality') {
-            upscale = smallerOf(QUALITY[settings.quality]);
-            return scene.setQuality(QUALITY[settings.quality]);
-          }
-          if (name === 'water') scene.fluid.steps = settings.water;
-          if (name === 'fps') fps = settings.fps;
-          if (name === 'world') scene.setWorld(settings.world);
-          if (name === 'budget') scene.setBudget(settings.budget || undefined);
-          if (name === 'puffs') return scene.setFlatPuffs(settings.puffs === 'flat');
-          if (name === 'bob') scene.bob = settings.bob;
-          if (name === 'buttons' || name === 'stick') fit();
-        },
-        () => {
-          try {
-            localStorage.removeItem(SAVED);
-          } catch {
-            // The saved hints stay, and come back on the next visit
-          }
-          hints = hintsOf.create(undefined, keep);
-        },
-      ));
-      /** Starts play by touch. */
-      const play = () => {
-        playing = true;
-        hints.begin();
-        ui.playing(true);
-        // A phone plays best filling the screen, which a page put on the home screen already does; either may be refused
-        if (!installed) document.documentElement.requestFullscreen?.().catch(() => {});
-      };
-      loading.stage('land');
-      enter = (stacked, kind) => {
-        choose(kind);
-        land(stacked);
-        if (touching) play();
-        // Going in on its own, a desk waits for its first click to take the pointer
-        else if (navigator.userActivation?.isActive) void canvas.requestPointerLock().catch(() => {});
-      };
-      /** Sets what was stacked on the loading screen's plot down a few steps ahead, on the ground. */
-      const land = (stacked: readonly Stacked[]) => {
-        const [x, , z] = player.position;
-        const yaw = player.yaw;
-        const ahead = [-Math.sin(yaw), -Math.cos(yaw)] as const;
-        // The plot's axes laid along the world's nearest: across to the right, down it towards the eye
-        const right = [Math.cos(yaw), -Math.sin(yaw)];
-        const across = Math.abs(right[0]!) > Math.abs(right[1]!) ? [Math.sign(right[0]!), 0] : [0, Math.sign(right[1]!)];
-        const turned = [-across[1]!, across[0]!];
-        const towards = turned[0]! * ahead[0] + turned[1]! * ahead[1] < 0 ? turned : [-turned[0]!, -turned[1]!];
-        const [cx, cz] = [x! + ahead[0] * 6, z! + ahead[1] * 6];
-        // Each column's ground read before any block lands, as a placed block raises it
-        const placed = stacked.map((block) => {
-          const bx = Math.floor(cx + across[0]! * (block.x - 1.5) + towards[0]! * (block.z - 1.5));
-          const bz = Math.floor(cz + across[1]! * (block.x - 1.5) + towards[1]! * (block.z - 1.5));
-          return [bx, scene.blocks.ground(bx, bz) + block.y, bz, block.kind] as const;
-        });
-        for (const [bx, by, bz, kind] of placed) scene.put(bx, by, bz, kind);
-      };
-      if (matchMedia('(pointer: coarse)').matches) thumbsOn();
-      canvas.addEventListener('pointerdown', (event) => event.pointerType === 'touch' && thumbsOn(), listen);
-
-      return {
-        destroy() {
-          abort.abort();
-          thumbs?.destroy();
-          if (locked()) document.exitPointerLock();
-        },
-      };
-    },
-
-    onFrame({ scene, root }, frame) {
-      lately.push(Math.round(frame.dt * 1000));
-      if (lately.length > 12) lately.shift();
-      for (const wheel of [turns, sizings, strengths]) wheel.tick();
-      ui.pace(scene.player.flying ? scene.player.pace : undefined);
-      // The rate the settings show, over half a second while they are open
-      timed = ui.reading ? { frames: timed.frames + 1, seconds: timed.seconds + frame.dt } : { frames: 0, seconds: 0 };
-      if (timed.seconds >= 0.5) {
-        rate(timed.frames / timed.seconds);
-        timed = { frames: 0, seconds: 0 };
-      }
-      // A day begins at dawn; each wisp caught is counted
-      const { hour } = scene.day;
-      if (hour >= DAWN && dawned < DAWN) ui.tell(`Day ${++days}`);
-      dawned = hour;
-      if (scene.wisps.found > wisps) {
-        wisps = scene.wisps.found;
-        ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
-      }
-
-      // What the body does now, for the hints: wings and flight counted as they start, a dive once a glide
-      const body = scene.player;
-      const sinking = (lastY - body.position[1]) / Math.max(frame.dt, 1e-4);
-      lastY = body.position[1];
-      if (body.gliding && !was.gliding) used('wings');
-      if (body.flying && !was.flying) used('fly');
-      const dived = body.gliding && (was.dived || body.tuck > 0.5);
-      if (dived && !was.dived) used('dive');
-      was = { gliding: body.gliding, flying: body.flying, dived };
-      const falling = !body.grounded && !body.gliding && !body.flying && !body.swimming && sinking > 5;
-      // Nothing is taught, and no teaching time passes, while the book or the prompt to turn the phone covers the cue
-      const { prompt, step } = hints.update(frame.dt, {
-        playing: playing && settings.hints && !ui.reading && !upright(),
-        aiming: body.aim.found,
-        editing: scene.brushes.on,
-        falling,
-        gliding: body.gliding,
-        flying: body.flying,
-        dusk: hour >= DUSK[0] && hour < DUSK[1],
-      });
-      if (frame.index % 3 === 0) {
-        // Hints off, nothing is marked untried either
-        const untried = settings.hints ? hints.untried() : [];
-        ui.hint(prompt, step, untried, hints.finished);
-        ui.hour(hour, days);
-        const { towards } = scene.day;
-        ui.light([towards.x, towards.y, towards.z], body.yaw, scene.day.night);
-        const { brushes } = scene;
-        thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable, radius: brushes.radius, strength: brushes.strength }, untried);
-        held();
-      }
-
-      if (!readied && scene.blocks.ready && enter) {
-        readied = true;
-        gpu.loaded();
-        loading.ready(enter);
-        if (profiling) loading.skip();
-      }
-      if (load) {
-        if (load.world === 0) {
-          load.world = -1;
-          void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
-        }
-        if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
-      }
-      const { brushes } = scene;
-      if (brushes.on) {
-        // A spring or a drain stands one at a time, so the brushes lay stone for them
-        for (const tick of brushes.ticks(frame.dt, laidOf(scene.selected))) {
-          session!.act('brush', undefined, tick);
-          brushes.apply(tick);
-        }
-      }
-      if (session!.on) {
-        const stopped = session!.frame(frame);
-        if (stopped) said = { words: stopped, until: performance.now() + 8000 };
-      } else session!.now = frame.time;
-      if (frame.index % 15 !== 0) return;
-      const { player } = scene;
-      const flight = stats && player.flying ? `${Math.round(player.speed)} cells/s · ` : '';
-      const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
-      const note = performance.now() < said.until ? `${said.words} · ` : '';
-      const { frozen } = scene;
-      // The tool and what it does stand over the bar; the readout gives the brush's numbers for diagnostics only
-      const editing = `${wheeled}${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
-      readout.hidden = !stats && !recording && !note && !editing && !flight;
-      if (!load) {
-        readout.textContent = `${recording}${note}${flight}${editing}`.slice(0, -3);
-        return;
-      }
-
-      const { compiled, cpu, faces, lost, cache, budgeted, falls } = scene.stats();
-      const [x, y, z] = player.position.map((along) => along.toFixed(0));
-      const total = faces.reduce((sum, count) => sum + count, 0);
-      const dropped = lost.reduce((sum, count) => sum + count, 0);
-      const loaded =
-        frame.time < 12 && load.world > 0 && load.mirror > 0
-          ? ` · loaded in ${load.world.toFixed(0)} ms: script ${load.script.toFixed(0)}, ` +
-            `pipelines ${compiled.toFixed(0)}, world ${(load.world - load.scene).toFixed(0)}, ` +
-            `mirror ${(load.mirror - load.scene).toFixed(0)}`
-          : '';
-      readout.textContent =
-        `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn ${Math.round(100 / upscale)}%`}${budgeted === undefined ? '' : `, ${Math.round(budgeted * 100)}% for the budget`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
-        `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
-        `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
-        `${falls.listed.toLocaleString('en')} falls${falls.lost > 0 ? `, ${falls.lost.toLocaleString('en')} left out` : ''}, ${falls.awake} water tiles awake · ` +
-        `${cpu.toFixed(2)} ms CPU · kit ${import.meta.env.KIT_VERSION}${loaded}`;
-    },
-
-    onError(error) {
-      gpu.stop(error);
-      readout.hidden = false;
-      readout.textContent = String(error);
-    },
+/** Sizes the thumbs' buttons and puts the stick on its side, as the settings say. */
+const fit = () => {
+  document.querySelector<HTMLElement>('#hud')!.style.setProperty('--s', String(settings.buttons));
+  thumbs?.setStickSide(settings.stick);
+  ui.hand(settings.stick);
+};
+({ rate } = optionsOf.create(
+  ui.settings,
+  patterned,
+  settings,
+  new Set((Object.keys(fixed) as optionsOf.Name[]).filter((name) => fixed[name] !== undefined)),
+  { world: `${Math.round(settings.world * 100)}%`, budget: settings.budget ? `${settings.budget} ms` : 'Off', fps: settings.fps ? String(settings.fps) : 'Max' },
+  (name) => {
+    // Without a world, as one is built again, the next takes the settings as they are
+    if (name === 'quality') {
+      upscale = smallerOf(QUALITY[settings.quality]);
+      return world?.setQuality(QUALITY[settings.quality]);
+    }
+    if (name === 'water' && world) world.fluid.steps = settings.water;
+    if (name === 'fps') fps = settings.fps;
+    if (name === 'world') world?.setWorld(settings.world);
+    if (name === 'budget') world?.setBudget(settings.budget || undefined);
+    if (name === 'puffs') return world?.setFlatPuffs(settings.puffs === 'flat');
+    if (name === 'bob' && world) world.bob = settings.bob;
+    if (name === 'buttons' || name === 'stick') fit();
   },
-);
+  () => {
+    try {
+      localStorage.removeItem(SAVED);
+    } catch {
+      // The saved hints stay, and come back on the next visit
+    }
+    hints = hintsOf.create(undefined, keep);
+  },
+));
+
+/** Hosts generation `generation`'s world on `root`, in the place and with the tool the last one kept. */
+function host(root: TgpuRoot, generation: gpu.Generation) {
+  gpu.tell({ quality: settings.quality, view: VIEW, water: WATER, budget: settings.budget, world: settings.world });
+  /** Whether the world has told the session it is ready. */
+  let readied = false;
+  return web.host(
+    createScene,
+    { ...QUALITY[settings.quality], blocks, stats, resolved, world: settings.world, budget: settings.budget || undefined, flatPuffs: settings.puffs === 'flat', bob: settings.bob, after: generation.playable, ...(kept && { place: kept.place }), asked: () => loading.asked(), compiled: () => loading.compiled(), tell: (words: string) => ui.tell(words) },
+    {
+      canvas,
+      schedule: paced(() => fps),
+      root,
+      size: profiling ? { width: profiledWidth, height: profiledHeight } : undefined,
+
+      attach(stage) {
+        const { scene } = stage;
+        world = scene;
+        wisps = 0;
+        if (load) load.scene = performance.now();
+        const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
+        session = recorder;
+        Object.assign(window, { loam: stage });
+        if (profiling && watching && timing) {
+          Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
+        }
+        const abort = new AbortController();
+        const listen = { signal: abort.signal };
+        const locked = () => document.pointerLockElement === canvas;
+        /** Whether the keys act: the pointer locked at a desk, or always once touched. */
+        const live = () => locked() || touching;
+
+        const { brushes, player } = scene;
+        // A required capability that fails to compile stops the session; a lost device builds the world again
+        rowsOf.watch(scene.rows, { stop: generation.fail, lose: generation.fail });
+        gpu.watchGame(() => {
+          const { budgeted } = scene.stats();
+          return {
+            place: player.position.map(Math.round).join(', '),
+            moving: player.flying ? `flying at pace ${player.pace}, ${Math.round(player.speed)} cells/s` : player.gliding ? 'gliding' : player.swimming ? 'swimming' : 'on foot',
+            scale: budgeted === undefined ? undefined : `${Math.round(budgeted * 100)}%`,
+            frames: lately.join(' '),
+            ...scene.doing(),
+          };
+        });
+        const lift = () => {
+          if (!brushes.stroking) return;
+          recorder.act('lift');
+          brushes.lift();
+        };
+        // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
+        scene.pace = Number(query.get('speed') ?? 1) || 1;
+        /** A brush's name as the HUD says it. */
+        const named = (brush: string) => `${toolOf(brush).name} brush`;
+        /** Shows the tool in hand: the brush, its size, strength, result and history, or blocks. */
+        held = () =>
+          ui.tool(brushes.on ? { name: brushes.brush, radius: brushes.radius, strength: brushes.strength, result: resultOf(), undo: brushes.undoable, redo: brushes.redoable } : undefined);
+        pick = (brush) => {
+          if (!brushes.on || brushes.brush === brush) return;
+          lift();
+          ui.tell(named(brushes.choose(brush)));
+          held();
+        };
+        /** What the fill would do where the eye lands, in words. */
+        const resultOf = () => {
+          if (brushes.brush !== 'fill') return '';
+          const { found, level, columns } = brushes.aimed;
+          if (!found) return 'No land in reach';
+          return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : 'Water spills here. Aim lower.';
+        };
+        const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
+          KeyF: ['toggleFlying', () => player.toggleFlying()],
+          KeyT: ['skip', () => ui.tell(scene.day.skip())],
+          KeyG: ['throwCharge', () => scene.throwCharge()],
+          KeyB: ['setCharge', () => scene.setCharge()],
+          KeyM: ['throwBig', () => scene.throwBig()],
+          KeyQ: ['raise', () => scene.raise()],
+          KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn ${Math.round(100 / upscale)}%`)],
+          KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
+          KeyL: ['toggleLevels', () => scene.toggleLevels()],
+          KeyN: ['freezeWater', () => ui.tell(scene.freezeWater() ? 'Water still' : 'Water runs')],
+          KeyJ: ['freezeHour', () => ui.tell(scene.freezeHour() ? 'Hour still' : 'Hour runs')],
+          Tab: ['toggleBrushes', () => {
+            lift();
+            ui.tell(brushes.toggle() ? named(brushes.brush) : 'Blocks');
+            held();
+          }],
+        };
+        pace = (to) => {
+          player.setPace(to);
+          used('speed');
+        };
+        choose = (kind) => {
+          recorder.act('select', kind);
+          scene.select(kind);
+          ui.select(kind);
+        };
+        /** Digs, or places with `inverse`, or starts a brush stroke, the brush's second with `inverse`; false for a stroke, which a held press does not repeat. */
+        const use = (inverse: boolean) => {
+          if (brushes.on) {
+            gpu.did('brush');
+            brushes.press(inverseOf(brushes.brush, inverse));
+            return false;
+          }
+          gpu.did(inverse ? 'place' : 'dig');
+          recorder.act(inverse ? 'place' : 'dig');
+          // Only a dig or a place at a cell in reach counts as tried
+          const reached = player.aim.found;
+          if (inverse) scene.place();
+          else scene.dig();
+          if (reached) used(inverse ? 'place' : 'dig');
+          return true;
+        };
+        /** What a key does as it goes down, from the keyboard or a thumb. */
+        const press = (code: string, shift = false) => {
+          // - and = slow and speed flight
+          if ((code === 'Minus' || code === 'Equal') && player.flying) pace(player.pace + (code === 'Equal' ? 1 : -1));
+          if (code === 'BracketLeft' || code === 'BracketRight') {
+            scene.pace = Math.min(64, scene.pace * (code === 'BracketRight' ? 2 : 0.5));
+            return ui.tell(scene.pace === 1 ? 'Time at its own pace' : `Time ×${scene.pace}`);
+          }
+          const command = actions[code];
+          if (command) {
+            const [act, run] = command;
+            recorder.act(act);
+            gpu.did(act);
+            run();
+          }
+          const verb = VERBS[code];
+          if (verb && (verb !== 'brushes' || brushes.on)) used(verb);
+          // R takes the water brush, and from it the fill
+          if (code === 'KeyR') {
+            lift();
+            if (!brushes.on) {
+              recorder.act('toggleBrushes');
+              brushes.toggle();
+            }
+            ui.tell(named(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water')));
+            held();
+          }
+          // Comma and Period size the brush; with Shift they set its strength, Comma going round from the weakest to full
+          if (brushes.on && (code === 'Comma' || code === 'Period')) {
+            brushes.turn(code === 'Period' ? 1 : -1, shift ? 'strength' : 'radius', shift && code === 'Comma');
+            held();
+          }
+          if (brushes.on && code === 'KeyX') {
+            lift();
+            ui.tell(named(brushes.cycle()));
+            held();
+          }
+          // Undo takes back land strokes only, and says so, never a pour
+          if (brushes.on && code === 'KeyZ') {
+            lift();
+            recorder.act(shift ? 'redo' : 'undo');
+            const done = shift ? brushes.redo() : brushes.undo();
+            ui.tell(done ? (shift ? 'Land stroke redone' : 'Land stroke undone') : shift ? 'No land stroke to redo' : 'No land stroke to undo');
+          }
+        };
+        canvas.addEventListener(
+          'mousedown',
+          (event) => {
+            if (touching) return;
+            if (!locked()) resume();
+            else if (event.button === 0 || event.button === 2) {
+              ui.press(event.button === 2 ? 'second' : 'first', true);
+              use(event.button === 2);
+            }
+          },
+          listen,
+        );
+        document.addEventListener(
+          'mouseup',
+          (event) => {
+            if (event.button === 0 || event.button === 2) ui.press(event.button === 2 ? 'second' : 'first', false);
+            lift();
+          },
+          listen,
+        );
+        canvas.addEventListener('contextmenu', (event) => event.preventDefault(), listen);
+        /** Turns the view by a mouse's movement or a drag, as fast as the settings say, upside down if inverted. */
+        const look = (dx: number, dy: number) => player.turn(dx * settings.look, dy * settings.look * (settings.invert ? -1 : 1));
+        document.addEventListener(
+          'mousemove',
+          (event) => {
+            if (locked()) look(event.movementX, event.movementY);
+          },
+          listen,
+        );
+        /** A wheel event's mouse notches, as `wheelOf.notchesOf` reads them, told in the readout under `?wheel`. */
+        const notchesOfEvent = (event: WheelEvent) => {
+          // wheelDeltaY is not in the standard, but Chrome, Safari and Firefox give it
+          const { wheelDeltaY, wheelDeltaX } = event as WheelEvent & { wheelDeltaY?: number; wheelDeltaX?: number };
+          const sideways = event.deltaY === 0;
+          const notches = wheelOf.notchesOf(sideways ? event.deltaX : event.deltaY, sideways ? wheelDeltaX : wheelDeltaY, event.deltaMode);
+          if (wheelShown) wheeled = `wheel: ${notches ? 'mouse' : 'trackpad'}, deltaY ${event.deltaY}, deltaX ${event.deltaX}, wheelDeltaY ${wheelDeltaY}, wheelDeltaX ${wheelDeltaX}, mode ${event.deltaMode} · `;
+          return notches;
+        };
+        canvas.addEventListener(
+          'wheel',
+          (event) => {
+            if (brushes.on) {
+              event.preventDefault();
+              // Shift turns the wheel sideways on some systems; up grows a brush, down shrinks it
+              const step = (event.shiftKey ? strengths : sizings).scroll(event.deltaY || event.deltaX, notchesOfEvent(event));
+              if (step) {
+                brushes.turn(-step, event.shiftKey ? 'strength' : 'radius');
+                held();
+              }
+              return;
+            }
+            // Down picks the next block in the hotbar, up the one before, as the number keys do
+            event.preventDefault();
+            const step = live() ? turns.scroll(event.deltaY, notchesOfEvent(event)) : 0;
+            if (step) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], step));
+          },
+          { ...listen, passive: false },
+        );
+        /** When the pointer last left play, whose Esc may still arrive as a key after the book opened for it. */
+        let unlocked = -Infinity;
+        document.addEventListener(
+          'keydown',
+          (event) => {
+            // The book and More own the keys while open: none reaches the world
+            if (ui.reading) {
+              if (!(event.code === 'Escape' && performance.now() - unlocked < 300)) ui.key(event);
+              return;
+            }
+            if (event.code === 'KeyH' && !event.repeat) return ui.book(true, 'ways');
+            // Esc opens the settings, from the start screen too; in play the browser also lets go of the pointer
+            if (event.code === 'Escape' && !event.repeat) return ui.book(true, 'graphics');
+            if (event.code === 'Slash' && !event.repeat) {
+              event.preventDefault();
+              return ui.more(true);
+            }
+            if (event.code === 'KeyP' && !event.repeat) ui.bare();
+            if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
+            if (!live()) return;
+            if (event.code === 'Tab') event.preventDefault();
+            if (MOVES.includes(event.code)) {
+              event.preventDefault();
+              player.keys.add(event.code);
+              if (event.code === 'Space') ui.press('jump', true);
+              if (player.flying && event.code.startsWith('Alt')) used('speed');
+            }
+            if (event.repeat) return;
+            press(event.code, event.shiftKey);
+            // The number keys pick a brush while brushes are on, else a block
+            const digit = Number(event.key);
+            if (brushes.on && digit >= 1 && digit <= BRUSH_NAMES.length) pick(BRUSH_NAMES[digit - 1]!);
+            else if (!brushes.on && digit >= 1 && digit <= KINDS.length) choose(KINDS[digit - 1]!);
+          },
+          listen,
+        );
+        document.addEventListener(
+          'keyup',
+          (event) => {
+            player.keys.delete(event.code);
+            if (event.code === 'Space') ui.press('jump', false);
+          },
+          listen,
+        );
+        /** Ends a stroke and lets go of the keys, the stick and every thumb held. */
+        const letGo = () => {
+          lift();
+          player.keys.clear();
+          player.stick.fill(0);
+          thumbs?.cancel();
+        };
+        window.addEventListener('blur', letGo, listen);
+        release = () => {
+          letGo();
+          if (locked()) document.exitPointerLock();
+        };
+        document.addEventListener(
+          'pointerlockchange',
+          () => {
+            letGo();
+            // Leaving play at a desk, as Esc does, opens the settings, unless the book opened first and
+            // let go of the pointer, whose page it keeps; going back in closes the book
+            if (playing && !locked() && !ui.reading) {
+              unlocked = performance.now();
+              ui.book(true, 'graphics');
+            }
+            if (locked()) ui.book(false);
+            playing = locked();
+            if (playing) hints.begin();
+            ui.playing(playing);
+          },
+          listen,
+        );
+        // Turning the phone lets go of every thumb and stroke; the block, the tool and the hand stay
+        const portrait = matchMedia('(orientation: portrait)');
+        portrait.addEventListener('change', () => touching && letGo(), listen);
+        /** Whether the phone stands upright, which the prompt to turn it covers. */
+        upright = () => touching && portrait.matches;
+
+        // Thumbs: on a phone or a tablet from the start, or anywhere from the first touch
+        const layer = document.querySelector<HTMLElement>('#touch')!;
+        const thumbsOn = () => {
+          if (thumbs) return;
+          touching = true;
+          ui.touched();
+          layer.hidden = false;
+          thumbs = touchOf.create(layer, {
+            move(right, forward) {
+              player.stick.splice(0, 2, right, forward);
+              if (right || forward) used('walk');
+            },
+            turn: look,
+            hold: (code, down) => (down ? player.keys.add(code) : player.keys.delete(code)),
+            use,
+            lift,
+          }, ui.caps, [document.querySelector<HTMLElement>('#pace')!]);
+          layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
+          fit();
+        };
+        /** Asks for the pointer from the gesture that called, which a browser may refuse. */
+        resume = () => {
+          if (!touching) Promise.resolve(canvas.requestPointerLock() as Promise<void> | undefined).catch(() => {});
+        };
+        /** Starts play by touch. */
+        const play = () => {
+          playing = true;
+          hints.begin();
+          ui.playing(true);
+          // A phone plays best filling the screen, which a page put on the home screen already does; either may be refused
+          if (!installed) document.documentElement.requestFullscreen?.().catch(() => {});
+        };
+        run = (code, shift) => press(code, shift);
+        enter = () => {
+          if (touching) play();
+          // Going in on its own, a desk waits for its first click to take the pointer
+          else if (navigator.userActivation?.isActive) void canvas.requestPointerLock().catch(() => {});
+        };
+        if (touching || matchMedia('(pointer: coarse)').matches) thumbsOn();
+        canvas.addEventListener('pointerdown', (event) => event.pointerType === 'touch' && thumbsOn(), listen);
+
+        // A world built again takes the last one's place, moves, hour and tool
+        if (kept) {
+          const { flying, pace: flown, hour, hastened, kind, brush } = kept;
+          if (player.flying !== flying) player.toggleFlying();
+          player.setPace(flown);
+          scene.day.hour = hour;
+          scene.pace = hastened;
+          choose(kind);
+          if (brush.on) {
+            brushes.toggle();
+            brushes.choose(brush.name);
+            brushes.setRadius(brush.radius);
+            // The strength steps down from the brush's first to the kept one, one of the wheel's values
+            for (let was = Number.NaN; brushes.strength > brush.strength && brushes.strength !== was; ) {
+              was = brushes.strength;
+              brushes.turn(-1, 'strength');
+            }
+          }
+          held();
+        }
+        // The cover sweeps off once the session says the world is playable
+        void generation.playable.then(() => {
+          loading.ready(enter!);
+          if (profiling) loading.skip();
+        });
+
+        return {
+          destroy() {
+            // What is held lets go first, a stroke and a thumb's repeat, while its listeners still hear
+            letGo();
+            kept = {
+              place: { position: [...player.position] as [number, number, number], yaw: player.yaw, pitch: player.pitch },
+              flying: player.flying,
+              pace: player.pace,
+              hour: scene.day.hour,
+              hastened: scene.pace,
+              kind: scene.selected,
+              brush: { on: brushes.on, name: brushes.brush, radius: brushes.radius, strength: brushes.strength },
+            };
+            abort.abort();
+            thumbs?.destroy();
+            thumbs = undefined;
+            world = undefined;
+            if (locked()) document.exitPointerLock();
+            playing = false;
+            ui.playing(false);
+          },
+        };
+      },
+
+      onFrame({ scene, root }, frame) {
+        lately.push(Math.round(frame.dt * 1000));
+        if (lately.length > 12) lately.shift();
+        for (const wheel of [turns, sizings, strengths]) wheel.tick();
+        ui.pace(scene.player.flying ? scene.player.pace : undefined);
+        // The rate the settings show, over half a second while they are open
+        timed = ui.reading ? { frames: timed.frames + 1, seconds: timed.seconds + frame.dt } : { frames: 0, seconds: 0 };
+        if (timed.seconds >= 0.5) {
+          rate(timed.frames / timed.seconds);
+          timed = { frames: 0, seconds: 0 };
+        }
+        // A day begins at dawn; each wisp caught is counted
+        const { hour } = scene.day;
+        if (hour >= DAWN && dawned < DAWN) ui.tell(`Day ${++days}`);
+        dawned = hour;
+        if (scene.wisps.found > wisps) {
+          wisps = scene.wisps.found;
+          ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
+        }
+
+        // What the body does now, for the hints: wings and flight counted as they start, a dive once a glide
+        const body = scene.player;
+        const sinking = (lastY - body.position[1]) / Math.max(frame.dt, 1e-4);
+        lastY = body.position[1];
+        if (body.gliding && !was.gliding) used('wings');
+        if (body.flying && !was.flying) used('fly');
+        const dived = body.gliding && (was.dived || body.tuck > 0.5);
+        if (dived && !was.dived) used('dive');
+        was = { gliding: body.gliding, flying: body.flying, dived };
+        const falling = !body.grounded && !body.gliding && !body.flying && !body.swimming && sinking > 5;
+        // Nothing is taught, and no teaching time passes, while the book or the prompt to turn the phone covers the cue
+        const { prompt, step } = hints.update(frame.dt, {
+          playing: playing && settings.hints && !ui.reading && !upright(),
+          aiming: body.aim.found,
+          editing: scene.brushes.on,
+          falling,
+          gliding: body.gliding,
+          flying: body.flying,
+          dusk: hour >= DUSK[0] && hour < DUSK[1],
+        });
+        if (frame.index % 3 === 0) {
+          // Hints off, nothing is marked untried either
+          const untried = settings.hints ? hints.untried() : [];
+          ui.hint(prompt, step, untried, hints.finished);
+          ui.hour(hour, days);
+          const { brushes } = scene;
+          const moment = body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot';
+          thumbs?.update(moment);
+          ui.moment(moment);
+          held();
+        }
+
+        if (!readied && scene.blocks.ready) {
+          readied = true;
+          generation.ready();
+        }
+        if (load) {
+          if (load.world === 0) {
+            load.world = -1;
+            void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
+          }
+          if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
+        }
+        const { brushes } = scene;
+        if (brushes.on) {
+          // A spring or a drain stands one at a time, so the brushes lay stone for them
+          for (const tick of brushes.ticks(frame.dt, laidOf(scene.selected))) {
+            session!.act('brush', undefined, tick);
+            brushes.apply(tick);
+          }
+        }
+        if (session!.on) {
+          const stopped = session!.frame(frame);
+          if (stopped) said = { words: stopped, until: performance.now() + 8000 };
+        } else session!.now = frame.time;
+        if (frame.index % 15 !== 0) return;
+        const { player } = scene;
+        const flight = stats && player.flying ? `${Math.round(player.speed)} cells/s · ` : '';
+        const recording = session!.on ? `REC ${clockOf(session!.seconds / 60)} · ` : '';
+        const note = performance.now() < said.until ? `${said.words} · ` : '';
+        const { frozen } = scene;
+        // The tool and what it does stand over the bar; the readout gives the brush's numbers for diagnostics only
+        const editing = `${wheeled}${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? 'Water still · ' : ''}${frozen.hour ? 'Hour still · ' : ''}`;
+        // Written only on a change, so a steady frame touches no DOM
+        const hidden = !stats && !recording && !note && !editing && !flight;
+        if (readout.hidden !== hidden) readout.hidden = hidden;
+        if (!load) {
+          const words = `${recording}${note}${flight}${editing}`.slice(0, -3);
+          if (readout.textContent !== words) readout.textContent = words;
+          return;
+        }
+
+        const { compiled, cpu, faces, lost, cache, budgeted, falls } = scene.stats();
+        const [x, y, z] = player.position.map((along) => along.toFixed(0));
+        const total = faces.reduce((sum, count) => sum + count, 0);
+        const dropped = lost.reduce((sum, count) => sum + count, 0);
+        const loaded =
+          frame.time < 12 && load.world > 0 && load.mirror > 0
+            ? ` · loaded in ${load.world.toFixed(0)} ms: script ${load.script.toFixed(0)}, ` +
+              `pipelines ${compiled.toFixed(0)}, world ${(load.world - load.scene).toFixed(0)}, ` +
+              `mirror ${(load.mirror - load.scene).toFixed(0)}`
+            : '';
+        readout.textContent =
+          `${recording}${note}${flight}${editing}${x}, ${y}, ${z} · U ${upscale === 1 ? 'full size' : `drawn ${Math.round(100 / upscale)}%`}${budgeted === undefined ? '' : `, ${Math.round(budgeted * 100)}% for the budget`} · ${clockOf(scene.day.hour)} · ${total.toLocaleString('en')} faces` +
+          `${dropped > 0 ? `, ${dropped.toLocaleString('en')} lost` : ''}` +
+          `${cache?.refused ? ` · ${cache.refused.toLocaleString('en')} far columns kept their last shape, the run store full` : ''} · ` +
+          `${falls.listed.toLocaleString('en')} falls${falls.lost > 0 ? `, ${falls.lost.toLocaleString('en')} left out` : ''}, ${falls.awake} water tiles awake · ` +
+          `${cpu.toFixed(2)} ms CPU · kit ${import.meta.env.KIT_VERSION}${loaded}`;
+      },
+
+      onError(error) {
+        generation.fail(error);
+        readout.hidden = false;
+        readout.textContent = String(error);
+      },
+    },
+  );
+}
+made();

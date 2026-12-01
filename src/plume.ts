@@ -2,6 +2,7 @@ import { cameras, environment, passes, pipelines, shading, sorter, type Frame } 
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import * as billowsOf from './billows.ts';
+import type { Row } from './rows.ts';
 import { reachOf, softAt } from './smoke.ts';
 
 /**
@@ -136,9 +137,10 @@ const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -
 /**
  * Creates the big charges' plumes: `burst` raises one with its ring, `record` places and orders
  * their puffs for the frame, and `drawing` draws them, lit by the day's sun and sky, in a pass that binds smoke's `behind`, fading where they meet what lies behind them.
- * `flat` draws them lighting each puff once, as at its middle, rather than at every pixel.
+ * `flat` draws them lighting each puff once, as at its middle, rather than at every pixel. Until
+ * `heavy` is ready, a burst's puffs are neither placed nor drawn.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera, heavy: Row) {
   const state = root.createUniform(Plumes);
   const puffs = root.createBuffer(d.arrayOf(Puff, ALL)).$usage('storage');
   const keys = root.createBuffer(d.arrayOf(d.f32, ALL)).$usage('storage');
@@ -170,8 +172,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const heights = new Float32Array(RING);
   const ways = new Float32Array(WAYS * STEPS);
   let now = 0;
-  /** Whether the kernels have compiled: until then a burst's puffs are neither placed nor drawn. */
-  let compiled = false;
   let next = 0;
   const shown = () => bursts.some((burst) => now - burst.at <= lastsOf());
 
@@ -361,7 +361,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     /** Places and orders the puffs for the frame, `dt` on from the last. */
     record(frame: Frame) {
       now += frame.dt;
-      if (!compiled || !shown()) return;
+      if (!heavy.ready || !shown()) return;
       state.write({ now, bursts });
       const pass = frame.encoder.beginComputePass();
       billows.bake(pass);
@@ -372,13 +372,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
     /** Whether any plume shows this frame. */
     get shown() {
-      return compiled && shown();
+      return heavy.ready && shown();
     },
 
-    initAsync: () =>
-      Promise.all([sort.initAsync(), place.initAsync(), billows.initAsync()]).then(() => {
-        compiled = true;
-      }),
+    initAsync: () => Promise.all([sort.initAsync(), place.initAsync(), billows.initAsync()]),
 
     destroy() {
       puffs.destroy();

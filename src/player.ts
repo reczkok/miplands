@@ -5,6 +5,8 @@
 export interface World {
   solid(x: number, y: number, z: number): boolean;
   wet(x: number, y: number, z: number): boolean;
+  /** Water over a point up to the surface of its own interval, in cells. */
+  waterDepth?(x: number, y: number, z: number): number;
   /** How fast the air rises at a point, in cells a second. */
   updraft?(x: number, y: number, z: number): number;
   /**
@@ -15,10 +17,10 @@ export interface World {
   /** Whether a cell holds what fast flight cannot pass: the land and what was built, not its trees. Default `solid`. */
   firm?(x: number, y: number, z: number): boolean;
   /**
-   * How fast the water runs at a point's column, in cells a second: along x, down as a fall pours
+   * How fast the water runs in a point's interval, in cells a second: along x, down as a fall pours
    * onto it (0 or less), and along z; undefined where it lies still or is not known.
    */
-  current?(x: number, z: number): readonly [number, number, number] | undefined;
+  current?(x: number, y: number, z: number): readonly [number, number, number] | undefined;
 }
 
 export interface Target {
@@ -373,7 +375,7 @@ export function create(world: World) {
 
     const pace = swimming ? SWIM * (sprinting ? STROKE : 1) : WALK * (sprinting ? RUN : 1);
     const speed = (pace * (1 + surge * SPRINT)) / Math.max(1, Math.hypot(forward, right));
-    const flow = depth > 0 ? world.current?.(position[0], position[2]) : undefined;
+    const flow = depth > 0 ? world.current?.(...position) : undefined;
     const grip = flow ? saturate(depth / FLOAT) : 0;
     const pushing = forward !== 0 || right !== 0;
     if (grounded && space) rising = JUMP * (1 + surge * SPRING);
@@ -439,6 +441,7 @@ export function create(world: World) {
   /** How deep the water stands over the feet, up to `DEEP`: 0 where they are dry. */
   function depthOf() {
     const [x, y, z] = position;
+    if (world.waterDepth) return Math.min(DEEP, world.waterDepth(x, y, z));
     if (!world.wet(x, y, z)) return 0;
     if (world.wet(x, y + DEEP, z)) return DEEP;
     let wet = 0;
@@ -790,6 +793,12 @@ export function create(world: World) {
       pushZ = z;
       rising = 5;
       grounded = false;
+    },
+
+    /** The cells the body stands in, as `overlaps` finds them: from the least corner up to, not including, the greatest. */
+    get cells() {
+      const [x, y, z] = position;
+      return [Math.floor(x - RADIUS), Math.floor(y), Math.floor(z - RADIUS), Math.ceil(x + RADIUS), Math.ceil(y + tall), Math.ceil(z + RADIUS)] as const;
     },
 
     /** Whether the body stands in a cell, so that nothing is placed there. */

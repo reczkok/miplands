@@ -5,43 +5,19 @@ import { barky, BEDROCK, DRY_MASK, DRY_SHIFT, HEIGHT_MASK, Kind, KIND_MASK, KIND
 import * as perlin from './perlin.ts';
 import * as recipesOf from './recipes.ts';
 import type { Recipes } from './recipes.ts';
-import { VIEW, WATER } from './reach.ts';
-import { bottomOf, create as createRuns, heapOf, type Runs, type Store, topOf, wordsFor } from './runs.ts';
+import { VIEW } from './reach.ts';
+import { AWAKE, create as createPools, SKY, type WaterPools } from './pools.ts';
+import { row, type Row } from './rows.ts';
+import { bottomOf, create as createRuns, heapOf, type Store, topOf, wordsFor } from './runs.ts';
 import { ALPINE, bareSlopeAt, BURNT_REACH, Cell, GROVE, columnAt, treeColorOf, SNOW, snowLineAt, STEEP, dryOf, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillWord, treeAt, treeOf, trunkOf } from './land.ts';
 
-/** Tiles whose water the GPU keeps: 8 MiB, and as much again for their water at rest. */
-export const POOLS = 8192;
-/** Where in the pools each slot's water at rest lies, as the generator left it, `RESTS` words past its water. */
-export const RESTS = POOLS * 256;
-/** The ceiling of a space nothing roofs. */
-export const SKY = 1e6;
-/** A column's bits a far level keeps under a recipe crown: all but its height and kind. */
-const KEPT_UNDER_CROWN = ~(HEIGHT_MASK | (KIND_MASK << KIND_SHIFT)) >>> 0;
-/**
- * A slot's records of the spaces of its tile's columns other than the ground's, in a block of the
- * pools' store: its header, then a word a column, its first record, how many it has and the
- * ceiling of its ground's space, then the records, `RECORD` words each.
- */
-const RECORDED = { blocks: [0, 0, 0, 0, 0, 0, 0, 1024, 512, 256, 128, 96, 64] };
-export const RECORD = 12;
-/** The most spaces over its ground's a column's records hold, and so the most a map cell's wet list holds. */
+export { AWAKE, POOLS, RECORD, RESTS, SKY } from './pools.ts';
+/** A column's far wet list can hold this many drawable spaces. */
 export const SHELVES = 0x3f;
-/**
- * The water of the tiles that hold their own: a depth a column, 16 × 16 columns a slot, x
- * fastest, then from `RESTS` on each slot's water at rest; then the store of the slots' records,
- * a slot's block from its first words, and its counters.
- */
-const Pools = d.struct({
-  depths: d.arrayOf(d.f32, 2 * RESTS),
-  heap: heapOf(RECORDED.blocks.length),
-  words: d.arrayOf(d.u32, wordsFor(0, POOLS, RECORDED)),
-});
-/** Slots kept free for the water an edit already made goes on to move: past them, edits are refused. */
-export const RESERVED = 512;
-/** Tiles past the window whose water runs at once, at most, more with the Water step the page loaded with. */
-export const AWAKE = 512 * WATER;
 /** Clipmap levels: level `k` holds a column every `2 ** k` cells. */
 export const LEVELS = 8;
+/** Preserve the edited fields when a crown supplies its height and kind. */
+const KEPT_UNDER_CROWN = ~(HEIGHT_MASK | (KIND_MASK << KIND_SHIFT)) >>> 0;
 /** The levels whose columns rise to the crowns of trees, a bit each: those wider than a grove's spacing, as level `k` is `2 ** k` cells wide. */
 export const CROWNED = ((1 << LEVELS) - 1) & ~(GROVE * 2 - 1);
 /** Cells along a level's side, wider with the reach the page loaded with. */
@@ -166,9 +142,10 @@ export interface Editing {
   readonly map: TgpuMutable<d.WgslArray<d.U32>>;
   /** Each map cell's look, which the editor writes for the cells it lays runs over. */
   readonly looks: TgpuMutable<d.WgslArray<d.Vec2u>>;
-  readonly pools: TgpuMutable<typeof Pools>;
+  readonly pools: TgpuMutable<WaterPools['pools']['dataType']>;
   /** The slots' records in the pools. */
   readonly records: Records;
+  readonly water: WaterPools;
   readonly volume: TgpuBuffer<typeof Volume>;
   readonly blastedAt: (xz: d.v2f) => d.v4f;
   /**
@@ -263,18 +240,18 @@ export interface Editor {
   claim(bx: number, bz: number): number;
   /** Takes the water the window wrote into the tile's slot as the tile's, for the maps to lay. */
   watered(bx: number, bz: number): void;
-  /** Whether the pools have room past `RESERVED` for the water of another edit. */
+  /** Whether another edit can ask for room after the window's share. */
   readonly roomy: boolean;
-  /** Whether what lays edits over the maps has compiled, which `later` does: until then an edit reaches the volume alone. */
-  readonly laying: boolean;
+  /** Laying edits over the maps, which `later` compiles: until it is ready an edit reaches the volume alone. */
+  readonly edits: Row;
   /**
    * Lays the heights of the tile at `bx, bz` into the beds of awake tile `index`, and the land
    * past its sides into its rims, at the next upload; the first time, gives the tile a slot of
    * its own water and lays the generator's into it, over the land as it was.
    */
-  bed(bx: number, bz: number, index: number): void;
+  bed(bx: number, bz: number, index: number, generation: number, attempt: number): void;
   /** The awake tiles bedded in this frame's upload, by index and key. */
-  readonly bedded: readonly (readonly [number, number])[];
+  readonly bedded: readonly (readonly [number, number, number, number])[];
   /** The keys of the tiles edited since the upload before this frame's. */
   readonly edited: readonly number[];
   /** Compiles what puts edits into the volume, which the first frames need. */
@@ -379,72 +356,8 @@ export const grownFrom = (have: number, at: d.v2i, y: number, trunk: d.v2i, unde
 };
 
 /** Reads and writes the slots' records in `pool`, which `store` allocates. */
-function recordsOver(pool: TgpuMutable<typeof Pools>, store: Runs) {
-  /** The block of a slot's records, 0 where it has none. */
-  const blockOf = (slot: number) => {
-    'use gpu';
-    return pool.$.words[slot];
-  };
-  /** A column's entry in its slot's block of records, `at` columns into its tile: none, its ground's space roofed by nothing, where the slot has no block. */
-  const entryOf = (block: number, at: number) => {
-    'use gpu';
-    if (block === 0) return d.u32(0xfff << 18);
-    return pool.$.words[block + 1 + at];
-  };
-  /** Of a column's entry: the word its first record starts at, how many it has and the ceiling of its ground's space. */
-  const firstIn = (block: number, entry: number) => {
-    'use gpu';
-    return block + 1 + SIDE * SIDE + (entry & 0xfff) * RECORD;
-  };
-  const countIn = (entry: number) => {
-    'use gpu';
-    return (entry >>> 12) & SHELVES;
-  };
-  const roofIn = (entry: number) => {
-    'use gpu';
-    const ceiling = entry >>> 18;
-    return std.select(d.f32(ceiling), d.f32(SKY), ceiling === 0xfff);
-  };
-  /** Of a record by its first word: its floor and ceiling, and an f32 member by its place, 1 its water, 2 its top as the flows were set, 3 its share of what comes in. */
-  const floorOf = (record: number) => {
-    'use gpu';
-    return d.f32(pool.$.words[record] & 0xffff);
-  };
-  const ceilingOf = (record: number) => {
-    'use gpu';
-    const ceiling = pool.$.words[record] >>> 16;
-    return std.select(d.f32(ceiling), d.f32(SKY), ceiling === 0xffff);
-  };
-  const valueOf = (record: number, member: number) => {
-    'use gpu';
-    return std.bitcastU32toF32(pool.$.words[record + d.u32(member)]);
-  };
-  const setValue = (record: number, member: number, value: number) => {
-    'use gpu';
-    pool.$.words[record + d.u32(member)] = std.bitcastF32toU32(d.f32(value));
-  };
-  /** A record's flows out, as `out` 4 proposes them or `kept` 8 as they crossed. */
-  const flowsOf = (record: number, member: number) => {
-    'use gpu';
-    const at = record + d.u32(member);
-    return std.bitcastU32toF32(d.vec4u(pool.$.words[at], pool.$.words[at + 1], pool.$.words[at + 2], pool.$.words[at + 3]));
-  };
-  const setFlows = (record: number, member: number, flows: d.v4f) => {
-    'use gpu';
-    const bits = std.bitcastF32toU32(flows);
-    const at = record + d.u32(member);
-    for (let n = d.u32(0); n < 4; n++) pool.$.words[at + n] = bits[n];
-  };
-  /** The slots' records: blocks by slot, entries, records' members and the store that allocates them. */
+type Records = WaterPools['records'];
 
-  return { store, blockOf, entryOf, firstIn, countIn, roofIn, floorOf, ceilingOf, valueOf, setValue, flowsOf, setFlows };
-}
-type Records = ReturnType<typeof recordsOver>;
-
-/**
- * Creates the terrain's data: a map of packed columns per clipmap level and a volume of voxels
- * around the eye, filled by kernels from `land` and patched with the player's edits.
- */
 /** Creates the terrain. */
 export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, recipes: Recipes = recipesOf.create(root)) {
   // The maps hold the water words after the levels' words, then the run lists of edited columns,
@@ -464,32 +377,9 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const still = stills.as('mutable');
   const unedited = stills.as('readonly');
   const BASE = SPAN * SPAN;
-  const pools = root.createBuffer(Pools).$usage('storage');
+  const water = createPools(root);
+  const { pools, beds, rims, seas, records: recorded } = water;
   const pool = pools.as('mutable');
-  const RECORDS_AT = 2 * RESTS * 4;
-  const recordWords = tgpu.mutableAccessor(Pools.propTypes.words, () => pool.$.words);
-  const records = createRuns(root, pools, recordWords, 0, POOLS, {
-    ...RECORDED,
-    counters: {
-      get $() {
-        return pool.$.heap;
-      },
-    },
-    heap: RECORDS_AT,
-    words: RECORDS_AT + (RECORDED.blocks.length + 2) * 4,
-  });
-
-  const recorded = recordsOver(pool, records);
-  /** Each awake tile's columns' heights, 16 × 16 a tile by its index, x fastest. */
-  const beds = root.createBuffer(d.arrayOf(d.f32, AWAKE * SIDE * SIDE)).$usage('storage');
-  /**
-   * The land just past each awake tile's sides, +x, -x, +z and -z, 16 columns a side along z or x
-   * as generated: its height, and the surface of the generator's still water over it, or its height
-   * where it is dry.
-   */
-  const rims = root.createBuffer(d.arrayOf(d.vec2f, AWAKE * 4 * SIDE)).$usage('storage');
-  /** For each awake tile, a bit for each side whose tile is wholly the generator's sea, +x first. */
-  const seas = root.createBuffer(d.arrayOf(d.u32, AWAKE)).$usage('storage');
   const volume = root.createBuffer(Volume).$usage('storage');
   const where = root.createUniform(Where);
   /** Level 0's packed column as filled and shaped at the world's column `xz`, clamped to its map. */
@@ -858,8 +748,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   });
   /** Where the volume's corner and floor stood when it was last generated, x, z and floor. */
   const generatedAt = [Number.NaN, Number.NaN, Number.NaN];
-  /** Whether the kernels that fill only the moved tiles and slide the volume have compiled, which `later` does. */
-  let tiled = false;
+  /** The kernels that fill only the moved tiles and slide the volume, which `later` compiles. */
+  const tileRow = row('tiles');
 
   const voxels = volume.as('readonly');
   /** The kind of a cell of the volume, from its corner and floor. */
@@ -1022,7 +912,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     return std.mix(outside, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0).x, inside);
   };
 
-  const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, volume, blastedAt, landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
+  const editor = edit?.({ where, cells, map, looks: look, pools: pool, records: recorded, water, volume, blastedAt, landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
   /** No strips of any level changed. */
   const unchanged = new Uint32Array(LEVELS);
   const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS), touched: new Int32Array(LEVELS * 4) };
@@ -1250,7 +1140,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
 
   /** Generates the next tiles of the burn coming, if any are left, at the levels' places this frame. */
   function generateAhead(frame: Frame, moved: number) {
-    if (!coming || !tiled) return;
+    if (!coming || !tileRow.ready) return;
     if (moved & coming.levels) plan(coming.site);
     const count = Math.min(AHEAD, coming!.tiles.length - coming!.done);
     if (count === 0) return;
@@ -1407,6 +1297,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     stills,
     pools,
     records: recorded,
+    water,
     beds,
     rims,
     seas,
@@ -1483,7 +1374,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
 
       let pass = frame.encoder.beginComputePass();
       if (moved || counts.patches || burnt) {
-        const count = !tiled || whole || counts.patches || counts.edits || counts.landed || burnt ? 0 : uploadTiles(moved);
+        const count = !tileRow.ready || whole || counts.patches || counts.edits || counts.landed || burnt ? 0 : uploadTiles(moved);
         if (count) {
           fillTiles.with(pass).dispatchWorkgroups(count);
           shapeTiles.with(pass).dispatchWorkgroups(count);
@@ -1496,7 +1387,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         // A move that keeps the land as generated slides the cells it keeps
         const [x, z] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
         const [dx, dz, dy] = [x - generatedAt[0]!, z - generatedAt[1]!, floor - generatedAt[2]!];
-        const slid = tiled && (whole & 1) === 0 && !burnsVolume && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME && Math.abs(dy) < STOREYS;
+        const slid = tileRow.ready && (whole & 1) === 0 && !burnsVolume && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME && Math.abs(dy) < STOREYS;
         if (slid) {
           slide.write(d.vec3i(dx / 4, dz, dy));
           scrollVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
@@ -1579,7 +1470,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     unbed: (bx: number, bz: number, index: number) => editor?.unbed(bx, bz, index),
     bedding: (index: number) => editor?.bedding(index) ?? false,
     watered: (bx: number, bz: number) => editor?.watered(bx, bz),
-    bed: (bx: number, bz: number, index: number) => editor?.bed(bx, bz, index),
+    bed: (bx: number, bz: number, index: number, generation: number, attempt: number) => editor?.bed(bx, bz, index, generation, attempt),
     get bedded() {
       return editor?.bedded ?? [];
     },
@@ -1592,7 +1483,12 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     },
     /** Whether edits lay over the maps yet; the player's are refused until they do. */
     get laying() {
-      return editor?.laying ?? true;
+      return editor?.edits.ready ?? true;
+    },
+
+    /** The terrain's rows: its tiled moves, and its editor's laying of edits. */
+    get rows() {
+      return { tiles: tileRow, edits: editor?.edits };
     },
 
     /** The height of the volume's lowest layer. */
@@ -1678,14 +1574,12 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
      */
     later: () =>
       Promise.all([
-        pipelines.compile([fillTiles, shapeTiles, scrollVolume, prepare]).then(() => {
-          tiled = true;
-        }),
+        tileRow.start(() => pipelines.compile([fillTiles, shapeTiles, scrollVolume, prepare])),
         editor?.later([release]),
       ]).then(() => undefined),
 
     destroy() {
-      for (const made of [maps, store.heap, looks, stills, pools, beds, rims, seas, scratch, tiles, volume, generated, roofs, grounds, shelters, far, prepared]) made.destroy();
+      for (const made of [maps, store.heap, looks, stills, water, scratch, tiles, volume, generated, roofs, grounds, shelters, far, prepared]) made.destroy();
       editor?.destroy();
     },
   };

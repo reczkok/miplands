@@ -4,9 +4,12 @@ import { type Blocks } from './blocks.ts';
 import { applied, type Brick, IDENTITY, LEAVE, placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, type Tile, tileKey } from './bricks.ts';
 import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, LEVEL, SEA, STOREYS, TREE_SHIFT, VOLUME, woody } from './cells.ts';
 import { WET } from './fluid.ts';
+import { remapOver } from './interval-remap.ts';
+import { seaColumn, WINDOW_PAGES, WINDOW_TILES } from './pools.ts';
 import { columnAt, GROVE, groundColorOf, heightOf, kindOf, leafy, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, surfaceOf, wetOf } from './land.ts';
+import { row } from './rows.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
-import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RECORD, RESERVED, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
+import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LEVELS, MARGIN, POOLS, RESTS, shapedColumn, SHELVES, SKY, SPAN, STRIP, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
 
 /** Words of voxels the cells set in a frame can patch at once. */
 const EDITS = 1 << 17;
@@ -54,10 +57,12 @@ const BEDS = 128;
  * of edits lays the far levels, which wait for edits anyway, over the frames after.
  */
 const SWEPT = 1 << 15;
-const BedJob = d.struct({ tile: d.vec2i, index: d.i32, fill: d.u32, slots: d.vec2u, known: d.u32, neighbours: d.vec4u });
+const BedJob = d.struct({ tile: d.vec2i, index: d.i32, fill: d.u32, slots: d.vec2u, known: d.u32, generation: d.u32, attempt: d.u32, neighbours: d.vec4u });
 const BED_WORDS = d.sizeOf(BedJob) / 4;
 const BED_SLOTS = d.memoryLayoutOf(BedJob, (job) => job.slots).offset / 4;
 const BED_NEIGHBOURS = d.memoryLayoutOf(BedJob, (job) => job.neighbours).offset / 4;
+const BED_GENERATION = d.memoryLayoutOf(BedJob, (job) => job.generation).offset / 4;
+const BED_ATTEMPT = d.memoryLayoutOf(BedJob, (job) => job.attempt).offset / 4;
 const BED_KNOWN = d.memoryLayoutOf(BedJob, (job) => job.known).offset / 4;
 /**
  * A derived column's bit set where the edits changed it, where the generated top lies in it, and
@@ -141,7 +146,7 @@ export function create(
   editing: Editing,
   { size = CACHE, pooled = POOL }: EditorOptions = {},
 ): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused', number>> } {
-  const { where, cells, map, looks, pools, records, volume, blastedAt, landAt, beds, rims, seas: seaTiles, store, recipes } = editing;
+  const { where, cells, map, looks, pools, records, water, volume, blastedAt, landAt, beds, rims, seas: seaTiles, store, recipes } = editing;
   // The map's own fills read whether it grows recipe trees
   const edits = root.createBuffer(d.arrayOf(Edit, EDITS)).$usage('storage');
   const cache = root.createBuffer(d.arrayOf(d.u32, size)).$usage('storage');
@@ -556,7 +561,7 @@ export function create(
    */
   const waterOver = (column: number, bed: number, pool: number, at: number) => {
     'use gpu';
-    if (pool !== SHUT) return pools.$.depths[pool * COLUMNS + at];
+    if (pool !== SHUT && pools.$.written[pool] !== 0) return pools.$.depths[pool * COLUMNS + at];
     const top = stillTop(column);
     return std.select(d.f32(0), std.max(stillOf(top) - bed, 0), top > 0);
   };
@@ -589,13 +594,14 @@ export function create(
       const z = corner.y + std.intdiv(i, across) * step;
       const pool = poolIn(list, n, x, z);
       if (pool === SHUT) continue;
+      if (pools.$.written[pool] === 0) continue;
       const block = records.blockOf(pool);
       if (block === 0) continue;
       const entry = records.entryOf(block, (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1)));
       // A space under the ground's, such as a cave under a lake's bed, has its floor under the roof
-      const roof = records.roofIn(entry);
-      for (let k = d.u32(0); k < records.countIn(entry); k++) {
-        const record = records.firstIn(block, entry) + k * RECORD;
+      const roof = records.roofIn(entry.y);
+      for (let k = d.u32(0); k < records.countIn(entry.y); k++) {
+        const record = records.atRecord(records.firstIn(block, entry.x), k);
         const water = records.valueOf(record, 1);
         const floor = records.floorOf(record);
         // A cave its water fills to the roof shows no surface: it stays unlisted
@@ -855,6 +861,18 @@ export function create(
     return d.vec2f(d.f32(under), std.select(d.f32(SKY), d.f32(bottomOf(store.runs.$[block + 1 + next])), next < count));
   };
 
+  const remapBed = remapOver({
+    read: (old: d.Infer<typeof records.Column>, k: number) => {
+      'use gpu';
+      // Grounds are copied separately, from the old bed or the generator's rest.
+      if (k === 0) return d.vec2f(-1, 0);
+      if (records.windowCopy(records.atRecord(old.first, d.u32(k) - 1))) return d.vec2f(-1, 0);
+      const gap = records.read(old, k);
+      return d.vec2f(gap.x, gap.z);
+    },
+    flows: records.flows,
+  }, { read: records.read, setDepth: records.setDepth, setFlows: records.setMemory });
+
   /**
    * Lists the spaces of a bed job's tile's columns other than their grounds' into a block of
    * records its slot keeps, a column's from the lowest up, in place of the slot's old block. Each
@@ -869,7 +887,7 @@ export function create(
     const runs = std.select(d.u32(0), store.runs.$[list] & 0xffff, list !== 0);
     let floored = d.vec2f(-1, SKY);
     if (list !== 0) floored = groundRunOf(list, ground);
-    const own = d.u32(std.min(d.i32(runs) - std.select(0, 1, floored.x >= 0), SHELVES));
+    const own = runs - std.select(d.u32(0), d.u32(1), floored.x >= 0);
     spaced.$[lid] = own;
     std.workgroupBarrier();
     if (lid === 0) {
@@ -877,24 +895,23 @@ export function create(
       for (let n = d.u32(0); n < COLUMNS; n++) total += spaced.$[n];
       const old = records.blockOf(slots.y);
       let block = d.u32(0);
-      if (total > 0) block = records.store.take(COLUMNS + total * RECORD);
-      blocked.$ = d.vec2u(std.select(block, old, total > 0 && block === 0), old);
+      if (total > 0) block = records.store.takeFar(total);
+      blocked.$ = d.vec2u(std.select(block, d.u32(SHUT), total > 0 && block === 0), old);
     }
-    std.workgroupBarrier();
-    const block = blocked.$.x;
-    const old = blocked.$.y;
-    const listing = block !== old || block === 0;
+    const blocks = std.workgroupUniformLoad(blocked.$);
+    const block = blocks.x;
+    const old = blocks.y;
+    if (block === SHUT) return false;
     let first = d.u32(0);
     for (let n = d.u32(0); n < lid; n++) first += spaced.$[n];
-    if (listing && block !== 0) {
-      const roof = std.select(d.u32(floored.y), d.u32(0xfff), floored.y >= SKY);
-      pools.$.words[block + 1 + lid] = first | (own << 12) | (roof << 18);
+    if (block !== 0) {
+      records.setEntry(block, lid, first, own, floored.y);
       let k = d.u32(0);
       for (let i = d.u32(0); i < runs && k < own; i++) {
         if (d.i32(i) === d.i32(floored.x)) continue;
         const floor = d.u32(topOf(store.runs.$[list + 1 + i]));
         const ceiling = std.select(d.u32(0xffff), d.u32(bottomOf(store.runs.$[list + 2 + i])), i + 1 < runs);
-        const record = records.firstIn(block, first) + k * RECORD;
+        const record = records.atRecord(records.firstIn(block, first), k);
         pools.$.words[record] = floor | (ceiling << 16);
         records.setValue(record, 1, 0);
         records.setValue(record, 2, d.f32(floor));
@@ -904,42 +921,24 @@ export function create(
         k++;
       }
     }
-    if (listing && !fill && old !== 0) {
+    if (!fill && old !== 0) {
       const was = records.entryOf(old, lid);
       const entry = records.entryOf(block, lid);
-      const into = records.firstIn(block, entry);
-      for (let j = d.u32(0); j < records.countIn(was); j++) {
-        const from = records.firstIn(old, was) + j * RECORD;
-        const floor = records.floorOf(from);
-        const water = records.valueOf(from, 1);
-        let to = d.i32(-1);
-        let over = d.i32(-1);
-        let lowest = d.f32(SKY);
-        for (let k = d.u32(0); k < records.countIn(entry); k++) {
-          const record = into + k * RECORD;
-          const bottom = records.floorOf(record);
-          if (bottom <= floor && floor < records.ceilingOf(record)) {
-            to = d.i32(k);
-            if (bottom === floor && records.ceilingOf(record) === records.ceilingOf(from)) records.setFlows(record, 8, records.flowsOf(from, 8));
-          } else if (bottom > floor && bottom < lowest) {
-            over = d.i32(k);
-            lowest = bottom;
-          }
-        }
-        const grounded = std.select(d.f32(column & HEIGHT_MASK), d.f32(topOf(store.runs.$[list + 1 + d.u32(floored.x)])), floored.x >= 0);
-        if (to < 0 && !(floor >= grounded && floor < floored.y)) to = over;
-        if (to < 0) pools.$.depths[slots.y * COLUMNS + lid] += water;
-        else {
-          const record = into + d.u32(to) * RECORD;
-          records.setValue(record, 1, records.valueOf(record, 1) + water);
-        }
-      }
+      const depth = slots.y * COLUMNS + lid;
+      const floor = bedOf(column, slots.x * COLUMNS + lid);
+      remapBed(
+        records.Column({ depth, first: records.firstIn(old, was.x), floor, roof: records.roofIn(was.y) }),
+        records.countIn(was.y),
+        records.Column({ depth, first: records.firstIn(block, entry.x), floor, roof: floored.y }),
+        records.countIn(entry.y),
+      );
     }
     std.workgroupBarrier();
     if (lid === 0) {
-      pools.$.words[slots.y] = block;
+      records.publish(slots.y, block);
       if (old !== block) records.store.give(old);
     }
+    return true;
   };
 
   /**
@@ -958,6 +957,12 @@ export function create(
       const job = bedding.$[wid.x];
       const slots = job.slots;
       const column = derived.$[slots.x * COLUMNS + lid];
+      const fill = job.fill !== 0 || pools.$.written[slots.y] === 0;
+      const listing = listRecords(slots, column, lid, fill);
+      if (!listing) {
+        if (lid === 0 && job.index >= 0) pools.$.status[job.index].y = job.attempt << 1;
+        return;
+      }
       const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const side = lid >>> SIDE_SHIFT;
       const k = d.i32(lid & (SIDE - 1));
@@ -974,7 +979,7 @@ export function create(
       let still = d.u32(0);
       let rimmed = d.vec2u();
       for (let n = 0; n < 6; n++) {
-        if (n === 0 && job.fill === 0) continue;
+        if (n === 0 && !fill) continue;
         if (n > 0 && (job.index < 0 || job.known !== 0)) break;
         if (n === 5 && lid >= 4 * SIDE) break;
         const round = d.u32(std.clamp(n - 1, 0, 3));
@@ -984,14 +989,14 @@ export function create(
         const beside = (job.tile + SIDES.$[way]) * SIDE + d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
         const place = std.select(std.select(cell, beside, n < 5), job.tile * SIDE + local, n === 0);
         let made = d.vec2u();
-        if (based) made = landAt(place);
+        if (based && (n === 0 || n === 5)) made = landAt(place);
         else made = generated(place);
         if (n === 0) still = made.y;
         else if (n < 5) {
-          if (made.y !== SEA || heightOf(made.x) >= SEA) std.atomicOr(landSides.$, d.u32(1) << way);
+          if (!seaColumn(made.x, made.y)) std.atomicOr(landSides.$, d.u32(1) << way);
         } else rimmed = d.vec2u(made);
       }
-      if (job.fill !== 0) {
+      if (fill) {
         // The window's rest: the generator's still surface over the shaped land as it was. While the
         // window holds the tile nothing reads this water, neither the far draw, which leaves cells
         // in the window out, nor the wake rule, which reads the window's own columns there; the
@@ -1000,12 +1005,15 @@ export function create(
         pools.$.depths[slots.y * COLUMNS + lid] = rest;
         pools.$.depths[RESTS + slots.y * COLUMNS + lid] = rest;
       }
-      listRecords(slots, column, lid, job.fill !== 0);
+      if (lid === 0) pools.$.written[slots.y] = 1;
       if (job.index < 0) return;
       const index = d.u32(job.index);
       beds.$[index * COLUMNS + lid] = bedOf(column, slots.x * COLUMNS + lid);
       std.workgroupBarrier();
-      if (lid === 0 && job.known === 0) seaTiles.$[index] = ~std.atomicLoad(landSides.$) & 15;
+      if (lid === 0) {
+        if (job.known === 0) seaTiles.$[index] = ~std.atomicLoad(landSides.$) & 15;
+        pools.$.status[index] = d.vec2u(job.generation, (job.attempt << 1) | 1);
+      }
       if (lid >= 4 * SIDE) return;
       const rim = index * 4 * SIDE + lid;
       if (job.known === 0) {
@@ -1489,7 +1497,7 @@ export function create(
   }
 
   /** Writes the derive job `n` for `tile` into `slot`, copying in its bricks; false if the cache is full. */
-  function enterDerive(n: number, key: number, tile: Tile, slot: number) {
+  function enterDerive(n: number, key: number, tile: Tile | undefined, slot: number) {
     const at = n * DERIVE_WORDS;
     const [bx, bz] = placeOf(key);
     deriveWords[at + DERIVE.x] = bx >>> 0;
@@ -1499,17 +1507,17 @@ export function create(
     let top = 0;
     for (let by = 0; by < STACK; by++) {
       const entry = at + DERIVE.bricks + by * 2;
-      if (!enter(deriveWords, entry, tile.bricks[by])) return false;
+      if (!enter(deriveWords, entry, tile?.bricks[by])) return false;
       if (deriveWords[entry] !== IDENTITY || deriveWords[entry + 1] !== 0) top = (by + 1) * SIDE;
     }
     deriveWords[at + DERIVE.top] = top;
-    deriveWords[at + DERIVE.fresh] = Number(slots.get(tile)!.fresh);
+    deriveWords[at + DERIVE.fresh] = Number(slots.get(key)!.fresh);
     return true;
   }
 
   /** Each tile's slot in the pool, the tile in each slot, the frame each slot was last read in, and the slot to look at next for one to take. */
-  const slots = new Map<Tile, Pooled>();
-  const owners = Array.from<Tile | undefined>({ length: pooled });
+  const slots = new Map<number, Pooled>();
+  const owners = new Array<number | undefined>(pooled);
   const read = new Int32Array(pooled).fill(-1);
   let hand = 0;
   let frame = 0;
@@ -1517,14 +1525,10 @@ export function create(
   const CHUNK = 8;
   const chunks = new Map<number, number[]>();
   const chunked = new Set<number>();
-  // A claimed slot becomes readable only when its depths have been written.
-  type WaterClaim = { slot: number; filled: boolean; proxy: Tile | undefined };
-  const waterSlots = new Map<number, WaterClaim>();
-  const freeSlots: number[] = [];
-  let claimed = 0;
+  const { leases } = water;
   const watered = new Set<number>();
   /** Keeps a tile in the chunks `tilesWithin` passes over. */
-  function index(key: number) {
+  function indexTile(key: number) {
     if (chunked.has(key)) return;
     chunked.add(key);
     const [bx, bz] = placeOf(key);
@@ -1533,26 +1537,19 @@ export function create(
     chunks.get(chunk)!.push(key);
   }
   /** The awake tiles to bed by index, each one's key; those bedded this frame; the tiles edited. */
-  const bedQueue = new Map<number, number>();
-  /** The tile each awake index was last bedded as, whose generated rims and sea sides it keeps. */
-  const beddedAs = new Map<number, number>();
-  let bedded: [number, number][] = [];
+  const bedQueue = new Map<number, { key: number; generation: number; attempt: number }>();
+  let bedded: [number, number, number, number][] = [];
   let edited: number[] = [];
   /** Whether any column was ever derived, so blocks may wait to be recycled. */
   let listing = false;
   const bedWords = new Int32Array(BEDS * BED_WORDS);
   function claimWater(key: number) {
-    const had = waterSlots.get(key);
-    if (had) return had;
-    if (freeSlots.length === 0 && claimed === POOLS) return undefined;
-    index(key);
-    const proxy = blocks.bricks.tiles.has(key) ? undefined : { bricks: [], open: undefined, version: 0, edits: 0 };
-    const claim: WaterClaim = { slot: freeSlots.pop() ?? claimed++, filled: false, proxy };
-    waterSlots.set(key, claim);
-    return claim;
+    const lease = leases.at(key) ?? (leases.free > WINDOW_TILES ? leases.transition(key, { kind: 'claim', window: false }) : undefined);
+    if (lease) indexTile(key);
+    return lease;
   }
 
-  const tileOf = (key: number, claim = waterSlots.get(key)) => blocks.bricks.tiles.get(key) ?? claim?.proxy;
+  const tileOf = (key: number) => blocks.bricks.tiles.get(key);
   /** The places to lay that waited for the pool or the job lists last frame. */
   let waiting: Lay[] = [];
   /** The columns edited since the levels from `COARSE` last laid, and the frame the first was. */
@@ -1560,8 +1557,8 @@ export function create(
   let heldSince = Infinity;
   /** The tiles to derive and places to lay this frame. */
   let pending = { derives: 0, lays: 0, beds: 0 };
-  /** Whether the kernels that derive, bed and lay have compiled, which `later` does after the first frames. */
-  let compiled = false;
+  /** The kernels that derive, bed and lay, which `later` compiles after the first frames. */
+  const editRow = row('edits', { required: true });
   /** Whether uploads before then left bricks' changes for the first upload after. */
   let postponed = false;
 
@@ -1584,9 +1581,10 @@ export function create(
   }
 
   /** A slot holding `tile`'s columns as they now are, deriving them into one first if needed: -1 when the frame has no slot or job left. */
-  function slotOf(key: number, tile: Tile, derives: [number, Tile, number][]) {
-    let entry = slots.get(tile);
-    if (entry && entry.edits === tile.edits) {
+  function slotOf(key: number, tile: Tile | undefined, derives: [number, Tile | undefined, number][]) {
+    let entry = slots.get(key);
+    const edits = tile?.edits ?? 0;
+    if (entry && entry.edits === edits) {
       read[entry.slot] = frame;
       return entry.slot;
     }
@@ -1596,11 +1594,11 @@ export function create(
       for (let n = 0; n < pooled && slot < 0; n++, hand = (hand + 1) % pooled) if (read[hand] !== frame) slot = hand;
       if (slot < 0) return -1;
       const owner = owners[slot];
-      if (owner) slots.delete(owner);
-      owners[slot] = tile;
-      slots.set(tile, (entry = { slot, edits: 0, fresh: true }));
+      if (owner !== undefined) slots.delete(owner);
+      owners[slot] = key;
+      slots.set(key, (entry = { slot, edits: 0, fresh: true }));
     }
-    entry.edits = tile.edits;
+    entry.edits = edits;
     read[entry.slot] = frame;
     derives.push([key, tile, entry.slot]);
     return entry.slot;
@@ -1621,7 +1619,7 @@ export function create(
       }
     },
 
-    changed: () => blocks.changed() || (compiled && (postponed || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0)),
+    changed: () => blocks.changed() || (editRow.ready && (postponed || waiting.length > 0 || watered.size > 0 || bedQueue.size > 0 || water.hasRetired)),
 
     upload(origins, kept, redone, floor, moved, shifted, counts) {
       frame++;
@@ -1668,7 +1666,7 @@ export function create(
       };
       // Until the kernels that lay compile, edits go into the volume, and the tiles they change,
       // those to bed and the places the moves fill wait for them
-      if (!compiled) {
+      if (!editRow.ready) {
         // A refill takes the bricks again, in a new life of the cache when this one is full
         const bricks = corner.map((along) => along / SIDE) as [number, number, number];
         if (counts.refill && !tabulate(...bricks)) {
@@ -1691,7 +1689,7 @@ export function create(
       edited = blocks.bricks.changes();
       for (const key of edited) {
         const [bx, bz] = placeOf(key);
-        index(key);
+        indexTile(key);
         changed.splice(0, 4, Math.min(changed[0]!, bx * SIDE), Math.min(changed[1]!, bz * SIDE), Math.max(changed[2]!, (bx + 1) * SIDE), Math.max(changed[3]!, (bz + 1) * SIDE));
       }
       let changes = 0;
@@ -1728,17 +1726,17 @@ export function create(
       // An edited tile whose water is still the generator's takes it into its slot from the land
       // before the edit, in the bed pass ahead of the lays that lay the edit; one whose slot holds
       // its own lists its records again
-      const derives: [number, Tile, number][] = [];
-      const bedding: [number, number, number, number[], boolean][] = [];
+      const derives: [number, Tile | undefined, number][] = [];
+      const bedding: [number, number, number, number[], boolean, number, number][] = [];
       const fills: number[] = [];
       for (const key of edited) {
-        if (bedding.length === BEDS) continue;
+        if (bedding.length === BEDS || leases.awakeAt(key)) continue;
         const claim = claimWater(key);
         if (!claim) continue;
-        const slot = slotOf(key, tileOf(key, claim)!, derives);
+        const slot = slotOf(key, tileOf(key), derives);
         if (slot < 0) continue;
         const fill = !claim.filled;
-        bedding.push([-1, key, slot, [SHUT, SHUT, SHUT, SHUT], fill]);
+        bedding.push([-1, key, slot, [SHUT, SHUT, SHUT, SHUT], fill, 0, 0]);
         if (!fill) continue;
         fills.push(key);
         claim.filled = true;
@@ -1761,9 +1759,9 @@ export function create(
         for (let tz = 0; tz < n && fits; tz++) {
           for (let tx = 0; tx < n && fits; tx++) {
             const key = tileKey(bx + tx, bz + tz);
-            const claim = waterSlots.get(key);
-            const tile = tileOf(key, claim);
-            const slot = tile ? slotOf(key, tile, derives) : SHUT;
+            const claim = leases.at(key);
+            const tile = tileOf(key);
+            const slot = tile || claim?.filled ? slotOf(key, tile, derives) : SHUT;
             fits = slot !== -1;
             listWords[listing + tz * n + tx] = slot;
             poolWords[listing + tz * n + tx] = claim?.filled ? claim.slot : SHUT;
@@ -1780,7 +1778,7 @@ export function create(
       }
 
       // The awake tiles to bed, each derived as it now is
-      for (const [index, key] of bedQueue) {
+      for (const [index, { key, generation, attempt }] of bedQueue) {
         if (bedding.length === BEDS) break;
         // Two jobs on one slot in a pass would list its records over each other
         if (bedding.some((job) => job[1] === key)) continue;
@@ -1789,16 +1787,16 @@ export function create(
           bedQueue.delete(index);
           continue;
         }
-        const slot = slotOf(key, tileOf(key, claim)!, derives);
+        const slot = slotOf(key, tileOf(key), derives);
         if (slot < 0) break;
         const [bx, bz] = placeOf(key);
         const near = SIDE_OFFSETS.map(([dx, dz]) => {
           const beside = tileKey(bx + dx, bz + dz);
           const there = tileOf(beside);
-          return there ? slotOf(beside, there, derives) : SHUT;
+          return there || leases.at(beside) ? slotOf(beside, there, derives) : SHUT;
         });
         if (near.includes(-1)) break;
-        bedding.push([index, key, slot, near, !claim.filled]);
+        bedding.push([index, key, slot, near, !claim.filled, generation, attempt]);
       }
 
       // The bricks the volume and the derive jobs read, all in one life of the cache
@@ -1810,8 +1808,8 @@ export function create(
         renew();
         // Past what one life holds the jobs wait for the next frame's
         if (!enterAll()) {
-          for (const [, tile] of derives) slots.get(tile)!.edits = -1;
-          for (const key of fills) waterSlots.get(key)!.filled = false;
+          for (const [key] of derives) slots.get(key)!.edits = -1;
+          for (const key of fills) leases.at(key)!.filled = false;
           fills.length = 0;
           waiting.push(...lays);
           derives.length = lays.length = bedding.length = 0;
@@ -1819,25 +1817,26 @@ export function create(
         }
       }
       if (derives.length) deriveJobs.write(deriveWords.subarray(0, derives.length * DERIVE_WORDS), { endOffset: derives.length * DERIVE_WORDS * 4 });
-      for (const [, tile] of derives) slots.get(tile)!.fresh = false;
+      for (const [key] of derives) slots.get(key)!.fresh = false;
       if (lays.length) {
         layJobs.write(layWords.subarray(0, lays.length * 4), { endOffset: lays.length * 16 });
         lists.write(listWords.subarray(0, listing), { endOffset: listing * 4 });
         poolLists.write(poolWords.subarray(0, listing), { endOffset: listing * 4 });
       }
-      bedding.forEach(([index, key, slot, near, fill], n) => {
+      bedding.forEach(([index, key, slot, near, fill, generation, attempt], n) => {
         const [bx, bz] = placeOf(key);
         const at = n * BED_WORDS;
         bedWords.set([bx, bz, index, Number(fill)], at);
         bedWords[at + BED_SLOTS] = slot;
-        bedWords[at + BED_SLOTS + 1] = waterSlots.get(key)!.slot;
+        bedWords[at + BED_SLOTS + 1] = leases.at(key)!.slot;
         bedWords.set(near, at + BED_NEIGHBOURS);
-        bedWords[at + BED_KNOWN] = Number(index >= 0 && beddedAs.get(index) === key);
+        bedWords[at + BED_GENERATION] = generation;
+        bedWords[at + BED_ATTEMPT] = attempt;
+        const lease = leases.byIndex(index);
+        bedWords[at + BED_KNOWN] = Number(lease?.state === 'active' && lease.key === key);
         if (index < 0) return;
-        beddedAs.set(index, key);
         bedQueue.delete(index);
-        bedded.push([index, key]);
-        if (fill) fills.push(key);
+        bedded.push([index, key, generation, attempt]);
       });
       if (bedding.length) root.device.queue.writeBuffer(root.unwrap(bedJobs), 0, bedWords, 0, bedding.length * BED_WORDS);
       pending = { derives: derives.length, lays: lays.length, beds: bedding.length };
@@ -1875,7 +1874,7 @@ export function create(
       watered.clear();
       // Water the generator laid into a tile's slot is the tile's, for the next upload to lay
       for (const key of fills) {
-        waterSlots.get(key)!.filled = true;
+        leases.at(key)!.filled = true;
         watered.add(key);
       }
     },
@@ -1892,10 +1891,9 @@ export function create(
       listing ||= pending.derives > 0 || pending.lays > 0;
       if (listing) store.recycle.with(pass).dispatchWorkgroups(1);
       if (pending.derives) derive.with(pass).dispatchWorkgroups(pending.derives);
-      if (pending.beds) {
-        records.store.recycle.with(pass).dispatchWorkgroups(1);
-        bed.with(pass).dispatchWorkgroups(pending.beds);
-      }
+      const released = water.recordReleased(pass);
+      if (released || pending.beds) records.store.recycle.with(pass).dispatchWorkgroups(1);
+      if (pending.beds) bed.with(pass).dispatchWorkgroups(pending.beds);
       if (pending.lays) {
         lay.with(pass).dispatchWorkgroups(pending.lays);
         layRuns.with(pass).dispatchWorkgroups(pending.lays);
@@ -1906,6 +1904,7 @@ export function create(
 
     capture(frame) {
       mirror.capture(frame);
+      water.captureBeds(frame, bedded.length > 0);
       if (!listing) return;
       heaped.request();
       heaped.capture(frame);
@@ -1914,43 +1913,43 @@ export function create(
     raisedWithin: (x0, z0, x1, z1) => blocks.raisedWithin(x0, z0, x1, z1),
 
     poolOf: (bx, bz) => {
-      const claim = waterSlots.get(tileKey(bx, bz));
+      const claim = leases.at(tileKey(bx, bz));
       return claim?.filled ? claim.slot : -1;
     },
 
-    claimedOf: (bx, bz) => waterSlots.get(tileKey(bx, bz))?.slot ?? -1,
+    claimedOf: (bx, bz) => leases.at(tileKey(bx, bz))?.slot ?? -1,
 
     release(bx, bz) {
       const key = tileKey(bx, bz);
-      const claim = waterSlots.get(key);
-      if (!claim || blocks.bricks.tiles.has(key)) return false;
-      waterSlots.delete(key);
-      freeSlots.push(claim.slot);
-      // Laid again with the generator's water
-      watered.add(key);
+      const claim = leases.at(key);
+      if (!claim || blocks.bricks.tiles.has(key) || leases.awakeAt(key)) return false;
+      leases.transition(key, { kind: 'release' });
+      if (claim.filled) watered.add(key);
       return true;
     },
 
     touched: (bx, bz) => blocks.bricks.tiles.has(tileKey(bx, bz)),
 
     unbed(bx, bz, index) {
-      if (bedQueue.get(index) === tileKey(bx, bz)) bedQueue.delete(index);
+      if (bedQueue.get(index)?.key === tileKey(bx, bz)) bedQueue.delete(index);
     },
 
     bedding: (index) => bedQueue.has(index),
 
     get roomy() {
-      return waterSlots.size + RESERVED <= POOLS;
+      return leases.free > WINDOW_TILES && water.freeRecords > WINDOW_PAGES;
     },
 
-    get laying() {
-      return compiled;
+    edits: editRow,
+
+    claim(bx, bz) {
+      const key = tileKey(bx, bz);
+      return leases.transition(key, { kind: 'claim', window: true })?.slot ?? -1;
     },
 
-    claim: (bx, bz) => claimWater(tileKey(bx, bz))?.slot ?? -1,
-
-    bed(bx, bz, index) {
-      bedQueue.set(index, tileKey(bx, bz));
+    bed(bx, bz, index, generation, attempt) {
+      const key = tileKey(bx, bz);
+      bedQueue.set(index, { key, generation, attempt });
     },
 
     get bedded() {
@@ -1963,7 +1962,8 @@ export function create(
 
     watered(bx, bz) {
       const key = tileKey(bx, bz);
-      waterSlots.get(key)!.filled = true;
+      leases.transition(key, { kind: 'written' });
+      indexTile(key);
       watered.add(key);
     },
 
@@ -1977,8 +1977,7 @@ export function create(
 
     regenerated(x0, z0, x1, z1) {
       tilesWithin(x0, z0, x1, z1, (key) => {
-        const tile = blocks.bricks.tiles.get(key);
-        const entry = tile && slots.get(tile);
+        const entry = slots.get(key);
         if (entry) entry.edits = -1;
       });
     },
@@ -1990,15 +1989,12 @@ export function create(
      */
     get cached() {
       const counters = heaped.latest;
-      return { ...stats, used, pooled: waterSlots.size, refused: counters?.[11] ?? 0 };
+      return { ...stats, used, pooled: leases.size, refused: counters?.[11] ?? 0 };
     },
 
     initAsync: () => pipelines.compile([applyBricks, applyEdits]),
 
-    async later(also) {
-      await pipelines.compile([store.recycle, records.store.recycle, derive, bed, lay, layRuns, lookRuns, unmark, ...also]);
-      compiled = true;
-    },
+    later: (also) => editRow.start(() => pipelines.compile([store.recycle, records.store.recycle, water.release, derive, bed, lay, layRuns, lookRuns, unmark, ...also])),
 
     destroy() {
       for (const made of [edits, cache, tables, pool, deriveJobs, layJobs, lists, poolLists, bedJobs, relooks.buffer, mirror, heaped]) made.destroy();

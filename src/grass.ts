@@ -366,5 +366,11 @@ export function create(
       pass.end();
     },
     initAsync: () => Promise.all([list.initAsync(), live.initAsync()]),
+
+    /** Frees the blades' lights and lists. */
+    destroy() {
+      lights.destroy();
+      live.destroy();
+    },
   };
 }

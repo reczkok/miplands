@@ -1,6 +1,7 @@
 import { frames } from '@typegpu/kit';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { VIEWS } from '../src/reach.ts';
+import { settled } from '../src/rows.ts';
 
 /** WebGPU's default buffer limits, which a View distance past today's asks past. */
 const DEFAULT = { maxStorageBufferBindingSize: 134217728, maxBufferSize: 268435456 };
@@ -22,7 +23,7 @@ it.each(VIEWS)('loads at View %s× on the least device the page takes for it', a
   const root = await gpuRoot({ optionalFeatures: ['indirect-first-instance'], ...(raised && { limits: raised }) });
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'rgba8unorm' });
   const loam = await createScene(root, surface);
-  await loam.later;
+  await settled(loam.rows);
   const loop = frames.create(root, (frame) => loam.frame(frame));
   onTestFinished(() => {
     loop.destroy();

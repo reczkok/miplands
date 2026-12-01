@@ -5,6 +5,7 @@ import type { Boxes } from './boxes.ts';
 import { COLORS } from './land.ts';
 import * as mushroomOf from './mushroom.ts';
 import * as plumeOf from './plume.ts';
+import { row } from './rows.ts';
 import * as smokeOf from './smoke.ts';
 
 /** Fireflies born a second at night, each living about `LIFE` seconds. */
@@ -161,15 +162,15 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     shade: iron,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
-  const plumes = plumeOf.create(root, view);
-  const mushroom = mushroomOf.create(root, boxes);
+  /** What blasts and big charges add, which `later` compiles after the first frames. */
+  const heavy = row('heavy');
+  const plumes = plumeOf.create(root, view, heavy);
+  const mushroom = mushroomOf.create(root, boxes, heavy);
   // Blasts' dust is drawn far to near, so the clouds of charges set off together never pop in
   // front of one another
   const dusts = smokeOf.sorted(root, view, dust, puff);
   /** The seconds the effects have run, until when a big charge's are about, and until when blasts' dust is. */
   let clockTime = 0;
-  /** Whether what blasts and big charges add has compiled, which `later` does after the first frames. */
-  let compiled = false;
   let heavyUntil = -1;
   let dustUntil = -1;
   // The rush of air past the eye as a caught wisp surges is an overlay on the finished picture, never hidden
@@ -226,7 +227,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     /** A big charge's body as it falls, while `heavy` says one is about. */
     shells: shells.drawing,
     get heavy() {
-      return compiled && clockTime <= heavyUntil;
+      return heavy.ready && clockTime <= heavyUntil;
     },
     /**
      * Blasts' dust, and big charges' plumes lit at every pixel or each puff once, while `smoky`
@@ -238,11 +239,11 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     /** A big charge's mushroom, heaped from cloud's cubes, drawn with the clouds. */
     mushroom,
     get smoky() {
-      return compiled && clockTime <= Math.max(heavyUntil, dustUntil);
+      return heavy.ready && clockTime <= Math.max(heavyUntil, dustUntil);
     },
     /** Whether a big charge's plume shows this frame. */
     get plumy() {
-      return compiled && plumes.shown;
+      return plumes.shown;
     },
     /** The air rushing past the eye, drawn over the finished picture. */
     overlay: winds.drawing,
@@ -372,13 +373,13 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       flies.rate = night ? SWARM : 0;
       clockTime += frame.dt;
       const pass = frame.encoder.beginComputePass();
-      const systems = compiled && clockTime <= heavyUntil ? withShells : ordinary;
+      const systems = heavy.ready && clockTime <= heavyUntil ? withShells : ordinary;
       for (const system of systems) system.spawn(pass);
       for (let steps = sim.update(frame.dt); steps > 0; steps--) {
         for (const system of systems) system.step(pass);
       }
       for (const system of systems) system.compact(pass, sim.ahead);
-      if (compiled && clockTime <= dustUntil) dusts.record(pass);
+      if (heavy.ready && clockTime <= dustUntil) dusts.record(pass);
       pass.end();
       plumes.record(frame);
       mushroom.record(frame, eye);
@@ -390,10 +391,9 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
      * Compiles big charges' bodies and plumes and the blasts' sorted dust, with `also`, which draws
      * them: until it has, they are left out.
      */
-    later: (also: readonly pipelines.Warmable[]) =>
-      pipelines.compile([plumes, mushroom, dusts, shells, ...also]).then(() => {
-        compiled = true;
-      }),
+    later: (also: readonly pipelines.Warmable[]) => heavy.start(() => pipelines.compile([plumes, mushroom, dusts, shells, ...also])),
+    /** The effects' row: what blasts and big charges add. */
+    rows: { heavy },
 
     destroy() {
       for (const system of owned) system.destroy();

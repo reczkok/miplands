@@ -1,9 +1,10 @@
 /**
- * How far the land's levels reach, chosen once as the page loads: `?view=1.5` in the address, else
- * the saved View distance, else the quality's on a desk and the nearest on a phone. Every level's
- * map grows by it, and every switch between levels, the water's with them, moves out by it; the
- * volume, the grass and the shadows stay. The maps' sizes are the shaders' constants, so a new
- * choice takes the next load.
+ * How far the land's levels reach, decided once as the page loads, before any module that sizes
+ * its buffers or shaders by it is evaluated: `?view=1.5` in the address, else the saved View
+ * distance, else the quality's on a desk and the nearest on a phone, lowered to the farthest step
+ * the adapter's limits hold. Every level's map grows by it, and every switch between levels, the
+ * water's with them, moves out by it; the volume, the grass and the shadows stay. The maps' sizes
+ * are the shaders' constants, so a new choice takes the next load.
  */
 export const VIEWS = [1, 1.5, 2] as const;
 export type View = (typeof VIEWS)[number];
@@ -16,101 +17,124 @@ export type View = (typeof VIEWS)[number];
 export const WATER_STEPS = [1, 2, 4] as const;
 export type Water = (typeof WATER_STEPS)[number];
 
+/**
+ * What each step asks of the adapter: a View distance the bytes of the largest buffer it binds,
+ * `faces.LARGEST_BINDING`, and a Water step the storage buffers a stage binds,
+ * `fluid.STORAGE_BUFFERS`. A test keeps them equal.
+ */
+export const NEEDS = {
+  view: { 1: 100_661_760, 1.5: 169_869_312, 2: 298_319_872 },
+  water: { 1: 8, 2: 8, 4: 9 },
+} as const satisfies { view: Record<View, number>; water: Record<Water, number> };
+
+/** The limits a reach is held by. */
+export type Limits = Pick<GPUSupportedLimits, 'maxStorageBufferBindingSize' | 'maxBufferSize' | 'maxStorageBuffersPerShaderStage'>;
+
 /** A phone, by its coarse pointer and small screen. */
 export const PHONE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 600;
 
-const query = new URLSearchParams(globalThis.location?.search ?? '');
-let saved: Record<string, unknown> = {};
-try {
-  saved = JSON.parse(globalThis.localStorage?.getItem('loam.options') ?? '{}') as typeof saved;
-} catch {
-  // Unreadable, the defaults stand
+const address = () => new URLSearchParams(globalThis.location?.search ?? '');
+const offeredOf = <T extends number>(offered: readonly T[], asked: unknown) => (offered as readonly unknown[]).includes(asked) ? (asked as T) : undefined;
+
+/** The reach the page loads with: how many times today's each level's map reaches. Until `decide`, the address's, else the nearest. */
+export let VIEW: View = offeredOf(VIEWS, Number(address().get('view'))) ?? VIEWS[0];
+/** The View distance a first visit takes, as `decide` finds it. */
+export let VIEW_DEFAULT: View = VIEWS[0];
+/** The Water step the page loads with, which sizes the awake tiles' buffers. Until `decide`, the address's, else the first. */
+export let WATER: Water = offeredOf(WATER_STEPS, Number(address().get('water'))) ?? WATER_STEPS[0];
+/** The Water step a first visit takes, as `decide` finds it. */
+export let WATER_DEFAULT: Water = WATER_STEPS[0];
+
+/** Whether `limits` hold each step's needs. */
+const fits = {
+  view: (limits: Limits, view: View) => Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize) >= NEEDS.view[view],
+  water: (limits: Limits, water: Water) => limits.maxStorageBuffersPerShaderStage >= NEEDS.water[water],
+};
+
+/** What `decide` chose, and the steps it lowered from the asked one for the adapter. */
+export interface Reach {
+  readonly view: View;
+  readonly water: Water;
+  readonly lowered: { readonly view?: View; readonly water?: Water };
 }
-// As the page's settings take the quality: the address's, profiling's max, the saved, a phone's or a desk's
-const quality = query.get('quality') ?? (query.has('profile') ? 'max' : typeof saved.quality === 'string' ? saved.quality : PHONE ? 'medium' : 'high');
 
 /**
- * A setting chosen as the page loads: the address's, today's while profiling unless the address
- * asks for another, the saved, else the first on a phone and the quality's on a desk.
+ * Decides the page's View distance and Water step, before the modules sized by them load: the
+ * address's, else the saved, else the quality's on a desk and the first on a phone, lowered to the
+ * farthest step `limits` hold. Nothing is saved. Throws for a step the address asks for that the
+ * limits cannot hold. Without `limits` takes the asked steps as they are, as tests do.
  */
-function chosen<T extends number>(name: string, offered: readonly T[], byQuality: Readonly<Record<string, T>>) {
-  const has = (value: unknown): value is T => (offered as readonly unknown[]).includes(value);
-  const fallback = PHONE ? offered[0]! : (byQuality[quality] ?? offered[0]!);
-  const asked = Number(query.get(name));
-  const saving = saved[name];
-  const value = has(asked) ? asked : query.has('profile') ? offered[0]! : has(saving) ? saving : fallback;
-  return { value, fallback, fixed: has(asked) };
-}
-const view = chosen('view', VIEWS, { low: 1, medium: 1, high: 1, max: 1.5 });
-const water = chosen('water', WATER_STEPS, { low: 1, medium: 1, high: 2, max: 4 });
-
-/** The reach the page loaded with: how many times today's each level's map reaches. */
-export const VIEW: View = view.value;
-/** The View distance a first visit takes. */
-export const VIEW_DEFAULT: View = view.fallback;
-/** The Water step the page loaded with, which sizes the awake tiles' buffers. */
-export const WATER: Water = water.value;
-/** The Water step a first visit takes. */
-export const WATER_DEFAULT: Water = water.fallback;
-
-/**
- * Saves `to` for the setting `name` and loads the page again, for a GPU whose limits cannot hold
- * the step it loaded; a step the address asks for throws instead, so the page never reloads forever.
- */
-function fallBack(name: string, to: number, fixed: boolean, loaded: string): Promise<never> {
-  if (fixed) throw new Error(`This GPU’s limits cannot hold ${loaded}: load without ?${name}= or with ?${name}=${to}.`);
+export function decide(limits?: Limits): Reach {
+  const query = address();
+  let saved: Record<string, unknown> = {};
   try {
-    const kept = JSON.parse(localStorage.getItem('loam.options') ?? '{}') as Record<string, unknown>;
-    localStorage.setItem('loam.options', JSON.stringify({ ...kept, [name]: to }));
+    saved = JSON.parse(globalThis.localStorage?.getItem('loam.options') ?? '{}') as typeof saved;
   } catch {
-    throw new Error(`This GPU’s limits cannot hold ${loaded}, and the page cannot save a lighter one.`);
+    // Unreadable, the defaults stand
   }
-  location.reload();
-  return new Promise(() => {});
+  // As the page's settings take the quality: the address's, profiling's max, the saved, a phone's or a desk's
+  const quality = query.get('quality') ?? (query.has('profile') ? 'max' : typeof saved.quality === 'string' ? saved.quality : PHONE ? 'medium' : 'high');
+  /**
+   * A setting chosen as the page loads: the address's, today's while profiling unless the address
+   * asks for another, the saved, else the first on a phone and the quality's on a desk; then the
+   * farthest step the limits hold.
+   */
+  const choose = <T extends number>(name: 'view' | 'water', offered: readonly T[], byQuality: Readonly<Record<string, T>>, holds: (step: T) => boolean, words: (step: T) => string) => {
+    const fallback = PHONE ? offered[0]! : (byQuality[quality] ?? offered[0]!);
+    const fixed = offeredOf(offered, Number(query.get(name)));
+    const asked = fixed ?? (query.has('profile') ? offered[0]! : (offeredOf(offered, saved[name]) ?? fallback));
+    if (holds(asked)) return { value: asked, fallback };
+    const lower = offered.filter((step) => step < asked && holds(step)).at(-1);
+    if (fixed !== undefined) throw new Error(`This GPU’s limits cannot hold ${words(asked)}: load without ?${name}=${lower === undefined ? '' : ` or with ?${name}=${lower}`}.`);
+    if (lower === undefined) throw new Error(`This GPU’s limits cannot hold ${words(asked)}.`);
+    return { value: lower, fallback, lowered: lower };
+  };
+  const view = choose('view', VIEWS, { low: 1, medium: 1, high: 1, max: 1.5 }, (step) => !limits || fits.view(limits, step), (step) => `View distance ${step}×`);
+  const water = choose('water', WATER_STEPS, { low: 1, medium: 1, high: 2, max: 4 }, (step) => !limits || fits.water(limits, step), (step) => `Water ${step}×`);
+  [VIEW, VIEW_DEFAULT, WATER, WATER_DEFAULT] = [view.value, view.fallback, water.value, water.fallback];
+  return { view: VIEW, water: WATER, lowered: { ...(view.lowered && { view: view.lowered }), ...(water.lowered && { water: water.lowered }) } };
 }
-/** Falls back to today's View distance, for a GPU whose buffers cannot hold a farther one's lists. */
-export const nearer = () => fallBack('view', 1, view.fixed, `View distance ${VIEW}×`);
-/** Falls back to Water 2×, for a GPU that cannot bind the storage the farthest step's awake tiles need. */
-export const calmer = () => fallBack('water', 2, water.fixed, `Water ${WATER}×`);
 
-/** The saved settings the load's buffers and pipelines are sized by, which a load that stops resets. */
+/** The limits a device for the decided reach asks past WebGPU's defaults, as `requiredLimits`. */
+export function required(limits: Limits): Partial<Limits> {
+  return {
+    ...(VIEW > 1 && { maxStorageBufferBindingSize: limits.maxStorageBufferBindingSize, maxBufferSize: limits.maxBufferSize }),
+    ...(NEEDS.water[WATER] > 8 && { maxStorageBuffersPerShaderStage: NEEDS.water[WATER] }),
+  };
+}
+
+/** Whether `limits` still hold the decided reach, as an adapter after a lost device must. */
+export const holds = (limits: Limits) => fits.view(limits, VIEW) && fits.water(limits, WATER);
+
+/** The settings the load's buffers and pipelines are sized by, which loading with the default graphics forgets. */
 const GRAPHICS = ['quality', 'view', 'water'] as const;
-/** This tab session reset them after a load that stopped. */
-const RESET = 'loam.graphics-reset';
 
-/**
- * Removes the saved graphics settings and loads the page again, once a tab session, for a load
- * that stopped before the world loaded; false where the address sets one of them, none is saved
- * or this session reset them already.
- */
-export function resetGraphics() {
-  if (GRAPHICS.some((name) => query.has(name))) return false;
+const savedOptions = (): Record<string, unknown> => {
   try {
-    if (sessionStorage.getItem(RESET) !== null) return false;
-    const kept = JSON.parse(localStorage.getItem('loam.options') ?? '{}') as Record<string, unknown>;
-    if (!GRAPHICS.some((name) => name in kept)) return false;
-    for (const name of GRAPHICS) delete kept[name];
+    const saved: unknown = JSON.parse(localStorage.getItem('loam.options') ?? '{}');
+    return typeof saved === 'object' && saved !== null ? (saved as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
+
+/** Whether the address or the saved settings choose any of the graphics settings. */
+export function graphicsChosen() {
+  const query = address();
+  const saved = savedOptions();
+  return GRAPHICS.some((name) => query.has(name) || name in saved);
+}
+
+/** Forgets the saved graphics settings, takes them out of the address, and loads the page again with the defaults. */
+export function loadDefaultGraphics() {
+  const kept = savedOptions();
+  for (const name of GRAPHICS) delete kept[name];
+  try {
     localStorage.setItem('loam.options', JSON.stringify(kept));
-    sessionStorage.setItem(RESET, '1');
   } catch {
-    return false;
+    // Without storage the address alone chose them
   }
-  location.reload();
-  return true;
-}
-/** Whether this tab session reset the saved graphics settings after a load that stopped. */
-export function graphicsWereReset() {
-  try {
-    return sessionStorage.getItem(RESET) !== null;
-  } catch {
-    return false;
-  }
-}
-/** Lets a later load that stops reset them again, once the world has loaded. */
-export function keepGraphics() {
-  try {
-    sessionStorage.removeItem(RESET);
-  } catch {
-    // Without storage a load that stops never resets them
-  }
+  const url = new URL(location.href);
+  for (const name of GRAPHICS) url.searchParams.delete(name);
+  location.replace(url);
 }

@@ -9,6 +9,7 @@ import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
 import { landed, stage } from './shoot.ts';
 import { hover } from '../src/views.ts';
+import { settled } from '../src/rows.ts';
 
 /** The levels' map words, and each listed cell's index with its run list in place of where it lies. */
 async function mapsOf(terrain: Loam['terrain']) {
@@ -182,7 +183,7 @@ it('takes a tower and a blast at spawn into the volume before the laying compile
   expect(await columnAt()).toBe(generated);
 
   open();
-  await loam.later;
+  await settled(loam.rows);
   await shot.run(3);
   expect(await columnAt()).toBe(tower.top | (Kind.stone << KIND_SHIFT));
   expectTowerBoundary(await terrain.volume.read(), tower);
@@ -211,7 +212,7 @@ it('refuses a stroke before the laying compiles, changing nothing, and lays it i
   expect([blocks.working, blocks.ground(x, z), await columnAt()]).toEqual([false, ground, generated]);
 
   open();
-  await loam.later;
+  await settled(loam.rows);
   brushes.apply(tick);
   for (let n = 0; n < 40 && blocks.working; n++) await shot.run(1);
   await shot.run(3);

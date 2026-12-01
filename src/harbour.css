@@ -1,0 +1,103 @@
+/* Harbour light, the cover over the world while it loads: its art in whole device pixels, its loops stepped */
+.harbour-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  overflow: hidden;
+  isolation: isolate;
+  user-select: none;
+  touch-action: none;
+  background: linear-gradient(174deg, #626e94 0%, #9690ac 29%, #dca79e 54%, #f3c298 72%, #ada2aa 100%);
+}
+.harbour-cover > *,
+.harbour-cover .harbour-stage * {
+  position: absolute;
+  pointer-events: none;
+}
+.harbour-cover img,
+.harbour-cover canvas {
+  display: block;
+  image-rendering: pixelated;
+}
+.harbour-sun {
+  inset: 0;
+  background: linear-gradient(115deg, transparent 34%, rgb(255 211 157 / 0.29) 74%, rgb(249 201 139 / 0.46));
+  opacity: 0.22;
+}
+.harbour-cloud {
+  will-change: transform;
+}
+.harbour-west {
+  left: 10%;
+  top: 41%;
+}
+.harbour-east {
+  right: 11%;
+  top: 24%;
+}
+.harbour-stage {
+  transform-origin: 0 0;
+}
+.harbour-rig,
+.harbour-layer,
+.harbour-window,
+.harbour-crown,
+.harbour-flight {
+  inset: 0;
+}
+.harbour-rig,
+.harbour-crown,
+.harbour-flight {
+  will-change: transform;
+}
+.harbour-rig img,
+.harbour-layer {
+  width: 100%;
+  height: 100%;
+}
+.harbour-window {
+  overflow: hidden;
+}
+.harbour-rig .harbour-tide {
+  width: 400%;
+  max-width: none;
+}
+.harbour-caption {
+  left: 0;
+  width: 100%;
+  display: flex;
+  justify-content: center;
+}
+.harbour-caption img {
+  position: static;
+  height: 100%;
+  width: auto;
+}
+.harbour-cover img.harbour-spark {
+  display: none;
+}
+.harbour-cover.ready img.harbour-spark {
+  display: block;
+}
+.harbour-cover.ready .harbour-caption {
+  visibility: hidden;
+}
+.harbour-edge {
+  inset: 0;
+  background: #ffdf9d;
+  opacity: 0.76;
+  display: none;
+}
+.harbour-cover.ready .harbour-edge {
+  display: block;
+}
+@media (max-aspect-ratio: 1/1) {
+  .harbour-west {
+    left: -11%;
+    top: 23%;
+  }
+  .harbour-east {
+    right: -12%;
+    top: 66%;
+  }
+}

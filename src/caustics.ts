@@ -71,6 +71,7 @@ export function create(root: TgpuRoot) {
 
     destroy() {
       texture.destroy();
+      gradients.destroy();
     },
   };
 }

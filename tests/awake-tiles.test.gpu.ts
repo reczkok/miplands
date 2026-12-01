@@ -5,7 +5,8 @@ import type { Shape } from '../src/blocks.ts';
 import { Kind, LEVEL, VOLUME } from '../src/cells.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN } from '../src/scene.ts';
-import { AWAKE, MARGIN, RECORD, RESTS, SPAN, WATERS } from '../src/terrain.ts';
+import { recordIn } from '../src/pools.ts';
+import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain.ts';
 import { landed } from './shoot.ts';
 
 // The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
@@ -97,7 +98,7 @@ function tilesAbout(shot: Shot, count: number) {
   return tiles;
 }
 
-it('§2 §4: gives back the slots of tiles woken over still water, and claims and wakes nothing in a flight over it', async () => {
+it('§2 §4: gives back the slots of tiles woken over still water, and wakes nothing in a flight over it', async () => {
   const shot = await flying();
   const { loam } = shot;
   await standAt(shot, [POND.x - 400, POND.z], 60);
@@ -113,7 +114,8 @@ it('§2 §4: gives back the slots of tiles woken over still water, and claims an
     await shot.run(180);
   }
   const flown = loam.fluid.pooled;
-  expect([flown.claimed, flown.woken - woken.woken, flown.awake], 'a flight over still water claims and wakes nothing').toEqual([0, 0, 0]);
+  expect(flown.claimed).toBeGreaterThan(woken.claimed);
+  expect([loam.terrain.water.leases.size, flown.woken - woken.woken, flown.awake], 'every still-water hand-off returns its slot and wakes nothing').toEqual([0, 0, 0]);
   shot.destroy();
 }, 300_000);
 
@@ -209,7 +211,7 @@ it('§3: carries a breach along a trench through sleeping far tiles, and a wall 
   expect(Math.max(...walled.over.slice(1).map(Math.abs)), `nothing crosses the wall: ${walled.over.map((w) => w.toFixed(3))}`).toBeLessThan(0.01);
 }, 600_000);
 
-it('§5 §7: serves the waiting tiles nearest first, and a spring left behind while the list is full waits, owing nothing, then delivers its volume, or is dropped after 30 seconds unserved', async () => {
+it('§5 §7: serves the waiting tiles nearest first, and a spring left behind while the list is full waits, owing nothing, then delivers its volume even after 30 seconds unserved', async () => {
   const shot = await flying();
   const { loam } = shot;
   // A crater on the plain holds the spring's water
@@ -250,26 +252,21 @@ it('§5 §7: serves the waiting tiles nearest first, and a spring left behind wh
   const delivered = await ledger(shot, PLAIN, 200);
   expect(delivered, 'the spring delivers its 5,400 cells, less the films that dry').toBeGreaterThan(5400 * 0.99);
   expect(delivered).toBeLessThanOrEqual(5400.01);
-  // A spring that the full list never serves is dropped after 30 seconds, and says so
+  // Keep the second spring queued longer than its former 30-second deadline.
   for (let n = 0; n < 600 && loam.fluid.pooled.stepping < AWAKE; n++) {
     hold();
     await shot.run(1);
   }
-  const lost: [number, number] = [(cx + 60) * 16 + 8, (cz - 40) * 16 + 8];
-  let dropped = 0;
-  expect(loam.fluid.pour(lost[0], lost[1], { water: 20, reach: 1.5, seconds: 60, dropped: () => dropped++ })).toBe(true);
-  for (let n = 0; n < 29 * 60; n++) {
+  const queued: [number, number] = [(cx + 60) * 16 + 8, (cz - 40) * 16 + 8];
+  const spring = loam.fluid.stream(...queued, { water: 20, reach: 1.5, seconds: 1 })!;
+  for (let n = 0; n < 31 * 60; n++) {
     hold();
     await shot.run(1);
   }
-  expect(dropped, 'held back 29 seconds').toBe(0);
-  for (let n = 0; n < 2 * 60; n++) {
-    hold();
-    await shot.run(1);
-  }
-  expect(dropped, 'dropped by 31 seconds').toBe(1);
-  await shot.run(5 * 60);
-  expect(await ledger(shot, lost, 20), 'it poured nothing').toBe(0);
+  expect(spring.state.kind).toBe('blocked');
+  expect(await ledger(shot, queued, 20)).toBe(0);
+  for (let n = 0; n < 600 && spring.state.kind !== 'ended'; n++) await shot.run(1);
+  expect(spring.state.kind).toBe('ended');
   shot.destroy();
 }, 900_000);
 
@@ -299,15 +296,15 @@ async function release(from: number) {
   // The beds of the tiles woken from here on come in only when let, and wait until then
   const bedded = Object.getOwnPropertyDescriptor(terrain, 'bedded')!.get!;
   const bedding = terrain.bedding;
-  const late = new Map<number, number>();
+  const late = new Map<number, (typeof terrain.bedded)[number]>();
   let holding = true;
   terrain.bedding = (index) => bedding(index) || late.has(index);
   Object.defineProperty(terrain, 'bedded', {
     configurable: true,
     get: () => {
-      for (const [index, key] of bedded.call(terrain) as [number, number][]) late.set(index, key);
+      for (const report of bedded.call(terrain) as typeof terrain.bedded) late.set(report[0], report);
       if (holding) return [];
-      const all = [...late];
+      const all = [...late.values()];
       late.clear();
       return all;
     },
@@ -321,13 +318,11 @@ async function release(from: number) {
     const u32 = new Uint32Array(f32.buffer);
     // The water of a tile's column in its other spaces: its slot's records'
     const recorded = (slot: number, lid: number) => {
-      const block = held.words[slot]!;
-      if (!block) return 0;
-      const entry = held.words[block + 1 + lid]!;
-      const first = block + 1 + 256 + (entry & 0xfff) * RECORD;
       let sum = 0;
-      for (let n = 0; n < ((entry >>> 12) & 0x3f); n++) {
-        u32[0] = held.words[first + n * RECORD + 1]!;
+      for (let n = 0; ; n++) {
+        const record = recordIn(held.words, slot, lid, n);
+        if (record === undefined) break;
+        u32[0] = held.words[record + 1]!;
         sum += f32[0]!;
       }
       return sum;
@@ -338,7 +333,7 @@ async function release(from: number) {
       return sum;
     };
     const [wx, wz] = cornerOf();
-    const awake = new Map(fluid.awakeSlots().map(([tx, tz, , index]) => [`${tx},${tz}`, index]));
+    const awake = new Map(fluid.awakeSlots(held.status).map(([tx, tz, , index]) => [`${tx},${tz}`, index]));
     const cellAt = (x: number, z: number) => {
       const cell = cells[mod(z) * VOLUME + mod(x)]!;
       return cell.owner.x === x && cell.owner.y === z ? cell : undefined;

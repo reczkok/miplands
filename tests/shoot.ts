@@ -13,6 +13,7 @@ import { STORAGE_BUFFERS } from '../src/fluid.ts';
 import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
 import { SPAN } from '../src/terrain.ts';
 import { hover, type View } from '../src/views.ts';
+import { settled } from '../src/rows.ts';
 
 const OUTPUT = fileURLToPath(new URL('../shots/generated/', import.meta.url));
 
@@ -254,7 +255,7 @@ export async function stage(width: number, height: number, options?: Options & {
   };
   const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions, ...sized });
   // What compiles behind the first frames, compiled before them here, so a shot's frames are the game's once it has
-  if (!early) await loam.later;
+  if (!early) await settled(loam.rows);
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let seconds = 0;
 

@@ -6,12 +6,13 @@ import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
 import * as editorOf from '../src/editor.ts';
 import { createScene, QUALITY, type Options } from '../src/scene.ts';
 import * as terrainOf from '../src/terrain.ts';
+import { settled } from '../src/rows.ts';
 
 async function recordedScene(options?: Options) {
   const { root, log } = recordingRoot();
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
   const loam = await createScene(root, surface, options);
-  await loam.later;
+  await settled(loam.rows);
   const loop = frames.create(root, (frame) => loam.frame(frame));
   let frame = 0;
   /** Runs frames, and returns how many dispatches they recorded. */
@@ -163,4 +164,61 @@ it("relists the tiles under the lays when an edit patches level 0's, once the la
   expect([stale & 0b11110, patched]).toEqual([0, true]);
   expect(touched[2]! > touched[0]! && touched[3]! > touched[1]!).toBe(true);
   terrain.destroy();
+});
+
+it('records the brush ghost only while brush mode shows it', async () => {
+  const scene = await recordedScene();
+  const { loam, log, run } = scene;
+  warmRings(scene);
+  const { player, blocks, brushes } = loam;
+  // The recording root reads nothing back: a floor of stone under the eye for the aim to land on
+  const [x, , z] = player.position.map(Math.floor) as [number, number, number];
+  const cells = new Uint8Array(VOLUME * VOLUME * STOREYS).fill(Kind.stone, 0, VOLUME * VOLUME * 20);
+  blocks.adopt(cells, x - VOLUME / 2, 0, z - VOLUME / 2);
+  player.update = () => {};
+  player.position.splice(0, 3, x + 0.5, 40, z + 0.5);
+  loam.freezeHour();
+  /** The passes, draws and dispatches every one of twelve frames records, by kind, which leaves out work some frames do. */
+  const recorded = () => {
+    const tallies = Array.from({ length: 12 }, () => {
+      const from = log.events.length;
+      run(1);
+      const tally: Record<string, number> = {};
+      for (const event of log.events.slice(from)) tally[event] = (tally[event] ?? 0) + 1;
+      return tally;
+    });
+    const kinds = new Set(tallies.flatMap((tally) => Object.keys(tally)));
+    return Object.fromEntries([...kinds].map((kind) => [kind, Math.min(...tallies.map((tally) => tally[kind] ?? 0))]));
+  };
+  const more = (then: Record<string, number>, now: Record<string, number>) =>
+    Object.fromEntries(Object.keys({ ...then, ...now }).flatMap((kind) => ((now[kind] ?? 0) !== (then[kind] ?? 0) ? [[kind, (now[kind] ?? 0) - (then[kind] ?? 0)]] : [])));
+  const down = () => player.face(0, -Math.PI / 2 + 0.01);
+  down();
+  run(4);
+  const off = recorded();
+  brushes.toggle();
+  brushes.choose('raise');
+  player.face(0, Math.PI / 2 - 0.01);
+  run(2);
+  const aimless = recorded();
+  down();
+  run(2);
+  const live = recorded();
+  // Off, nothing of brush mode; aimed at the sky, the ring alone; at the land, the ghost's pass and draw too
+  expect(more(off, aimless)).toEqual({ draw: 1 });
+  expect(more(aimless, live)).toEqual({ 'begin-compute': 1, dispatch: 5, 'end-compute': 1, 'draw-indirect': 2 });
+  // A tick still going in keeps the ghost as it was, drawn but not built again, and the stroke's next
+  // ticks, a new stroke's too, wait on it; once in, they come folded into one
+  brushes.press(false);
+  for (const tick of brushes.ticks(1 / 20, Kind.stone)) brushes.apply(tick);
+  const work = blocks.work;
+  blocks.work = () => {};
+  expect(more(live, recorded())).toEqual({ 'begin-compute': -1, dispatch: -5, 'end-compute': -1 });
+  expect(brushes.ticks(1, Kind.stone)).toEqual([]);
+  brushes.lift();
+  brushes.press(false);
+  expect([brushes.ticks(1, Kind.stone), more(live, recorded())]).toEqual([[], { 'begin-compute': -1, dispatch: -5, 'end-compute': -1 }]);
+  blocks.work = work;
+  run(1);
+  expect(brushes.ticks(0, Kind.stone).map((tick) => tick.times)).toEqual([20]);
 });
