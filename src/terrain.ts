@@ -971,6 +971,15 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const burned = Array.from({ length: LEVELS }, () => d.vec4i());
   /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
   let forced = 0;
+  /** How far from its trunk a tree reaches across, in cells. */
+  const TREE_REACH = 24;
+  /** Whether level `level` holds what grows within `TREE_REACH` of the column `x, z`. */
+  const holds = (level: number, x: number, z: number) => {
+    const [cx, cz] = centres[level]!;
+    return Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) < ((SPAN / 2) << level) + TREE_REACH;
+  };
+  /** Rings to list their trees again at the next frame, a bit each from bit 1, as `record`'s `stale` names them. */
+  let relisted = 0;
   /**
    * Levels a burn fills again at the next frame, a bit each, and of each the world's cells round
    * the footprints that came or went, from x and z to x and z. A burn changes the land's kinds,
@@ -1371,6 +1380,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const whole = forced;
       const moved = follow(x, z) | whole;
       forced = 0;
+      const listed = relisted;
+      relisted = 0;
       // A burn generated ahead fills the levels it generated whole that kept their places
       const reads = burns ? readsAhead(burns) & ~moved : 0;
       if (!burns) generateAhead(frame, moved);
@@ -1385,7 +1396,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (moved === 0 && !shifted && !edited && !burns) {
         editor?.capture(frame);
         capture(frame);
-        return { stale: 0, moved, wet: 0, strips: unchanged, edited: false, patched: false, scrolled: 0, touched: untouched, burnt: 0 };
+        return { stale: listed, moved, wet: 0, strips: unchanged, edited: false, patched: false, scrolled: 0, touched: untouched, burnt: 0 };
       }
 
       if (moved) scroll(frame, moved, whole);
@@ -1461,7 +1472,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
         const keep = kept[level]!;
         if (!(keep.x < keep.z && keep.y < keep.w)) scrolled &= ~(1 << level);
       }
-      return { stale: rings | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, patched: counts.patches > 0, scrolled, touched: counts.touched, burnt };
+      return { stale: rings | listed | (shifted || counts.refill || counts.edits > 0 ? 1 : 0), moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, patched: counts.patches > 0, scrolled, touched: counts.touched, burnt };
     },
 
     /**
@@ -1540,18 +1551,19 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     },
 
     /**
-     * Fells the world's recipe tree whose trunk stands nearest the point `x, z`, in cells: the
-     * levels that hold it, and the volume with level 0, fill again without it at the next frame.
+     * Fells the world's tree whose trunk stands nearest the point `x, z`, in cells, for the session:
+     * the rings that hold it list their trees again without it at the next frame. The volume keeps
+     * the cells it holds, which the edits that took the tree away set, or `regenerate` fills again.
      */
     fell(x: number, z: number) {
       recipes.fell(x, z);
-      const reach = 24;
-      editor?.regenerated(x - reach, z - reach, x + reach, z + reach);
-      for (let level = 0; level < LEVELS; level++) {
-        const half = (SPAN / 2) << level;
-        const [cx, cz] = centres[level]!;
-        if (Math.max(Math.abs(x - cx!), Math.abs(z - cz!)) < half + reach) forced |= 1 << level;
-      }
+      for (let level = 0; level < LEVELS; level++) if (holds(level, x, z)) relisted |= 2 << level;
+    },
+
+    /** Fills the levels that hold the column `x, z`, and the volume with level 0, again at the next frame as the land generates them, the edits laid over again. */
+    regenerate(x: number, z: number) {
+      editor?.regenerated(x - TREE_REACH, z - TREE_REACH, x + TREE_REACH, z + TREE_REACH);
+      for (let level = 0; level < LEVELS; level++) if (holds(level, x, z)) forced |= 1 << level;
     },
 
     /** Fills the levels `levels` has a bit for again at the next frame, the volume with level 0: for timing. */

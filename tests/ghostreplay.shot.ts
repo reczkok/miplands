@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { columnsOf, type Edit, planOf, readsOf, type Tick } from '../src/brushes.ts';
+import { planOf, type Tick } from '../src/brushes.ts';
 import { laidOf } from '../src/cells.ts';
 import type { Session } from '../src/session.ts';
 import { laidFaces } from './ghostref.ts';
@@ -12,10 +12,9 @@ import { outputPath, stage } from './shoot.ts';
  * page held it: a brush act presses the brush with the act's settings, a lift lifts it, and every
  * frame the scene's own `ticks` make the stroke's ticks after the frame, as the page does, which
  * then go in. In each frame ticks go in, the plan the ghost was built from must be the plan of
- * all of them, field for field, each tick's centre, square, raise step and the ticks before it,
- * and smooth's rate among them; and a land stroke's ghost must have the faces of the cells the
- * frame's ticks change, as rc 937a1d6's `lay` would have laid them on the CPU, applied in order
- * to a copy of the stroke's columns. Writes shots/generated/ghostreplay.txt.
+ * all of them, field for field, each tick's centre and square among them; and a land stroke's
+ * ghost must have the faces of the cells the frame's ticks change, as rc 937a1d6's `lay` would
+ * have laid them on the CPU, applied in order. Writes shots/generated/ghostreplay.txt.
  */
 
 it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', async () => {
@@ -30,14 +29,9 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
   const apply = brushes.apply.bind(brushes);
   const recorded: Tick[] = [];
   let pressed = '';
-  // The stroke's columns as its ticks left them, met and moved again here as the scene's are
-  const { meet } = readsOf(brushes.land);
-  const fresh = (): Edit => ({ land: brushes.land, columns: columnsOf(meet), ticks: 0 });
-  let dry = fresh();
   const lift = brushes.lift.bind(brushes);
   brushes.lift = () => {
     pressed = '';
-    dry = fresh();
     lift();
   };
   // A recorded act presses its stroke, unless that stroke is held; the scene makes its ticks
@@ -58,10 +52,10 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
   type Plan = ReturnType<typeof planOf>;
   const vectors = (a: Plan, b: Plan, pick: (plan: Plan) => readonly number[]) => pick(a).every((value, n) => value === pick(b)[n]);
   const same = (a: Plan, b: Plan) =>
-    (['tool', 'inverse', 'kind', 'radius', 'reach2', 'ring', 'reach', 'rate', 'near', 'count'] as const).every((field) => a[field] === b[field]) &&
-    vectors(a, b, (plan) => [...plan.frame, ...plan.low, ...plan.high]) &&
-    Array.from({ length: a.count }, (_, n) => n).every((n) => vectors(a, b, (plan) => [...plan.steps[n]!.centre, ...plan.steps[n]!.columns, plan.steps[n]!.step, plan.steps[n]!.applied]));
-  const told = (plan: Plan | undefined) => (plan ? `${plan.count} ticks, first ${[...plan.steps[0]!.centre].join(',')} step ${plan.steps[0]!.step} applied ${plan.steps[0]!.applied} r${plan.radius} inv${plan.inverse}` : 'none');
+    (['tool', 'inverse', 'kind', 'reach2', 'reach', 'count'] as const).every((field) => a[field] === b[field]) &&
+    vectors(a, b, (plan) => [...plan.low, ...plan.high]) &&
+    Array.from({ length: a.count }, (_, n) => n).every((n) => vectors(a, b, (plan) => [...plan.steps[n]!.centre, ...plan.steps[n]!.columns]));
+  const told = (plan: Plan | undefined) => (plan ? `${plan.count} ticks, first ${[...plan.steps[0]!.centre].join(',')} reach ${plan.reach} inv${plan.inverse}` : 'none');
   let clock = 0;
   const { blocks } = loam;
   const corners: string[] = [];
@@ -84,8 +78,7 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
         tally.fill++;
         rows.push(`${head}: fill, no plan while pressed; ${brushes.ghostFaces} level faces`);
       } else {
-        const columns = tick.brush === 'raise' || tick.brush === 'smooth';
-        const want = planOf(ticks, brushes.land.player(), columns ? dry.ticks : 0, plan?.stroke ?? 0);
+        const want = planOf(ticks, brushes.land.player());
         const matched = !!plan && same(plan, want);
         if (matched) tally.planned++;
         const drawn = (await brushes.ghostRead()).map(([x, y, z, w]) => `${x},${y},${z},${w}`);
@@ -100,7 +93,7 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
             const [x, , z] = face.split(',').map(Number) as [number, number, number];
             return blocks.holds(x, z);
           };
-          const all = laidFaces(ticks, brushes.land, dry);
+          const all = laidFaces(ticks, brushes.land);
           const expected = all.filter(inside);
           const past = { want: all.length - expected.length, got: drawn.filter((face) => !inside(face)).length };
           tally.pastWant += past.want;

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { mat4 } from 'wgpu-matrix';
 import { LEVEL, SEA } from '../src/cells.ts';
 import * as stiltsOf from '../src/stilts.ts';
 
@@ -14,10 +15,13 @@ const lake: stiltsOf.Shore = {
 };
 const seeded = (seed = 7) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const depth = (x: number, z: number) => LEVEL - lake.landAt(x, z)!;
+const projection = mat4.perspectiveReverseZ(Math.PI / 3, 1, 0.15, 40000);
+const viewFrom = (eye: number[], toward: number[], up = [0, 1, 0]) => mat4.multiply(projection, mat4.lookAt(eye, toward, up));
+const skyward = viewFrom([0, SEA + 8, 0], [0, SEA + 9, 0], [0, 0, 1]);
 
 function populated(eye: readonly number[], shore = lake) {
   const stilts = stiltsOf.create(shore, undefined, seeded());
-  for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye);
+  for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye, skyward);
   return stilts;
 }
 
@@ -41,7 +45,7 @@ describe('the stilts', () => {
     const eye = [stilt.x + Math.cos(out) * 10, SEA + 2, stilt.z + Math.sin(out) * 10];
     const seen: number[] = [];
     for (let n = 0; n < 60 * 20; n++) {
-      stilts.update(1 / 60, eye);
+      stilts.update(1 / 60, eye, skyward);
       if (seen.at(-1) !== stilts.runner.state(i)) seen.push(stilts.runner.state(i));
     }
     const { Wader } = stilts;
@@ -64,10 +68,10 @@ describe('the stilts', () => {
     const stilt = stilts[i]!;
     raised = { x: stilt.x, z: stilt.z };
     expect(runner.state(i)).toBe(Wader.stand);
-    update(1 / 60, eye);
+    update(1 / 60, eye, skyward);
     expect(runner.state(i)).toBe(Wader.wade);
     expect(depth(stilt.to[0]!, stilt.to[1]!)).toBeGreaterThanOrEqual(0.5);
-    for (let n = 0; n < 20 * 60 && Math.hypot(stilt.x - raised.x, stilt.z - raised.z) <= 3; n++) update(1 / 60, eye);
+    for (let n = 0; n < 20 * 60 && Math.hypot(stilt.x - raised.x, stilt.z - raised.z) <= 3; n++) update(1 / 60, eye, skyward);
     expect(shown(i)).toBe(true);
     expect(Math.hypot(stilt.x - raised.x, stilt.z - raised.z)).toBeGreaterThan(3);
     expect(LEVEL - shore.landAt(stilt.x, stilt.z)!).toBeGreaterThan(0);
@@ -94,13 +98,49 @@ describe('the stilts', () => {
     else {
       // The dig's change, which the land's reads show only from its revision
       stilts.forget([224, 0, 64, 256, 64, 96], 1);
-      for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye);
+      for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye, skyward);
       expect(homes()).toEqual([]);
       revision = 1;
     }
-    for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye);
+    for (let n = 0; n < 30; n++) stilts.update(1 / 30, eye, skyward);
     expect(homes()).toHaveLength(1);
     expect(homes()[0]!.size).toBeGreaterThan(0);
+  });
+
+  it('defers a flooded home until it is out of view and past the freeze distance', () => {
+    let readings = 0;
+    const pond = (x: number, z: number) => x >= 64 && x < 96 && z >= 64 && z < 96;
+    // The shallow strip reaches the far eye between the square's samples.
+    const strip = (x: number, z: number) => x >= 40 && x < 64 && z >= 75 && z < 76;
+    const shore: stiltsOf.Shore = {
+      ...lake,
+      landAt: () => SEA - 1,
+      waterAt: (x, z) => (readings > 0 && (pond(x, z) || strip(x, z)) ? 1 : 0),
+      readings: () => readings,
+    };
+    const far = [42, SEA + 1, 75.5];
+    const near = [68, SEA + 1, 76];
+    const east = viewFrom(far, [76, SEA + 1, 76]);
+    const westFrom = (eye: number[]) => viewFrom(eye, [eye[0]! - 1, eye[1]!, eye[2]!]);
+    const stilts = populated(far, shore);
+    const members = () => stilts.stilts.filter((_, i) => stilts.shown(i));
+    expect(stilts.homes()).toEqual([]);
+
+    readings++;
+    stilts.update(1 / 60, far, east);
+    expect(stilts.homes()).toEqual([{ x: 76, z: 76, size: 0 }]);
+    expect(members()).toHaveLength(0);
+
+    // The center misses the side of the view, but the spawn bounds still overlap it.
+    const edge = viewFrom(far, [far[0]! + 1, far[1]!, far[2]! + Math.tan(34 * Math.PI / 180)]);
+    stilts.update(1 / 60, far, edge);
+    expect(members()).toHaveLength(0);
+
+    stilts.update(1 / 60, near, westFrom(near));
+    expect(members()).toHaveLength(0);
+
+    stilts.update(1 / 60, far, westFrom(far));
+    expect(members()).toHaveLength(3);
   });
 
   it('folds at night and stands again after daylight returns', () => {
@@ -109,14 +149,14 @@ describe('the stilts', () => {
     const i = stilts.findIndex((_, n) => shown(n));
     const stilt = stilts[i]!;
     daylight(true);
-    for (let n = 0; n < 240; n++) update(1 / 60, eye);
+    for (let n = 0; n < 240; n++) update(1 / 60, eye, skyward);
     expect(runner.state(i)).toBe(Wader.fold);
     expect(stilt.fold).toBeGreaterThan(0.99);
 
     daylight(false);
-    update(1 / 60, eye);
+    update(1 / 60, eye, skyward);
     expect(runner.state(i)).toBe(Wader.rise);
-    for (let n = 0; n < 180; n++) update(1 / 60, eye);
+    for (let n = 0; n < 180; n++) update(1 / 60, eye, skyward);
     expect(runner.state(i)).toBe(Wader.stand);
     expect(stilt.fold).toBeLessThan(0.01);
   });
@@ -132,7 +172,7 @@ describe('the stilts', () => {
     let [bed, water, x, z, speed] = [stilt.bed, stilt.water, stilt.x, stilt.z, 0];
     let fled = false;
     for (let n = 0; n < 20 * 60; n++) {
-      stilts.update(dt, eye);
+      stilts.update(dt, eye, skyward);
       fled ||= stilts.runner.state(i) === stilts.Wader.flee;
       const now = Math.hypot(stilt.x - x, stilt.z - z) / dt;
       worst.bed = Math.max(worst.bed, Math.abs(stilt.bed - bed));

@@ -4,7 +4,7 @@ import { BEDROCK, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '..
 import { heightOf } from '../src/land.ts';
 import { facing } from '../src/player.ts';
 import { SPAWN, type Loam } from '../src/scene.ts';
-import { DIRECTION_SHIFT, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, POOL_PAGES, REGION_AT, REGIONS, ROOF, STARTS } from '../src/faces.ts';
+import { DIRECTION_SHIFT, faceKindOf, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, POOL_PAGES, REGION_AT, REGIONS, ROOF, STARTS } from '../src/faces.ts';
 import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
 import { landed, stage } from './shoot.ts';
@@ -243,9 +243,23 @@ async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number
     .filter((n) => ((words[n * 4 + 3]! >>> REGION_AT) & 0xf) === region);
   return rows.map((n) => {
     const [x, z, shape, shade] = [words[n * 4]! | 0, words[n * 4 + 1]! | 0, words[n * 4 + 2]!, words[n * 4 + 3]!];
-    return { x, z, y: shade >>> HEIGHT_AT, direction: (shape >>> DIRECTION_SHIFT) & 7, flags: (shape >>> DIRECTION_SHIFT) & ~7 & 0xff, size: [(shape & 0xfff) + 1, ((shape >>> 12) & 0xfff) + 1] };
+    return { x, z, y: shade >>> HEIGHT_AT, direction: (shape >>> DIRECTION_SHIFT) & 7, flags: (shape >>> DIRECTION_SHIFT) & ~7 & 0xff, size: [(shape & 0xfff) + 1, ((shape >>> 12) & 0xfff) + 1], kind: faceKindOf(shade) };
   });
 }
+
+/** The world trees felled round the player stand nowhere in the rings, never as a tree with leaves of air. */
+it('lists no faces of air where world trees were felled', async () => {
+  const shot = await landed(320, 180);
+  const { loam } = shot;
+  const [px, pz] = [Math.floor(loam.player.position[0]), Math.floor(loam.player.position[2])];
+  const before = (await ringFaces(shot, 0)).length;
+  for (let dz = -192; dz <= 192; dz += 8) for (let dx = -192; dx <= 192; dx += 8) loam.terrain.fell(px + dx, pz + dz);
+  await shot.run(30);
+  const after = await ringFaces(shot, 0);
+  expect(after.length).toBeLessThan(before);
+  expect(after.filter((face) => face.kind === Kind.air).length).toBe(0);
+  shot.destroy();
+});
 
 it('lists the walls a cave meets under plain columns in the rings, and its own top and underside', async () => {
   const shot = await landed(320, 180);
@@ -926,20 +940,16 @@ it('lays the brush on the stretch it aims at: the floor under a deck or the deck
   expect(ring.map(([cx, cz]) => blocks.groundNear(cx, cz, deck)), 'aimed at the deck').toEqual(ring.map((at) => (onDeck(at) ? deck + 1 : floor(...at))));
   expect(ring.map(([cx, cz]) => blocks.groundNear(cx, cz, floor(x + 2, z) - 1)), 'aimed at the floor under it').toEqual(ring.map((at) => floor(...at)));
 
-  // Raised from the floor under the deck, the floor rises and the deck stays; raised from the
-  // deck's underside, the deck grows down along that face while its top and the floor under it stay
-  const raise = (tx: number, ty: number, tz: number, ny: number): Tick => ({ brush: 'raise', target: { x: tx, y: ty, z: tz, nx: 0, ny, nz: 0 }, radius: 1.5, strength: 1, inverse: false, kind: Kind.stone });
-  for (let n = 0; n < 6; n++) loam.brushes.apply(raise(x - 2, floor(x - 2, z) - 1, z, 1));
-  loam.brushes.lift();
+  // Levelled from the floor under the deck to a cell short of it, the floor rises and the deck
+  // stays; levelled on the deck a cell up, the deck's top rises and the floor under it stays
+  const level = (tx: number, ty: number, tz: number, to: number): Tick => ({ brush: 'level', target: { x: tx, y: ty, z: tz, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone, level: to });
+  loam.brushes.apply(level(x - 2, floor(x - 2, z) - 1, z, deck - 1));
   await settle();
-  expect(blocks.groundNear(x - 2, z, floor(x - 2, z) - 1), 'the floor under the deck rose').toBeGreaterThan(floor(x - 2, z));
+  expect(blocks.groundNear(x - 2, z, floor(x - 2, z) - 1), 'the floor under the deck rose').toBe(deck - 1);
   expect(square(x, z, 4).map(([cx, cz]) => blocks.groundNear(cx, cz, deck)), 'the deck stayed').toEqual(square(x, z, 4).map(() => deck + 1));
-  // Two cells' growth, short of the floor three or more under the deck: the first tick's whole cell, then half a cell each
-  for (let n = 0; n < 3; n++) loam.brushes.apply(raise(x + 2, deck, z, -1));
-  loam.brushes.lift();
+  loam.brushes.apply(level(x + 2, deck, z, deck + 2));
   await settle();
-  expect(blocks.solid(x + 2, deck - 1, z), 'the deck grew down from its underside').toBe(true);
-  expect(blocks.groundNear(x + 2, z, deck), 'the deck kept its top').toBe(deck + 1);
+  expect(blocks.groundNear(x + 2, z, deck), 'the deck rose a cell').toBe(deck + 2);
   expect(blocks.groundNear(x + 2, z, floor(x + 2, z) - 1), 'the floor under it stayed').toBe(floor(x + 2, z));
   shot.destroy();
 }, 300_000);

@@ -86,7 +86,6 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
   /** The ghost's sheets, as `x,z` keys to the height of each sheet's top. */
   async function sheetsOf(tick: Tick) {
     ghost.plan(planOf([tick], brushes.land.player()));
-    ghost.mirror(blocks.bricks, blocks.corner);
     const encoder = root.createCommandEncoder();
     ghost.record(encoder);
     encoder.submit();

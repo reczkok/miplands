@@ -22,7 +22,7 @@ import tgpu, { d, std, type Configurable, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
 import * as blastsOf from './blasts.ts';
 import * as blocksOf from './blocks.ts';
-import { boxOf } from './bricks.ts';
+import { boxOf, brickKey, type Delta, lutOf, SIDE } from './bricks.ts';
 import { openToWater } from './pools.ts';
 import { bottomOf, topOf } from './runs.ts';
 import * as bodiesOf from './bodies.ts';
@@ -38,13 +38,14 @@ import * as fluidOf from './fluid.ts';
 import * as fallsOf from './falls.ts';
 import * as facesOf from './faces.ts';
 import * as grassOf from './grass.ts';
-import { heightOf, kindOf, surfaceOf, wetOf } from './land.ts';
+import { GROVE, heightOf, kindOf, surfaceOf, wetOf } from './land.ts';
 import * as leavesOf from './leaves.ts';
 import * as pebblesOf from './pebbles.ts';
 import * as recipesOf from './recipes.ts';
+import * as treesOf from './trees.ts';
 import { row, type Rows } from './rows.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, CEILING, Kind, kindInWord, laidOf, LEVEL, NEAR, SEA, STOREYS, VOLUME, welling, woody } from './cells.ts';
+import { barky, CEILING, Kind, kindInWord, laidOf, leafy as leafKind, LEVEL, NEAR, SEA, STOREYS, VOLUME, welling, woody } from './cells.ts';
 import * as ghostOf from './ghost.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
@@ -187,10 +188,29 @@ const STAMPING = 1.5;
 /** A burning tree's cells reach this far from where the lava touched it, its height counting a third. */
 const FELLED = 5;
 const NEIGHBOURS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
-/** How far over a big crater's box a tree may stand, and the most cells a piece of trees may hold. */
-const TREE_TALL = 24;
-const PIECE = 4000;
-/** Whether a kind is a tree's: its wood, leaves or a kind of tree's crown or bark. */
+/** How far from a cell taken away a land tree's trunk may stand, across, and so the cell be its trunk's or its ground. */
+const CUT_REACH = 4;
+/**
+ * A cut tree crumbles over `lasts` seconds, longer by that again for each `cells` cells, a cell at
+ * a time in from the farthest, so what holds it up goes last, the cut itself: each leaf cell sheds
+ * `leaves` leaves, each wood cell throws `chips` chips, those of at most `most` cells over the whole tree.
+ */
+const CRUMBLE = { lasts: 0.5, cells: 4000, leaves: 2, chips: 3, most: 150 } as const;
+/** Every cell of a brick. */
+const WHOLE = Uint16Array.from({ length: SIDE ** 3 }, (_, cell) => cell);
+
+/**
+ * Whether a change of the bricks can take cells away that hold a tree up: a rule that turns some
+ * kind to air, or rules set cell by cell. Openings take wood away with the rest. A crumble's sweep
+ * takes only cells no standing tree grows, so it holds none up.
+ */
+function takesAway(delta: Delta) {
+  if (delta.opened || delta.by < 0 || delta.cause === 'sweep') return false;
+  if (delta.op === undefined) return true;
+  const lut = lutOf(delta.op);
+  return lut.some((to, from) => from !== Kind.air && to === Kind.air);
+}
+
 /**
  * Where the player starts, on the south shore of a lake, and the way they face: across the water to
  * a range of mountains, the low sun to their left. They stand on the ground there once it is known.
@@ -402,8 +422,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const benched = options.treeBench;
   const spawn = options.place ?? (benched ? recipesOf.BENCH_SPAWN : SPAWN);
   const planted = benched ? recipesOf.BENCH : [];
-  const recipes = own(recipesOf.create(root, planted, await recipesOf.bake(planted, (share) => options.progress?.('trees', share))));
+  const library = await recipesOf.bake(planted, (share) => options.progress?.('trees', share));
+  const recipes = own(recipesOf.create(root, planted, library));
   const terrain = own(terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes));
+  const trees = own(treesOf.create(root, terrain, recipes, library));
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = own(fluidOf.create(root, terrain, time));
@@ -565,7 +587,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   };
   /** Falling leaves, made when a preset first asks for them and kept, drawn while `leafy` once their row is ready. */
   let leafy = !options.without?.includes('leaves');
-  let leaves = own(leafy ? leavesOf.create(root, view, faces, terrain, time, restAt) : undefined);
+  let leaves = own(leafy ? leavesOf.create(root, view, faces, terrain, time, restAt, gradients) : undefined);
   const stilts = stiltsOf.create(
     { landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt, revision: () => terrain.mapsRevision, readings: fluid.readings },
     (x, y, z, size) => bodies.ripple(x, y, z, size),
@@ -769,7 +791,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const plumeReduced = plumeDepth.add(smokeOf.reduction);
   const plumeLaid = plumeOver.add(smokeOf.composite);
   // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
-  // outline too
+  // outline and Level's preview under the water too
   const blades = grass.drawings.map((drawing) => scene.add(drawing));
   const parts = [
     { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
@@ -783,7 +805,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
     {
       name: 'sky',
-      drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : [])],
+      drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : []), scene.add(brushes.shelf.under)],
     },
   ];
   const main = parts.flatMap((part) => part.drawn);
@@ -802,7 +824,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
+  const floating = [aloft.add(brushes.shelf.over), ...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
   /** A big charge's body and its mushroom, added once the first frames' pipelines have compiled. */
   let shells: passes.Drawn | undefined;
   let mushroom: passes.Drawn | undefined;
@@ -825,8 +847,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** The plumes' drawing, lit at every pixel or each puff once, the other made when first asked for. */
   let flatPuffs = options.flatPuffs === true;
   const plumes: [passes.Drawn | undefined, passes.Drawn | undefined] = [undefined, undefined];
-  // The air rushing past the eye, over the finished picture, where nothing in the world hides it
-  const overlay = own(passes.create(root, surface).pipe(view.inject()));
+  // The air rushing past the eye, over the finished picture, where nothing in the world hides it;
+  // the brush's ring, which reads the scene's depth to fade where the world hides it
+  const ringBehind = brushesOf.behind.bind(pick(sampled.behind));
+  const overlay = own(passes.create(root, surface, { shared: { behind: ringBehind } }).pipe(view.inject()));
   const rushing = [overlay.add(effects.overlay)];
   const kept = { clear: false } as const;
   const still = [...faces.casters, ...(benched ? [faces.twigCaster] : []), faces.woodTwigCaster].map((caster) => shadow.add(caster));
@@ -957,6 +981,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let settles = 0;
   const projection = mat4.create();
   const looking = mat4.create();
+  const viewProjection = mat4.create();
   /** The frame's eye, the point it looks at and its up, written in place. */
   const eye: [number, number, number] = [0, 0, 0];
   const ahead = [0, 0, 0];
@@ -1045,6 +1070,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   ];
   /** Each part the rows sample through once, to bind the screen's new textures after a resize. */
   const refills = new Map(screenPasses.flatMap((row) => row.reads.map((sample) => [sample.part, sample.refill] as const)));
+  refills.set(ringBehind, read(ringBehind, sampled.behind).refill);
   let fov = FOV;
   let roll = 0;
   /** The blasts' flashes still fading, and how hard the view shakes. */
@@ -1063,9 +1089,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shining = { blast: d.vec4f(), front: d.vec4f() };
   /** How hard a big burst's ring shakes the view. */
   let quake = 0;
-  /** Big craters' bowls, and the sweeps for trees left adrift over them, a step at a time. */
-  const bowls: blocksOf.Shape[] = [];
+  /** The sweeps for the land trees edits cut where they took cells away, a step at a time. */
   const sweeps: Generator<void, void>[] = [];
+  /** The bricks edits took cells away from that the volume did not hold when they were swept, swept again once it does. */
+  const unheld = new Map<number, readonly [bx: number, by: number, bz: number]>();
+  /** The cut trees crumbling: their cells in the order they go, with their kinds, and the trunk's column, felled once they are gone. */
+  const crumbles: { cells: blocksOf.Cell[]; trunk: readonly [number, number]; gone: number; age: number; owed: number }[] = [];
+  /** The trunks' columns of the trees cut this session, which crumble once. */
+  const crumbling = new Set<string>();
   let adopted = 0;
   /** The lights over lava's pools, and the time till they move again. */
   const poolLights: table.RowId<typeof lighting.PointLight>[] = [];
@@ -1127,10 +1158,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     carving++;
     blocks.stamp(
       shaped,
-      ([bowl]) => {
+      () => {
         carving--;
-        bowls.push(bowl!);
-        sweeps.push(sweep(bowl!));
       },
       {
         source: { cause: 'charge', edit: 0, stroke: 0 },
@@ -1200,38 +1229,105 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   }
 
   /**
-   * Takes away the trees left in the air over a big crater's bowl, a row of its columns a step:
-   * each piece of trees over open air that no cell of it holds up from the ground goes whole. The
-   * volume holds only some of a wide crater, so a sweep runs again each time it moves.
+   * Finds the land trees edits cut where they took cells away, a brick a step: those of the grove
+   * squares within `CUT_REACH` of a cell taken away where the land grows a tree. A brick the volume
+   * does not hold waits in `unheld` until it does, and is then swept whole.
    */
-  function* sweep(bowl: blocksOf.Shape) {
-    const [x0, y0, z0] = bowl.min;
-    const [sx, sy, sz] = bowl.size;
-    const seen = new Set<string>();
-    for (let z = z0; z < z0 + sz; z++) {
-      for (let x = x0; x < x0 + sx; x++) {
-        if (!blocks.holds(x, z)) continue;
-        for (let y = y0; y < y0 + sy + TREE_TALL; y++) {
-          if (!woody(blocks.get(x, y, z)) || blocks.get(x, y - 1, z) !== Kind.air || seen.has(`${x},${y},${z}`)) continue;
-          // The piece of trees this cell belongs to, and whether any of it rests on the ground
-          const piece = [[x, y, z]];
-          seen.add(`${x},${y},${z}`);
-          let rooted = false;
-          for (let n = 0; n < piece.length && piece.length < PIECE; n++) {
-            const [cx, cy, cz] = piece[n] as [number, number, number];
-            const under = blocks.get(cx, cy - 1, cz);
-            if (under !== Kind.air && !woody(under)) rooted = true;
-            for (const [dx, dy, dz] of NEIGHBOURS) {
-              const key = `${cx + dx},${cy + dy},${cz + dz}`;
-              if (seen.has(key) || !woody(blocks.get(cx + dx, cy + dy, cz + dz))) continue;
-              seen.add(key);
-              piece.push([cx + dx, cy + dy, cz + dz]);
-            }
+  function* sweep(removals: Iterable<Delta | readonly [bx: number, by: number, bz: number]>) {
+    const squares = new Map<string, readonly [number, number]>();
+    for (const removal of removals) {
+      const [bx, by, bz] = 'cells' in removal ? [removal.bx, removal.by, removal.bz] : removal;
+      const [x0, y0, z0] = [bx * SIDE, by * SIDE, bz * SIDE];
+      if (![x0, x0 + SIDE - 1].every((x) => blocks.holds(x, z0) && blocks.holds(x, z0 + SIDE - 1))) {
+        unheld.set(brickKey(bx, by, bz), [bx, by, bz]);
+        continue;
+      }
+      for (const cell of 'cells' in removal ? removal.cells : WHOLE) {
+        const [x, y, z] = [x0 + (cell % SIDE), y0 + (cell >> 8), z0 + ((cell >> 4) % SIDE)];
+        if (blocks.get(x, y, z) !== Kind.air) continue;
+        for (const sz of [z - CUT_REACH, z + CUT_REACH]) {
+          for (const sx of [x - CUT_REACH, x + CUT_REACH]) {
+            const square = [Math.floor(sx / GROVE), Math.floor(sz / GROVE)] as const;
+            if (terrain.treeAt(square[0] * GROVE, square[1] * GROVE) !== false) squares.set(`${square}`, square);
           }
-          if (!rooted && piece.length < PIECE) for (const [cx, cy, cz] of piece) put(cx!, cy!, cz!, Kind.air, 'sweep');
         }
       }
       yield;
+    }
+    if (squares.size > 0) cut([...squares.values()]).catch(() => {});
+  }
+
+  /**
+   * Crumbles the land trees of the grove squares `squares` that no longer stand, from where they
+   * were cut up: every cell of theirs there that still holds what they grew, but those a tree
+   * still standing grows too. What stays under the cut is set as it is, so felling the tree keeps it.
+   */
+  async function cut(squares: readonly (readonly [number, number])[]) {
+    const keyOf = ({ trunk }: { trunk: readonly [number, number] }) => `${trunk[0]},${trunk[1]}`;
+    const fallen: { tree: treesOf.LandTree; at: number }[] = [];
+    for (const tree of await trees.grow((await trees.ask(squares)).filter((found) => !crumbling.has(keyOf(found))), blocks.get)) {
+      const at = tree && !crumbling.has(keyOf(tree)) && blocks.holds(tree.foot[0], tree.foot[2]) ? treesOf.cutOf(tree, blocks.get) : undefined;
+      if (at === undefined) continue;
+      crumbling.add(keyOf(tree!));
+      fallen.push({ tree: tree!, at });
+    }
+    if (fallen.length === 0) return;
+    // The trees whose cells may share a fallen tree's stand within twice a stamp's reach of its square
+    const ring = new Map<string, readonly [number, number]>();
+    for (const { tree } of fallen) {
+      const [sx, sz] = tree.trunk.map((v) => Math.floor(v / GROVE)) as [number, number];
+      for (let dz = -4; dz <= 4; dz++) for (let dx = -4; dx <= 4; dx++) ring.set(`${sx + dx},${sz + dz}`, [sx + dx, sz + dz]);
+    }
+    const near = (await trees.ask([...ring.values()])).filter((found) => !crumbling.has(keyOf(found)));
+    const standing = (await trees.grow(near, blocks.get)).filter((tree) => tree !== undefined && (!blocks.holds(tree.foot[0], tree.foot[2]) || treesOf.cutOf(tree, blocks.get) === undefined)) as treesOf.LandTree[];
+    for (const { tree, at } of fallen) {
+      const others = standing.filter((other) => treesOf.meet(tree, other));
+      const [cx, cy, cz] = [tree.trunk[0], tree.foot[1] + at, tree.trunk[1]];
+      const cells: blocksOf.Cell[] = [];
+      for (const [key, kind] of tree.cells) {
+        const [x, y, z] = treesOf.cellOf(key);
+        if (blocks.get(x, y, z) !== kind || !blocks.grown(x, y, z) || others.some((other) => other.kindAt(x, y, z) !== 0)) continue;
+        if (y >= cy) cells.push([x, y, z, kind]);
+        else put(x, y, z, kind, 'sweep');
+      }
+      const far = ([x, y, z]: blocksOf.Cell) => (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2;
+      cells.sort((a, b) => far(b) - far(a));
+      crumbles.push({ cells, trunk: tree.trunk, gone: 0, age: 0, owed: 0 });
+      // Dust where it was cut, off the first ground below
+      let below = cy - 1;
+      while (below > cy - 8 && blocks.get(cx, below, cz) === Kind.air) below--;
+      const ground = blocks.get(cx, below, cz);
+      motes.landed([cx + 0.5, below + 1, cz + 0.5], 12, ground === Kind.air ? cells.at(-1)?.[3] ?? Kind.wood : ground);
+    }
+  }
+
+  /**
+   * Takes away the cells of the crumbling trees due by now, through the world's edits as a sweep,
+   * each throwing its leaves or chips, and fells a tree once its cells are gone. A cell something
+   * else took or set since stays as it is.
+   */
+  function crumble(dt: number) {
+    for (let n = crumbles.length - 1; n >= 0; n--) {
+      const piece = crumbles[n]!;
+      const { cells } = piece;
+      piece.age += dt;
+      const due = Math.ceil(cells.length * Math.min(1, piece.age / (CRUMBLE.lasts * (1 + cells.length / CRUMBLE.cells))));
+      const share = Math.min(1, CRUMBLE.most / cells.length);
+      for (; piece.gone < due; piece.gone++) {
+        const [x, y, z, kind] = cells[piece.gone]!;
+        if (blocks.holds(x, z) && (blocks.get(x, y, z) !== kind || !blocks.grown(x, y, z))) continue;
+        put(x, y, z, Kind.air, 'sweep');
+        const leaf = leafKind(kind);
+        piece.owed += share * (leaf ? CRUMBLE.leaves : CRUMBLE.chips);
+        const count = Math.floor(piece.owed);
+        piece.owed -= count;
+        if (count === 0) continue;
+        if (!leaf) motes.broke(x, y, z, kind, count);
+        else if (leafy && rows.leaves.ready) leaves?.shed(x, y, z, kind, count);
+      }
+      if (piece.gone < cells.length) continue;
+      crumbles.splice(n, 1);
+      terrain.fell(...piece.trunk);
     }
   }
 
@@ -1400,6 +1496,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (barky(blocks.get(x, y, z))) {
       const [tx, tz] = boleAt(x, y, z);
       terrain.fell(tx, tz);
+      terrain.regenerate(tx, tz);
       blocks.renew();
       return;
     }
@@ -1515,6 +1612,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     }
     changes.take((deltas) => {
+      const removals = deltas.filter(takesAway);
+      if (removals.length > 0) sweeps.push(sweep(removals));
       for (const delta of deltas) {
         const box = boxOf(delta);
         air.forget(box, delta.revision);
@@ -1523,12 +1622,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     });
     const dark = day.dark;
-    stilts.daylight(dark);
-    eye[0] = player.position[0];
-    eye[1] = player.position[1] + player.eyeHeight;
-    eye[2] = player.position[2];
-    stilts.update(dt, eye);
-    bodies.update(dt, eye);
     const caught = wisps.update(dt, player.position);
     if (caught) {
       player.boost();
@@ -1591,6 +1684,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
     mat4.lookAt(eye, ahead, up, looking);
     view.write(looking, projection);
+    mat4.multiply(projection, looking, viewProjection);
+    const playerEye = player.eye;
+    stilts.daylight(dark);
+    stilts.update(dt, playerEye, viewProjection);
+    bodies.update(dt, playerEye);
     const { width, height } = screen.regions.hdr;
     showing.drawn[0] = width;
     showing.drawn[1] = height;
@@ -1633,17 +1731,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     sprayOverFalls(dt, eye);
     lamps.flush();
+    crumble(dt);
     for (const [cause, cells] of changing) blocks.place(cells, { source: { cause, edit: 0, stroke: 0 } });
     changing.clear();
     if (putting.length > 0) blocks.place(putting.splice(0), { source: { cause: 'place', edit: 0, stroke: 0 }, told: answered });
     blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, frame.dt * 100)));
-    // A volume that moved holds more of the big craters, whose trees are swept again
+    // A volume that moved may hold bricks edits took cells away from past it, whose trees are swept then
     if (blocks.adopted !== adopted) {
       adopted = blocks.adopted;
-      for (const bowl of bowls) {
-        // The volume lies about the player, so it holds some of the bowl if it holds the bowl's column nearest them
-        const near = [0, 2].map((axis) => Math.min(bowl.min[axis]! + bowl.size[axis]! - 1, Math.max(bowl.min[axis]!, Math.floor(player.position[axis]!))));
-        if (blocks.holds(near[0]!, near[1]!)) sweeps.push(sweep(bowl));
+      if (unheld.size > 0) {
+        const bricks = [...unheld.values()];
+        unheld.clear();
+        sweeps.push(sweep(bricks));
       }
     }
     if (!blocks.working && sweeps.length) {
@@ -1653,6 +1752,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     const centre = holding ?? eye;
     let { stale, moved, wet, strips, edited, patched, scrolled, touched, burnt } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
+    trees.record(frame);
     if (relisting) {
       relisting = false;
       const rings = ((1 << terrainOf.LEVELS) - 1) << 1;
@@ -1696,6 +1796,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     screenPasses: screenPasses.map(({ name, writes, reads }) => ({ name, writes, reads: reads.map(({ part, from }) => ({ part, from })) })),
     stilts,
     terrain,
+    /** The land trees asked of the GPU, for tests. */
+    trees,
     fluid,
     sea,
     faces,
@@ -1897,7 +1999,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       leafy = !preset.without?.includes('leaves');
       // The frames record and draw the leaves only once their row is ready; the scene owns them from now
       if (leafy && !leaves) {
-        leaves = own(leavesOf.create(root, view, faces, terrain, time, restAt));
+        leaves = own(leavesOf.create(root, view, faces, terrain, time, restAt, gradients));
         fallen = aloft.add(leaves.drawing);
       }
       const made = leaves;

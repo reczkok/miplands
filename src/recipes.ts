@@ -1540,6 +1540,7 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
     kindsAtWith,
     treeAt,
     wordOf,
+    felledAt,
     replaces,
     clears,
     crownIn,
@@ -1558,6 +1559,8 @@ export function create(root: TgpuRoot, planted: readonly Planted[] = [], library
      * fill on, for the session. Trunks stand in a square's columns 1 to 6, so a point within a cell
      * and a half of one names its square.
      */
+    /** Whether the world's tree whose trunk stands nearest the point `x, z` was felled, as `fell` names it. */
+    felled: (x: number, z: number) => fellAt.has(`${Math.floor((x + 0.5) / GROVE)},${Math.floor((z + 0.5) / GROVE)}`),
     fell(x: number, z: number) {
       const square: [number, number] = [Math.floor((x + 0.5) / GROVE), Math.floor((z + 0.5) / GROVE)];
       fellAt.set(`${square[0]},${square[1]}`, square);

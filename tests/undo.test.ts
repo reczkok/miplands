@@ -35,7 +35,8 @@ function scene() {
   const brushes = brushesOf.create(root, landOf(blocks));
   // A top well inside its brick, so a stroke over it and the ground under it share bricks
   const target = Array.from({ length: 40 }, (_, n) => faceNear(landOf(blocks), 2, 50 + n, 30)).find(({ y }) => y % SIDE > 3 && y % SIDE < 12)!;
-  const tick = (brush: string, inverse: boolean): brushesOf.Tick => ({ brush, target, radius: 5, strength: 1, inverse, kind: Kind.stone });
+  // Level fills a pad two cells over the target's top
+  const tick = (brush: string, inverse: boolean): brushesOf.Tick => ({ brush, target, radius: 5, strength: 1, inverse, kind: Kind.stone, ...(brush === 'level' ? { level: target.y + 3 } : {}) });
   const apply = (each: brushesOf.Tick) => {
     brushes.apply(each);
     blocks.work();
@@ -45,9 +46,9 @@ function scene() {
 
 it('leaves a dig in a brick a stroke wrote when the stroke is undone, and the cells it never wrote as they are', () => {
   const { root, blocks, brushes, target, tick, apply, without } = scene();
-  apply(tick('raise', false));
+  apply(tick('level', false));
   brushes.lift();
-  // Ground the raise lay over, in the brick it wrote
+  // Ground the pad lay over, in the brick it wrote
   const [x, z] = [target.x, target.z];
   const y = target.y - 1;
   for (const dug of [blocks, without]) dug.place([[x, y, z, Kind.air]], { source: DIG });
@@ -75,11 +76,11 @@ it('lands a heap laid over a carve on the land the carve’s undo puts back', ()
   root.destroy();
 });
 
-it('lands a heap the cells a raise wrote took in on the land the raise’s undo puts back', () => {
+it('lands a heap the cells a pad wrote took in on the land the pad’s undo puts back', () => {
   const { root, blocks, brushes, target, tick, apply, without } = scene();
-  apply(tick('raise', false));
+  apply(tick('level', false));
   brushes.lift();
-  // A heap filling only the air, over the raise: the raised cells it covers take in its sand and stay stone
+  // A heap filling only the air, over the pad: the filled cells it covers take in its sand and stay as they are
   const heap = blastsOf.mound([target.x + 0.5, target.y + 0.5, target.z + 0.5], 7, Kind.sand);
   for (const heaped of [blocks, without]) heaped.stamp([heap], undefined, { source: HEAP });
   blocks.work();
@@ -92,11 +93,11 @@ it('lands a heap the cells a raise wrote took in on the land the raise’s undo 
 
 it('keeps a charge laid between two ticks of a stroke through its undo, and redo leaves the land as before the undo', () => {
   const { root, blocks, brushes, target, tick, apply, without } = scene();
-  apply(tick('raise', false));
+  apply(tick('sphere', false));
   for (const charged of [blocks, without]) charged.stamp(blastsOf.crater([target.x + 2.5, target.y + 1, target.z + 0.5], 4, 9), undefined, { source: CHARGE });
   blocks.work();
   without.work();
-  apply(tick('raise', false));
+  apply(tick('sphere', false));
   brushes.lift();
   const done = contents(blocks);
   expect(done).not.toEqual(contents(without));

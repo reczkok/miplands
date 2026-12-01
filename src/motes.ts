@@ -279,6 +279,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       kick(at, 2, speed * 0.5, kind);
     },
 
+    /** The cell at `x, y, z`, of a kind, breaking up: `count` square chips of it thrown out, falling. */
+    broke(x: number, y: number, z: number, kind: number, count: number) {
+      const own = COLORS[kind] ?? COLORS[Kind.wood]!;
+      bits.burst({ count, position: [x + 0.5, y + 0.5, z + 0.5], area: [0.4, 0.4, 0.4], velocity: [0, 2.5, 0], scatter: 2.5, color: [own.x * 1.3, own.y * 1.3, own.z * 1.3, 1], size: 0.12, life: 0.9, variance: 0.4, fields: { sheen: 0, shape: Shape.chip } });
+    },
+
     /** A body meeting water at `at`, on its surface, `speed` cells a second down. */
     splash(at: readonly number[], speed: number) {
       const [x, y, z] = [at[0]!, at[1]!, at[2]!];

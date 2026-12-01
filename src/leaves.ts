@@ -1,6 +1,6 @@
 import { cameras, clock, environment, particles, shading, type Frame } from '@typegpu/kit';
-import { randf } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { type perlin2d, randf } from '@typegpu/noise';
+import { type Configurable, d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { Kind } from './cells.ts';
 import { type Faces, WOODS_NEAR } from './faces.ts';
 import { GROVE, treeColorOf } from './land.ts';
@@ -25,8 +25,11 @@ const ROCKS = 0.9;
 const DRY = d.vec3f(0.62, 0.52, 0.16);
 const LANES = 64;
 
-/** A leaf: falling, lying on the ground, or floating, as `rest` says. */
-const Leaf = particles.schema('Leaf', { rest: d.f32 });
+/**
+ * A leaf: falling, lying on the ground, or floating, as `rest` says. One shed from a breaking
+ * cell takes `crown`, that cell's kind, for its colour when it is born, and is a square flake.
+ */
+const Leaf = particles.schema('Leaf', { rest: d.f32, crown: d.f32 });
 const Rest = { falling: 0, ground: 1, water: 2 } as const;
 
 /** The height a falling leaf comes to rest at over a world column, and 1 where it floats on water there. */
@@ -50,26 +53,29 @@ const bladeOf = (leaf: d.Infer<typeof Leaf>) => {
   return Blade({ u, v });
 };
 
-/** A corner of the leaf's blade, half as wide as it is long. */
+/** A corner of the leaf's blade, half as wide as it is long, or square for a flake. */
 const place = (leaf: d.Infer<typeof Leaf>, corner: d.v2f) => {
   'use gpu';
   const blade = bladeOf(leaf);
-  return leaf.position + (blade.u * corner.x + blade.v * (corner.y * 0.5)) * (leaf.size * 0.5);
+  const wide = std.select(d.f32(0.5), d.f32(1), leaf.crown > 0);
+  return leaf.position + (blade.u * corner.x + blade.v * (corner.y * wide)) * (leaf.size * 0.5);
 };
 
 /**
  * Creates the falling leaves: a few a second from each recipe crown near the eye, more in gusts,
  * tumbling down to lie on the ground or float on water. Palms keep their fronds.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces, terrain: Terrain, time: TgpuUniform<d.F32>, restAt: RestHook) {
+export function create(root: TgpuRoot, eye: cameras.CustomCamera, faces: Faces, terrain: Terrain, time: TgpuUniform<d.F32>, restAt: RestHook, gradients: ReturnType<typeof perlin2d.staticCache>) {
   const { recipes, shelterAt } = terrain;
+  // The particles fill their pipelines from the camera: the noise's gradients ride with it, so a crown's colour reads the stands the land shows
+  const view = { ...eye, inject: () => (cfg: Configurable) => cfg.pipe(eye.inject()).pipe(gradients.inject()) };
   /**
    * The blade, pointed at both ends, lit by the sun where it is and the sky its air sees, as the
    * crown's leaves are, fading once it has lain its while.
    */
   const shade = (leaf: d.Infer<typeof Leaf>, local: d.v2f) => {
     'use gpu';
-    const inside = std.abs(local.y) < 1 - local.x * local.x;
+    const inside = leaf.crown > 0 || std.abs(local.y) < 1 - local.x * local.x;
     const fade = std.saturate((leaf.life - leaf.age) / FADING);
     const light = shading.incoming(leaf.position) * 0.65 + environment.irradiance(d.vec3f(0, 1, 0)) * (1.3 * shelterAt(leaf.position, d.f32(1)));
     const shown = std.select(d.f32(0), fade, inside);
@@ -111,6 +117,13 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
     step: sim.step,
     blend: 'over',
     update,
+    // A flake takes the colour its cell's crown has there
+    born: (leaf) => {
+      'use gpu';
+      const next = Leaf(leaf);
+      if (leaf.crown > 0) next.color = d.vec4f(treeColorOf(d.u32(leaf.crown), std.floor(leaf.position.xz / GROVE)) * (0.85 + std.fract(leaf.seed * 13.7) * 0.3), 1);
+      return next;
+    },
     place,
     shade,
     settings: { gravity: [0, 0, 0], drag: 0 },
@@ -151,6 +164,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
           size: SIZE * (0.85 + seed * 0.3),
           seed,
           rest: Rest.falling,
+          crown: 0,
         }),
       );
     }),
@@ -172,6 +186,11 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, faces: Faces,
       for (let steps = sim.update(frame.dt); steps > 0; steps--) falling.step(pass);
       falling.compact(pass, sim.ahead);
       pass.end();
+    },
+
+    /** Sheds `count` leaves from the cell at `x, y, z`, of a crown's `kind`, as it breaks up. */
+    shed(x: number, y: number, z: number, kind: number, count: number) {
+      falling.burst({ count, position: [x + 0.5, y + 0.5, z + 0.5], area: [0.45, 0.45, 0.45], velocity: [0, 0.5, 0], scatter: 1.2, size: SIZE * 0.6, life: FALLING, variance: 0.15, fields: { rest: Rest.falling, crown: kind } });
     },
 
     /** How many leaves the last frame drew, read back for tests. */

@@ -581,21 +581,25 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
   function groundNear(x: number, z: number, y: number) {
     if (!voxels || !inside(x - cornerX, z - cornerZ)) return 0;
     const at = x - cornerX + VOLUME * (z - cornerZ);
-    let top = -1;
-    let over = -1;
-    for (let cy = floor + STOREYS - 1; cy >= floor; cy--) {
-      const cell = voxels[at + VOLUME * VOLUME * (cy - floor)]!;
-      if (cell === Kind.air || grownAt(cell, x, cy, z)) {
-        if (top >= 0) over = top;
-        top = -1;
-        continue;
-      }
-      if (top < 0) top = cy + 1;
-      if (cy <= y) return settled(x, z, top);
-    }
-    // The lowest stretch reaches on under the volume's floor
-    if (top >= 0) return settled(x, z, top);
-    return settled(x, z, over);
+    const roofed = floor + STOREYS;
+    const solid = (cy: number) => {
+      const cell = voxels![at + VOLUME * VOLUME * (cy - floor)]!;
+      return cell !== Kind.air && !grownAt(cell, x, cy, z);
+    };
+    /** The top of the stretch whose lowest known cell is `cy`; one reaching the roof is the maps'. */
+    const topOver = (cy: number) => {
+      let top = cy + 1;
+      while (top < roofed && solid(top)) top++;
+      return settled(x, z, top);
+    };
+    // Down from `y` to the stretch that holds it or the highest under it, walking only the cells between
+    let cy = Math.min(Math.max(y, floor - 1), roofed - 1);
+    while (cy >= floor && !solid(cy)) cy--;
+    if (cy >= floor) return topOver(cy);
+    // None at or under it: the lowest over it, which reaches on under the volume's floor
+    cy = Math.min(Math.max(y + 1, floor), roofed);
+    while (cy < roofed && !solid(cy)) cy++;
+    return cy < roofed ? topOver(cy) : settled(x, z, -1);
   }
 
   /** Forgets the tops of the volume's columns from `x0, z0` up to `x1, z1`, for `ground` to find again. */
@@ -625,6 +629,8 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     /** Whether the volume holds a cell as its rules leave it now, not waiting on the GPU's next copy to take the bricks put back. */
     knows: (x: number, y: number, z: number) => voxels !== undefined && !renew && within(x, y, z),
     solid: (x: number, y: number, z: number) => get(x, y, z) !== Kind.air,
+    /** Whether a cell holds a tree's wood or leaves as the land grew them, which no edit set. */
+    grown: (x: number, y: number, z: number) => grownAt(get(x, y, z), x, y, z),
     /** Whether a point is in the sea: open, and under its surface. */
     wet: (x: number, y: number, z: number) =>
       y < LEVEL && get(Math.floor(x), Math.floor(y), Math.floor(z)) === Kind.air,

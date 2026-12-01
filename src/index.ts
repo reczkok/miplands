@@ -116,9 +116,15 @@ let hints = hintsOf.create(
   keep,
 );
 const used = (verb: hintsOf.Verb) => hints.use(verb);
+/** The first button's word where the brush's state changes it: Level's once sampled, Grade's as its ends are set. */
+const firstOf = ({ brush, pad, grade }: Loam['brushes']) => {
+  if (brush === 'level') return pad.level !== undefined ? { word: 'Level', icon: 'heap' } : undefined;
+  if (brush !== 'grade') return undefined;
+  return grade.end ? { word: 'Grade', icon: 'heap' } : grade.start ? { word: 'End', icon: 'heap' } : undefined;
+};
 /** The keys that do a verb the hints teach. */
 const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'water', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
-/** Choosing a block, which a picked cube does as keys 1 to 9 do; the scene sets it once attached. */
+/** Choosing a block, which a tapped cube does as keys 1 to 9 do; the scene sets it once attached. */
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
 let resume = () => {};
@@ -132,8 +138,6 @@ let pick = (_brush: string) => {};
 let upright = () => false;
 /** Sets flight's pace, which a thumb slides; the scene sets it once attached. */
 let pace = (_pace: number) => {};
-/** Does what a key does, as More's items ask, once attached. */
-let run = (_code: string, _shift: boolean) => {};
 /** The last wheel event, as `?wheel` tells it in the readout. */
 let wheeled = '';
 /** Writes the frames a second the game draws on the settings' pages, once they are made. */
@@ -142,13 +146,12 @@ let rate = (_fps: number) => {};
 let timed = { frames: 0, seconds: 0 };
 /** The last frames' times in milliseconds, for a record of a lost device. */
 const lately: number[] = [];
-const ui = uiOf.create({
+const ui = uiOf.create(patterned, {
   choose: (kind) => choose(kind),
   pick: (brush) => pick(brush),
   pace: (to) => pace(to),
-  run: (code, shift) => run(code, shift),
   opened: () => release(),
-  // A click, a tap or H that closes the book or More is a gesture that may take the pointer back; Esc is not one
+  // A click, a tap or H that closes the book is a gesture that may take the pointer back; Esc is not one
   closed: (gesture) => gesture && resume(),
 });
 ui.select(Kind.soil);
@@ -172,8 +175,8 @@ let session: ReturnType<typeof sessionOf.create> | undefined;
 let said = { words: '', until: 0 };
 /** The wheel's turns, which pick the hotbar's blocks, or size a brush, or with Shift set its strength. */
 const turns = wheelOf.create();
-const sizings = wheelOf.create();
-const strengths = wheelOf.create();
+const sizings = wheelOf.sizing();
+const strengths = wheelOf.sizing();
 /** The world in play, while one is attached, which the settings change. */
 let world: Loam | undefined;
 /**
@@ -197,7 +200,7 @@ let kept:
 
 /** Sizes the thumbs' buttons and puts the stick on its side, as the settings say. */
 const fit = () => {
-  document.querySelector<HTMLElement>('#hud')!.style.setProperty('--s', String(settings.buttons));
+  document.querySelector<HTMLElement>('#touch')!.style.setProperty('--s', String(settings.buttons));
   thumbs?.setStickSide(settings.stick);
   ui.hand(settings.stick);
 };
@@ -285,18 +288,36 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         scene.pace = Number(query.get('speed') ?? 1) || 1;
         /** A brush's name as the HUD says it. */
         const named = (brush: string) => `${toolOf(brush).name} brush`;
-        /** Shows the tool in hand: the brush, its size, strength, result and history, or blocks. */
-        held = () =>
-          ui.tool(brushes.on ? { name: brushes.brush, radius: brushes.radius, strength: brushes.strength, result: resultOf(), undo: brushes.undoable, redo: brushes.redoable } : undefined);
+        /** Names the tool in hand over the bar. */
+        held = () => ui.tool(brushes.on ? brushes.brush : undefined, brushes.on ? resultOf() : '');
         pick = (brush) => {
           if (!brushes.on || brushes.brush === brush) return;
           lift();
           ui.tell(named(brushes.choose(brush)));
           held();
         };
-        /** What the fill would do where the eye lands, in words. */
+        /** What the fill would do where the eye lands, in words; for the other brushes their size, and the strength of those it changes. */
         const resultOf = () => {
-          if (brushes.brush !== 'fill') return '';
+          if (brushes.brush === 'level') {
+            const { is, reason, level, lake, cut, fill } = brushes.pad;
+            const size = `size ${brushes.radius}`;
+            if (is === 'none') return 'No land in reach';
+            if (is === 'aiming') return `${size} · ${touching ? 'Sample' : 'Click'} to set height`;
+            const at = `${lake ? 'Lakebed · ' : ''}height ${level} · ${size}`;
+            if (is === 'ready') return `${at} · cut ${cut} fill ${fill} · ${touching ? 'Tap or hold Level' : 'Click or hold to level · Right-click to resample'}`;
+            return `${at} · ${is === 'pending' ? 'Wait for the land' : reason}`;
+          }
+          if (brushes.brush === 'grade') {
+            const { is, reason, rise, run, cut, fill, steep } = brushes.grade;
+            const size = `size ${brushes.radius}`;
+            if (is === 'none') return 'No land in reach';
+            if (is === 'start') return `${size} · ${touching ? 'Start' : 'Click'} to set the start`;
+            const slope = `rise ${rise} / run ${run} · ${size}`;
+            if (is === 'end') return `${slope} · ${reason ?? `${touching ? 'End' : 'Click'} to set the end`}`;
+            if (is === 'ready') return `${slope} · cut ${cut} fill ${fill}${steep ? ` · ${steep} steep` : ''} · ${touching ? 'Grade' : 'Click'} to grade`;
+            return `${slope} · ${is === 'pending' ? 'Wait for the land' : reason}`;
+          }
+          if (brushes.brush !== 'fill') return `size ${Math.round(brushes.radius)} · strength ${Math.round(brushes.strength * 100)}%`;
           const { found, level, columns, status } = brushes.aimed;
           if (!found) return 'No land in reach';
           return columns ? `Level ${level} · ${columns.toLocaleString('en')} ${columns === 1 ? 'column' : 'columns'}` : status;
@@ -337,7 +358,9 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         const use = (inverse: boolean) => {
           if (brushes.on) {
             gpu.did('brush');
-            brushes.press(inverseOf(brushes.brush, inverse));
+            const said = brushes.press(inverseOf(brushes.brush, inverse));
+            if (said) ui.tell(said);
+            held();
             return false;
           }
           // Only a dig or a place the world accepted counts as tried
@@ -396,21 +419,11 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           (event) => {
             if (touching) return;
             if (!locked()) resume();
-            else if (event.button === 0 || event.button === 2) {
-              ui.press(event.button === 2 ? 'second' : 'first', true);
-              use(event.button === 2);
-            }
+            else if (event.button === 0 || event.button === 2) use(event.button === 2);
           },
           listen,
         );
-        document.addEventListener(
-          'mouseup',
-          (event) => {
-            if (event.button === 0 || event.button === 2) ui.press(event.button === 2 ? 'second' : 'first', false);
-            lift();
-          },
-          listen,
-        );
+        document.addEventListener('mouseup', lift, listen);
         canvas.addEventListener('contextmenu', (event) => event.preventDefault(), listen);
         /** Turns the view by a mouse's movement or a drag, as fast as the settings say, upside down if inverted. */
         const look = (dx: number, dy: number) => player.turn(dx * settings.look, dy * settings.look * (settings.invert ? -1 : 1));
@@ -436,7 +449,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             if (brushes.on) {
               event.preventDefault();
               // Shift turns the wheel sideways on some systems; up grows a brush, down shrinks it
-              const step = (event.shiftKey ? strengths : sizings).scroll(event.deltaY || event.deltaX, notchesOfEvent(event));
+              const step = (event.shiftKey ? strengths : sizings).scroll(event.deltaY || event.deltaX, notchesOfEvent(event), event.timeStamp);
               if (step) {
                 brushes.turn(-step, event.shiftKey ? 'strength' : 'radius');
                 held();
@@ -455,7 +468,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         document.addEventListener(
           'keydown',
           (event) => {
-            // The book and More own the keys while open: none reaches the world
+            // The book owns the keys while it is open: none reaches the world
             if (ui.reading) {
               if (!(event.code === 'Escape' && performance.now() - unlocked < 300)) ui.key(event);
               return;
@@ -463,10 +476,6 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             if (event.code === 'KeyH' && !event.repeat) return ui.book(true, 'ways');
             // Esc opens the settings, from the start screen too; in play the browser also lets go of the pointer
             if (event.code === 'Escape' && !event.repeat) return ui.book(true, 'graphics');
-            if (event.code === 'Slash' && !event.repeat) {
-              event.preventDefault();
-              return ui.more(true);
-            }
             if (event.code === 'KeyP' && !event.repeat) ui.bare();
             if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
             if (!live()) return;
@@ -474,7 +483,6 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             if (MOVES.includes(event.code)) {
               event.preventDefault();
               player.keys.add(event.code);
-              if (event.code === 'Space') ui.press('jump', true);
               if (player.flying && event.code.startsWith('Alt')) used('speed');
             }
             if (event.repeat) return;
@@ -486,14 +494,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           },
           listen,
         );
-        document.addEventListener(
-          'keyup',
-          (event) => {
-            player.keys.delete(event.code);
-            if (event.code === 'Space') ui.press('jump', false);
-          },
-          listen,
-        );
+        document.addEventListener('keyup', (event) => player.keys.delete(event.code), listen);
         /** Ends a stroke and lets go of the keys, the stick and every thumb held. */
         const letGo = () => {
           lift();
@@ -545,7 +546,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             hold: (code, down) => (down ? player.keys.add(code) : player.keys.delete(code)),
             use,
             lift,
-          }, ui.caps, [document.querySelector<HTMLElement>('#pace')!]);
+            run: (code, shift) => press(code, shift),
+          }, [document.querySelector<HTMLElement>('#corner')!]);
           layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
           fit();
         };
@@ -561,7 +563,6 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           // A phone plays best filling the screen, which a page put on the home screen already does; either may be refused
           if (!installed) document.documentElement.requestFullscreen?.().catch(() => {});
         };
-        run = (code, shift) => press(code, shift);
         enter = () => {
           if (touching) play();
           // Going in on its own, a desk waits for its first click to take the pointer
@@ -627,7 +628,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
       onFrame({ scene, root }, frame) {
         lately.push(Math.round(frame.dt * 1000));
         if (lately.length > 12) lately.shift();
-        for (const wheel of [turns, sizings, strengths]) wheel.tick();
+        turns.tick();
         ui.pace(scene.player.flying ? scene.player.pace : undefined);
         // The rate the settings show, over half a second while they are open
         timed = ui.reading ? { frames: timed.frames + 1, seconds: timed.seconds + frame.dt } : { frames: 0, seconds: 0 };
@@ -669,10 +670,10 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           const untried = settings.hints ? hints.untried() : [];
           ui.hint(prompt, step, untried, hints.finished);
           ui.hour(hour, days);
+          const { towards } = scene.day;
+          ui.light([towards.x, towards.y, towards.z], body.yaw, scene.day.night);
           const { brushes } = scene;
-          const moment = body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot';
-          thumbs?.update(moment);
-          ui.moment(moment);
+          thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable, radius: brushes.radius, strength: brushes.strength, widest: brushes.sizes.at(-1), first: brushes.on ? firstOf(brushes) : undefined }, untried);
           held();
         }
 
@@ -701,11 +702,11 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         if (frame.index % 15 !== 0) return;
         const { player } = scene;
         const flight = stats && player.flying ? `${Math.round(player.speed)} cells/s · ` : '';
-        const recording = session!.on ? `REC ${clockOf(session!.seconds / 60)} · ` : '';
+        const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
         const note = performance.now() < said.until ? `${said.words} · ` : '';
         const { frozen } = scene;
         // The tool and what it does stand over the bar; the readout gives the brush's numbers for diagnostics only
-        const editing = `${wheeled}${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? 'Water still · ' : ''}${frozen.hour ? 'Hour still · ' : ''}`;
+        const editing = `${wheeled}${stats && brushes.on ? `${brushes.describe()} · ` : ''}${frozen.water ? '❄ water · ' : ''}${frozen.hour ? '❄ hour · ' : ''}`;
         // Written only on a change, so a steady frame touches no DOM
         const hidden = !stats && !recording && !note && !editing && !flight;
         if (readout.hidden !== hidden) readout.hidden = hidden;

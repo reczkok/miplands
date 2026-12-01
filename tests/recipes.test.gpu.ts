@@ -123,6 +123,7 @@ it('burns a world giant whole where lava reaches its foot, from every ring', asy
   expect(crown()).toBe(0);
   // It stays felled for the session, however many trees burn after it
   for (let n = 0; n < 400; n++) shot.loam.terrain.fell(2000 + (n % 20) * 8, 2000 + Math.floor(n / 20) * 8);
+  shot.loam.terrain.regenerate(x, z);
   shot.loam.blocks.renew();
   await shot.run(4);
   expect(bark()).toBe(0);

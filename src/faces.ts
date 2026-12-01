@@ -1252,20 +1252,24 @@ export function create(
       // Its word once, as a palm's reads the ground round it, kept for the tile's second pass
       if (placing.$ === 0) ownWord.$ = recipes.wordOf(trunk, column);
       const word = ownWord.$;
-      const foot = low.y + tree.rise;
-      // Its thin wood that carries a mass, a palm's trunk too, stands a cell across in every ring,
-      // as far as its leaves
-      const footAt = d.vec3i(trunk.x, foot, trunk.y);
-      // The tile's lanes share the tree's boxes, as many trees as it has room for
-      if (placing.$ === 0) {
-        ownJob.$ = std.atomicAdd(grownCount.$, 1);
-        if (ownJob.$ < GROWN) grownJobs.$[ownJob.$] = grownJob(region, recipesOf.treeTemplateOf(word), footAt, recipesOf.treeTurnOf(word), recipesOf.crownOf(word), spacing, top, kind === Kind.ash, d.vec2i(trunk));
+      // A felled tree's word is 0: nothing stands there, where template 0 would stand with leaves of air
+      if (word !== 0) {
+        const foot = low.y + tree.rise;
+        // Its thin wood that carries a mass, a palm's trunk too, stands a cell across in every ring,
+        // as far as its leaves
+        const footAt = d.vec3i(trunk.x, foot, trunk.y);
+        // The tile's lanes share the tree's boxes, as many trees as it has room for
+        if (placing.$ === 0) {
+          ownJob.$ = std.atomicAdd(grownCount.$, 1);
+          if (ownJob.$ < GROWN) grownJobs.$[ownJob.$] = grownJob(region, recipesOf.treeTemplateOf(word), footAt, recipesOf.treeTurnOf(word), recipesOf.crownOf(word), spacing, top, kind === Kind.ash, d.vec2i(trunk));
+        }
+        if (ownJob.$ < GROWN) return;
+        listedTrunk.$ = d.vec2i(trunk);
+        grownBoxes(region, recipesOf.treeTemplateOf(word), footAt, recipesOf.treeTurnOf(word), recipesOf.crownOf(word), spacing, top, kind === Kind.ash, false);
+        listedTrunk.$ = d.vec2i(NO_TRUNK);
       }
-      if (ownJob.$ < GROWN) return;
-      listedTrunk.$ = d.vec2i(trunk);
-      grownBoxes(region, recipesOf.treeTemplateOf(word), footAt, recipesOf.treeTurnOf(word), recipesOf.crownOf(word), spacing, top, kind === Kind.ash, false);
-      listedTrunk.$ = d.vec2i(NO_TRUNK);
-    } else if (tree.tall > 0) {
+    } else if (tree.tall > 0 && !recipes.felledAt(at)) {
+      // A grove's own tree felled this session stands nowhere, as a felled world tree's word is 0
       const offset = std.select(tree.offset, tree.offset * 2 + 1, spacing === GROVE);
       const foot = low + d.vec3i(offset.x, tree.rise, offset.y);
       // The crowns of `land.treeAt` in a few boxes each, on a trunk that reaches down to the

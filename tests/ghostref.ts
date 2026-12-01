@@ -1,5 +1,5 @@
 import { Mode, stampIndex } from '../src/blocks.ts';
-import { BRUSHES, columnsOf, finish, type Land, openOf, readsOf, type Edit, type Tick } from '../src/brushes.ts';
+import { BRUSHES, finish, type Land, openOf, type Tick } from '../src/brushes.ts';
 import { Kind, woody } from '../src/cells.ts';
 import { Tone } from '../src/ghost.ts';
 
@@ -18,20 +18,13 @@ const sidesOn = (direction: number) => {
 };
 
 /**
- * The faces a land brush's ticks' ghost showed, as `lay` laid them, the ticks applied in order to
- * `stroke`, a fresh stroke's edit where missing, a later tick's cell over an earlier's: what the
- * land holds against what the ticks leave.
+ * The faces a land brush's ticks' ghost showed, as `lay` laid them, the ticks applied in order, a
+ * later tick's cell over an earlier's: what the land holds against what the ticks leave.
  */
-export function laidFaces(ticks: Tick | readonly Tick[], land: Land, stroke?: Edit): string[] {
+export function laidFaces(ticks: Tick | readonly Tick[], land: Land): string[] {
   const faces: string[] = [];
   const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) => faces.push(`${x},${y},${z},${direction | (tone << 3) | (edges << 6)}`);
-  const { meet } = readsOf(land);
-  const dry: Edit = stroke ?? { land, columns: columnsOf(meet), ticks: 0 };
-  const shapes = ('brush' in ticks ? [ticks] : ticks).flatMap((tick) => {
-    const laid = finish(BRUSHES.find((each) => each.name === tick.brush)!.shapes(tick, dry));
-    dry.ticks++;
-    return laid;
-  });
+  const shapes = ('brush' in ticks ? [ticks] : ticks).flatMap((tick) => finish(BRUSHES.find((each) => each.name === tick.brush)!.shapes(tick, { land })));
   if (shapes.length === 0) return faces;
   const low = [0, 1, 2].map((axis) => Math.min(...shapes.map((shape) => shape.min[axis]!)) - 1);
   const size = [0, 1, 2].map((axis) => Math.max(...shapes.map((shape) => shape.min[axis]! + shape.size[axis]!)) + 1 - low[axis]!);
@@ -45,7 +38,7 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land, stroke?: Ed
           if (((bits[bit >> 5]! >>> (bit & 31)) & 1) === 0) continue;
           const [x, y, z] = [min[0] + cx, min[1] + cy, min[2] + cz];
           const solid = land.solid(x, y, z);
-          // Laying all, as the column brushes do, a kind over a tree's cell replaces it as it fills air
+          // Laying all, a kind over a tree's cell replaces it as it fills air
           const was = land.blocks.holds(x, z) ? land.blocks.get(x, y, z) : Kind.air;
           const fills = !solid || (mode === Mode.all && woody(was) && was !== kind);
           tones[x - low[0]! + sx * (z - low[2]! + sz * (y - low[1]!))] = kind === Kind.air ? (solid ? Tone.remove : 0) : fills ? Tone.add : 0;

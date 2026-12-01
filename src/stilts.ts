@@ -1,4 +1,5 @@
 import * as machines from '@typegpu/kit/machines';
+import type { Mat4 } from 'wgpu-matrix';
 import type { Box } from './bricks.ts';
 import { LEVEL, SEA } from './cells.ts';
 
@@ -79,7 +80,11 @@ interface Home {
   x: number;
   z: number;
   members: number[];
+  size: number;
+  seat?: Seat;
 }
+
+type Seat = { x: number; z: number; heading: number };
 
 /** A stilt: where it stands and how it holds itself, for its body to draw. */
 export interface Stilt {
@@ -234,13 +239,37 @@ export function create(
     return { x: sx * SQUARE + (bestX + 0.5) * SAMPLE, z: sz * SQUARE + (bestZ + 0.5) * SAMPLE, size };
   }
 
-  /** Stands a free stilt in the shallows by a home, its feet planted. */
-  function settle(i: number, home: Home, x: number, z: number) {
+  /** A stilt may appear past its freeze distance when its whole body is outside the view. */
+  function unseen(stilt: Stilt, view: Mat4) {
+    const { x, z, bed, water } = stilt;
+    if (Math.hypot(x - eye[0]!, z - eye[2]!) <= SHY) return false;
+    // Enclose the planted legs and the head, upright or folded, in any heading.
+    const bottom = bed - 3;
+    const top = Math.max(bed + 7, water + 2);
+    const halfWidth = 4;
+    const y = (bottom + top) / 2;
+    const halfHeight = (top - bottom) / 2;
+    // Clip-space bounds are -w <= x,y <= w and 0 <= z <= w, also with reverse Z.
+    const outside = (row: number, sign: number, w: number) => {
+      const a = w * view[3]! + sign * view[row]!;
+      const b = w * view[7]! + sign * view[row + 4]!;
+      const c = w * view[11]! + sign * view[row + 8]!;
+      const d = w * view[15]! + sign * view[row + 12]!;
+      return a * x + b * y + c * z + d + halfWidth * (Math.abs(a) + Math.abs(c)) + halfHeight * Math.abs(b) < 0;
+    };
+    return outside(0, 1, 1) || outside(0, -1, 1) || outside(1, 1, 1) || outside(1, -1, 1) || outside(2, 1, 0) || outside(2, -1, 1);
+  }
+
+  /** Stands a free stilt in the shallows once its planted pose is unseen. */
+  function settle(i: number, home: Home, seat: Seat, view: Mat4) {
     const stilt = stilts[i]!;
-    Object.assign(stilt, { home, x, z, heading: random() * Math.PI * 2, speed: 0, spin: 0, dip: 0, alarm: 0, fold: night ? 1 : 0, look: 0 });
-    stilt.to = [x, z];
+    Object.assign(stilt, seat);
     plant(stilt);
+    if (!unseen(stilt, view)) return false;
+    Object.assign(stilt, { home, speed: 0, spin: 0, dip: 0, alarm: 0, fold: night ? 1 : 0, look: 0 });
+    stilt.to = [seat.x, seat.z];
     runner.start(i, night ? Wader.fold : Wader.stand);
+    return true;
   }
 
   /** Puts every foot down at its rest under the body. */
@@ -277,7 +306,7 @@ export function create(
   }
 
   /** Keeps a group in each square about the eye that has shallows, and lets go of those past it. */
-  function populate() {
+  function populate(view: Mat4) {
     const cx = Math.floor(eye[0]! / SQUARE);
     const cz = Math.floor(eye[2]! / SQUARE);
     if (cx !== lastX || cz !== lastZ) {
@@ -302,13 +331,17 @@ export function create(
     let read_ = 0;
     for (const { x, z, key } of squares) {
       const known = homes.get(key);
-      if (known && !(known.until !== undefined && revision >= known.until) && !(known.water !== undefined && readings > known.water)) continue;
-      if (read_++ === 4) break;
+      if (known && !(known.until !== undefined && revision >= known.until) && !(known.water !== undefined && readings > known.water)) {
+        if (known.until === undefined && known.home?.seat) seatMembers(known.home, view);
+        continue;
+      }
+      if (read_ === 4) continue;
+      read_++;
       const found = read(x, z);
       if (found === undefined) continue;
       const square = known ?? { key, x, z, home: null, water: undefined, until: undefined };
       homes.set(key, Object.assign(square, { water: tookWater ? readings : undefined, until: undefined }));
-      house(square, found);
+      house(square, found, view);
     }
   }
 
@@ -316,20 +349,32 @@ export function create(
    * Gives a square the home a read found: its stilts wade about the new spot, joined by more if it
    * holds more water. One the read found none in keeps the stilts it has, which leave as they strand.
    */
-  function house(square: Square, found: { x: number; z: number; size: number } | null) {
+  function house(square: Square, found: { x: number; z: number; size: number } | null, view: Mat4) {
     if (!found) {
       if (!square.home?.members.length) square.home = null;
+      else square.home.seat = undefined;
       return;
     }
-    const home = (square.home ??= { x: found.x, z: found.z, members: [] });
-    home.x = found.x;
-    home.z = found.z;
-    for (let n = home.members.length; n < found.size; n++) {
+    const home = (square.home ??= { ...found, members: [] });
+    if (home.seat && (home.x !== found.x || home.z !== found.z || home.members.length >= found.size || !shallow(home.seat.x, home.seat.z))) {
+      home.seat = undefined;
+    }
+    Object.assign(home, found);
+    seatMembers(home, view);
+  }
+
+  function seatMembers(home: Home, view: Mat4) {
+    while (home.members.length < home.size) {
       const i = stilts.findIndex((stilt) => stilt.home === undefined);
-      const at = n === 0 ? [found.x, found.z] : spot(found.x, found.z, 2, 9);
-      if (i < 0 || !at) break;
-      settle(i, home, at[0]!, at[1]!);
+      if (i < 0) break;
+      if (!home.seat) {
+        const at = home.members.length === 0 ? [home.x, home.z] : spot(home.x, home.z, 2, 9);
+        if (!at) break;
+        home.seat = { x: at[0]!, z: at[1]!, heading: random() * Math.PI * 2 };
+      }
+      if (!settle(i, home, home.seat, view)) break;
       home.members.push(i);
+      home.seat = undefined;
     }
   }
 
@@ -513,12 +558,12 @@ export function create(
       for (let i = 0; i < MOST; i++) if (shown(i)) (dark ? runner.send.night : runner.send.day)(i);
     },
 
-    /** Steps the stilts, the player's eye at `at`. */
-    update(dt: number, at: readonly number[]) {
+    /** Steps the stilts, with the player's eye and the camera's view-projection matrix. */
+    update(dt: number, at: readonly number[], view: Mat4) {
       eye[0] = at[0]!;
       eye[1] = at[1]!;
       eye[2] = at[2]!;
-      populate();
+      populate(view);
       runner.step(dt);
       for (let i = 0; i < MOST; i++) {
         if (!shown(i)) continue;

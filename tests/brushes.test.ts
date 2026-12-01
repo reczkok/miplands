@@ -1,116 +1,17 @@
-import { frames, type Frame } from '@typegpu/kit';
+import { frames } from '@typegpu/kit';
 import { recordingRoot } from '@typegpu/kit/testing';
 import { d } from 'typegpu';
 import { expect, it } from 'vitest';
-import * as blocksOf from '../src/blocks.ts';
 import * as brushesOf from '../src/brushes.ts';
-import { BRUSHES, columnsOf, cross, finish, frameOf, historyOf, type Land, planeOf, type Edit, sunk, type Tick } from '../src/brushes.ts';
-import { BEDROCK, CEILING, Kind } from '../src/cells.ts';
+import { cross, historyOf, planeOf, sunk, type Tick } from '../src/brushes.ts';
+import { BEDROCK, Kind } from '../src/cells.ts';
+import * as padOf from '../src/level.ts';
 import { aimAlong } from '../src/player.ts';
-import { ACROSS, columnCell, LEAVE, sphere, UNIT } from '../src/rules.ts';
-import { faceNear, landOf, worldBlocks } from './brushworld.ts';
-
-it.each([
-  ['up from a top', { x: 0, y: 9, z: 0, nx: 0, ny: 1, nz: 0 }, 1],
-  ['out of a wall', { x: 9, y: 5, z: 0, nx: 1, ny: 0, nz: 0 }, 0],
-] as const)('raises a column %s a cell only as its fractional top crosses the cell’s middle', (_, target, axis) => {
-  let met = 0;
-  const columns = columnsOf(() => (met++, { cells: 10, top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 1 };
-  const raise = BRUSHES.find((brush) => brush.name === 'raise')!;
-  // A quarter of a cell a tick at the ring's centre, past a stroke's first tick
-  const tick: Tick = { brush: 'raise', target, radius: 0.5, strength: 0.5, inverse: false, kind: Kind.stone };
-  const marked = Array.from({ length: 4 }, () => {
-    const cells: number[][] = [];
-    for (const shape of finish(raise.shapes(tick, stroke))) blocksOf.eachMarked(shape, (...at) => cells.push([at[axis]!, shape.kind, at[2]]));
-    return cells.sort((a, b) => a[0]! - b[0]!);
-  });
-  expect(marked).toEqual([[], [[9, Kind.soil, 0], [10, Kind.grass, 0]], [], []]);
-  expect(met).toBe(1);
-});
-
-it('lifts a column a whole cell on a stroke’s first tick, however weak, so a tap shows', () => {
-  const columns = columnsOf(() => ({ cells: 10, top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 0 };
-  const raise = BRUSHES.find((brush) => brush.name === 'raise')!;
-  const tick: Tick = { brush: 'raise', target: { x: 0, y: 9, z: 0, nx: 0, ny: 1, nz: 0 }, radius: 0.5, strength: 0.1, inverse: false, kind: Kind.stone };
-  const cells: number[] = [];
-  for (const shape of finish(raise.shapes(tick, stroke))) blocksOf.eachMarked(shape, (_x, y) => cells.push(y));
-  expect(cells.sort((a, b) => a - b)).toEqual([9, 10]);
-});
-
-it.each([
-  ['smooth', 0.25, (height: number, mean: number, share: number) => height + (mean - height) * Math.min(1, (6 * 0.25 * share) / 20)],
-  ['raise', 0.1, (height: number, _mean: number, share: number) => height + ((0.1 * 16) / 20) * share],
-] as const)('%s moves the land as far as its exact rule, however little a tick moves a column', (brush, strength, exactly) => {
-  const land = (u: number, v: number) => 20 + Math.round(3 * Math.sin(u / 3) * Math.cos(v / 4));
-  const columns = columnsOf((u, v) => ({ cells: land(u, v), top: Kind.grass, body: Kind.soil }));
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 1 };
-  const shaping = BRUSHES.find((each) => each.name === brush)!;
-  const [radius, near] = [16, 4];
-  const tick: Tick = { brush, target: { x: 0, y: land(0, 0) - 1, z: 0, nx: 0, ny: 1, nz: 0 }, radius, strength, inverse: false, kind: Kind.stone };
-  // The rule in exact arithmetic, smooth's means over the square about each column
-  const reach = radius + near;
-  const exact = new Map<string, number>();
-  for (let v = -reach; v <= reach; v++) for (let u = -reach; u <= reach; u++) exact.set(`${u},${v}`, land(u, v));
-  // Ten seconds held
-  for (let n = 0; n < 200; n++) {
-    finish(shaping.shapes(tick, stroke));
-    stroke.ticks++;
-    const next = new Map(exact);
-    for (let v = -radius; v <= radius; v++) {
-      for (let u = -radius; u <= radius; u++) {
-        const share = Math.max(0, 1 - (u * u + v * v) / radius ** 2) ** 2;
-        let sum = 0;
-        for (let j = -near; j <= near; j++) for (let i = -near; i <= near; i++) sum += exact.get(`${u + i},${v + j}`)!;
-        next.set(`${u},${v}`, exactly(exact.get(`${u},${v}`)!, sum / (2 * near + 1) ** 2, share));
-      }
-    }
-    for (const [key, height] of next) exact.set(key, height);
-  }
-  // How far the fixed point moved the ring's tops, against how far the exact rule did, in parts
-  let [moved, wanted, off] = [0, 0, 0];
-  for (let v = -radius; v <= radius; v++) {
-    for (let u = -radius; u <= radius; u++) {
-      // A column the ring's rim never reached stands where it was
-      const [height, want] = [columns.peek(u, v)?.height ?? land(u, v) * UNIT, exact.get(`${u},${v}`)! * UNIT];
-      moved += Math.abs(height - land(u, v) * UNIT);
-      wanted += Math.abs(want - land(u, v) * UNIT);
-      off = Math.max(off, Math.abs(height - want));
-    }
-  }
-  // Rounded down each tick, smooth went a third of the way and raise three quarters; dithered, each
-  // column wanders from the exact top only by its ticks' roundings, under a part each
-  expect(moved / wanted).toBeCloseTo(1, 2);
-  expect(off).toBeLessThan(UNIT / 2);
-});
+import { LEAVE, sphere } from '../src/rules.ts';
+import { landOf, PLAYER, worldBlocks } from './brushworld.ts';
 
 it('leaves the bedrock to the rules, as the stamps do', () => {
   for (const inverse of [0, 1]) expect([BEDROCK - 1, BEDROCK].map((y) => sphere(0, 0, 0, y, 4, inverse, Kind.stone, 0))).toEqual([LEAVE, inverse ? Kind.air : Kind.stone]);
-  expect([BEDROCK - 1, BEDROCK].map((y) => columnCell(y, y, 0, 4, Kind.grass, Kind.soil, 0))).toEqual([LEAVE, Kind.soil]);
-});
-
-it.each([
-  ['up, between the bedrock and the ceiling', { x: 0, y: 23, z: 0, nx: 0, ny: 1, nz: 0 }, [0, 0], () => [BEDROCK, CEILING]],
-  ['out of a wall, within the land’s height of where it met each column', { x: 23, y: 100, z: 0, nx: 1, ny: 0, nz: 0 }, [100, 0], (met: number) => [met - ACROSS, met + ACROSS]],
-] as const)('keeps a held roughen over a peak %s, where its ticks settle', (_, target, [u0, v0], end) => {
-  const columns = columnsOf((u, v) => {
-    const height = Math.round(20 + Math.max(0, 4 - Math.hypot(u - u0, v - v0)));
-    return { height, cells: height, top: Kind.grass, body: Kind.soil };
-  });
-  const stroke: Edit = { land: { player: () => [0, 0, 0, 0, 0, 0] } as unknown as Land, columns, ticks: 1 };
-  const smooth = BRUSHES.find((brush) => brush.name === 'smooth')!;
-  const tick: Tick = { brush: 'smooth', target, radius: 6, strength: 1, inverse: true, kind: Kind.stone };
-  // Five minutes held: the peak runs away from its foot until every column stands at an end of its span, the ring's rim last
-  const changed = Array.from({ length: 6000 }, () => {
-    let cells = 0;
-    for (const shape of finish(smooth.shapes(tick, stroke))) blocksOf.eachMarked(shape, () => cells++);
-    stroke.ticks++;
-    return cells;
-  });
-  const [centre, beside] = [columns.peek(u0, v0, frameOf(target))!, columns.peek(u0 + 3, v0, frameOf(target))!];
-  for (const column of [centre, beside]) expect(end(column.met).map((cells) => cells * UNIT)).toContain(column.height);
-  expect(changed.slice(-100).every((cells) => cells === 0)).toBe(true);
 });
 
 it('keeps a stroke on the plane it started on, and sinks a held sphere into it as far as its radius', () => {
@@ -195,4 +96,162 @@ it('keeps a fill request in flight while a sculpt ghost repaints the shared face
     brushes.destroy();
     root.destroy();
   }
+});
+
+it('paints pads at the sampled height while Level is held, one at a time, one stroke for undo', () => {
+  const { root } = recordingRoot();
+  const blocks = worldBlocks();
+  const brushes = brushesOf.create(root, landOf(blocks));
+  brushes.toggle();
+  brushes.choose('level');
+  brushes.setRadius(3);
+  const z = 10;
+  const look = (x: number) => brushes.show([x + 0.5, 100, z + 0.5], [0, -1, 0], 640, 360);
+  const tops = () => Array.from({ length: 12 }, (_, i) => blocks.groundNear(38 + i, z, 80));
+  const before = tops();
+  look(39);
+  brushes.press(false);
+  const level = blocks.groundNear(39, z, 80);
+  // Held, a pad goes in where the footprint reaches fresh columns, and the next waits for it
+  expect(brushes.press(false)).toBeUndefined();
+  const laid = () => brushes.ticks(1 / 60, Kind.stone).map((tick) => brushes.apply(tick)).length;
+  expect(laid()).toBe(1);
+  look(41);
+  expect(laid()).toBe(0);
+  blocks.work();
+  look(41);
+  expect(laid()).toBe(1);
+  blocks.work();
+  look(41);
+  expect(laid()).toBe(0);
+  for (let x = 42; x <= 48; x++) {
+    look(x);
+    laid();
+    blocks.work();
+  }
+  expect(tops()).toEqual(before.map(() => level));
+  // The hold is one stroke
+  brushes.lift();
+  expect(brushes.undo()).toBe(true);
+  blocks.work();
+  expect(brushes.undoable).toBe(false);
+});
+
+it('grades a strip of whole steps between a start and an end, joined face to face, which undo takes back', () => {
+  const { root } = recordingRoot();
+  const blocks = worldBlocks();
+  const reads = brushesOf.padReadsOf(landOf(blocks));
+  const brushes = brushesOf.create(root, landOf(blocks));
+  brushes.toggle();
+  brushes.choose('grade');
+  expect(brushes.radius).toBe(3);
+  brushes.setRadius(1);
+  const look = (x: number, z: number) => brushes.show([x + 0.5, 100, z + 0.5], [0, -1, 0], 640, 360);
+  const endOf = (x: number, z: number) => [x, blocks.groundNear(x, z, 80), z] as const;
+  // An oblique strip one wide up onto the terrace keeps both ends' heights and joins face to face
+  const [a, b] = [endOf(30, 10), endOf(50, 25)];
+  const plan = padOf.gradeOf(reads, a, b, 1);
+  const at = (x: number, z: number) => (z - plan.z0) * plan.width + x - plan.x0;
+  expect([plan.levels[at(a[0], a[2])], plan.levels[at(b[0], b[2])]]).toEqual([a[1], b[1]]);
+  const seen = new Set([at(a[0], a[2])]);
+  for (const n of seen) {
+    for (const next of [n - 1, n + 1, n - plan.width, n + plan.width]) if (plan.classes[next] !== undefined && plan.classes[next] !== padOf.Class.out && !seen.has(next)) seen.add(next);
+  }
+  expect(seen.has(at(b[0], b[2]))).toBe(true);
+  // A click sets the start, a second the end, a third grades; the strip goes in as one stroke
+  look(30, 10);
+  expect(brushes.grade.is).toBe('start');
+  expect(brushes.press(false)).toBeUndefined();
+  look(30, 10);
+  expect(brushes.grade).toMatchObject({ is: 'end', reason: 'Same column' });
+  expect(brushes.press(false)).toBe('Same column');
+  look(50, 25);
+  expect(brushes.grade).toMatchObject({ is: 'end', rise: b[1] - a[1], run: 25 });
+  brushes.press(false);
+  expect(brushes.grade.is).toBe('ready');
+  // Second steps back to the end, then to the start, and the end again
+  brushes.press(true);
+  expect(brushes.grade.is).toBe('end');
+  brushes.press(false);
+  brushes.press(false);
+  const ticks = brushes.ticks(1 / 60, Kind.stone);
+  expect(ticks).toMatchObject([{ brush: 'grade', radius: 1, ends: [...a, ...b] }]);
+  for (const tick of ticks) brushes.apply(tick);
+  blocks.work();
+  expect(brushes.grade.is).toBe('start');
+  for (let n = 0; n < plan.levels.length; n++) {
+    const level = plan.levels[n]!;
+    if (plan.classes[n] === padOf.Class.out) continue;
+    expect(blocks.groundNear(plan.x0 + (n % plan.width), plan.z0 + Math.floor(n / plan.width), level - 1)).toBe(level);
+  }
+  expect(brushes.undo()).toBe(true);
+  blocks.work();
+  expect(brushes.undoable).toBe(false);
+});
+
+it('levels a pad across a ledge to the height a first click samples, a stroke undo takes back whole', () => {
+  const { root } = recordingRoot();
+  const blocks = worldBlocks();
+  const land = landOf(blocks);
+  const brushes = brushesOf.create(root, land);
+  const reads = brushesOf.padReadsOf(land);
+  brushes.toggle();
+  brushes.choose('level');
+  expect(brushes.radius).toBe(9);
+  // Aimed straight down at the terrace's foot at x 39, then at its top across the edge at x 44
+  const look = (x: number, z: number) => brushes.show([x + 0.5, 100, z + 0.5], [0, -1, 0], 640, 360);
+  const z = 10;
+  const tops = () => Array.from({ length: 9 }, (_, i) => blocks.groundNear(40 + i, z, 80));
+  const before = tops();
+  look(39, z);
+  expect(brushes.pad.is).toBe('aiming');
+  expect(brushes.press(false)).toBeUndefined();
+  const level = blocks.groundNear(39, z, 80);
+  expect(brushes.pad).toMatchObject({ is: 'ready', level });
+  look(44, z);
+  const { cut, fill } = brushes.pad;
+  expect([cut > 0, fill]).toEqual([true, 0]);
+  // The next click applies the plan shown, as the frame's tick
+  brushes.press(false);
+  const ticks = brushes.ticks(1 / 60, Kind.stone);
+  expect(ticks).toMatchObject([{ brush: 'level', radius: 9, level }]);
+  for (const tick of ticks) brushes.apply(tick);
+  blocks.work();
+  expect(tops()).toEqual(before.map(() => level));
+  expect(blocks.get(44, level - 1, z)).toBe(Kind.grass);
+  look(44, z);
+  expect(brushes.pad).toMatchObject({ is: 'blocked', reason: 'Already level' });
+  // Undo puts the bricks back as they were; the volume follows them from the GPU
+  const rules = (of: typeof blocks) => Array.from({ length: 9 * 30 }, (_, n) => of.bricks.ruleAt(40 + (n % 9), 20 + Math.floor(n / 9), z));
+  expect(brushes.undo()).toBe(true);
+  blocks.work();
+  expect(rules(blocks)).toEqual(rules(worldBlocks()));
+
+  // At the deck's edge the columns under it keep their floors and the deck, the rest fill up to it
+  const fresh = brushesOf.padReadsOf(landOf(worldBlocks()));
+  const plan = padOf.planOf(fresh, 90, 30, blocks.groundNear(90, 30, 59) - 1, 9, 61);
+  expect([...new Set(plan.classes.filter((_, n) => n % 9 >= 4))]).toEqual([padOf.Class.roofed]);
+  expect([...new Set(plan.classes.filter((_, n) => n % 9 < 4))]).toEqual([padOf.Class.fill]);
+  // Past the volume's edge it cannot know the columns
+  expect(padOf.planOf(fresh, 126, 60, 40, 9, 40).blocked).toBe('Move closer');
+  // Until the volume takes the bricks the undo put back, the plan waits
+  expect(padOf.planOf(reads, 44, z, 40, 9, level).waiting).toBe(true);
+
+  // A grown tree is no roof: the fill builds round its trunk and leaves it standing
+  const ground = blocks.groundNear(20, 20, 80);
+  const grove = padOf.planOf(fresh, 20, 20, ground - 1, 5, ground + 3);
+  expect(grove.classes.includes(padOf.Class.roofed)).toBe(false);
+  const marked = new Map<string, number>();
+  padOf.eachCell(grove, fresh, (x, y, cz, kind) => marked.set(`${x},${y},${cz}`, kind));
+  expect([0, 1, 2].map((dy) => marked.has(`20,${ground + dy},20`))).toEqual([false, false, false]);
+  expect(marked.get(`21,${ground + 2},20`)).toBe(Kind.grass);
+  // Where the player holds every column that would change, the plan says so
+  const [px, py, pz] = PLAYER;
+  expect(padOf.planOf(fresh, px, pz, py - 1, 1, py + 1).blocked).toBe('Stand clear');
+  // A width between Level's stops lands on the nearer one, and stays across a switch
+  brushes.setRadius(6);
+  expect(brushes.radius).toBe(5);
+  brushes.choose('sphere');
+  brushes.choose('level');
+  expect(brushes.radius).toBe(5);
 });

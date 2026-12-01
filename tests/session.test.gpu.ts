@@ -29,8 +29,8 @@ function topOf(loam: Loam, x: number, z: number): Aim {
 }
 
 /**
- * The page's commands, given in one world and recorded: a dig, a place, a heap, two raise strokes,
- * the second undone, and a charge set down to burst. Each replay applies the records as they were
+ * The page's commands, given in one world and recorded: a dig, a place, a heap, five Level pads,
+ * the last undone, and a charge set down to burst. Each replay applies the records as they were
  * resolved, and lands on the bricks the recording left, twice over.
  */
 it('replays the commands a session accepted to the bricks they left, twice', async () => {
@@ -56,7 +56,7 @@ it('replays the commands a session accepted to the bricks they left, twice', asy
   const at = (verb: Verb, dx: number, dz: number) => loam.command(verb, topOf(loam, px + dx, pz + dz));
   const tick = (dx: number, dz: number): Tick => {
     const { x, y, z } = topOf(loam, px + dx, pz + dz);
-    return { brush: 'raise', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone };
+    return { brush: 'level', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone, level: y + 3 };
   };
   await give(at('dig', 6, 0));
   await give(at('place', 8, 0));

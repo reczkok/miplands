@@ -26,6 +26,7 @@ if (OFF) {
     tookOff() {},
     slid() {},
     splash() {},
+    broke() {},
     fall() {},
     record() {},
     initAsync: async () => [undefined],
