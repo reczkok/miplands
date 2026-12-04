@@ -337,11 +337,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       vapours.burst({ count: 5, position: [at[0]!, at[1]!, at[2]!], area: [0.6, 0.2, 0.6], velocity: [0, 4.5, 0], scatter: 1.6, color: [0.9, 0.92, 0.95, 0.55], size: 1.3, life: 4 });
     },
 
-    /** Spray where a fall lands at a point, as thick as `strength` from 0 to 1: a puff of mist that drifts up and spreads. */
-    spray(at: readonly number[], strength: number) {
-      vapours.burst({ count: 1, position: [at[0]!, at[1]! + 0.3, at[2]!], area: [0.5, 0.2, 0.5], velocity: [0, 1.2, 0], scatter: 2.2, color: [0.85, 0.9, 0.92, 0.18 + 0.22 * strength], size: 0.6 + 0.6 * strength, life: 2.4 });
-    },
-
     /** A fuse burning at a point: a spark or two a frame, or a bright spray of them on a big charge. */
     fizz(at: readonly number[], big = false) {
       if (big) glints.burst({ count: 6, position: [at[0]!, at[1]! + 0.6, at[2]!], scatter: 5, color: [14, 6, 1.4, 1], size: 0.32, life: 0.45 });

@@ -480,6 +480,11 @@ it('records the perf ledger benches', async () => {
           await s.run(1);
         }
       }
+      // CALM=1 times 10 s of the lake at rest before the carve, as `drain-calm`; CALM=only stops there
+      if (process.env.CALM) {
+        report('drain-calm', await sample(s, 600, () => pin(s, eye)), `, awake ${s.loam.fluid.pooled.awake}`);
+        if (process.env.CALM === 'only') continue;
+      }
       const before = await sample(s, BEFORE, () => pin(s, eye));
       s.loam.brushes.apply({ brush: 'sphere', target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 }, radius: DRAIN.radius, strength: 0.5, inverse: true, kind: Kind.soil });
       s.loam.brushes.lift();

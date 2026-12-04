@@ -24,12 +24,15 @@ function standAt(loam: Loam, done: Stance) {
   if (done.selected !== loam.selected) loam.select(done.selected);
 }
 
+/** The hour `REPLAY_HOUR` holds every frame at, in place of the recorded one, if given. */
+const HELD_HOUR = process.env.REPLAY_HOUR ? Number(process.env.REPLAY_HOUR) : undefined;
+
 /** Puts the view and the player where a recorded frame had them. */
 function standOn(loam: Loam, row: Row) {
   loam.player.position.splice(0, 3, row.playerX, row.playerY, row.playerZ);
   loam.player.face(row.playerYaw, row.playerPitch);
   if (!!row.flying !== loam.player.flying) loam.player.toggleFlying();
-  loam.day.hour = row.hour;
+  loam.day.hour = HELD_HOUR ?? row.hour;
 }
 
 /** The verbs of the acts on the world older files hold, resolved at the aim they were done at. */

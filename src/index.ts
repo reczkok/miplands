@@ -165,11 +165,10 @@ let thumbs: ReturnType<typeof touchOf.create> | undefined;
 let playing = false;
 /** Whether the glide has dived since the wings opened, for the hints. */
 let dived = false;
-/** The hour a day begins, the days begun, the hour last frame and the wisps told of. */
+/** The hour a day begins, the days begun and the hour last frame. */
 const DAWN = 6;
 let days = 1;
 let dawned = Number.NaN;
-let wisps = 0;
 /** The session's record, which `O` starts and stops, and what the readout says of it until when. */
 let session: ReturnType<typeof sessionOf.create> | undefined;
 let said = { words: '', until: 0 };
@@ -252,7 +251,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
       attach(stage) {
         const { scene } = stage;
         world = scene;
-        wisps = 0;
+        scene.preview = !ui.bared;
         if (load) load.scene = performance.now();
         const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
         session = recorder;
@@ -483,7 +482,10 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             if (event.code === 'KeyH' && !event.repeat) return ui.book(true, 'ways');
             // Esc opens the settings, from the start screen too; in play the browser also lets go of the pointer
             if (event.code === 'Escape' && !event.repeat) return ui.book(true, 'graphics');
-            if (event.code === 'KeyP' && !event.repeat) ui.bare();
+            if (event.code === 'KeyP' && !event.repeat) {
+              ui.bare();
+              scene.preview = !ui.bared;
+            }
             if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
             if (!live()) return;
             if (event.code === 'Tab') event.preventDefault();
@@ -581,9 +583,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         // A world built again takes the last one's place, moves, hour and tool
         if (kept) {
           const { flying, pace: flown, hour, hastened, kind, brush, caught } = kept;
-          // Told of already, the wisps caught stay caught
+          // The wisps caught stay caught
           scene.wisps.recall(caught);
-          wisps = scene.wisps.found;
           if (player.flying !== flying) player.toggleFlying();
           player.setPace(flown);
           scene.day.hour = hour;
@@ -643,14 +644,10 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           rate(timed.frames / timed.seconds);
           timed = { frames: 0, seconds: 0 };
         }
-        // A day begins at dawn; each wisp caught is counted
+        // A day begins at dawn
         const { hour } = scene.day;
         if (hour >= DAWN && dawned < DAWN) ui.tell(`Day ${++days}`);
         dawned = hour;
-        if (scene.wisps.found > wisps) {
-          wisps = scene.wisps.found;
-          ui.tell(wisps === 1 ? 'A wisp' : `${wisps} wisps`);
-        }
 
         // What the body does now, for the hints: wings and flight counted as the body tells they start, a dive once a glide
         const body = scene.player;

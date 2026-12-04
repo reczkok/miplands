@@ -22,6 +22,11 @@ function builder(blocks: Blocks, fluid?: Pouring) {
 /** The bench's size along x and z, in cells, and how long its pours run. */
 const SIZE = [32, 18] as const;
 const FOREVER = 1e6;
+/**
+ * How far over its lip a full-strength fall's lake stands, in cells: at three its falls carry 60 to
+ * 85 cells a second, past the 40 the owner's canyon replay ran at.
+ */
+const HEAD = 3;
 
 /**
  * Builds the falls' bench at `x, z`, its corner, on a stone floor: a six-cell fall at thin and at
@@ -329,4 +334,288 @@ export function handOverBench(blocks: Blocks, fluid: Pouring, x: number, z: numb
   build.pour(x + width / 2, z + 2, { water: 4, reach: 1.5, seconds: FOREVER });
   build.done();
   return { floor, upper: [x + width / 2, z + shelf - 1] as const, lower: [x + width / 2, z + shelf] as const };
+}
+
+/**
+ * The full-strength pieces, in the style bench's cells, `cx` along x from `x` and `cz` out from its
+ * back at `back`, on a floor at `f`: stone `fill`s; a rimmed `pool`, at least five cells each way,
+ * that drains whatever falls in; and a `lake` on ground `y`, walled round but for its front from
+ * `gap[0]` to `gap[1]`, its water held `HEAD` cells deep.
+ */
+function strengthOf(build: ReturnType<typeof builder>, x: number, back: number, f: number) {
+  const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number) => {
+    for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) build.set(x + cx, y, back - 1 - cz, Kind.stone);
+  };
+  const pool = (x0: number, z0: number, x1: number, z1: number) => {
+    fill(x0 - 1, z0 - 1, x1 + 1, z0, f, f + 1);
+    fill(x0 - 1, z0, x0, z1, f, f + 1);
+    fill(x1, z0, x1 + 1, z1, f, f + 1);
+    // Squares of drains five cells a side along its back, where the water falls in, none past its walls
+    for (let cx = x0 + 2; cx < x1 + 2; cx += 5) build.pour(x + Math.min(cx, x1 - 3), back - 1 - (z1 - 3), { water: -200, reach: 2.9, top: f + 1, seconds: FOREVER });
+  };
+  const lake = (x0: number, z0: number, x1: number, z1: number, y: number, gap: readonly [number, number]) => {
+    fill(x0, z0, x1, z1, f, y);
+    fill(x0 - 1, z0, x0, z1 + 1, f, y + HEAD + 2);
+    fill(x1, z0, x1 + 1, z1 + 1, f, y + HEAD + 2);
+    fill(x0, z1, x1, z1 + 1, f, y + HEAD + 2);
+    fill(x0, z0, gap[0], z0 + 1, y, y + HEAD + 2);
+    fill(gap[1], z0, x1, z0 + 1, y, y + HEAD + 2);
+    build.pour(x + (x0 + x1) / 2, back - (z0 + z1 + 1) / 2, { water: 200, reach: 4, top: y + HEAD, seconds: FOREVER });
+  };
+  return { fill, pool, lake };
+}
+
+/**
+ * The full-strength cascade of the style bench, in its cells as `strengthOf` lays them: steps
+ * k = 0..7 at `cz` = 8 + k, a cell over the last, curbed two cells over each, from a lake at
+ * `cz` 16, into a pool.
+ */
+function fullCascade(build: ReturnType<typeof builder>, x: number, back: number, f: number) {
+  const { fill, lake, pool } = strengthOf(build, x, back, f);
+  for (let k = 0; k < 8; k++) fill(123, 8 + k, 131, 9 + k, f, f + 1 + k);
+  for (let k = 0; k < 8; k++) {
+    fill(122, 8 + k, 123, 9 + k, f, f + 3 + k);
+    fill(131, 8 + k, 132, 9 + k, f, f + 3 + k);
+  }
+  lake(123, 16, 131, 26, f + 9, [123, 131]);
+  pool(122, 2, 132, 8);
+}
+
+/**
+ * Builds the style bench's full-strength cascade on its own, its pool's front corner at `x, z`
+ * and running back towards -z, on a stone floor cleared over the land about it; returns its floor
+ * and the world column of its lowest step's left end.
+ */
+export function cascadeBench(blocks: Blocks, fluid: Pouring, x: number, z: number) {
+  const build = builder(blocks, fluid);
+  // In the bench's cells: cx 122 lies at x, cz 2 at z
+  const [ox, back] = [x - 122, z + 3];
+  let floor = 0;
+  for (let cz = 0; cz < 28; cz++) for (let cx = 120; cx < 134; cx++) floor = Math.max(floor, blocks.ground(ox + cx, back - 1 - cz));
+  for (let cz = 0; cz < 28; cz++) {
+    for (let cx = 120; cx < 134; cx++) {
+      for (let y = blocks.ground(ox + cx, back - 1 - cz); y < floor; y++) build.set(ox + cx, y, back - 1 - cz, Kind.stone);
+      for (let y = floor; y < floor + 20; y++) if (blocks.solid(ox + cx, y, back - 1 - cz)) build.set(ox + cx, y, back - 1 - cz, Kind.air);
+    }
+  }
+  fullCascade(build, ox, back, floor);
+  build.done();
+  return { floor, step: [ox + 123, back - 1 - 8] as const };
+}
+
+/**
+ * Lays a diagonal stair on a floor at `f`, its corner column `x, z`: one-cell steps whose lips step a
+ * cell along x and a cell along z each, falling towards +x and +z, so the water turns a corner at
+ * every cell, from a basin into a rimmed pool, curbed two cells over the higher step beside at its
+ * sides. Cells lie `u` along +x and `w` along +z from the corner: down the stair `s` = u + w,
+ * across it `t` = u - w.
+ */
+function diagonalStair(build: ReturnType<typeof builder>, x: number, z: number, f: number, water = 6) {
+  const W = 4;
+  const column = (u: number, w: number, y1: number) => {
+    for (let y = f; y < y1; y++) build.set(x + u, y, z + w, Kind.stone);
+  };
+  for (let u = -8; u < 18; u++) {
+    for (let w = -8; w < 18; w++) {
+      const [s, t] = [u + w, u - w];
+      if (s < -7 || s > 25 || Math.abs(t) > W + 2) continue;
+      const rim = Math.abs(t) > W;
+      if (s < 0) column(u, w, s < -5 || rim ? f + 10 : f + 9);
+      else if (s < 16) column(u, w, rim ? f + 10 - Math.floor((s - 1) / 2) : f + 8 - Math.floor(s / 2));
+      else if (s >= 24 || rim) column(u, w, f + 1);
+    }
+  }
+  build.pour(x - 1.5, z - 0.5, { water, reach: 2, seconds: FOREVER });
+}
+
+/**
+ * Builds a diagonal stair of one-cell steps at `x, z`, as `diagonalStair` lays it, on a stone floor
+ * cleared over the land about it; returns its floor and corner column.
+ */
+export function diagonalBench(blocks: Blocks, fluid: Pouring, x: number, z: number) {
+  const build = builder(blocks, fluid);
+  let floor = 0;
+  for (let dz = -10; dz < 30; dz++) for (let dx = -10; dx < 30; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+  for (let dz = -10; dz < 30; dz++) {
+    for (let dx = -10; dx < 30; dx++) {
+      for (let y = blocks.ground(x + dx, z + dz); y < floor; y++) build.set(x + dx, y, z + dz, Kind.stone);
+      for (let y = floor; y < floor + 16; y++) if (blocks.solid(x + dx, y, z + dz)) build.set(x + dx, y, z + dz, Kind.air);
+    }
+  }
+  diagonalStair(build, x, z, floor);
+  build.done();
+  return { floor, corner: [x, z] as const };
+}
+
+/**
+ * Builds the falls' style bench at `x, z`, its corner, on a stone floor, all falling towards +z,
+ * where the sun stands at 14:00 and the moon at 23:00, into pools a cell deep: a cascade sixteen
+ * cells wide down eight one-cell steps a cell deep from a basin, curbed at its -x side and open at
+ * its +x side, as a lake spills down a terraced slope; a basin ten cells wide spilling off a tower
+ * eleven cells over its pool; and a ledge ten wide spilling two cells into its pool. `at` gives a
+ * world place from offsets in cells along x, up from the floor and out along +z from the bench's
+ * back, the way the water falls.
+ */
+export function fallsStyleBench(blocks: Blocks, fluid: Pouring, x: number, z: number) {
+  const build = builder(blocks, fluid);
+  const size = [62, 28] as const;
+  // Laid out falling towards -z, then mirrored so the bench's offsets run out along +z
+  const back = z + size[1];
+  let floor = 0;
+  // and an apron cleared in front of it and at its sides, where the eye stands
+  const apron = 12;
+  for (let dz = 0; dz < size[1] + apron; dz++) for (let dx = -apron; dx < size[0] + apron; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+  const f = floor;
+  const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number, kind: number) => {
+    for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) build.set(x + cx, y, back - 1 - cz, kind);
+  };
+  const pour = (px: number, pz: number, options: Parameters<Pouring['pour']>[2]) => build.pour(x + px, back - pz, options);
+  for (let dz = 0; dz < size[1] + apron; dz++) {
+    for (let dx = -apron; dx < size[0] + apron; dx++) {
+      for (let y = blocks.ground(x + dx, z + dz); y < f; y++) build.set(x + dx, y, z + dz, Kind.stone);
+      for (let y = f; y < f + 24; y++) if (blocks.solid(x + dx, y, z + dz)) build.set(x + dx, y, z + dz, Kind.air);
+    }
+  }
+  /** A pool a cell deep, rimmed at its front and sides, the cells `x0..x1` by `z0..z1` inside. */
+  const pool = (x0: number, z0: number, x1: number, z1: number) => {
+    fill(x0 - 1, z0 - 1, x1 + 1, z0, f, f + 1, Kind.stone);
+    fill(x0 - 1, z0, x0, z1, f, f + 1, Kind.stone);
+    fill(x1, z0, x1 + 1, z1, f, f + 1, Kind.stone);
+  };
+  // The cascade: steps k = 0..7 at z = 8 + k, each a cell over the last, a basin over them from
+  // z = 16, its rim at the back, a curb a cell high up its side at x = 1 and the side at x = 18 left open
+  for (let k = 0; k < 8; k++) fill(2, 8 + k, 18, 9 + k, f, f + 1 + k, Kind.stone);
+  fill(2, 16, 18, 25, f, f + 9, Kind.stone);
+  fill(2, 24, 18, 25, f + 9, f + 10, Kind.stone);
+  for (let k = 0; k < 8; k++) fill(1, 8 + k, 2, 9 + k, f, f + 2 + k, Kind.stone);
+  fill(1, 16, 2, 25, f, f + 10, Kind.stone);
+  pool(2, 2, 18, 8);
+  pour(10, 20.5, { water: 10, reach: 2.5, seconds: FOREVER });
+  // The tall drop: a tower eleven cells over its pool's surface, its basin rimmed at the back and sides
+  fill(26, 14, 38, 24, f, f + 12, Kind.stone);
+  fill(26, 23, 38, 24, f + 12, f + 13, Kind.stone);
+  fill(26, 14, 27, 24, f + 12, f + 13, Kind.stone);
+  fill(37, 14, 38, 24, f + 12, f + 13, Kind.stone);
+  pool(26, 3, 38, 14);
+  pour(32, 19, { water: 8, reach: 2, seconds: FOREVER });
+  // The short drop: a ledge two cells over its pool's surface
+  fill(48, 12, 60, 20, f, f + 3, Kind.stone);
+  fill(48, 19, 60, 20, f + 3, f + 4, Kind.stone);
+  fill(48, 12, 49, 20, f + 3, f + 4, Kind.stone);
+  fill(59, 12, 60, 20, f + 3, f + 4, Kind.stone);
+  pool(48, 4, 60, 12);
+  pour(54, 16, { water: 5, reach: 1.5, seconds: FOREVER });
+  build.done();
+  /** Offsets laid out as above, the bench's back at `dz` 0 and its front, where the water lands, out along +z. */
+  const at = (dx: number, dy: number, dz: number) => [x + dx, f + dy, back - dz] as [number, number, number];
+  /** Builds the diagonal stair right of the bench, as `diagonalStair` lays it, after the other pieces are shot so they stay as they were. */
+  const diagonal = () => {
+    const late = builder(blocks, fluid);
+    for (let dz = -12; dz < 32; dz++) {
+      for (let dx = 60; dx < 98; dx++) {
+        for (let y = blocks.ground(x + dx, back - 1 - dz); y < f; y++) late.set(x + dx, y, back - 1 - dz, Kind.stone);
+        for (let y = f; y < f + 24; y++) if (blocks.solid(x + dx, y, back - 1 - dz)) late.set(x + dx, y, back - 1 - dz, Kind.air);
+      }
+    }
+    diagonalStair(late, x + 72, back - 21, f);
+    late.done();
+  };
+  /**
+   * Builds the full-strength falls right of the diagonal stair, after it is shot, each fed by a
+   * lake held `HEAD` cells over its lip, as a river or a draining lake spills, into a pool drained
+   * to its rim: a fall eight cells wide off a lake ten cells over its pool, and a cascade eight
+   * cells wide down eight one-cell steps a cell deep from a lake, curbed at both sides.
+   */
+  const intense = () => {
+    const late = builder(blocks, fluid);
+    for (let dz = -14; dz < 34; dz++) {
+      for (let dx = 98; dx < 146; dx++) {
+        for (let y = blocks.ground(x + dx, back - 1 - dz); y < f; y++) late.set(x + dx, y, back - 1 - dz, Kind.stone);
+        for (let y = f; y < f + 24; y++) if (blocks.solid(x + dx, y, back - 1 - dz)) late.set(x + dx, y, back - 1 - dz, Kind.air);
+      }
+    }
+    const { lake, pool } = strengthOf(late, x, back, f);
+    // The wide fall: its lake's ground ten cells over the pool's rim, its front open eight wide
+    lake(101, 14, 113, 26, f + 11, [103, 111]);
+    pool(100, 2, 114, 14);
+    fullCascade(late, x, back, f);
+    late.done();
+  };
+  /**
+   * Builds a river right of the full-strength falls, after they are shot: six cells wide between
+   * banks, its bed stepping down a cell under the water at `dz` 12 and strewn with five
+   * boulders, a small rapid on gentle ground, fed at its head and drained at its foot.
+   */
+  const river = () => {
+    const late = builder(blocks, fluid);
+    for (let dz = -14; dz < 34; dz++) {
+      for (let dx = 146; dx < 166; dx++) {
+        for (let y = blocks.ground(x + dx, back - 1 - dz); y < f; y++) late.set(x + dx, y, back - 1 - dz, Kind.stone);
+        for (let y = f; y < f + 24; y++) if (blocks.solid(x + dx, y, back - 1 - dz)) late.set(x + dx, y, back - 1 - dz, Kind.air);
+      }
+    }
+    const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number) => {
+      for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) late.set(x + cx, y, back - 1 - cz, Kind.stone);
+    };
+    fill(150, -10, 151, 30, f, f + 4);
+    fill(157, -10, 158, 30, f, f + 4);
+    fill(150, 30, 158, 31, f, f + 4);
+    fill(150, -11, 158, -10, f, f + 4);
+    fill(151, 12, 157, 30, f, f + 2);
+    fill(151, -10, 157, 12, f, f + 1);
+    for (const [bx, bz, y] of [[152, 9, f + 1], [155, 6, f + 1], [153, 10, f + 1], [154, 15, f + 2], [156, 17, f + 2]] as const) fill(bx, bz, bx + 1, bz + 1, y, y + 1);
+    late.pour(x + 154, back - 27, { water: 40, reach: 2, top: f + 3.2, seconds: FOREVER });
+    late.pour(x + 154, back + 8, { water: -200, reach: 2.5, top: f + 2.2, seconds: FOREVER });
+    late.done();
+  };
+  /**
+   * Builds a second diagonal stair right of the river, after it is shot, under a flow strong enough
+   * to drown its steps, as water running down a terraced slope does, drained at its foot.
+   */
+  const sunken = () => {
+    const late = builder(blocks, fluid);
+    for (let dz = -12; dz < 32; dz++) {
+      for (let dx = 166; dx < 204; dx++) {
+        for (let y = blocks.ground(x + dx, back - 1 - dz); y < f; y++) late.set(x + dx, y, back - 1 - dz, Kind.stone);
+        for (let y = f; y < f + 24; y++) if (blocks.solid(x + dx, y, back - 1 - dz)) late.set(x + dx, y, back - 1 - dz, Kind.air);
+      }
+    }
+    diagonalStair(late, x + 178, back - 21, f, 40);
+    late.pour(x + 178 + 10, back - 21 + 10, { water: -200, reach: 2.5, top: f + 0.6, seconds: FOREVER });
+    late.done();
+  };
+  /**
+   * Builds a terraced slope right of the second diagonal stair, after it is shot, as the owner's
+   * cascade wall: twelve one-cell terraces two cells deep, a lake's spill twenty-four cells wide
+   * down their middle from a basin at their head, the terraces at both sides a cell higher so they
+   * stay dry beside it, onto a stone apron four cells deep that spills off the front of the plinth they stand on.
+   */
+  const terraces = () => {
+    const late = builder(blocks, fluid);
+    for (let dz = -16; dz < 42; dz++) {
+      for (let dx = 204; dx < 262; dx++) {
+        for (let y = blocks.ground(x + dx, back - 1 - dz); y < f; y++) late.set(x + dx, y, back - 1 - dz, Kind.stone);
+        for (let y = f; y < f + 24; y++) if (blocks.solid(x + dx, y, back - 1 - dz)) late.set(x + dx, y, back - 1 - dz, Kind.air);
+      }
+    }
+    // Laid on a plinth five cells over the floor, so its foot stands clear of the water about the bench
+    const g = f + 5;
+    const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number) => {
+      for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) late.set(x + cx, y, back - 1 - cz, Kind.stone);
+    };
+    fill(206, 0, 258, 38, f, g);
+    for (let k = 0; k < 12; k++) {
+      fill(220, 4 + 2 * k, 244, 6 + 2 * k, g, g + 1 + k);
+      fill(208, 4 + 2 * k, 220, 6 + 2 * k, g, g + 2 + k);
+      fill(244, 4 + 2 * k, 256, 6 + 2 * k, g, g + 2 + k);
+    }
+    fill(208, 28, 256, 38, g, g + 13);
+    for (let cz = 28; cz < 37; cz++) for (let cx = 220; cx < 244; cx++) late.set(x + cx, g + 12, back - 1 - cz, Kind.air);
+    // The apron walled at its sides, its front open over the plinth's edge
+    fill(206, 0, 207, 4, g, g + 2);
+    fill(257, 0, 258, 4, g, g + 2);
+    late.pour(x + 232, back - 33, { water: 12, reach: 3, seconds: FOREVER });
+    late.done();
+  };
+  return { floor: f, at, diagonal, intense, river, sunken, terraces };
 }

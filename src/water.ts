@@ -10,9 +10,19 @@ import { beds, boxCorners, DEEP, frictionOf, FROTH, lineOf, SHALLOW, Wave, WET, 
 import type { Caustics } from './caustics.ts';
 import { cornerOf, FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, smoothedIn, TURNS, turnedIn, type Shown } from './faces.ts';
 import * as fallsOf from './falls.ts';
-import { aerationOf, FILM, riseOf } from './edges.ts';
+import { aerationOf, banksOf, edgeOf, FILM, lipOf, riseOf } from './edges.ts';
 /** Running water's edges foam from this fast, in cells a second. */
 const FRONTS = 0.5;
+/**
+ * Water whose surface tilts from `STEEP[0]` to `STEEP[1]` off level runs down steep ground: there
+ * it loses the height its surface falls along its flow, and whitens in the strands running water
+ * whitens in, as much as that loss gives it air, but over at most `STRANDS` of it, so its body
+ * shows between them however hard it runs.
+ */
+const STEEP = [0.02, 0.12] as const;
+const STRANDS = 0.55;
+/** Steep water runs this rough, its sun's glint spread over the churned surface. */
+const CHURNED = 0.35;
 /**
  * Running water carries its ripples along in two layers half this many seconds apart, each
  * fading out as it drifts too far and back in where it started.
@@ -82,6 +92,8 @@ const clouded = tgpu.privateVar(d.bool);
 const meniscus = tgpu.privateVar(d.f32);
 /** How much of the pixel the water's moving surface covers, which TAA takes as how little history to keep. */
 const stirred = tgpu.privateVar(d.f32);
+/** How much of the pixel's water is foam, which the moon lights whole while it glints dimly off smooth water. */
+const frothed = tgpu.privateVar(d.f32);
 /**
  * The meniscus where the surface crosses the near plane: a dark line `MENISCUS.dark` pixels wide
  * under it, dimming by `MENISCUS.dims`, and a bright one `MENISCUS.bright` wide over it.
@@ -174,6 +186,8 @@ const STRIPS = SPAN / STRIP;
 /** Chunks along a level's map, and the words of a chunk's bits. */
 const CHUNKS_ALONG = SPAN / CHUNK;
 const CHUNK_WORDS = (CHUNK * CHUNK) / 32;
+/** The four cells about a level's corner: each one's ground, its water's top or, dry, its ground's, and its water's surface. */
+const Stands = d.struct({ floors: d.vec4f, levels: d.vec4f, surfaces: d.vec4f });
 /**
  * A corner of a box, from the eye, with its level, its normal, how deep the water stands under it
  * as the window's corners say it, or -1 where the land's depth says it, and, on a side, the way it faces.
@@ -502,6 +516,37 @@ export function create(
     return waterIn(level, cell).x;
   };
   /**
+   * What a cell of a level's map stands on, how high its water's top or, dry, its ground stands,
+   * and its water's surface, -1e9 where it is dry; on level 0 the window's own column there, and a
+   * top of 1e9 past the map.
+   */
+  const standIn = (level: number, cell: d.v2i) => {
+    'use gpu';
+    const column = d.vec2i(where.$.levels[level].xy) + cell * (d.i32(1) << d.u32(level));
+    if (level === 0 && fluid.inside(column)) {
+      const held = fluid.columnAt(column);
+      const top = held.x + held.z + held.y;
+      return d.vec3f(held.x + held.z, top, std.select(d.f32(-1e9), top, held.y > WET));
+    }
+    if (std.any(std.lt(cell, d.vec2i())) || std.any(std.ge(cell, d.vec2i(SPAN)))) return d.vec3f(0, 1e9, -1e9);
+    const held = heldIn(d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x));
+    return d.vec3f(held.ground, std.select(held.ground, std.max(held.surface, held.ground), held.wet), std.select(d.f32(-1e9), held.surface, held.wet));
+  };
+  /** The four cells about a level's corner as `standIn` reads them, each read once. */
+  const standsAt = (level: number, corner: d.v2i) => {
+    'use gpu';
+    let floors = d.vec4f();
+    let levels = d.vec4f();
+    let surfaces = d.vec4f();
+    for (let n = 0; n < 4; n++) {
+      const stand = standIn(level, corner - d.vec2i(n & 1, n >> 1));
+      floors[n] = stand.x;
+      levels[n] = stand.y;
+      surfaces[n] = stand.z;
+    }
+    return Stands({ floors, levels, surfaces });
+  };
+  /**
    * How high a level's corner of a cell whose top is `own` rises towards the water of a cell about
    * it, its surface and depth, and how much of it it joins, as the window's corners do.
    */
@@ -511,34 +556,45 @@ export function create(
     return riseOf(d.vec2f(held.x - held.y, held.x), d.vec2f(own));
   };
   /**
-   * About a corner of a level's cells, as the window's corners take it: the height a cell whose top
-   * is `own` meets it at, the mean depth of the water about it it joins, and how much of it.
+   * About a corner of a level's cells, as the window's corners take it: the height a cell whose
+   * water's top and depth are `own` meets it at, the mean depth of the water about it it joins, and
+   * how much of that water is one body with its own, the weight its tilt takes the corner at. Water
+   * below the cell's across an open side, as the pool under a fall, runs apart from it: it shares
+   * as far as the side between them would join, so a lip keeps its own depth and its tilt the lake's.
    */
-  const aroundAt = (level: number, corner: d.v2i, own: number) => {
+  const aroundAt = (level: number, corner: d.v2i, own: d.v2f) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
+    const stands = standsAt(level, corner);
     let top = d.f32(-1e9);
     let deep = d.f32(0);
-    let wet = d.f32(0);
+    let shares = d.f32(0);
     for (let n = 0; n < 4; n++) {
-      const held = waterIn(level, corner - d.vec2i(n & 1, n >> 1));
-      const rise = riseIn(held, own, spacing, level);
+      const held = d.vec2f(stands.surfaces[n], stands.levels[n] - stands.floors[n]);
+      const rise = riseIn(held, own.x, spacing, level);
       if (rise.y <= 0) continue;
       top = std.max(top, rise.x);
-      deep += held.y * rise.y;
-      wet += rise.y;
+      let share = rise.y;
+      if (held.x < own.x) share *= edgeOf(d.vec2f(own.x - own.y, own.x), d.vec2f(held.x - held.y, held.x)).joined;
+      deep += held.y * share;
+      shares += share;
     }
-    return d.vec3f(top, deep / std.max(wet, 1e-4), wet);
+    const lip = lipOf(stands.floors, stands.levels);
+    if (lip.y > 0) top = std.mix(top, std.min(top, lip.x), lip.y);
+    return d.vec3f(top, deep / std.max(shares, 1e-4), shares);
   };
   /** The height the tops about a corner of a level's cells meet a cell whose top is `own` at, as the window's corners do. */
   const cornerAt = (level: number, corner: d.v2i, own: number) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
+    const stands = standsAt(level, corner);
     let top = own;
     for (let n = 0; n < 4; n++) {
-      const rise = riseIn(waterIn(level, corner - d.vec2i(n & 1, n >> 1)), own, spacing, level);
+      const rise = riseIn(d.vec2f(stands.surfaces[n], stands.levels[n] - stands.floors[n]), own, spacing, level);
       if (rise.y > 0) top = std.max(top, rise.x);
     }
+    const lip = lipOf(stands.floors, stands.levels);
+    if (lip.y > 0) top = std.mix(top, std.min(top, lip.x), lip.y);
     return top;
   };
   /** The heights a cell's top meets the tops about it at: at its low then high x, along its low z then its high z. */
@@ -647,6 +703,8 @@ export function create(
     // On water in a space over the ground's, water standing lower beside is no more than land
     const shelved = shelf.y > -1e8;
     const inside = local - d.vec2f(cell);
+    // The floor the window's water at `at` stands on
+    const floor = fluid.spaceAt(d.vec2i(std.floor(xz)), at.y).x;
     let nearest = d.f32(2);
     for (let n = 0; n < 9; n++) {
       const offset = d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
@@ -654,7 +712,10 @@ export function create(
       const column = d.vec2i(where.$.levels[0].xy) + there;
       let dry = false;
       if (windowed && fluid.inside(column)) {
-        dry = fluid.waterBy(column, at.y) < -1e8;
+        // A dry column is shore where land stands at the surface or its floor about as high as the
+        // water's; one stepping down from it is a drop past an open lip, which water falls over
+        const space = fluid.spaceAt(column, at.y);
+        dry = fluid.waterBy(column, at.y) < -1e8 && (space.z === -1 || space.x >= floor - 0.5);
       } else {
         let held = Held(here);
         if (n !== 4) held = wetAt(d.u32(base + there.y * SPAN + there.x), at.y);
@@ -750,16 +811,18 @@ export function create(
 
   const weather = clouds.weather.as('uniform');
   /**
-   * The light off the sea from one direction: by night the moon's, at `MOON_GLINT.sharper` of the
-   * sea's roughness and `MOON_GLINT.light` of its light, a narrow dim path rather than a blot;
+   * The light off the sea from one direction: by night the moon's, off smooth water at
+   * `MOON_GLINT.sharper` of the sea's roughness and `MOON_GLINT.light` of its light, a narrow dim
+   * path rather than a blot, but whole on foam, which the moon lights as it lights the land;
    * the lamps' as they fall.
    */
   const glint = (material: shading.Material, point: shading.Point, direction: d.v3f, radiance: d.v3f) => {
     'use gpu';
     const moon = std.select(d.f32(0), weather.$.night, std.dot(direction, shading.towardsSun()) > 0.99999);
     const sharpened = shading.Material(material);
-    sharpened.roughness = material.roughness * std.mix(1, MOON_GLINT.sharper, moon);
-    return shading.pbr(sharpened, point, direction, radiance * std.mix(1, MOON_GLINT.light, moon));
+    const smooth = moon * (1 - frothed.$);
+    sharpened.roughness = material.roughness * std.mix(1, MOON_GLINT.sharper, smooth);
+    return shading.pbr(sharpened, point, direction, radiance * std.mix(1, MOON_GLINT.light, smooth));
   };
 
   /**
@@ -979,13 +1042,46 @@ export function create(
         probe = ray.origin.xz + ray.direction.xz * leaves;
       }
     }
+    // The ray meets a drained lake between where it leaves the window, or meets the sea's surface,
+    // and where it meets the land, which a draining lake may slope across: its level at each end,
+    // where that end holds it, else the other end's, and in between, the line that joins them
     const finest = seaOf(waterWordAt(shows.x, probe));
     const met = std.select(waterWordAt(shows.y, probe), waterWordAt(shows.x, probe), finest);
-    if (seaOf(met) && surfaceOf(met) < LEVEL - 0.05 && down > 1e-4) {
-      // Where the ray meets the level blended about where it meets the word's
-      flat = surfaceOf(met);
-      flat = drainedAt(std.select(shows.y, shows.x, finest), (ray.origin + ray.direction * ((view.position.y - flat) / down)).xz, flat);
+    const from = std.max(meets, leaves);
+    const ground = (ray.origin + ray.direction * std.min(reach, from + 1e5)).xz;
+    const landWord = std.select(waterWordAt(shows.y, ground), waterWordAt(shows.x, ground), seaOf(waterWordAt(shows.x, ground)));
+    const near = seaOf(met) && surfaceOf(met) < LEVEL - 0.05;
+    const beyond = held > 0 && reach > from && seaOf(landWord) && surfaceOf(landWord) < LEVEL - 0.05;
+    if ((near || beyond) && down > 1e-4) {
+      const start = std.select(surfaceOf(landWord), surfaceOf(met), near);
+      const end = std.select(start, surfaceOf(landWord), beyond);
+      const rise = (end - start) / std.max(reach - from, 1e-3);
+      const sloped = from + std.max(view.position.y - down * from - start, 0) / std.max(down + rise, 1e-4);
+      // Where the ray meets the level blended about where it meets that line
+      flat = view.position.y - down * sloped;
+      flat = drainedAt(std.select(shows.y, shows.x, finest), (ray.origin + ray.direction * sloped).xz, flat);
       meets = std.max((view.position.y - flat) / down, leaves);
+      // Where that crossing finds no lake, over a crater's pool or a rim past the window, the ray
+      // goes on towards the land under the lake, half a cell at a time, to where it first stands
+      // under the lake's surface
+      if (beyond) {
+        let at = (ray.origin + ray.direction * meets).xz;
+        let word = std.select(waterWordAt(shows.y, at), waterWordAt(shows.x, at), seaOf(waterWordAt(shows.x, at)));
+        if (!seaOf(word) && !besideSea(shows.y, at)) {
+          const step = (d.f32(d.i32(1) << d.u32(shows.y)) * 0.5) / std.max(std.length(ray.direction.xz), 1e-3);
+          const steps = d.i32(std.ceil((reach - meets) / step));
+          for (let n = 1; n <= steps; n++) {
+            const t = std.min(meets + d.f32(n) * step, reach);
+            at = (ray.origin + ray.direction * t).xz;
+            word = std.select(waterWordAt(shows.y, at), waterWordAt(shows.x, at), seaOf(waterWordAt(shows.x, at)));
+            if (seaOf(word) && view.position.y - down * t <= surfaceOf(word)) {
+              flat = surfaceOf(word);
+              meets = t;
+              break;
+            }
+          }
+        }
+      }
       // A ray that meets the plane past the ramp's end meets no part of it
       const span = EASED / std.max(across, 1e-3);
       if (exits > 0 && meets > exits && meets <= exits + span) {
@@ -1057,21 +1153,26 @@ export function create(
       ripples = std.mix(ripples, carried, running);
       broken = std.mix(broken, std.saturate(carried.x * 0.8 + 0.5), running);
     }
-    // Water whitens with air by the power it spends against its bed, the flux it carries times
-    // the height it loses to friction over a cell
-    const aired = aerationOf(swift * std.max(wave.deep, FILM), frictionOf(wave.deep, swift));
+    // Water whitens with air by the power it spends, the flux it carries times the height it loses
+    // over a cell: to friction against its bed, or down steep ground as far as its surface falls
+    // along its flow. The surface's tilt spans two cells, so the white is smooth across steps
+    const steep = std.smoothstep(STEEP[0], STEEP[1], 1 - tilt.y);
+    const friction = frictionOf(wave.deep, swift);
+    const fall = std.max(std.dot(tilt.xz, drift), 0) / (std.max(swift, 1e-3) * std.max(tilt.y, 0.1));
+    const air = aerationOf(swift * std.max(wave.deep, FILM), std.mix(friction, std.max(friction, fall), steep));
     // Water running fast foams in thin streaks of the falls', laid along its flow, the bed seen
     // between them, where still water foams in a broken rim and along its edges. Its air whitens
-    // that share of it in strands, full white and round as a fall's, that close as it fills
+    // that share of it in strands, full white and round as a fall's, that close as it fills, and
+    // steep water no more than `STRANDS` of it
     const sheeting = std.smoothstep(FRONTS, FRONTS * 4, swift);
     let strands = d.f32(1);
-    let white = aired;
+    let white = air;
     let ridges = d.vec2f();
     if (sheeting > 0) {
-      const runs = fallsOf.runAt(at.xz, drift, aired, time.$);
+      const runs = fallsOf.runAt(at.xz, drift, air * std.mix(1, STRANDS, steep), time.$);
       strands = std.mix(1, 0.85 * runs.x, sheeting);
-      white = std.mix(aired, runs.y, sheeting);
-      ridges = (d.vec2f(-drift.y, drift.x) / std.max(swift, 1e-3)) * (runs.z * aired * sheeting);
+      white = std.mix(air, runs.y, sheeting);
+      ridges = (d.vec2f(-drift.y, drift.x) / std.max(swift, 1e-3)) * (runs.z * air * sheeting);
     }
     const slope = ripples * (0.16 * calm) + ridges;
     const normal = std.normalize(tilt + d.vec3f(-slope.x, 0, -slope.y));
@@ -1091,9 +1192,10 @@ export function create(
     const spread = 0.16 * calm * patch * (0.55 + 1.7 * 0.6 * fine) * 2;
     const smooth = std.mix(0.3, 0.09, calm);
     const rough = std.min(std.sqrt(smooth * smooth + spread * spread), 0.4);
-    const material = materials.glossy(body, std.mix(rough, d.f32(0.8), shore));
+    const material = materials.glossy(body, std.mix(std.mix(rough, CHURNED, steep), d.f32(0.8), shore));
     // Foam and water thick with air are too pale to see through far
     const opacity = std.max(1 - std.exp(-sunk * 0.45), shore * 0.9);
+    frothed.$ = shore;
     const color = shading.shadeClear(material, shading.pointAt(at, normal), opacity);
     const water = std.max(color.xyz + land * (1 - color.w), d.vec3f());
     const shaded = std.mix(land, water, covered);
@@ -1332,10 +1434,10 @@ export function create(
     if (levelReach(d.vec3f(off.x, above, off.y)) >= (FADE + FADING) * spacing) return nowhere;
     if (face === 0) {
       const corner = cell + d.vec2i(quad);
-      const here = aroundAt(d.i32(level), corner, own.x);
+      const here = aroundAt(d.i32(level), corner, own);
       let heights = d.vec4f();
       for (let side = 0; side < 4; side++) {
-        const there = aroundAt(d.i32(level), corner + BESIDE.$[side], own.x);
+        const there = aroundAt(d.i32(level), corner + BESIDE.$[side], own);
         heights += d.vec4f(d.f32(side === 0), d.f32(side === 1), d.f32(side === 2), d.f32(side === 3)) * std.mix(here.x, there.x, std.min(there.z, 1));
       }
       const world = d.vec3f(origin.x + d.f32(corner.x) * spacing, here.x, origin.y + d.f32(corner.y) * spacing);
@@ -1352,9 +1454,13 @@ export function create(
     const middle = low + spacing * 0.5;
     const toward = std.select(d.i32(-1), d.i32(1), std.select(view.position.z > middle.y, view.position.x > middle.x, face === 1));
     const way = std.select(d.vec2i(0, toward), d.vec2i(toward, 0), face === 1);
+    // A side stands only against a dry bank or the map's edge, as the window's water stands against
+    // land alone: against water or over a drop the water runs on or falls
+    const across = standIn(d.i32(level), cell + way);
+    if (across.y < 1e8 && !banksOf(d.vec2f(own.x - own.y, own.x), across.xy)) return nowhere;
     const first = cell + std.max(way, d.vec2i());
     const last = first + std.select(d.vec2i(1, 0), d.vec2i(0, 1), face === 1);
-    const tops = d.vec2f(aroundAt(d.i32(level), first, own.x).x, aroundAt(d.i32(level), last, own.x).x);
+    const tops = d.vec2f(aroundAt(d.i32(level), first, own).x, aroundAt(d.i32(level), last, own).x);
     const bottoms = d.vec2f(lowestOver(d.i32(level), cell, cell) - spacing);
     const facing = d.vec2f(way);
     const edge = origin + d.vec2f(std.select(first, last, quad.x > 0.5)) * spacing;

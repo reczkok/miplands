@@ -341,7 +341,7 @@ export function create(strip: ImageData, heard: Heard) {
       held = html;
       name();
     },
-    /** Shows a few words in the middle of the screen for a moment, as a day begins or a wisp is caught. */
+    /** Shows a few words in the middle of the screen for a moment, as a day begins. */
     tell(words: string) {
       told.textContent = words;
       told.classList.add('shown');
@@ -351,6 +351,10 @@ export function create(strip: ImageData, heard: Heard) {
     /** Hides the words and marks over the picture, as for a recording, or shows them again. */
     bare() {
       marks.hidden = !marks.hidden;
+    },
+    /** Whether the words and marks over the picture are hidden. */
+    get bared() {
+      return marks.hidden;
     },
     /** The book's settings pages, for `options.create` to fill. */
     settings: options,

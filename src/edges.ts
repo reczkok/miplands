@@ -49,6 +49,43 @@ export const edgeOf = (a: d.v2f, b: d.v2f) => {
 };
 
 /**
+ * Whether water standing on `own.x` up to `own.y` shows a side against a column beside it, its
+ * ground and top: only against a dry bank, land standing at or over its ground. Against water the
+ * two are one body or a sheet carries it down, and over a drop it leaves its ground at the side,
+ * so no side stands there, as none stands between the window's columns.
+ */
+export const banksOf = (own: d.v2f, beside: d.v2f) => {
+  'use gpu';
+  return beside.y - beside.x <= WET && edgeOf(own, beside).kind !== Edge.open;
+};
+
+/**
+ * Where water falls over an open side at a corner of four columns, each its ground and top as
+ * `floors` and `levels` give them, a top past 1e8 standing for none: the lip it falls from and how
+ * far that side stands open. A corner meets the water no higher than its lip as far as the side
+ * stands open, so the surface comes down to the sheet. The lip is the corner's own, whichever
+ * column's surface asks, so surfaces that met still meet.
+ */
+export const lipOf = (floors: d.v4f, levels: d.v4f) => {
+  'use gpu';
+  let lip = d.f32(-1e9);
+  let open = d.f32(0);
+  for (let n = 0; n < 4; n++) {
+    if (levels[n] - floors[n] <= WET || levels[n] > 1e8) continue;
+    // The columns beside it about the corner, along x and along z
+    for (let k = 1; k < 3; k++) {
+      const m = n ^ k;
+      if (levels[m] >= levels[n]) continue;
+      const edge = edgeOf(d.vec2f(floors[n], levels[n]), d.vec2f(floors[m], levels[m]));
+      if (edge.kind !== Edge.open) continue;
+      lip = std.max(lip, levels[n]);
+      open = std.max(open, 1 - edge.joined);
+    }
+  }
+  return d.vec2f(lip, open);
+};
+
+/**
  * How high the surface over water standing on `own.x` up to `own.y` rises at a corner towards the
  * water of a column about it, its ground and top, and how much of that water it joins: wholly to a
  * top no higher than its own, and towards a higher one as the side between them is.

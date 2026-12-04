@@ -1,9 +1,12 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { placeOf } from '../src/bricks.ts';
-import { it } from 'vitest';
+import { it, vi } from 'vitest';
+import * as falls from '../src/falls.ts';
+import { VOLUME } from '../src/cells.ts';
 import { QUALITY } from '../src/scene.ts';
 import { SPAN, WATERS } from '../src/terrain.ts';
 import type { Session } from '../src/session.ts';
+import { census, generatedIn, type Box } from './census.ts';
 import { replay, storeHash } from './replay.ts';
 import { outputPath, savePng, stage } from './shoot.ts';
 
@@ -11,7 +14,7 @@ import { outputPath, savePng, stage } from './shoot.ts';
 // recording to save frames as shots/generated/<TAG>-<seconds>s.png. `SCALE` shrinks the page's size,
 // `QUALITY` names its preset, high unless given. The water steps come from the recorded address.
 // Its notes go to shots/generated/<TAG>.txt, ending with a hash of the brick store, which
-// replaying the same file again gives again.
+// replaying the same file again gives again. `NOFALLS=1` lists no falls, for the frame without them.
 
 it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
   const session = JSON.parse(readFileSync(process.env.SESSION!, 'utf8')) as Session;
@@ -21,6 +24,10 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
   const tag = process.env.TAG ?? 'replay';
   const at = (process.env.AT ?? '').split(',').filter(Boolean).map(Number);
   const quality = (process.env.QUALITY ?? 'high') as keyof typeof QUALITY;
+  if (process.env.NOFALLS === '1') {
+    const create = falls.create;
+    vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({ ...create(...args), record() {} }));
+  }
   const shot = await stage(w, h, { ...QUALITY[quality], upscale });
   const water = Number(new URLSearchParams(session.start.state.query).get('water'));
   if (water > 0) shot.loam.fluid.steps = water;
@@ -35,8 +42,32 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
     const due = at.findIndex((t) => seconds >= t - 1e-4);
     if (due < 0) return;
     savePng(`${tag}-${at[due]}s`, w, h, await shot.pixels());
+    // RIM_DUMP names a file that takes, at each saved frame, the window's columns in RIM_BOX, `x0,z0,x1,z1`:
+    // their terrain ground, the ground the water sees, its depth, its depth before the last step and the flow it kept
+    if (process.env.RIM_DUMP && process.env.RIM_BOX) {
+      const [x0, z0, x1, z1] = process.env.RIM_BOX.split(',').map(Number) as [number, number, number, number];
+      const { columns } = await shot.loam.fluid.cells.read();
+      const lines = [`# ${at[due]} s, eye ${shot.loam.player.position.map((v) => v.toFixed(2)).join(' ')}`, 'x z ground seen water before kept'];
+      for (let z = z0; z < z1; z++) {
+        for (let x = x0; x < x1; x++) {
+          const cell = columns[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!;
+          if (cell.owner.x !== x || cell.owner.y !== z) continue;
+          lines.push([x, z, shot.loam.blocks.ground(x, z), cell.seen, cell.water.toFixed(3), cell.before.x.toFixed(3), Math.max(cell.kept.x, cell.kept.y, cell.kept.z, cell.kept.w).toFixed(3)].join(' '));
+        }
+      }
+      appendFileSync(process.env.RIM_DUMP, `${lines.join('\n')}\n`);
+    }
     at.splice(due, 1);
   };
+  // CENSUS names a file that takes all the water in the tiles CENSUS_BOX, `x0,z0,x1,z1`, before the
+  // session, as it ends and once every tile sleeps after the views
+  const box = (process.env.CENSUS_BOX ?? '330,-260,390,-170').split(',').map(Number) as unknown as Box;
+  const generated = process.env.CENSUS ? await generatedIn(shot.root, box) : undefined;
+  const count = async (moment: string) => {
+    const lake = (shot.loam.fluid as { lake?: { ledger: object; water: number; owned: Set<number> } }).lake;
+    if (generated) appendFileSync(process.env.CENSUS!, JSON.stringify({ tag, moment, awake: shot.loam.fluid.pooled.awake, pooled: shot.loam.fluid.pooled, ledger: lake?.ledger, owned: lake?.owned.size, ...(await census(shot.loam, box, generated)) }) + '\n');
+  };
+  await count('before');
   const notes = await replay(driver, session, async (_, seconds) => {
     if (lakeNotes && Math.floor(seconds) > noted) {
       noted = Math.floor(seconds);
@@ -47,30 +78,54 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
     }
     await frameAt(seconds);
   }, frameAt, Number(process.env.UNTIL ?? Infinity));
+  await count('replayed');
   // VIEWS, `;`-separated `x,y,z,yaw,pitch`, are views the replay goes on to, each held VIEW_HOLD seconds, two unless given, and
   // saved as <TAG>-view<n>.png at the end, and as <TAG>-view<n>-<s>s.png every VIEW_EVERY seconds of it if given, at HOUR if given
-  const hour = process.env.HOUR ? Number(process.env.HOUR) : undefined;
+  // HOURS, comma-separated, shoots each view at each of them in turn, as <TAG>-view<n>-h<hour>.png
+  const hours = process.env.HOURS?.split(',').map(Number);
   const held = Math.round(Number(process.env.VIEW_HOLD ?? 2) * 60);
   const each = Math.round(Number(process.env.VIEW_EVERY ?? 0) * 60);
+  // MAPS names files that take level 0's heights and water words after each view, and at each of its
+  // VIEW_EVERY saves, with the lake's tiles, head, water and the awake tiles beside them
+  const dump = async (name: string, eye: number[]) => {
+    if (!process.env.MAPS) return;
+    const maps = await shot.loam.terrain.maps.read();
+    const origin = shot.loam.terrain.origins[0]!;
+    writeFileSync(`${process.env.MAPS}-${name}.bin`, new Uint32Array([...maps.slice(0, SPAN * SPAN), ...maps.slice(WATERS, WATERS + SPAN * SPAN)]));
+    // And level 1's, which reaches twice as far
+    writeFileSync(`${process.env.MAPS}-${name}.l1`, new Uint32Array([...maps.slice(SPAN * SPAN, 2 * SPAN * SPAN), ...maps.slice(WATERS + SPAN * SPAN, WATERS + 2 * SPAN * SPAN)]));
+    const lake = (shot.loam.fluid as { lake?: { members: Map<number, unknown>; owned: Set<number>; head: number; drawn: number; water: number; ledger: object; levelAt(key: number): number } }).lake;
+    const tiles = lake ? [...lake.members.keys()].map((key) => [...placeOf(key), lake.owned.has(key) ? lake.levelAt(key) : null, shot.loam.terrain.claimedOf(...placeOf(key))]) : [];
+    writeFileSync(`${process.env.MAPS}-${name}.json`, JSON.stringify({ origin: [origin.x, origin.y], origin1: [shot.loam.terrain.origins[1]!.x, shot.loam.terrain.origins[1]!.y], span: SPAN, eye, head: lake?.head, drawn: lake?.drawn, water: lake?.water, ledger: lake?.ledger, awake: shot.loam.fluid.pooled.awake, tiles }));
+  };
   const views = (process.env.VIEWS ?? '').split(';').filter(Boolean).map((view) => view.split(',').map(Number));
   for (const [n, [x, y, z, yaw, pitch]] of views.entries()) {
     if (!shot.loam.player.flying) shot.loam.player.toggleFlying();
-    for (let frame = 0; frame < held; frame++) {
-      shot.loam.player.position.splice(0, 3, x!, y!, z!);
-      shot.loam.player.face(yaw!, pitch!);
-      if (hour !== undefined) shot.loam.day.hour = hour;
-      await shot.run(1, 1 / 60);
-      if (each > 0 && (frame + 1) % each === 0) savePng(`${tag}-view${n}-${(frame + 1) / 60}s`, w, h, await shot.pixels());
+    for (const at of hours ?? [process.env.HOUR ? Number(process.env.HOUR) : undefined]) {
+      for (let frame = 0; frame < held; frame++) {
+        shot.loam.player.position.splice(0, 3, x!, y!, z!);
+        shot.loam.player.face(yaw!, pitch!);
+        if (at !== undefined) shot.loam.day.hour = at;
+        await shot.run(1, 1 / 60);
+        if (each > 0 && (frame + 1) % each === 0) {
+          savePng(`${tag}-view${n}-${(frame + 1) / 60}s`, w, h, await shot.pixels());
+          await dump(`${n}-${(frame + 1) / 60}s`, [x!, y!, z!]);
+        }
+      }
+      savePng(`${tag}-view${n}${hours ? `-h${at}` : ''}`, w, h, await shot.pixels());
     }
-    savePng(`${tag}-view${n}`, w, h, await shot.pixels());
-    // MAPS names files that take level 0's heights and water words after each view, with the lake's tiles beside them
-    if (process.env.MAPS) {
-      const maps = await shot.loam.terrain.maps.read();
-      const origin = shot.loam.terrain.origins[0]!;
-      writeFileSync(`${process.env.MAPS}-${n}.bin`, new Uint32Array([...maps.slice(0, SPAN * SPAN), ...maps.slice(WATERS, WATERS + SPAN * SPAN)]));
-      const lake = (shot.loam.fluid as { lake?: { members: Map<number, unknown>; owned: Set<number>; head: number; levelAt(key: number): number } }).lake;
-      writeFileSync(`${process.env.MAPS}-${n}.json`, JSON.stringify({ origin: [origin.x, origin.y], span: SPAN, eye: [x, y, z], head: lake?.head, tiles: lake ? [...lake.members.keys()].map((key) => [...placeOf(key), lake.owned.has(key) ? lake.levelAt(key) : null, shot.loam.terrain.claimedOf(...placeOf(key))]) : [] }));
+    await dump(`${n}`, [x!, y!, z!]);
+  }
+  if (generated) {
+    // CENSUS_EVERY counts again every that many seconds of the wait, CENSUS_WAIT seconds at most
+    const every = Number(process.env.CENSUS_EVERY ?? 0) * 60;
+    const wait = Number(process.env.CENSUS_WAIT ?? 240) * 60;
+    for (let n = 0; n < wait && (shot.loam.fluid.pooled.awake > 0 || shot.loam.blocks.working); n++) {
+      await shot.run(1);
+      if (every > 0 && (n + 1) % every === 0) await count(`wait ${(n + 1) / 60} s`);
     }
+    await shot.run(120);
+    await count('settled');
   }
   for (let n = 0; n < 900 && shot.loam.blocks.working; n++) await shot.run(1);
   notes.push(`bricks ${storeHash(shot.loam.blocks.bricks)} at revision ${shot.loam.blocks.bricks.revision}`);

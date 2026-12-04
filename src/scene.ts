@@ -133,10 +133,11 @@ const SPRING = { rate: 6, reach: 1, seconds: 20 };
 /** The most spring and drain blocks that stand at once. */
 const WELLS = { most: 8 };
 /**
- * Spray off the churn where falls land, as puffs a second from water churned this hard, within
- * this far of the eye; columns this many cells apart share their puffs.
+ * The motes where falls land, full from water churned this hard, within this far of the eye; a
+ * plunge from ground `plunge[0]` cells over the water's surface within `round` cells starts to
+ * throw more, and fully from `plunge[1]`.
  */
-const SPRAY = { rate: 5, full: 3, near: 90, crowd: 2 };
+const SPRAY = { full: 3, near: 90, plunge: [3, 8], round: 2 } as const;
 /** The lights over the largest pools of lava: how many, how bright and far they reach over a pool of `full` columns, how high they hang, and how often they move. */
 /**
  * Big charges live at once, from the throw until the fireball's light goes out. Each holds a lamp
@@ -435,7 +436,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
   const fluid = own(fluidOf.create(root, terrain, time));
-  const falls = own(fallsOf.create(root, fluid, time));
+  const falls = own(fallsOf.create(root, fluid, time, (position) => {
+    'use gpu';
+    return terrain.shelterAt(position, d.f32(1));
+  }));
   /** The preset's choices, and whether `toggleUpscale` swapped its size for the other. */
   let chosen: Preset = options;
   let swapped = false;
@@ -830,7 +834,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const floating = [aloft.add(brushes.shelf.over), ...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.bodies), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
+  const floating = [aloft.add(brushes.shelf.over), ...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
   /** A big charge's body and its mushroom, added once the first frames' pipelines have compiled. */
   let shells: passes.Drawn | undefined;
   let mushroom: passes.Drawn | undefined;
@@ -981,6 +985,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   /** How many times faster than its own the hour runs. */
   let pace = 1;
   let bobbing = options.bob ?? true;
+  let previewed = true;
   const hastened = (frame: Frame): Frame => (pace === 1 ? frame : Object.create(frame, { dt: { value: frame.dt * pace } }));
   let levels = false;
   /** Whether the player stands where the first ready frame put them: on the ground under the spawn, or at the place given. */
@@ -1418,22 +1423,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     return [Math.cos(turn), Math.sin(turn)];
   }
 
-  /**
-   * Throws up spray where falls land near the eye, more where the water churns harder. Columns
-   * churning within `SPRAY.crowd` cells of each other share one column's puffs, so a wide fall's
-   * foot mists as thickly as a narrow one's instead of stacking into a solid cloud.
-   */
+  /** Throws up the motes where falls land near the eye, more where the water churns harder. */
   function sprayOverFalls(dt: number, eye: readonly number[]) {
     const churning = fluid.churning();
     for (const { x, z, churn, surface } of churning) {
       if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
       const strength = Math.min(1, churn / SPRAY.full);
       const [cx, cz] = [Math.floor(x), Math.floor(z)];
+      let over = 0;
+      for (let dz = -SPRAY.round; dz <= SPRAY.round; dz++) {
+        for (let dx = -SPRAY.round; dx <= SPRAY.round; dx++) over = Math.max(over, blocks.ground(cx + dx, cz + dz) - surface);
+      }
+      const plunge = Math.min(1, Math.max(0, (over - SPRAY.plunge[0]) / (SPRAY.plunge[1] - SPRAY.plunge[0])));
       const foot = [x, surface, z];
-      motes.fall(foot, strength, dt, awayFrom(cx, Math.floor(foot[1]!) + 2, cz));
-      let crowd = 0;
-      for (const other of churning) if (Math.abs(other.x - x) <= SPRAY.crowd && Math.abs(other.z - z) <= SPRAY.crowd) crowd++;
-      if (Math.random() < (dt * SPRAY.rate * strength) / crowd) effects.spray(foot, strength);
+      motes.fall(foot, strength, plunge, dt, awayFrom(cx, Math.floor(foot[1]!) + 2, cz));
     }
   }
 
@@ -1736,6 +1739,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const under = 1 - (1 - CANOPY.key) * shaded * (1 - keyed);
       adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, ...(exposureHeld ? {} : exposureRange(keyed, keyedLift)) });
       nightGrade.write(keyed);
+      falls.setNight(keyed);
     }
     if ((poolsIn -= frame.dt) <= 0) {
       poolsIn = POOL_LIGHT.every;
@@ -1792,7 +1796,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     adapted.record(frame);
     final.record(frame, surface.view(frame));
     if ((brushes.on || brushes.needsFillFrame) && rows.preview.ready) brushes.record(frame);
-    overlay.record(frame, brushes.on && rows.preview.ready ? (brushes.ghostShows ? ghosted : ringed) : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
+    overlay.record(frame, brushes.on && previewed && rows.preview.ready ? (brushes.ghostShows ? ghosted : ringed) : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
     if (budget) timing?.capture(frame);
   }
 
@@ -1864,6 +1868,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
     set bob(value: boolean) {
       bobbing = value;
+    },
+    /** Whether brush mode draws its ring and ghost over the picture; a recording hides them. */
+    get preview() {
+      return previewed;
+    },
+    set preview(value: boolean) {
+      previewed = value;
     },
     /** Blasts a crater at a point at once, as a charge bursting there does. */
     blast: explode,

@@ -1,9 +1,8 @@
 import { cameras, materials, passes, readback, shading, type Frame } from '@typegpu/kit';
-import { perlin2d, perlin3d, randf } from '@typegpu/noise';
+import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRenderPass, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { SIDE } from './bricks.ts';
 import { VOLUME } from './cells.ts';
-import { cornerOf } from './faces.ts';
 import { aerationOf, Edge, edgeOf } from './edges.ts';
 import { DEEP, FROTH, SHALLOW, WET, type Fluid } from './fluid.ts';
 
@@ -16,45 +15,139 @@ const STRAND = 0.14;
 const PIVOTS = 8;
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 /**
- * A fall with body leaves its lip this fast, in cells a second, and is this thick, thin water to
- * thick; its sheet starts `LEAD` seconds of flight before the lip and bends down in `SEGMENTS`.
- * Out of a drop shorter than `SHORT` cells it reaches out no further than `HUG` of its drop.
+ * A fall with body leaves its lip this fast, in cells a second, thin water to thick. Out of a drop
+ * shorter than `SHORT` cells it reaches out no further than `HUG` of its drop.
  */
 const LAUNCH = [1, 3.2] as const;
 const SHORT = [1.2, 1.8] as const;
 const HUG = 0.3;
-/**
- * Out of a short drop, water whitens with air as `aerationOf` says; clear, it slips over the lip
- * as a film covering `glass` of what lies behind, its streaks still `alive` white and a bright
- * line where it breaks over the lip. A short drop's open ends fray out along its strands over
- * `fray` of a cell, whatever its flux.
- */
-const SLIPS = { glass: [0.14, 0.36], alive: 0.22, fray: 0.45 } as const;
-/**
- * Of a face's bits: its fall is a cascade's step, one whose foot falls on over another lip. Its
- * sheet runs a cell out onto that lip as it falls, closed and without the foam where a fall lands,
- * so a stair's steps run on as one film.
- */
+/** Of a face's bits: its fall is a cascade's step, one whose foot falls on over another lip. */
 const CASCADE = 16;
+/** A fall's flight ends where the middle of water this thick, thin to thick, reaches its foot. */
 const THICKNESS = [0.05, 0.2] as const;
-const LEAD = 0.08;
-const SEGMENTS = 12;
-/** A fall's sheet: its front and its back, each three quads across a segment, then what it lands on. */
-const PART = SEGMENTS * 3 * 6;
+/**
+ * A fall shorter than `STYLED[0]` cells takes a stair's style, fading to a tall fall's by
+ * `STYLED[1]`: its flight runs on `SINK` cells into the water under it.
+ */
+const STYLED = [2.5, 5] as const;
+const SINK = 0.12;
+/** Water breaks white unevenly, ragged by up to `RAGGED` of the way from clear to broken and soft over `SOFT` of it. */
+const RAGGED = 0.6;
+const SOFT = 0.2;
+/**
+ * A fall lands in the water or on the ground it falls into: across the column beside its lip and
+ * on over those past it, as one water, at most `REACHES` cells out. It never leaps a lip where
+ * ground and water step down, nor passes into ground rising `LEVEL` or more over its foot.
+ */
+const LEVEL = 0.3;
+const REACHES = 6;
+/** A fall lands this far short of where the water it falls into ends. */
+const THROWN = 0.1;
+/**
+ * Falling water's blocks over a face: across its lip's cell, out from its flight `SLAB` of a cell,
+ * thin water to thick, as far as its drop has risen `SLAB_RISES` cells, from its lip to `SUNK`
+ * under its foot, in `STEPS` steps of its flight, each a box of six faces. Their heights, their
+ * offsets out and their thickness snap to `SNAP` of a cell, so falls side by side that fly about
+ * alike step out as one slab.
+ */
+const SLAB = [0.15, 0.5] as const;
+const SLAB_RISES = 0.5;
+const SUNK = 0.1;
+const STEPS = 12;
+const SNAP = 0.125;
+const BLOCK = 6 * 6;
+const BLOCKS = STEPS * BLOCK;
+/**
+ * A block's water looks on through the blocks it joins in a straight run as far as `RUNS_ON` cells
+ * past its ends, so a run's blocks shade as one body, without a seam at each column.
+ */
+const RUNS_ON = 3;
+/** Blocks overlap those they join and the step under them by `OVERLAP` cells, so no pixel falls between them. */
+const OVERLAP = 0.02;
+/**
+ * A tall fall leaves its lip clear, its streaks `GLASSY` as white, and breaks up white strand by
+ * strand as it falls, white all through `BREAKUP` cells under its lip. A stair's water whitens
+ * along its streaks with the air it gathers, up to `AIRS` `BREAKS_UP` cells under its lip, as far
+ * as `aerationOf` says its flux and the height it has fallen aerate it, so a step runs clear. A
+ * fall lands white over its last `LANDING` cells, as white as it hits or the water it lands in is,
+ * its foot thinning into that water raggedly over up to `FRAYS` cells. It runs `CHURNED` rough,
+ * and as rough as broken water as it whitens or turns down over a step.
+ */
+const GLASSY = 0.12;
+const BREAKUP = 6;
+const AIRS = 0.8;
+const BREAKS_UP = 4;
+const LANDING = 1;
+const FRAYS = 0.45;
+const CHURNED = 0.35;
+const BROKEN = 0.9;
+/**
+ * Clear falling water dims what lies behind it `CLEAR` a cell of its path, as the sea's still water
+ * does, and `AIRED` more as far as it is white with the bubbles it carries. It takes the deep
+ * water's colour as far as the block is deep across, not along the ray, which may run on down a run.
+ */
+const CLEAR = 0.45;
+const AIRED = 5;
+/**
+ * A block's faces ripple in streaks running down them at `runs` cells a second, `across` cells
+ * wide and `along` long, rounding its front and back as much as `round`.
+ */
+const STREAKING = { runs: 2.4, across: 0.3, along: 4, round: 0.35 } as const;
+/**
+ * Between its streaks falling water is still `BETWEEN` as white. A stair's step past a short drop
+ * whitens along its streaks `STRANDS` as much as a tall fall at most, so it shows as water.
+ */
+const BETWEEN = 0.35;
+const STRANDS = 0.3;
+/**
+ * Water pouring over a drop past a short step, as a stair's, is a curtain: its streaks cover what
+ * lies behind it at least `COVERS`, its clear water as glossy as `GLOSSY`, and it splashes up to
+ * `SPLASH` white where it lands as far as it carries `POURS` cells a second or more.
+ */
+const COVERS = 0.9;
+const GLOSSY = 0.15;
+const SPLASH = 0.85;
+const POURS = [0.2, 1.2] as const;
+/** A curtain is `CURTAIN.aired` white all through, with soft strands `CURTAIN.wide` as many as its streaks, `CURTAIN.white` as white. */
+const CURTAIN = { wide: 0.8, white: 0.8, aired: 0.45 } as const;
+/**
+ * A block's open ends are a sheet's edges: they turn `EDGE.turns` of the way from its front to their
+ * side, and show its strands, `EDGE.fine` as many, thinning to `EDGE.thins` between them.
+ */
+const EDGE = { turns: 0.6, fine: 2.5, thins: 0.6 } as const;
+/** A box's six faces, each two triangles wound to face out: its axis, its side and the two axes across it. */
+const BOX_FACES = tgpu.const(d.arrayOf(d.vec4u, 6), [d.vec4u(0, 0, 2, 1), d.vec4u(0, 1, 1, 2), d.vec4u(1, 0, 0, 2), d.vec4u(1, 1, 2, 0), d.vec4u(2, 0, 1, 0), d.vec4u(2, 1, 0, 1)]);
+const QUAD_CORNERS = tgpu.const(d.arrayOf(d.vec2f, 6), [d.vec2f(0, 0), d.vec2f(1, 0), d.vec2f(1, 1), d.vec2f(0, 0), d.vec2f(1, 1), d.vec2f(0, 1)]);
+const Corner = d.struct({ position: d.vec3f, normal: d.vec3f });
+/** Corner `index` of the 36 of the box from `low` to `high`, and its face's normal. */
+const boxCornerOf = (low: d.v3f, high: d.v3f, index: number) => {
+  'use gpu';
+  const face = BOX_FACES.$[std.intdiv(index, 6)];
+  const corner = QUAD_CORNERS.$[index % 6];
+  let position = d.vec3f(low);
+  let normal = d.vec3f();
+  position[face.x] = std.select(low[face.x], high[face.x], face.y === 1);
+  position[face.z] = std.mix(low[face.z], high[face.z], corner.x);
+  position[face.w] = std.mix(low[face.w], high[face.w], corner.y);
+  normal[face.x] = std.select(d.f32(-1), d.f32(1), face.y === 1);
+  return Corner({ position, normal });
+};
+/** `x` to the nearest `SNAP` of a cell. */
+const snapped = (x: number) => {
+  'use gpu';
+  return std.round(x / SNAP) * SNAP;
+};
+/** How far out from its lip water leaving it at `speed` has flown once it has fallen `dropped` cells. */
+const outAt = (speed: number, dropped: number) => {
+  'use gpu';
+  return speed * std.sqrt((2 * std.max(dropped, 0)) / PULL);
+};
 /** At most this many faces of the window fall at once. */
 const FACES = 4096;
-/** Strands stand out of the sheet this much of their width, and the sheet's sides fan out this much a cell fallen. */
+/** Strands stand out of running water this much of their width. */
 const ROUND = 0.35;
-const FAN = 0.05;
-/** A sheet thins to an edge over this much of its width where no fall stands beside. */
-const EDGE = 0.15;
 /** Falls side by side the same way whose lips and feet lie this near join into one curtain. */
 const JOINS = 2;
-/**
- * The foam where a fall lands rises from a fall this forceful, its flux times its drop squared,
- * to this high and this far out at a fall this forceful, in cells.
- */
-const FOAM = { from: 1.5, full: 16, tall: 0.2, out: 1.6 } as const;
 /**
  * A new fall's front and a stopped fall's tail run down from its lip as the water does, their
  * edges softened over `soft` cells and ragged along the strands by up to `ragged` cells; a fall
@@ -77,19 +170,6 @@ const strandAt = (across: number, ran: number, time: number) => {
   return perlin2d.sample(d.vec2f(lane, run * 2.6)) * 0.65 + perlin2d.sample(d.vec2f(lane * 0.31 + 7.1, run * 0.8)) * 0.45;
 };
 
-/**
- * `strandAt` where a sheet turns a corner of its lip into another's: the strands at `across` and,
- * `turn.y` of the way, those `turn.x` cells along, as the other sheet lays them, so the two meet as
- * one; blended so they stand out as much as either.
- */
-const turnedAt = (across: number, turn: d.v2f, ran: number, time: number) => {
-  'use gpu';
-  const own = strandAt(across, ran, time);
-  if (turn.y <= 0) return own;
-  const share = turn.y;
-  return (own * (1 - share) + strandAt(across + turn.x, ran, time) * share) / std.sqrt((1 - share) * (1 - share) + share * share);
-};
-
 /** How much strands standing out `strand` cover, thin water (`thick` 0) to thick (1). */
 const coverOf = (strand: number, thick: number) => {
   'use gpu';
@@ -108,11 +188,6 @@ const aboveOf = (strand: number, cut: number) => {
  */
 const SPREAD = 0.1;
 
-/** The seconds water has fallen to `dropped` cells under a lip. */
-const ranOf = (dropped: number) => {
-  'use gpu';
-  return (std.sqrt(LEAVES * LEAVES + 2 * PULL * std.max(dropped, 0)) - LEAVES) / PULL;
-};
 
 /** How far under a lip water falls in `seconds`, as `ranOf` takes it back. */
 const droppedIn = (seconds: number) => {
@@ -139,14 +214,13 @@ const leavingOf = (flux: number, fallen: number) => {
   return std.mix(hugging, speed, std.smoothstep(SHORT[0], SHORT[1], fallen));
 };
 
-/**
- * How calm a fall `drop` cells tall with `flux` crossing it is, from 0 to 1: thin water over a
- * short drop slips over its lip clear and lands without foam.
- */
-const calmOf = (flux: number, drop: number) => {
+
+/** How much a fall `drop` cells tall takes a stair's style, from 1 under `STYLED[0]` to 0 over `STYLED[1]`. */
+const styledOf = (drop: number) => {
   'use gpu';
-  return shortOf(drop) * (1 - aerationOf(flux, drop));
+  return 1 - std.smoothstep(STYLED[0], STYLED[1], drop);
 };
+
 
 /** How short a drop of `drop` cells is, from 0 at `SHORT[1]` and over to 1 under `SHORT[0]`. */
 const shortOf = (drop: number) => {
@@ -154,102 +228,79 @@ const shortOf = (drop: number) => {
   return 1 - std.smoothstep(SHORT[0], SHORT[1], drop);
 };
 
-/**
- * The force of the foam where a fall `drop` cells tall with `flux` crossing it lands: its flux
- * times its drop squared, none out of a short drop, which slips into the water under it.
- */
-const forceOf = (flux: number, drop: number) => {
-  'use gpu';
-  return flux * drop * drop * (1 - shortOf(drop));
-};
+
 
 /**
- * A point of a fall's sheet: its normal, how much it covers what lies behind, how white and how
- * rough it is, and how much of it is there at all, reflections included.
+ * How white water `broke` of the way from clear (0) to broken (1) shows at `at`, in units of the
+ * noise as the water carries it: sooner in some places than in others, never along a hard line.
  */
-const Sheet = d.struct({ normal: d.vec3f, cover: d.f32, white: d.f32, rough: d.f32, shown: d.f32 });
-
-/** How strong the foam where a fall lands is, from 0 to 1, from the fall's flux times its drop squared. */
-const strengthOf = (force: number) => {
+export const brokenAt = (at: d.v2f, broke: number) => {
   'use gpu';
-  const x = std.saturate((force - FOAM.from) / (FOAM.full - FOAM.from));
-  return ((x * x) / (x + 0.1)) * 1.1;
+  return std.smoothstep(0.5 - SOFT, 0.5 + SOFT, broke + perlin2d.sample(at) * RAGGED);
 };
+
+
 
 /**
- * A fall's sheet with body at `world`, where its surface turns `normal` out, falling `out`, `across`
- * cells along its lip, from its lip to its foot with `flux` crossing it, in cells a second: strands
- * round in section that catch the light on their own, a core that whitens as it falls and a foot
- * that breaks up. A `closed` sheet, a cascade's step, runs whole to its foot, where the next step
- * takes it on. `end` runs from 0 at an open end of its lip to 1 a cell in, or past it.
+ * The fall out of a place's ground space across side `side`, where its fluids' top stands over the
+ * ground space's past it, as its lip, foot, flux and way along the side's axis (1 towards +, -1
+ * towards -), or none, with flux 0, over `fluid`. The window's columns and the awake tiles' fall by
+ * the same rule.
  */
-const bodyAt = (world: d.v3f, normal: d.v3f, out: d.v3f, across: number, turn: d.v2f, lip: number, foot: number, flux: number, closed: number, end: number, time: number) => {
+export const groundFallsIn = (fluid: Fluid) => (place: d.v4i, side: number) => {
   'use gpu';
-  const along = d.vec3f(-out.z, 0, out.x);
-  const dropped = lip - world.y;
-  const ran = ranOf(dropped);
-  // Over a short drop thin water slips over the lip clear, a tall cascade's step closes whatever its flux
-  const short = shortOf(lip - foot);
-  const calm = calmOf(flux, lip - foot);
-  const thick = std.max(thickOf(flux), closed * (1 - short));
-  const strand = turnedAt(across, turn, ran, time);
-  const fine = turnedAt(across * 2.3 + 11.3, d.vec2f(turn.x * 2.3, turn.y), ran * 1.6, time);
-  // Strands are round: their slope across tilts the surface
-  const step = STRAND * 0.25;
-  const slope = (turnedAt(across + step, turn, ran, time) - strand) / step;
-  const tilted = std.normalize(normal - along * (slope * STRAND * ROUND));
-  const strands = std.max(coverOf(strand, std.mix(0.15, 0.55, thick)), coverOf(fine, 0.1) * 0.85);
-  // Thin water is its strands over a wet film; thick water closes, and both break up over the foot
-  const whole = 1 - std.smoothstep(0.05, std.mix(0.25, 0.9, thick), dropped);
-  const breaking = std.max(std.smoothstep(0.15, 0.7, world.y - foot), closed);
-  const film = std.mix(0.08, 0.25, thick);
-  const sheet = std.max(std.mix(film + strands * (1 - film), 1, thick * breaking), whole * std.mix(0.6, 1, thick));
-  // Inside it, seen through the strands along the ray, a slower, wider and duller layer slides
-  const ray = std.normalize(world - cameras.current.$.position);
-  const inner = world + ray * (std.mix(0.05, 0.25, thick) / std.max(-std.dot(ray, normal), 0.25));
-  const core = coverOf(turnedAt((across + std.dot(inner - world, along)) * 0.55 + 23.7, d.vec2f(turn.x * 0.55, turn.y), ranOf(lip - inner.y), time * 0.7), std.mix(0.25, 0.75, thick)) * std.mix(0.45, 0.85, thick);
-  // A fall too weak to foam where it lands sinks into the pool over its last stretch, strand by strand
-  const foamless = (1 - std.saturate(strengthOf(forceOf(flux, lip - foot)) * 4)) * (1 - closed);
-  const sinks = std.mix(1, std.smoothstep(0, 0.35, world.y - foot - 0.2 * std.saturate(strand * 0.5 + 0.5)), foamless);
-  const fray = std.mix(1, std.smoothstep(0.05, 0.75, end + 0.3 * strand), short);
-  // Calm water stays alive: a bright line where it breaks over the lip, faint streaks running down
-  const breaks = 1 - std.smoothstep(0.03, 0.14, dropped);
-  const glass = std.max(std.mix(SLIPS.glass[0], SLIPS.glass[1], strands), breaks * 0.75);
-  const cover = std.mix(std.max(std.mix(strands, sheet, breaking), core * breaking), glass, calm) * sinks * fray;
-  // It whitens as it falls and gathers air, brightest along a strand's crest, and where it lands
-  const aired = std.smoothstep(0, 2.5, dropped);
-  const crest = std.saturate(strand * 0.6 + 0.6);
-  const landing = (1 - breaking) * (1 - 0.6 * short);
-  const white = std.saturate(std.max(strands * std.mix(0.55, 1, aired) * crest, core * 0.5 * (0.4 + 0.6 * aired)) + thick * aired * 0.3 * crest + landing * 0.7);
-  const alive = SLIPS.alive + 0.3 * strands * crest + 0.6 * breaks;
-  const whiter = std.mix(white, alive, calm);
-  // Between strands lies wet rock under a film, not a pane of water
-  return Sheet({ normal: tilted, cover, white: whiter, rough: std.mix(std.mix(0.12, 0.75, whiter), 0.06, calm), shown: std.smoothstep(0, 0.35, cover) });
-};
-
-/** The boiling foam where a fall `force` strong lands, at `world`: from about -1 to 1, there above 0. */
-const frothAt = (world: d.v3f, force: number, time: number) => {
-  'use gpu';
-  const boiling = world * 2.6 + d.vec3f(time * 0.15, -time * 0.9, time * 0.2);
-  const froth = perlin3d.sample(boiling) + perlin3d.sample(boiling * 2.3 + 7.7) * 0.4;
-  return froth + std.mix(-1.5, 0.55, std.smoothstep(0, 0.45, strengthOf(force)));
+  const here = fluid.groundOf(place);
+  const there = fluid.groundOf(fluid.placeBeside(place, side));
+  if (here.x < 0 || there.x < 0 || here.y <= there.y) return d.vec4f();
+  // A thin fall drains its lip to a film, so what crosses tells a fall rather than what stands there
+  const edge = edgeOf(here.xy, there.xy);
+  if (edge.kind !== Edge.open) return d.vec4f();
+  // A fall's lip and the drop under it lie in air, under both columns' ceilings
+  if (std.min(here.z, there.z) <= here.y) return d.vec4f();
+  const flux = fluid.sentFrom(place)[side];
+  if (flux <= 0.05) return d.vec4f();
+  return d.vec4f(edge.lip, edge.foot, flux, std.select(d.f32(-1), d.f32(1), (side & 1) === 0));
 };
 
 /**
- * The foam where a fall `force` strong lands, at `world`, its surface turned `normal` out: soft,
- * turned by its own lumps, whiter the stronger the fall.
+ * How far out from its lip a fall out of a window column of `fluid` across side `side` can land,
+ * its foot at `foot`: across the column beside and on over those past it, to the first lip, where
+ * both ground and water step down, or ground rising `LEVEL` or more over its foot; `WHOLE` where
+ * that water runs on past the window or `REACHES` cells. Water heaping where it lands is no lip.
  */
-const moundAt = (world: d.v3f, normal: d.v3f, force: number, time: number) => {
+export const reachesIn = (fluid: Fluid) => (column: d.v2i, side: number, foot: number) => {
   'use gpu';
-  const boiling = world * 3.4 + d.vec3f(0, -time * 1.1, 0);
-  const h = 0.15;
-  const here = perlin3d.sample(boiling);
-  const slope = d.vec3f(perlin3d.sample(boiling + d.vec3f(h, 0, 0)), perlin3d.sample(boiling + d.vec3f(0, h, 0)), perlin3d.sample(boiling + d.vec3f(0, 0, h))) - here;
-  // Foam is soft: lit mostly from above, turned by its own lumps
-  const lumpy = std.normalize(normal * 0.45 + d.vec3f(0, 0.8, 0) - slope * (0.9 / h) * 0.12);
-  const white = std.mix(0.6, 0.95, strengthOf(force)) * (0.9 + 0.2 * here);
-  return Sheet({ normal: lumpy, cover: 1, white: std.saturate(white), rough: 0.9, shown: 1 });
+  const way = std.select(d.i32(-1), d.i32(1), (side & 1) === 0);
+  const out = std.select(d.vec2i(0, way), d.vec2i(way, 0), side < 2);
+  let was = fluid.columnAt(column + out);
+  for (let k = 2; k <= REACHES; k++) {
+    const there = fluid.columnAt(column + out * k);
+    if (there.x < 0 || was.x < 0) return d.f32(WHOLE);
+    const ground = there.x + there.z;
+    const before = was.x + was.z;
+    if (ground > foot + LEVEL || (ground < before - 0.5 && ground + there.y < before + was.y - LEVEL)) return d.f32(k - 1);
+    was = d.vec3f(there);
+  }
+  return d.f32(WHOLE);
 };
+
+/**
+ * How fast a fall with `flux` crossing it from `lip` to `foot` leaves its lip, in cells a second,
+ * and how many seconds it falls: as fast as `leavingOf` says, a cascade's tall step a cell out,
+ * a stair's step hugging its riser, and never past `reach` cells out, where the water it falls
+ * into ends.
+ */
+export const flightOf = (flux: number, lip: number, foot: number, cascade: boolean, reach: number) => {
+  'use gpu';
+  const styled = styledOf(lip - foot);
+  const fallen = std.max(lip - THICKNESS[1] * 0.5 - foot + SINK * styled, 0.01);
+  const ending = std.sqrt((2 * fallen) / PULL);
+  const leaving = leavingOf(flux, fallen);
+  const speed = std.select(leaving, std.mix(1 / ending, leaving, std.max(shortOf(lip - foot), styled)), cascade);
+  return d.vec2f(std.min(speed, (reach - THROWN) / ending), ending);
+};
+
+
 
 /**
  * Streaks on water running over a slope, `drift` its speed in cells a second, laid along the flow
@@ -303,20 +354,14 @@ export const runAt = (xz: d.v2f, drift: d.v2f, air: number, time: number) => {
 };
 
 const Seen = d.struct({ color: d.vec4f });
-/**
- * A corner of a fall, as the water's `Wave` is, how far along its lip it lies, in cells, and where
- * its lip turns a corner into another fall's, how far along that one's lip it lies past this one's
- * and how much that one's strands show. Where its lip turns an inner corner, `clip` is how far it
- * lies on its own side of the corner's diagonal, left and right, under 0 in the other fall's.
- */
-const Sheeted = d.struct({ position: d.vec4f, near: d.vec3f, normal: d.vec3f, deep: d.f32, drift: d.vec2f, tag: d.f32, across: d.f32, turn: d.vec2f, clip: d.vec2f, span: d.vec2f, end: d.f32 });
 
 /**
  * The face bits hold the axis, direction, open sides and whether it is a cascade's step. Each end
  * holds the lip, foot, flux and direction of the fall it joins, or its own where that side stands
- * open. Its span is how far under the lip its tail and its front have fallen.
+ * open. Its span is how far under the lip its tail and its front have fallen, and its reach how
+ * far out from the lip it can land, as `reachOf` finds it.
  */
-const Face = d.struct({ column: d.vec2i, bits: d.u32, lip: d.f32, foot: d.f32, flux: d.f32, left: d.vec4f, right: d.vec4f, span: d.vec2f });
+const Face = d.struct({ column: d.vec2i, bits: d.u32, lip: d.f32, foot: d.f32, flux: d.f32, left: d.vec4f, right: d.vec4f, span: d.vec2f, reach: d.f32 });
 /**
  * Columns along a side of what the falls keep: the window's and a tile past each of its edges, where
  * a fall whose lip just left the window drains while its tile waits to wake.
@@ -346,46 +391,9 @@ const outOf = (code: number) => {
   return std.select(d.vec3f(0, 0, sign), d.vec3f(sign, 0, 0), (code & 2) === 0);
 };
 
-// Sheets encode directions as -1 to -4, foam as -5 to -8, a cascade's steps as -9 to -12.
-const fallAt = (world: d.v3f, normal: d.v3f, tag: number, across: number, turn: d.v2f, lip: number, foot: number, flux: number, end: number, time: number) => {
-  'use gpu';
-  const code = d.u32(-tag - 0.5);
-  if (code >= 8) return bodyAt(world, normal, outOf(code - 8), across, turn, lip, foot, flux, d.f32(1), end, time);
-  if (code >= 4) return moundAt(world, normal, -flux, time);
-  return bodyAt(world, normal, outOf(code), across, turn, lip, foot, flux, d.f32(0), end, time);
-};
 
-/**
- * How far a point `from` a fall's lip, running `out`, lies on its side of the diagonals of the
- * inner corners its lip turns at its left and right ends into falls running `left` and `right`,
- * under 0 past one, or 1 at an end that turns no inner corner.
- */
-const clipOf = (from: d.v3f, out: d.v3f, left: d.v3f, right: d.v3f) => {
-  'use gpu';
-  const along = d.vec3f(-out.z, 0, out.x);
-  return d.vec2f(
-    std.select(d.f32(1), std.dot(from + along * 0.5, along - out), std.dot(left, along) > 0.5),
-    std.select(d.f32(1), -std.dot(from - along * 0.5, along + out), std.dot(right, along) < -0.5),
-  );
-};
 
-/**
- * How much of a fall shows at a pixel, between the tail and the front its span holds, their edges
- * ragged along its strands; all of it once its front has run past its foot.
- */
-const spannedOf = (wave: d.Infer<typeof Sheeted>) => {
-  'use gpu';
-  if (wave.span.x <= -WHOLE * 0.99 && wave.span.y >= WHOLE * 0.99) return d.f32(1);
-  const dropped = wave.drift.x;
-  const ragged = perlin2d.sample(d.vec2f(wave.across / STRAND, 7.3)) * GROWS.ragged;
-  return std.smoothstep(wave.span.y, wave.span.y - GROWS.soft, dropped + ragged) * std.smoothstep(wave.span.x, wave.span.x + GROWS.soft, dropped - ragged);
-};
 
-/** Whether a fall's tag is the foam where it lands. */
-const foamOf = (tag: number) => {
-  'use gpu';
-  return tag < -4.5 && tag > -8.5;
-};
 
 const Sides = d.struct({ bits: d.u32, left: d.vec4f, right: d.vec4f });
 
@@ -415,7 +423,7 @@ const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firs
  * where the water crosses, a sheet from its lip to its foot, arcing out with body, and the foam
  * where it lands, over what lies behind.
  */
-export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
+export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, shelter: (position: d.v3f) => number) {
   const faces = root.createBuffer(d.arrayOf(Face, FACES)).$usage('storage');
   const listed = faces.as('readonly');
   const listing = faces.as('mutable');
@@ -424,27 +432,13 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
   // How many faces were listed and left out, read back twice a second for the stats
   const counted = readback.create(root, draws, { bytes: true, hz: 2, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
   const kept = root.createBuffer(d.arrayOf(Kept, KEEPS * KEEPS * 4)).$usage('storage');
+  // How far into the night it is, from 0 by day to 1
+  const night = root.createUniform(d.f32);
   const keeping = kept.as('mutable');
+  // Whether the last foam recorded found an open lip, so it runs once more after the last one dries
+  let foaming = true;
 
-  /**
-   * The fall out of a place's ground space across side `side`, where its fluids' top stands over the
-   * ground space's past it, as its lip, foot, flux and way along the side's axis (1 towards +, -1
-   * towards -), or none, with flux 0. The window's columns and the awake tiles' fall by the same rule.
-   */
-  const groundFall = (place: d.v4i, side: number) => {
-    'use gpu';
-    const here = fluid.groundOf(place);
-    const there = fluid.groundOf(fluid.placeBeside(place, side));
-    if (here.x < 0 || there.x < 0 || here.y <= there.y) return d.vec4f();
-    // A thin fall drains its lip to a film, so what crosses tells a fall rather than what stands there
-    const edge = edgeOf(here.xy, there.xy);
-    if (edge.kind !== Edge.open) return d.vec4f();
-    // A fall's lip and the drop under it lie in air, under both columns' ceilings
-    if (std.min(here.z, there.z) <= here.y) return d.vec4f();
-    const flux = fluid.sentFrom(place)[side];
-    if (flux <= 0.05) return d.vec4f();
-    return d.vec4f(edge.lip, edge.foot, flux, std.select(d.f32(-1), d.f32(1), (side & 1) === 0));
-  };
+  const groundFall = groundFallsIn(fluid);
 
   /**
    * The fall over a column's face towards +x or +z from its space on `floor`, `way` 1, or back
@@ -537,6 +531,8 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     return fallFrom(facing, toward ^ 1, floor);
   };
 
+  const reachOf = reachesIn(fluid);
+
   /**
    * Lists the fall out of a place's space on `floor` across side `side`, with the falls it joins at
    * its ends, and whether it is a cascade's step: a fall from the ground's space whose foot falls on.
@@ -549,9 +545,11 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     const right = std.select(3 - side, side + 2, onX);
     const sides = sidesOf(onX, fall, besideOf(place, side, right ^ 1, floor), besideOf(place, side, right, floor));
     let cascade = d.u32(0);
+    let reach = d.f32(WHOLE);
     if (floor < 0) {
       const foot = fluid.placeBeside(place, side);
       if (groundFall(foot, side).z > 0) cascade = CASCADE;
+      if (place.z === -1) reach = reachOf(place.xy, side, fall.y);
     }
     std.atomicAdd(counts.$.open, 1);
     const slot = std.atomicAdd(counts.$.instanceCount, 1);
@@ -561,7 +559,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       return;
     }
     const column = std.select(place.xy - step, place.xy, fall.w > 0);
-    listing.$[slot] = Face({ column, bits: sides.bits | cascade, lip: fall.x, foot: fall.y, flux: fall.z, left: sides.left, right: sides.right, span });
+    listing.$[slot] = Face({ column, bits: sides.bits | cascade, lip: fall.x, foot: fall.y, flux: fall.z, left: sides.left, right: sides.right, span, reach });
   };
 
   /**
@@ -674,175 +672,184 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
     }),
   });
 
+
+
+
+
   /**
-   * A corner of a fall's sheet with body, its front, back, then the foam where it lands: water
-   * leaves the lip at a speed its flux sets and falls in an arc, a slab its flux thick, the sides
-   * fanning out where no fall stands beside.
+   * A corner of a fall's block, with the box its water looks through, which way the fall runs out,
+   * the fall's lip, foot and flux, how white the water it lands in is, how much of it shows, and
+   * whether it lies on a block's top past the first step, water turning down, or on its end: its
+   * side, or half of it where the next fall joins on.
    */
-  const bodyCorner = (vertexIndex: number, instanceIndex: number) => {
+  const Blocked = d.struct({ position: d.vec4f, near: d.vec3f, normal: d.vec3f, out: d.vec3f, low: d.vec3f, high: d.vec3f, fall: d.vec3f, foam: d.f32, shown: d.f32, turning: d.f32, end: d.f32 });
+
+  /**
+   * A corner of a block of the water falling over a listed face: its flight in `STEPS` equal
+   * steps of time, each a box from where the water is at the step's start out to where it is at
+   * its end, as thick as its flux, from that height down to the next. The top one starts flush at
+   * the lip; the rest step out along the arc it flies, with air behind them. A face flies as fast
+   * and as thick as the falls it joins, on average, and heights, offsets and thickness snap to
+   * `SNAP`, so a run steps out as one slab. Each end of a block meets the fall joined there: past
+   * an outer corner it runs on as far out as that fall flies, and into an inner corner it runs on
+   * to the corner, behind that fall's front, closing the riser between them, so a ragged rim's
+   * falls step out together, as one stepped outline.
+   */
+  const blockCorner = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    const nothing = Sheeted({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), tag: 0, across: 0, turn: d.vec2f(), clip: d.vec2f(), span: d.vec2f(), end: 1 });
+    const nothing = Blocked({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), out: d.vec3f(), low: d.vec3f(), high: d.vec3f(), fall: d.vec3f(), foam: 0, shown: 0, turning: 0, end: 0 });
     const face = listed.$[instanceIndex];
-    const part = std.intdiv(vertexIndex, PART);
-    const local = vertexIndex % PART;
-    const quad = std.intdiv(local, 6);
-    // A cascade's step runs whole across its riser, as the water down a stair does
-    const cascade = (face.bits & CASCADE) !== 0;
-    const leftEnds = (face.bits & 4) !== 0;
-    const rightEnds = (face.bits & 8) !== 0;
-    const leftOpen = leftEnds && !cascade;
-    const rightOpen = rightEnds && !cascade;
     const way = face.bits & 3;
     const onX = way < 2;
     const out = outOf(way);
     const along = d.vec3f(-out.z, 0, out.x);
     const cell = d.vec2f(face.column);
     const edge = std.select(d.vec3f(cell.x + 0.5, 0, cell.y + 1), d.vec3f(cell.x + 1, 0, cell.y + 0.5), onX);
-    const corner = cornerOf(local);
+    const cascade = (face.bits & CASCADE) !== 0;
+    const leftJoins = (face.bits & 4) === 0;
+    const rightJoins = (face.bits & 8) === 0;
+    // Between the tail and the front its span holds, from its lip to under its foot
+    const top = face.lip - std.max(face.span.x, 0);
+    const bottom = std.max(face.foot - SUNK, face.lip - face.span.y);
+    if (top - bottom < 0.02) return nothing;
+    const own = flightOf(face.flux, face.lip, face.foot, cascade, face.reach);
+    // Its steps break at the heights the run's lips and feet, on average, give it, so a run steps alike
+    const leftSpeed = flightOf(face.left.z, face.left.x, face.left.y, cascade, face.reach).x;
+    const rightSpeed = flightOf(face.right.z, face.right.x, face.right.y, cascade, face.reach).x;
+    const leftShare = std.select(d.f32(0), d.f32(1), leftJoins);
+    const rightShare = std.select(d.f32(0), d.f32(1), rightJoins);
+    const joined = 1 + leftShare + rightShare;
+    const speed = (own.x + leftSpeed * leftShare + rightSpeed * rightShare) / joined;
+    const flux = (face.flux + face.left.z * leftShare + face.right.z * rightShare) / joined;
+    const lip = (face.lip + face.left.x * leftShare + face.right.x * rightShare) / joined;
+    const flight = flightOf(flux, lip, (face.foot + face.left.y * leftShare + face.right.y * rightShare) / joined, cascade, face.reach).y;
+    const slab = std.mix(SLAB[0], SLAB[1], thickOf(flux)) * std.smoothstep(0, SLAB_RISES, face.lip - face.foot);
+    const thick = std.select(slab, snapped(slab), slab > SNAP);
+    const step = std.intdiv(vertexIndex, BLOCK);
+    const k = d.f32(step);
+    // The step's span of the flight: where the water is out from the lip, and how far it has fallen
+    const from = (flight * k) / STEPS;
+    const to = (flight * (k + 1)) / STEPS;
+    const high = std.select(std.min(snapped(lip - 0.5 * PULL * from * from), top), top, step === 0);
+    const low = std.select(std.max(snapped(lip - 0.5 * PULL * to * to), bottom), bottom, step === STEPS - 1);
+    if (high - low < 0.005) return nothing;
+    // Each end runs on past an outer corner, the joined fall running out towards it, as far out as
+    // that fall flies at the speed it and this one share; into an inner one it runs to the corner
+    const leftShared = 0.5 * (speed + leftSpeed);
+    const rightShared = 0.5 * (speed + rightSpeed);
+    const leftTurn = std.dot(outOf(d.u32(face.left.w)), along) * leftShare;
+    const rightTurn = std.dot(outOf(d.u32(face.right.w)), along) * rightShare;
+    const leftEnd = -0.5 - std.select(d.f32(0), snapped(outAt(leftShared, face.lip - low)) + thick, leftTurn < -0.5);
+    const rightEnd = 0.5 + std.select(d.f32(0), snapped(outAt(rightShared, face.lip - low)) + thick, rightTurn > 0.5);
+    const near = snapped(speed * from);
+    const far = snapped(speed * to) + thick;
+    const leftJoined = std.select(d.f32(0), d.f32(OVERLAP), leftJoins);
+    const rightJoined = std.select(d.f32(0), d.f32(OVERLAP), rightJoins);
+    const under = std.select(d.f32(OVERLAP), d.f32(0), step === STEPS - 1);
+    const a = edge + along * (leftEnd - leftJoined) + out * near + d.vec3f(0, low - under, 0);
+    const b = edge + along * (rightEnd + rightJoined) + out * far + d.vec3f(0, high, 0);
+    const box = boxCornerOf(std.min(a, b), std.max(a, b), vertexIndex % BLOCK);
+    // Its water is as deep as the block, before its offsets snap, so a run's steps look alike, and
+    // it looks on through the steps over and under it and the blocks it joins straight
+    const leftOn = std.select(d.f32(0), d.f32(RUNS_ON), leftJoins && std.abs(leftTurn) < 0.5);
+    const rightOn = std.select(d.f32(0), d.f32(RUNS_ON), rightJoins && std.abs(rightTurn) < 0.5);
+    const seenA = edge + along * (leftEnd - leftOn) + out * (far - thick - speed * (to - from)) + d.vec3f(0, bottom, 0);
+    const seenB = edge + along * (rightEnd + rightOn) + out * far + d.vec3f(0, top, 0);
     const view = cameras.current.$;
-    // Falls round an inner corner run into each other: each shows only on its side of the corner's diagonal
-    const leftTurned = outOf(d.u32(face.left.w));
-    const rightTurned = outOf(d.u32(face.right.w));
-    if (part === 2) {
-      // The foam where it lands: a ridge along the foot, six steps around and six across, that
-      // runs on into the foam of a fall beside it the same way and ends only where none stands
-      // It churns once the fall's front lands
-      if (cascade || strengthOf(forceOf(face.flux, face.lip - face.foot)) === 0 || face.span.y < face.lip - face.foot) return nothing;
-      const across = std.intdiv(quad, 6) + d.u32(corner.x);
-      const leftJoins = !leftOpen;
-      const rightJoins = !rightOpen;
-      const ends = (face.lip - face.foot) * FAN + 0.2;
-      const from = -0.5 - std.select(ends, d.f32(0), leftJoins);
-      const to = 0.5 + std.select(ends, d.f32(0), rightJoins);
-      const lateral = std.mix(from, to, d.f32(across) / 6);
-      // Towards a joined side it takes on half that fall's, so the two meet
-      const rightward = lateral > 0;
-      const meets = std.select(d.f32(0), 0.5 * std.smoothstep(0, 0.5, std.min(std.abs(lateral), 0.5)), std.select(leftJoins, rightJoins, rightward));
-      const there = std.mix(d.vec3f(face.lip, face.foot, face.flux), std.select(face.left.xyz, face.right.xyz, rightward), meets);
-      const force = forceOf(there.z, there.x - there.y);
-      const drops = std.max(there.x - THICKNESS[1] * 0.5 - there.y, 0.01);
-      const lands = std.sqrt((2 * drops) / PULL);
-      // and turns as its sheet does towards the way a fall round a corner runs out
-      const outward = std.normalize(std.mix(out, std.select(leftTurned, rightTurned, rightward), std.min(std.abs(lateral), 0.5)));
-      const landed = edge + outward * (leavingOf(there.z, drops) * lands) + along * lateral + d.vec3f(0, there.y, 0);
-      // It boils: its height wavers along it and in time, and it ends where no fall stands beside
-      const tapers = std.smoothstep(0, ends + 0.3, std.min(std.select(lateral - from, d.f32(9), leftJoins), std.select(to - lateral, d.f32(9), rightJoins)));
-      const lump = perlin3d.sample(d.vec3f(landed.x * 1.4, time.$ * 0.5, landed.z * 1.4));
-      const tall = FOAM.tall * strengthOf(force) * tapers * (0.75 + 0.5 * lump);
-      const angle = ((d.f32(quad % 6) + corner.y) / 6) * 3.14159265;
-      const round = d.vec2f(-std.cos(angle), std.sin(angle));
-      const reach = tall * FOAM.out;
-      const world = landed + outward * (round.x * reach + reach * 0.25) + d.vec3f(0, round.y * tall - 0.02, 0);
-      return Sheeted({
-        position: view.viewProjection * d.vec4f(world, 1),
-        near: world - view.position,
-        normal: std.normalize(outward * (round.x / std.max(reach, 1e-3)) + d.vec3f(0, round.y / std.max(tall, 1e-3), 0)),
-        deep: -force,
-        drift: d.vec2f(there.x - world.y, world.y - there.y),
-        tag: -5 - d.f32(way),
-        across: 0,
-        turn: d.vec2f(),
-        clip: clipOf(world - edge, out, leftTurned, rightTurned),
-        span: SPANNED,
-        end: 1,
-      });
-    }
-    const k = (d.f32(quad % SEGMENTS) + corner.y) / SEGMENTS;
-    // Front and back, each wound to face out, three quads across: an open side thins to an edge
-    const front = part === 0;
-    const step = std.intdiv(quad, SEGMENTS) + d.u32(corner.x);
-    const at = std.select(3 - step, step, front);
-    // A short drop's open side frays over more of its width
-    const edging = std.mix(EDGE, SLIPS.fray, shortOf(face.lip - face.foot));
-    const spans = d.vec4f(-0.5, std.select(d.f32(-1 / 6), -0.5 + edging, leftOpen), std.select(d.f32(1 / 6), 0.5 - edging, rightOpen), 0.5);
-    // Across its width the fall turns into the falls it joins, halfway at each side, so a run of
-    // them is one curtain with one arc and one edge
-    const lateral = spans[at];
-    const beside = std.select(face.left, face.right, lateral > 0);
-    let fall = std.mix(d.vec3f(face.lip, face.foot, face.flux), beside.xyz, std.abs(lateral));
-    // but its top rises to meet the higher lip at a side, so where the lips step no stone shows over it
-    fall.x = std.mix(face.lip, std.max(face.lip, beside.x), 2 * std.abs(lateral));
-    // and towards the way the fall it joins runs out, so the two turn a corner of the lip together
-    const turned = outOf(d.u32(beside.w));
-    const outward = std.normalize(std.mix(out, turned, std.abs(lateral)));
-    const thick = thickOf(fall.z);
-    const halfway = std.mix(THICKNESS[0], THICKNESS[1], thick) * 0.5 * std.mix(1, 0.7, k);
-    const fallen = std.max(fall.x - THICKNESS[1] * 0.5 - fall.y, 0.01);
-    const ending = std.sqrt((2 * fallen) / PULL);
-    // A cascade's step runs a cell out as it falls, onto the next step's lip, but down a short riser it hugs it
-    const leaving = leavingOf(fall.z, fallen);
-    const speed = std.select(leaving, std.mix(1 / ending, leaving, shortOf(fall.x - fall.y)), cascade);
-    const flight = k * (ending + LEAD);
-    const t = flight - LEAD;
-    const middle = outward * (speed * t) + d.vec3f(0, fall.x - halfway - 0.5 * PULL * std.max(t, 0) * t, 0);
-    const bend = std.normalize(d.vec2f(PULL * t, speed));
-    const normal = outward * bend.x + d.vec3f(0, bend.y, 0);
-    // Where no fall stands beside, the side fans out and wavers
-    const fan = (fall.x - middle.y) * FAN * (0.6 + 0.8 * perlin2d.sample(d.vec2f(k * 3 + cell.x * 0.37, cell.y * 0.41)));
-    // A cascade's step reaches a cell past its open ends, round a stair's turn onto the steps beside it
-    const reaches = std.select(d.f32(0), d.f32(1), cascade);
-    const fanned = std.select(d.f32(0), -fan, at === 0 && leftOpen) + std.select(d.f32(0), fan, at === 3 && rightOpen) -
-      std.select(d.f32(0), reaches, at === 0 && leftEnds) + std.select(d.f32(0), reaches, at === 3 && rightEnds);
-    const thinned = (at === 0 && leftOpen) || (at === 3 && rightOpen);
-    const half = std.select(halfway, d.f32(0), thinned);
-    const world = edge + middle + along * (lateral + fanned) + normal * std.select(-half, half, front);
-    // Along the lip as this fall's runs; where it turns a corner into the joined one's, the strands
-    // that one lays from the corner on, round it, come in over the outer third, half at the corner
-    const lip = edge + along * (lateral + fanned);
-    const shared = edge + along * std.sign(lateral) * 0.5;
-    const turns = beside.w !== d.f32(way);
-    const turn = d.vec2f(std.dot(shared, d.vec3f(-turned.z, 0, turned.x) - along), std.select(d.f32(0), d.f32(0.5), turns && (at === 0 || at === 3)));
-    return Sheeted({
-      position: view.viewProjection * d.vec4f(world, 1),
-      near: world - view.position,
-      normal: normal * std.select(d.f32(-1), d.f32(1), front),
-      deep: fall.z,
-      drift: d.vec2f(fall.x - world.y, world.y - fall.y),
-      tag: std.select(d.f32(-1), d.f32(-9), cascade) - d.f32(way),
-      across: std.dot(lip, along),
-      turn,
-      clip: clipOf(world - edge, out, leftTurned, rightTurned),
-      span: face.span,
-      end: std.select(d.f32(1), d.f32(0), (at === 0 && leftEnds) || (at === 3 && rightEnds)),
+    const landing = edge + out * (speed * own.y + 0.5);
+    // Past the first step a block's top is water turning down as it flies, not a level surface, and
+    // its ends are the edges of a falling sheet: both face out as its front does
+    const turning = box.normal.y > 0.5 && step > 0;
+    const side = std.dot(box.normal, along);
+    const end = std.abs(side) > 0.5;
+    return Blocked({
+      position: view.viewProjection * d.vec4f(box.position, 1),
+      near: box.position - view.position,
+      normal: std.select(box.normal, out, turning || end),
+      out,
+      low: std.min(seenA, seenB),
+      high: std.max(seenA, seenB),
+      fall: d.vec3f(face.lip, face.foot, face.flux),
+      foam: fluid.foamAt(d.vec2i(std.floor(landing.xz))),
+      shown: std.smoothstep(0.05, 0.5, face.flux),
+      turning: std.select(d.f32(0), d.f32(1), turning),
+      end: std.select(d.f32(0), std.sign(side) * std.select(d.f32(0.5), d.f32(1), std.select(!rightJoins, !leftJoins, side < 0)), end),
     });
   };
 
   /**
-   * How much of a fall shows at a pixel, its flux riding in its depth: a thin fall fades in, so one
-   * its water crosses only now and then does not blink. A short one needs no fade: its sheet
-   * shortens to nothing as its side hands over to a submerged one.
+   * Where a pixel of a fall's block lies along its streaks, which run down every block of a run
+   * alike: across them, in lanes `STREAKING.across` wide along its lip and, on a block's ends, out
+   * across them, and down them by its height.
    */
-  const fadedOf = (wave: d.Infer<typeof Sheeted>) => {
+  const streakAt = (block: d.Infer<typeof Blocked>, at: d.v3f) => {
     'use gpu';
-    return std.select(std.smoothstep(0.05, 0.5, wave.deep), d.f32(1), foamOf(wave.tag));
+    const along = d.vec2f(-block.out.z, block.out.x);
+    const across = std.dot(at.xz, along) + std.select(d.f32(0), std.dot(at.xz, block.out.xz), std.abs(block.end) > 0.25);
+    return d.vec2f(across / STREAKING.across, (at.y + time.$ * STREAKING.runs) / STREAKING.along);
   };
 
-  /** A pixel of a fall, premultiplied by how much of what lies behind it it covers. */
-  const shadedAt = (wave: d.Infer<typeof Sheeted>) => {
+  /**
+   * A pixel of a fall's block, shaded as the sea shades water: as deep as the ray runs on through
+   * the blocks of its run, a tall fall clear at its lip and breaking up white as it falls, a
+   * stair's step whitening with the air it gathers, along streaks running down its faces, and white
+   * where it lands; premultiplied by how much of what lies behind it it covers.
+   */
+  const blockShade = (block: d.Infer<typeof Blocked>) => {
     'use gpu';
-    const at = wave.near + cameras.current.$.position;
-    const lip = at.y + wave.drift.x;
-    const foot = at.y - wave.drift.y;
-    const sheet = fallAt(at, wave.normal, wave.tag, wave.across, wave.turn, lip, foot, wave.deep, wave.end, time.$);
-    const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(wave.deep / 5)), FROTH, sheet.white);
-    const color = shading.shadeClear(materials.glossy(body, sheet.rough), shading.pointAt(at, sheet.normal), sheet.cover);
-    return Seen({ color: color * (sheet.shown * fadedOf(wave) * spannedOf(wave)) });
+    const ray = std.normalize(block.near);
+    const hit = block.near + cameras.current.$.position;
+    // A step's top is the water under it turning down, so it shades as the front just under its edge
+    const front = std.select(block.low, block.high, std.gt(block.out, d.vec3f()));
+    const at = std.select(hit, hit + block.out * std.dot(front - hit, block.out), block.turning > 0.5);
+    const toward = std.select(block.low, block.high, std.gt(ray, d.vec3f()));
+    const exits = std.select((toward - at) / ray, d.vec3f(1e9), std.lt(std.abs(ray), d.vec3f(1e-5)));
+    const through = std.max(std.min(std.min(exits.x, exits.y), exits.z), 0);
+    const lip = block.fall.x;
+    const foot = block.fall.y;
+    const flux = block.fall.z;
+    const fallen = lip - at.y;
+    const styled = styledOf(lip - foot);
+    // Its faces ripple and whiten in streaks running down them; its front and back round with them
+    const lane = streakAt(block, at);
+    const streak = perlin2d.sample(lane);
+    const ends = std.select(d.f32(0), d.f32(1), std.abs(block.end) > 0.25);
+    const open = std.saturate(std.abs(block.end) * 2 - 1);
+    const along = d.vec3f(-block.out.z, 0, block.out.x);
+    // An open end turns partly to its side, so it shades as the edge of the sheet rather than its front
+    let normal = std.normalize(block.normal + along * (std.sign(block.end) * open * EDGE.turns));
+    if (std.abs(std.dot(normal, block.out)) > 0.5 && block.turning + ends < 0.5) {
+      const beside = perlin2d.sample(lane + d.vec2f(0.1, 0));
+      normal = std.normalize(normal + d.vec3f(-normal.z, 0, normal.x) * (((beside - streak) / 0.1) * STREAKING.round));
+    }
+    const streaked = std.mix(BETWEEN, 1, std.smoothstep(-0.35, 0.35, streak));
+    const curtain = styled * std.sqrt(1 - shortOf(lip - foot));
+    // An end shows the sheet's strands, finer, thinning between them
+    const edge = std.mix(1, std.mix(EDGE.thins, 1, std.smoothstep(-0.3, 0.3, perlin2d.sample(d.vec2f(lane.x * EDGE.fine, lane.y)))), open);
+    // A curtain pours in soft strands, white along their crests
+    const strands = std.smoothstep(-0.25, 0.6, perlin2d.sample(d.vec2f(lane.x * CURTAIN.wide + 5.3, lane.y * 1.5)));
+    const tall = std.mix(GLASSY, 1, brokenAt(lane, (fallen - 0.3) / (BREAKUP - 0.3)));
+    const stair = std.max(AIRS * aerationOf(flux, fallen) * std.smoothstep(0, BREAKS_UP, fallen) * thickOf(flux), STRANDS * (1 - shortOf(lip - foot)));
+    const hits = std.max(std.max(block.foam, aerationOf(flux, lip - foot) * (1 - styled)), SPLASH * curtain * std.smoothstep(POURS[0], POURS[1], flux));
+    const splashes = LANDING * (0.65 + 0.35 * perlin2d.sample(d.vec2f(lane.x * 1.5, time.$ * 0.8)));
+    const landing = (1 - std.smoothstep(0, splashes, at.y - foot)) * hits;
+    const white = std.saturate(std.max(std.max(std.mix(tall, stair, styled) * streaked, CURTAIN.white * curtain * std.max(strands, CURTAIN.aired)), landing)) * std.mix(1, edge, 0.5);
+    const across = std.dot(block.high - block.low, std.abs(block.out));
+    const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(std.min(through, across) / 5)), FROTH, white);
+    const material = materials.glossy(body, std.max(std.mix(std.mix(CHURNED, GLOSSY, curtain), BROKEN, white), block.turning * BROKEN));
+    material.occlusion = shelter(hit + normal * 0.5);
+    // A tall fall's foot thins into the water it lands in, raggedly along its streaks
+    const frays = FRAYS * (1 - styled);
+    const fading = std.select(d.f32(1), std.smoothstep(0, frays, at.y - foot - frays * 0.5 * perlin2d.sample(d.vec2f(lane.x, time.$ * 1.7))), frays > 0);
+    const opacity = std.max(std.max(1 - std.exp(-through * (CLEAR + AIRED * white)), white * 0.9), COVERS * curtain * std.mix(0.55, 1, strands)) * fading * edge;
+    return Seen({ color: shading.shadeClear(material, shading.pointAt(hit, normal), opacity) * block.shown });
   };
-
-  // The foam where a fall lands shows only where it boils up, and a fall only on its side of an
-  // inner corner and where it has faded in, so a fall too faint to see hides none behind it
-  const cutout = (wave: d.Infer<typeof Sheeted>) => {
-    'use gpu';
-    if (std.min(wave.clip.x, wave.clip.y) < 0 || fadedOf(wave) < 0.05 || spannedOf(wave) < 0.05) return true;
-    if (!foamOf(wave.tag)) return false;
-    return frothAt(wave.near + cameras.current.$.position, -wave.deep, time.$) < 0;
-  };
-  const drawn = { Vertex: Sheeted, at: bodyCorner, cutout, invariant: true, primitive: { cullMode: 'back' }, draw: (pass: TgpuRenderPass) => pass.drawIndirect(draws) } as const;
+  const blocked = { Vertex: Blocked, at: blockCorner, invariant: true, primitive: { cullMode: 'back' }, draw: (pass: TgpuRenderPass) => pass.drawIndirect(draws) } as const;
 
   return {
-    /** The depth of the nearest fall at each pixel, drawn before `bodies`, which shows only that one. */
+    /** The depth of the nearest fall's block at each pixel, drawn before `blocks`, which shows only that one. */
     nearest: passes.drawing({
-      ...drawn,
+      ...blocked,
       label: 'fall depths',
       pixelOf: () => {
         'use gpu';
@@ -852,23 +859,34 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>) {
       writeMask: 0,
     }),
     /**
-     * The falls, as `record` last listed them, a translucent layer over the land and the water
-     * behind them: the nearest at each pixel alone, so sheets behind one another show as one.
+     * The falls, as `record` last listed them, as blocks of water over the land and the water
+     * behind them, which the sea has shaded: the nearest at each pixel alone, so blocks behind one
+     * another show as one.
      */
-    bodies: passes.drawing({
-      ...drawn,
-      label: 'fall bodies',
-      pixelOf: shadedAt,
+    blocks: passes.drawing({
+      ...blocked,
+      label: 'fall blocks',
+      pixelOf: blockShade,
       color: passes.shaded,
       translucent: true,
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     }),
-    /** Lists the faces water falls over for `bodies`. */
+    /** Sets how far into the night it is, from 0 by day to 1, for how bright falling water and its foam stand. */
+    setNight(dark: number) {
+      night.write(dark);
+    },
+    /**
+     * Lists the faces water falls over for `blocks`, then how white the water they land in turns,
+     * while the last listing read back found any open lip, and once more after, to clear it.
+     */
     record(frame: Frame) {
-      draws.write({ vertexCount: PART * 3, instanceCount: 0, firstVertex: 0, firstInstance: 0, lost: 0, open: 0 });
+      draws.write({ vertexCount: BLOCKS, instanceCount: 0, firstVertex: 0, firstInstance: 0, lost: 0, open: 0 });
       const pass = frame.encoder.beginComputePass();
       list.with(pass).dispatchWorkgroups(KEEPS / 8, KEEPS / 8, 4);
       if (fluid.awakeCount > 0) listFar.with(pass).dispatchWorkgroups(fluid.awakeCount);
+      const open = (counted.latest?.[5] ?? 1) > 0;
+      if (open || foaming) fluid.recordFoam(pass);
+      foaming = open;
       pass.end();
       counted.capture(frame);
     },

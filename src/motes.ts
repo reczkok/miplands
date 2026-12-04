@@ -38,13 +38,14 @@ const RIPPLE = {
   trough: 0.06,
 } as const;
 /**
- * The foot of a fall churning `strength` from 0 to 1: `mist` puffs a second that roll out low over
- * the water away from the fall, `foam` patches a second sliding out on it, and `drops` glinting
- * drops a second thrown up and out.
+ * The foot of a fall churning `strength` from 0 to 1: `mist` small puffs a second that hang low
+ * over the water by the landing, in the cliff's shade where it stands, `foam` patches a second
+ * sliding out on it, and `drops` glinting drops a second thrown up and out. A tall plunge throws
+ * up to `plunged` times as much mist, `plunged` times the size, rising `rises` cells a second.
  */
-const FALL = { mist: 4, foam: 4, drops: 30, out: 1.6, size: [1, 1.8], life: [2.5, 3.5], swell: 2.4 } as const;
+const FALL = { mist: 10, foam: 4, drops: 30, out: 0.6, size: [0.2, 0.45], life: [0.7, 1.3], swell: 1.5, plunged: 2.2, rises: 0.45 } as const;
 /** All the falls together throw at most this many a second, however many cells churn. */
-const FALLS = { mist: 10, foam: 14, drops: 90 } as const;
+const FALLS = { mist: 60, foam: 14, drops: 90 } as const;
 /** How much brighter a mist puff glows looking toward the sun through it, and how tight that glow is. */
 const SHEEN = { gain: 0.45, tight: 4 } as const;
 
@@ -84,15 +85,15 @@ const ballAt = (local: d.v2f) => {
 };
 
 /**
- * What a round thing with a `normal` takes in of the sun, wrapping `wrap` past its edge, and of the
- * sky. The sun goes unshadowed: a shadowed sun costs too much over this many layers, and leaves
- * mist in a cliff's shade a dark disc against the sky.
+ * What a round thing with a `normal` takes in of the sun, `sun` of it reaching it, wrapping `wrap`
+ * past its edge, and of the sky. Big puffs take the sun unshadowed: a shadowed sun costs too much
+ * over their many layers, and leaves mist in a cliff's shade a dark disc against the sky.
  */
-const litBy = (normal: d.v3f, wrap: number) => {
+const litBy = (normal: d.v3f, wrap: number, sun: number) => {
   'use gpu';
   const air = shading.settings();
   const sunward = std.saturate((std.dot(normal, shading.towardsSun()) + wrap) / (1 + wrap));
-  return air.sunColor * (air.sunIntensity * 0.35 * sunward) + environment.irradiance(normal) * 0.6;
+  return air.sunColor * (air.sunIntensity * 0.35 * sunward * sun) + environment.irradiance(normal) * 0.6;
 };
 
 /**
@@ -102,8 +103,11 @@ const litBy = (normal: d.v3f, wrap: number) => {
 export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const sim = clock.fixedStep({ step: 1 / 60 });
   const billows = billowsOf.create(root);
-  /** Round puffs of a kind, lumped by the billows and fraying as they age, slowed by `drag`. */
-  const puffsOf = (label: string, capacity: number, drag: number) =>
+  /**
+   * Round puffs of a kind, lumped by the billows and fraying as they age, slowed by `drag`, and
+   * lit by the sun through its shadow if `shadowed`.
+   */
+  const puffsOf = (label: string, capacity: number, drag: number, shadowed: boolean) =>
     particles.create(root, view, {
       label,
       capacity,
@@ -134,14 +138,17 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         // Mist lets the sun through when the eye looks toward it, as spray does under a fall
         const toward = std.saturate(std.dot(cameras.towards(camera, particle.position) * -1, shading.towardsSun()));
         const air = shading.settings();
-        const sheen = air.sunColor * (air.sunIntensity * 0.35 * particle.sheen * SHEEN.gain * std.pow(toward, SHEEN.tight));
+        let sun = d.f32(1);
+        if (shadowed) sun = shading.sunShare(shading.pointAt(particle.position, d.vec3f(0, 1, 0)));
+        const sheen = air.sunColor * (air.sunIntensity * 0.35 * particle.sheen * SHEEN.gain * std.pow(toward, SHEEN.tight) * sun);
         // Dust and mist scatter the light through them, so their far sides stay pale
-        const light = litBy(std.normalize(std.mix(normal, d.vec3f(0, 1, 0), 0.3 + particle.sheen * 0.3)), 0.6 + particle.sheen) + sheen;
+        const light = litBy(std.normalize(std.mix(normal, d.vec3f(0, 1, 0), 0.3 + particle.sheen * 0.3)), 0.6 + particle.sheen, sun) + sheen;
         return d.vec4f(particle.color.xyz * light * alpha, alpha);
       },
       settings: { gravity: [0, 0.3, 0], drag },
     });
-  const puffs = puffsOf('mote puffs', 2048, 1.3);
+  const puffs = puffsOf('mote puffs', 2048, 1.3, false);
+  const spray = puffsOf('fall mist', 1024, 2.2, true);
   const bits = particles.create(root, view, {
     label: 'mote bits',
     capacity: 3072,
@@ -168,7 +175,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const air = shading.settings();
       const glint = air.sunColor * (air.sunIntensity * 0.5 * particle.sheen * std.pow(std.saturate(std.dot(normal, half)), 16));
       const alpha = std.smoothstep(1, 0.7, across) * (1 - std.smoothstep(0.7, 1, t)) * particle.color.w;
-      return d.vec4f((particle.color.xyz * litBy(normal, 0.2) + glint) * alpha, alpha);
+      return d.vec4f((particle.color.xyz * litBy(normal, 0.2, d.f32(1)) + glint) * alpha, alpha);
     },
     settings: { gravity: [0, -20, 0], drag: 0.35 },
   });
@@ -189,7 +196,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const t = particle.age / particle.life;
       const r = std.length(local);
       const fading = std.smoothstep(0, 0.06, t) * (1 - t) * (1 - t);
-      const lit = particle.color.xyz * litBy(d.vec3f(0, 1, 0), 0.5);
+      const lit = particle.color.xyz * litBy(d.vec3f(0, 1, 0), 0.5, d.f32(1));
       if (particle.ring < 0.5) {
         // A patch, broken by the billows into flecks, as foam is
         const flecks = std.smoothstep(-0.15, 0.35, billows.billowAt(local * 2.6 + particle.seed * 9.1).x + 0.3 - 0.5 * t);
@@ -219,7 +226,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
     settings: { gravity: [0, 0, 0], drag: 0.9 },
   });
-  const systems = [puffs, bits, foam];
+  const systems = [puffs, spray, bits, foam];
   /** What all the falls asked to throw since the last frame, and the share of it they may. */
   const asked = { mist: 0, foam: 0, drops: 0 };
   const share = { mist: 1, foam: 1, drops: 1 };
@@ -259,7 +266,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
 
   return {
     /** The foam under everything, then the bits and the puffs, which the world hides. */
-    drawings: [foam.drawing, bits.drawing, puffs.drawing],
+    drawings: [foam.drawing, bits.drawing, puffs.drawing, spray.drawing],
 
     /** A landing at the feet `at`, `speed` cells a second down onto ground of a kind. */
     landed(at: readonly number[], speed: number, kind: number) {
@@ -303,20 +310,22 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     },
 
     /**
-     * The foot of a fall at `at`, on its pool, churning `strength` from 0 to 1, for `dt` seconds,
-     * its water leaving `away` from the fall, a unit direction on the ground.
+     * The foot of a fall at `at`, on its pool, churning `strength` from 0 to 1, as tall a plunge as
+     * `plunge` from 0 to 1, for `dt` seconds, its water leaving `away` from the fall, a unit
+     * direction on the ground.
      */
-    fall(at: readonly number[], strength: number, dt: number, away: readonly [number, number]) {
+    fall(at: readonly number[], strength: number, plunge: number, dt: number, away: readonly [number, number]) {
       const [x, y, z] = [at[0]!, at[1]!, at[2]!];
-      const [mist, patches, drops] = [FALL.mist * strength * dt, FALL.foam * strength * dt, FALL.drops * strength * dt];
+      const grows = 1 + (FALL.plunged - 1) * plunge;
+      const [mist, patches, drops] = [FALL.mist * strength * grows * dt, FALL.foam * strength * dt, FALL.drops * strength * dt];
       asked.mist += mist;
       asked.foam += patches;
       asked.drops += drops;
       const [ax, az] = away;
       // Each fall's share of the budget, as all the falls asked for it last frame
       if (Math.random() < mist * share.mist) {
-        const size = FALL.size[0] + (FALL.size[1] - FALL.size[0]) * strength;
-        puffs.burst({ count: 1, position: [x + ax * 0.8, y + 0.15, z + az * 0.8], area: [0.5, 0.05, 0.5], velocity: [ax * FALL.out + WIND[0] * 0.5, 0.25, az * FALL.out + WIND[1] * 0.5], scatter: 0.5, color: [0.95, 0.97, 1, 0.14 + 0.1 * strength], size, life: FALL.life[0] + (FALL.life[1] - FALL.life[0]) * Math.random(), fields: { swell: FALL.swell, sheen: 1 } });
+        const size = (FALL.size[0] + (FALL.size[1] - FALL.size[0]) * strength) * grows;
+        spray.burst({ count: 1, position: [x + ax * 0.4, y + 0.08 + 0.2 * plunge, z + az * 0.4], area: [0.45, 0.03 + 0.15 * plunge, 0.45], velocity: [ax * FALL.out + WIND[0] * 0.3, 0.12 + FALL.rises * plunge, az * FALL.out + WIND[1] * 0.3], scatter: 0.35, color: [0.95, 0.97, 1, 0.2 + 0.15 * strength + 0.1 * plunge], size, life: FALL.life[0] + (FALL.life[1] - FALL.life[0]) * Math.random(), fields: { swell: FALL.swell, sheen: 1 } });
       }
       if (Math.random() < patches * share.foam) {
         foam.burst({ count: 1, position: [x + ax * 0.5, y + 0.04, z + az * 0.5], area: [0.4, 0, 0.4], velocity: [ax * 1.4, 0, az * 1.4], scatter: 0.4, color: [0.95, 0.97, 1, 0.6], size: 0.5 + 0.4 * strength, life: 2.4, fields: { spread: 2.4, ring: 0 } });

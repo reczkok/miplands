@@ -1,6 +1,6 @@
 import { bindings, cameras, clock, materials, passes, readback, shading, type Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { d, std, tgpu, type TgpuComputePass, type TgpuMutable, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { sequence } from './blasts.ts';
 import { Edge, edgeOf, FILM, riseOf, WET } from './edges.ts';
 import { placeOf, SIDE, SIDE_OFFSETS, SIDE_SHIFT, SIDES, tileKey } from './bricks.ts';
@@ -485,7 +485,11 @@ const deepOf = (here: d.v3f, there: d.v3f) => {
 };
 
 const QUAD_CORNERS = [[0, 0], [0, 1], [1, 0], [1, 0], [0, 1], [1, 1]] as const;
-const QUAD = tgpu.const(d.arrayOf(d.vec2i, 6), QUAD_CORNERS.map(([x, z]) => d.vec2i(x, z)));
+/** A quad's two triangles: split along the diagonal from its +x corner to its +z corner, then along the one from its own corner to its far corner. */
+const QUAD = tgpu.const(
+  d.arrayOf(d.vec2i, 12),
+  [...QUAD_CORNERS, [0, 0], [0, 1], [1, 1], [0, 0], [1, 1], [1, 0]].map(([x, z]) => d.vec2i(x!, z!)),
+);
 export const boxCorners = tgpu.const(d.arrayOf(d.vec2f, 6), QUAD_CORNERS.map(([x, z]) => d.vec2f(x, z)));
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 
@@ -513,6 +517,15 @@ const Seen = d.struct({ color: d.vec4f });
 export const DEEP = d.vec3f(0.003, 0.03, 0.055);
 export const SHALLOW = d.vec3f(0.02, 0.17, 0.16);
 export const FROTH = d.vec3f(0.75, 0.8, 0.78);
+/**
+ * The churn the sea reads for water `white` with falling water's air, from 0 to 1: none at 0, and
+ * as far across the span the sea whitens churned water over, smoothly, as whitens it that much.
+ */
+export const foamChurn = (white: number) => {
+  'use gpu';
+  const across = 0.5 - std.sin(std.asin(1 - 2 * std.saturate(white)) / 3);
+  return std.select(d.f32(0), 0.3 + 2.2 * across, white > 0);
+};
 /** No water: the distance a pixel of the waterline holds where none was drawn, as bits. */
 const DRY = 0x7f7fffff;
 /**
@@ -2430,10 +2443,13 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
   /**
    * About a corner where four columns meet, the height a quad over a column whose water stands on
    * `own.x` up to `own.y` meets it at, the mean depth, water's drift and churn or lava's heat of
-   * the fluid it joins there, and how much of it it joins. Lava's quads all meet at the highest
-   * lava. Water rises to each column's as the side between them is, by `edgeOf`: wholly to a lower
-   * top or up a submerged side, partly over the hand-over, not at all up an open side, where a fall
-   * carries the water down instead. It rises in turn to what those columns' water rises to, so
+   * the fluid it joins there, and how much of it it joins, which weighs the corner in the normals
+   * of the quads beside it. Water below an open side in the window counts, so a lip's surface
+   * leans toward its fall across its last cell, as water draws down over a brink; the far water
+   * past the window counts only as far as the side would join, so a far lip does not lean down
+   * the whole fall. Lava's quads all meet at the highest lava. Water rises to each column's as the
+   * side between them is, by `edgeOf`: wholly to a lower top or up a submerged side, partly over
+   * the hand-over, not at all up an open side, where a fall carries the water down instead. It rises in turn to what those columns' water rises to, so
    * every quad of one body of water meets the corner at one height, also where the ground steps
    * under it. Past the window's edge the far water, as level 0 lays it, joins by the same rule,
    * so the window's edge meets the far water's tops.
@@ -2443,14 +2459,17 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     let top = d.f32(-1e9);
     let sums = d.vec4f();
     let melt = d.f32(0);
-    let wet = d.f32(0);
     let past = d.f32(0);
+    let wet = d.f32(0);
     // Each column's ground and top, how high its fluid raises the corner and how much of it joins;
     // a column without the fluid joins none
     let grounds = d.vec4f();
     let surfaces = d.vec4f();
     let heights = d.vec4f(-1e9);
     let joined = d.vec4f();
+    // Each window column's ground and water's top, dry or not, for the lips about the corner
+    let floors = d.vec4f();
+    let levels = d.vec4f(1e9);
     for (let n = 0; n < 4; n++) {
       const column = corner - d.vec2i(n & 1, n >> 1);
       const local = column - cornerOf();
@@ -2458,12 +2477,16 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         const word = map.$[WATERS + mapped(local)];
         if (lava || !wetOf(word)) continue;
         const surface = surfaceOf(word);
-        const rise = riseOf(d.vec2f(groundUnder(mapped(local), surface), surface), own);
+        const far = d.vec2f(groundUnder(mapped(local), surface), surface);
+        const rise = riseOf(far, own);
         if (rise.y > 0) top = std.max(top, rise.x);
-        past += rise.y;
+        // It shares as a window column does, as far as the side between them would join
+        past += std.select(rise.y, rise.y * edgeOf(own, far).joined, surface < own.y);
         continue;
       }
       const shown = shownAt(slotOf(column));
+      floors[n] = held.$.columns[slotOf(column)].seen + shown.y;
+      levels[n] = floors[n] + shown.x;
       if (std.select(shown.x, shown.y, lava) <= WET) continue;
       grounds[n] = held.$.columns[slotOf(column)].seen + shown.y;
       surfaces[n] = grounds[n] + std.select(shown.x, d.f32(0), lava);
@@ -2483,28 +2506,179 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
         }
       }
     }
+    // The fluid's depth, churn, drift and heat come from the columns it joins, but water below this
+    // one across an open side, as the pool under a fall, runs apart from it: it shares as far as
+    // the side between them would join, so a lip's corners keep the lip's running water
+    let shares = d.f32(0);
     for (let n = 0; n < 4; n++) {
       if (joined[n] <= 0) continue;
       const slot = slotOf(corner - d.vec2i(n & 1, n >> 1));
       const there = held.$.columns[slot];
       const shown = shownAt(slot);
       top = std.max(top, heights[n]);
-      sums += d.vec4f(std.select(shown.x, shown.y, lava), there.churn, there.drift) * joined[n];
-      melt += there.melt * joined[n];
+      let share = joined[n];
+      if (!lava && surfaces[n] < own.y) share *= edgeOf(own, d.vec2f(grounds[n], surfaces[n])).joined;
+      sums += d.vec4f(std.select(shown.x, shown.y, lava), there.churn, there.drift) * share;
+      melt += there.melt * share;
+      shares += share;
       wet += joined[n];
     }
-    const mean = 1 / std.max(wet, 1e-4);
-    return Around({ top, deep: sums.x * mean, churn: sums.y * mean, drift: sums.zw * mean, melt: melt * mean, wet: wet + past });
+    // Where the corner's four columns are one body of water, the corner lies on the plane through
+    // their tops, at its highest column. Where the tops lie on a plane, as over a lake or a steady
+    // slope, that is the highest top. Down a stair the depth wobbles from row to row, and the
+    // highest top alone would tilt every other triangle; the plane cancels the wobble and keeps
+    // the stair's slope. It holds as far as the corner's least joined side does, and every quad
+    // that meets the corner finds the same plane
+    let body = std.select(d.f32(1), d.f32(0), lava);
+    for (let n = 0; n < 4; n++) {
+      if (levels[n] > 1e8 || levels[n] - floors[n] <= WET) body = 0;
+    }
+    for (let side = 0; side < 4 && body > 0; side++) {
+      // The sides about the corner: across x between columns 0 and 1 and 2 and 3, across z between 0 and 2 and 1 and 3
+      const n = std.select(side - 2, side * 2, side < 2);
+      const m = n + std.select(2, 1, side < 2);
+      body = std.min(body, edgeOf(d.vec2f(floors[n], levels[n]), d.vec2f(floors[m], levels[m])).joined);
+    }
+    if (body > 0) {
+      const slope = d.vec2f(levels.x + levels.z - levels.y - levels.w, levels.x + levels.y - levels.z - levels.w) * 0.5;
+      const plane = (levels.x + levels.y + levels.z + levels.w) * 0.25 + (std.abs(slope.x) + std.abs(slope.y)) * 0.5;
+      top = std.mix(top, plane, body);
+    }
+    // Where water falls from a column over an open side at this corner, the surface meets the
+    // corner no higher than that lip, as far as the side stands open, so it comes down to the
+    // sheet even where the lip's column also joins deeper water, as down a diagonal stair. The
+    // lips are the corner's own, whichever column's quad asks, so quads that met still meet.
+    // Water running toward an open side churns before it goes over, as hard as it will churn the
+    // water it lands in, as the steps count it: the flux it carries toward the side over the depth
+    // across the side, times how far past `CHURNS.drop` it falls, as far as the side stands open.
+    // A step's spill no higher than that stays clear, as its landing does. The water a quad joins
+    // carries it, so it fades in across the lip's last cell
+    let lip = d.f32(-1e9);
+    let open = d.f32(0);
+    let brink = d.f32(0);
+    for (let n = 0; n < 4 && !lava; n++) {
+      if (levels[n] - floors[n] <= WET || levels[n] > 1e8) continue;
+      const column = corner - d.vec2i(n & 1, n >> 1);
+      // The columns beside it about the corner, along x and along z
+      for (let k = 1; k < 3; k++) {
+        const m = n ^ k;
+        if (levels[m] >= levels[n]) continue;
+        const edge = edgeOf(d.vec2f(floors[n], levels[n]), d.vec2f(floors[m], levels[m]));
+        if (edge.kind !== Edge.open) continue;
+        lip = std.max(lip, levels[n]);
+        open = std.max(open, 1 - edge.joined);
+        // Its drift leaves out what goes over open sides, so the flux comes from its flows
+        const lipped = held.$.columns[slotOf(column)];
+        const runs = std.max(std.dot(lipped.kept.xz - lipped.kept.yw, d.vec2f(corner - d.vec2i(m & 1, m >> 1) - column)), 0);
+        const deep = deepOf(d.vec3f(floors[n], 1e9, levels[n]), d.vec3f(floors[m], 1e9, levels[m]));
+        brink = std.max(brink, joined[n] * (1 - edge.joined) * (runs / deep) * std.max(levels[n] - levels[m] - CHURNS.drop, 0));
+      }
+    }
+    if (open > 0) top = std.mix(top, std.min(top, lip), open);
+    const mean = 1 / std.max(shares, 1e-4);
+    return Around({ top, deep: sums.x * mean, churn: sums.y * mean + brink, drift: sums.zw * mean, melt: melt * mean, wet: wet + past });
   };
 
-  /** The corner of the quad over a column the fluid covers, and whether it covers it. */
+  /**
+   * Whether the water's quad over a column whose water stands on `own.x` up to `own.y` splits along
+   * the diagonal from its own corner to its far corner rather than the other: where its tips weigh
+   * more on it. A tip is a corner where both of the column's sides about it fall open, and weighs as
+   * far as the less open of them stands open, as the lip cap reads them. Each triangle then rises
+   * from its own lip to the water behind it, as over a straight lip, where along a staircase's lip
+   * one would lie flat on the lip's film and the other carry the whole rise
+   */
+  const splitsAcross = (column: d.v2i, own: d.v2f) => {
+    'use gpu';
+    // How open the column's sides stand towards lower water: +x, -x, +z and -z
+    let open = d.vec4f();
+    for (let side = 0; side < 4; side++) {
+      const there = columnAt(column + SIDES.$[side]);
+      const level = there.x + there.y + there.z;
+      if (there.x < 0 || level >= own.y) continue;
+      const edge = edgeOf(own, d.vec2f(there.x + there.z, level));
+      if (edge.kind === Edge.open) open[side] = 1 - edge.joined;
+    }
+    // Its own and far corners lie between -x and -z and between +x and +z, the others between +x and -z and between -x and +z
+    return std.min(open.y, open.w) + std.min(open.x, open.z) > std.min(open.x, open.w) + std.min(open.y, open.z);
+  };
+
+  /** The corner of the quad over a column the fluid covers, whether it covers it, and which of `QUAD`'s corners it is. */
   const quadOf = (vertexIndex: number, lava: boolean) => {
     'use gpu';
     const quad = std.intdiv(vertexIndex, 6);
     const column = d.vec2i(d.i32(quad % VOLUME), d.i32(std.intdiv(quad, VOLUME))) + cornerOf();
     const there = columnAt(column);
     const covered = std.select(there.y, there.z, lava) > WET;
-    return d.vec3i(column + QUAD.$[vertexIndex % 6], d.i32(covered));
+    let corner = d.i32(vertexIndex % 6);
+    if (!lava && covered && splitsAcross(column, d.vec2f(there.x + there.z, there.x + there.y + there.z))) corner += 6;
+    return d.vec4i(column + QUAD.$[corner], d.i32(covered), corner);
+  };
+
+  /**
+   * Water a fall lands in whitens towards `WHITEST` as the power it spends, in flux times drop,
+   * passes `SPENDS`: a one-cell step's landing about two fifths white, a ten-cell plunge nearly all.
+   */
+  const WHITEST = 0.9;
+  const SPENDS = 24;
+  /**
+   * How hard water falling into each window column spends its power, as it whitens it:
+   * the flux falling in over each open side times its drop, then blurred over the columns about it,
+   * so the white water where falls land runs on across a stair's steps rather than a cell at a time.
+   */
+  const energies = root.createBuffer(d.arrayOf(d.f32, VOLUME * VOLUME)).$usage('storage');
+  const foams = root.createBuffer(d.arrayOf(d.f32, VOLUME * VOLUME)).$usage('storage');
+  const spent = energies.as('mutable');
+  const spentRead = energies.as('readonly');
+  const foamed = foams.as('mutable');
+  const foamRead = foams.as('readonly');
+  const gather = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [8, 8, 1], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= VOLUME || id.y >= VOLUME) return;
+      const column = d.vec2i(id.xy) + cornerOf();
+      const here = columnAt(column);
+      let power = d.f32(0);
+      for (let side = 0; side < 4; side++) {
+        const from = column + SIDES.$[side];
+        if (!within(from - cornerOf())) continue;
+        const there = columnAt(from);
+        const edge = edgeOf(d.vec2f(there.x + there.z, there.x + there.y + there.z), d.vec2f(here.x + here.z, here.x + here.y + here.z));
+        if (edge.kind !== Edge.open || there.x + there.y + there.z <= here.x + here.y + here.z) continue;
+        power += held.$.columns[slotOf(from)].kept[side ^ 1] * (edge.lip - edge.foot);
+      }
+      spent.$[slotOf(column)] = power;
+    }),
+  });
+  const blur = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [8, 8, 1], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= VOLUME || id.y >= VOLUME) return;
+      const column = d.vec2i(id.xy) + cornerOf();
+      const own = columnAt(column);
+      let sum = d.f32(0);
+      for (let n = 0; n < 9; n++) {
+        const at = column + d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
+        if (!within(at - cornerOf())) continue;
+        // The column's own weighs four, its sides two, its corners one, of sixteen; foam runs on
+        // with the water, down and across, so a column takes none from water standing lower
+        const there = columnAt(at);
+        const lower = std.smoothstep(0.1, 0.5, own.x + own.y + own.z - (there.x + there.y + there.z));
+        const weight = d.f32((2 - std.abs(n % 3 - 1)) * (2 - std.abs(std.intdiv(n, 3) - 1))) * (1 - lower);
+        sum += spentRead.$[slotOf(at)] * weight;
+      }
+      foamed.$[slotOf(column)] = WHITEST * (1 - std.exp(-sum / 16 / SPENDS));
+    }),
+  });
+  /** How white falling water landing about a window column makes it, from 0 to 1; 0 outside the window. */
+  const foamAt = (column: d.v2i) => {
+    'use gpu';
+    if (!within(column - cornerOf())) return d.f32(0);
+    return foamRead.$[slotOf(column)];
+  };
+  /** The white of falling water about a corner where four columns meet, the mean of theirs. */
+  const foamAbout = (corner: d.v2i) => {
+    'use gpu';
+    return (foamAt(corner) + foamAt(corner - d.vec2i(1, 0)) + foamAt(corner - d.vec2i(0, 1)) + foamAt(corner - d.vec2i(1, 1))) * 0.25;
   };
 
   /** The water's surface: a quad over each column that holds water, a corner's normal across its neighbours. */
@@ -2512,7 +2686,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     'use gpu';
     const corner = quadOf(vertexIndex, false);
     if (corner.z === 0) return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0 });
-    const column = columnAt(corner.xy - QUAD.$[vertexIndex % 6]);
+    const column = columnAt(corner.xy - QUAD.$[corner.w]);
     const own = d.vec2f(column.x + column.z, column.x + column.y + column.z);
     const here = aroundCorner(corner.xy, false, own);
     let heights = d.vec4f();
@@ -2532,7 +2706,7 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       normal: d.vec3f(heights.y - heights.x, 2, heights.w - heights.z),
       deep: here.deep,
       drift: here.drift * std.saturate(d.f32(edge) / EDGE_RUNS),
-      churn: here.churn,
+      churn: std.max(here.churn, foamChurn(foamAbout(corner.xy))),
     });
   };
 
@@ -2550,8 +2724,12 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     const across = aroundCorner(column + d.vec2i(1, 0), false, water).top;
     const along = aroundCorner(column + d.vec2i(0, 1), false, water).top;
     const high = aroundCorner(column + d.vec2i(1, 1), false, water).top;
-    // The quad's two triangles meet along the diagonal from its +x corner to its +z corner
+    // The quad's two triangles meet along the diagonal its tips choose, as `splitsAcross` says
     const f = xz - d.vec2f(column);
+    if (splitsAcross(column, water)) {
+      if (f.x >= f.y) return low + (across - low) * f.x + (high - across) * f.y;
+      return low + (along - low) * f.y + (high - along) * f.x;
+    }
     if (f.x + f.y < 1) return low + (across - low) * f.x + (along - low) * f.y;
     return high + (along - high) * (1 - f.x) + (across - high) * (1 - f.y);
   };
@@ -3327,6 +3505,15 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
     warmthAt,
     /** The window's corner, in world columns. */
     cornerOf,
+    foamAt,
+    /** The power falling water spends in each window column and the white it makes there, by slot, for tests to read. */
+    energies,
+    foams,
+    /** Records how white falling water makes each window column it lands in, for `foamAt`, into a compute pass. */
+    recordFoam(pass: TgpuComputePass) {
+      gather.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
+      blur.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8);
+    },
     /** The water's surface over the window into the waterline the sea reads, behind the land. */
     water: passes.drawing({
       label: 'water',
@@ -4068,10 +4255,10 @@ export function create(root: TgpuRoot, terrain: Terrain, time: TgpuUniform<d.F32
       probeReader.capture(frame);
     },
 
-    initAsync: () => Promise.all([hand, admit, want, remap, flow, accept, move, store, differ, probe, prime, seaRing, farFlow, farAccept, farMove].map((kernel) => kernel.initAsync())),
+    initAsync: () => Promise.all([hand, admit, want, remap, flow, accept, move, store, differ, probe, prime, seaRing, farFlow, farAccept, farMove, gather, blur].map((kernel) => kernel.initAsync())),
 
     destroy() {
-      for (const made of [cells, shelfDraws, events, pours, depths, probes, middles, warmth, farFlows, activities, packets, ringSeas, eventReader, depthReader, probeReader, activityReader]) made.destroy();
+      for (const made of [cells, shelfDraws, events, pours, depths, probes, middles, warmth, farFlows, activities, packets, ringSeas, eventReader, depthReader, probeReader, activityReader, energies, foams]) made.destroy();
     },
   };
 }

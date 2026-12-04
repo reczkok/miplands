@@ -7,7 +7,7 @@ import { WET } from './fluid.ts';
 import { remapOver } from './interval-remap.ts';
 import { BANKED, type Lake, MOST, outsideOf, SEA_STILL, SURVEYED, SURVEYS } from './lakes.ts';
 import { BED_DEFERRED, BED_PUBLISHED, openToWater, packFloors, PAGE_RECORDS, seaColumn, WINDOW_TILES } from './pools.ts';
-import { columnAt, GROVE, OPEN, openCellOf, UNBLASTED, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, settledTop, surfaceOf, wetOf } from './land.ts';
+import { columnAt, GROVE, OPEN, openCellOf, UNBLASTED, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor, stillOf, trunkOf, stillWord, Water, waterWord, seaOf, settledTop, surfaceOf } from './land.ts';
 import { row } from './rows.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from './runs.ts';
 import { AWAKE, groundKind, grownFrom, grovesNear, HANDLES, LAKE_MASKS, LEVELS, MARGIN, MASKS_AT, MEMBERS_AT, POOLS, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SIDES_SHIFT, settledEntryOf, settledIn, settledKeyOf, shapedColumn, SHELVES, SKY, SPAN, STRIP, TileWater, UNDER_BAND, WATERS, WETS, type Editing, type Editor } from './terrain.ts';
@@ -728,20 +728,23 @@ export function create(
   const SINKS = 2;
   const RISES = 3;
   const modes = tgpu.workgroupVar(d.arrayOf(d.u32, MOST));
-  /** Of a wider cell's columns in touched tiles, how many there are, hold water, hold the sea, its other water's surfaces and all its water summed in sixteenths. */
+  /** Of a wider cell's columns, how many lie in touched tiles. */
   const seen = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
-  const wets = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
-  const seas = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
-  const pooledSum = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
-  /** Of a wider cell's columns that hold the sea, how far under the sea's surface theirs stand summed, in 64ths. */
-  const seaSum = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
-  const deep = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  /** Of a wider cell's columns in touched tiles, the one whose height is nearest its laid ground: how far, shifted 16 up, and its place in the cell. */
+  const groundColumns = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), MOST));
+  /** Each wider cell's ground as it is laid, and the column it takes, `KEEPS` where it keeps its own. */
+  const KEEPS = 0xffffffff;
+  const groundsOf = tgpu.workgroupVar(d.arrayOf(d.f32, MOST));
+  const laidColumns = tgpu.workgroupVar(d.arrayOf(d.u32, MOST));
   /**
    * Lays derived columns over a level's map, a workgroup to a tile, or to a cell wider than a tile: level 0 takes each edited column as it is. A wider cell most of whose columns
    * were edited, as a crater's are, takes their mean height whole; one they lowered by half a cell
    * or more on the whole sinks by that much from the height they stood at; one with columns built
    * up rises to the tallest of them; any other is left as it is. Each carries the kind of the
-   * edited column nearest its height, the tallest first, then the first by z and x.
+   * edited column nearest its height, the tallest first, then the first by z and x. Its water is
+   * the water of the body its ground belongs to: that of its column whose height is nearest the
+   * ground it is laid at, the first by z and x, so a cell over a brink or a wall holds the water on
+   * its own side of the step, or none.
    */
   const lay = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -788,11 +791,7 @@ export function create(
         std.atomicStore(risen.$[lid], 0);
         std.atomicStore(nearest.$[lid], 0xffffffff);
         std.atomicStore(seen.$[lid], 0);
-        std.atomicStore(wets.$[lid], 0);
-        std.atomicStore(seas.$[lid], 0);
-        std.atomicStore(pooledSum.$[lid], 0);
-        std.atomicStore(seaSum.$[lid], 0);
-        std.atomicStore(deep.$[lid], 0);
+        std.atomicStore(groundColumns.$[lid], 0xffffffff);
       }
       std.workgroupBarrier();
       for (let i = lid; i < square * square; i += COLUMNS) {
@@ -802,21 +801,7 @@ export function create(
         if (pooled === SHUT || derived.$[pooled] === 0) continue;
         const column = derived.$[pooled];
         const c = (z >>> level) * across + (x >>> level);
-        const bed = bedOf(column, pooled);
-        const pool = poolIn(list, n, x, z);
-        const inTile = (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1));
-        const place = least + d.vec2i(d.i32(x), d.i32(z));
-        const amount = waterOver(column, bed, pool, inTile, place);
         std.atomicAdd(seen.$[c], 1);
-        if (amount > WET) {
-          const surface = bed + amount;
-          std.atomicAdd(wets.$[c], 1);
-          std.atomicAdd(deep.$[c], d.u32(amount * 16 + 0.5));
-          if (seaOver(column, pool, inTile, surface, place)) {
-            std.atomicAdd(seas.$[c], 1);
-            std.atomicAdd(seaSum.$[c], d.u32(std.max(LEVEL - surface, 0) * 64 + 0.5));
-          } else std.atomicAdd(pooledSum.$[c], d.u32(surface * 16 + 0.5));
-        }
         if (!landed || (column & EDITED) === 0) continue;
         const height = column & HEIGHT_MASK;
         const base = (column >>> BASE_SHIFT) & HEIGHT_MASK;
@@ -863,42 +848,77 @@ export function create(
         std.atomicMin(nearest.$[c], (d.u32(std.abs(height - d.i32(targets.$[c]))) << 15) | first);
       }
       std.workgroupBarrier();
+      // Each cell's ground as it is laid, before the column its water comes from
+      if (lid < across * across) {
+        const corner = d.vec2u(lid % across, std.intdiv(lid, across)) * side;
+        const cell = std.bitShiftRight(least + d.vec2i(corner) - origin, d.vec2u(level));
+        let ground = d.f32(1e9);
+        let column = d.u32(KEEPS);
+        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(SPAN)))) {
+          const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
+          ground = d.f32(heightOf(map.$[at]));
+          const mode = modes.$[lid];
+          if (mode !== NONE) {
+            let order = std.atomicLoad(risen.$[lid]) & 0x3fff;
+            if (mode !== RISES) {
+              const first = std.atomicLoad(nearest.$[lid]) & 0x7fff;
+              order = std.select(first - 1, std.atomicLoad(tallest.$[lid]) & 0x3fff, first === 0);
+            }
+            const chosen = derivedIn(list, n, corner.x + order % side, corner.y + std.intdiv(order, side)) & 0xffff;
+            let taken = chosen;
+            if (mode !== RISES) taken = (chosen & ~d.u32(HEIGHT_MASK)) | targets.$[lid];
+            const height = d.f32(heightOf(taken));
+            if (mode === WHOLE || (mode === SINKS && height < ground) || (mode === RISES && height > ground)) {
+              column = taken;
+              ground = height;
+            }
+          }
+        }
+        groundsOf.$[lid] = ground;
+        laidColumns.$[lid] = column;
+      }
+      std.workgroupBarrier();
+      for (let i = lid; i < square * square; i += COLUMNS) {
+        const x = i & (square - 1);
+        const z = i >>> shift;
+        const pooled = pooledIn(list, n, x, z);
+        if (pooled === SHUT || derived.$[pooled] === 0) continue;
+        const c = (z >>> level) * across + (x >>> level);
+        const off = std.abs(d.f32(derived.$[pooled] & HEIGHT_MASK) - groundsOf.$[c]);
+        const order = (z & (side - 1)) * side + (x & (side - 1));
+        std.atomicMin(groundColumns.$[c], (d.u32(std.min(off, 0xffff)) << 16) | order);
+      }
+      std.workgroupBarrier();
       if (lid >= across * across) return;
       const corner = d.vec2u(lid % across, std.intdiv(lid, across)) * side;
       const cell = std.bitShiftRight(least + d.vec2i(corner) - origin, d.vec2u(level));
       if (std.any(std.lt(cell, d.vec2i())) || std.any(std.ge(cell, d.vec2i(SPAN)))) return;
       const at = d.u32((d.i32(level) * SPAN + cell.y) * SPAN + cell.x);
-      // The cell's water: its columns in untouched tiles hold the generator's, as its level fills it
-      const all = side * side;
+      // The cell's water is its ground column's; its columns in untouched tiles hold the generator's, whose column stands for them
       const place = least + d.vec2i(corner);
       const generated = columnAt(place, d.i32(side), blastedAt(d.vec2f(place) + d.f32(side) * 0.5));
-      const prior = stillWord(settled.still(place + d.i32(side >>> 1), generated.still), d.f32(heightOf(generated.column)));
-      const left = all - std.atomicLoad(seen.$[lid]);
-      const wet = std.atomicLoad(wets.$[lid]) + std.select(d.u32(0), left, wetOf(prior));
-      const sea = std.atomicLoad(seas.$[lid]) + std.select(d.u32(0), left, seaOf(prior));
-      const seaSurface = LEVEL - (d.f32(std.atomicLoad(seaSum.$[lid])) / 64 + std.select(d.f32(0), d.f32(left) * std.max(LEVEL - surfaceOf(prior), 0), seaOf(prior))) / d.f32(std.max(sea, 1));
-      const besides = wet - sea;
-      const sum = d.f32(std.atomicLoad(pooledSum.$[lid])) / 16 + std.select(d.f32(0), d.f32(left) * surfaceOf(prior), wetOf(prior) && !seaOf(prior));
-      // A cell less than half wet is dry, unless its water would stand half a cell deep spread over it
-      let kind = d.u32(Water.pool);
-      if (wet * 2 < all && d.f32(std.atomicLoad(deep.$[lid])) < d.f32(all) * 8) kind = Water.dry;
-      else if (sea * 2 >= wet) kind = Water.sea;
-      map.$[WATERS + at] = waterWord(kind, std.select(sum / d.f32(std.max(besides, 1)), seaSurface, kind === Water.sea));
-      layWets(at, list, n, corner, side);
-      const mode = modes.$[lid];
-      if (mode === NONE) return;
-      let order = std.atomicLoad(risen.$[lid]) & 0x3fff;
-      if (mode !== RISES) {
-        const first = std.atomicLoad(nearest.$[lid]) & 0x7fff;
-        order = std.select(first - 1, std.atomicLoad(tallest.$[lid]) & 0x3fff, first === 0);
+      let word = stillWord(settled.still(place + d.i32(side >>> 1), generated.still), d.f32(heightOf(generated.column)));
+      const key = std.atomicLoad(groundColumns.$[lid]);
+      const left = side * side - std.atomicLoad(seen.$[lid]);
+      if (key !== 0xffffffff && (left === 0 || d.f32(key >>> 16) <= std.abs(d.f32(heightOf(generated.column)) - groundsOf.$[lid]))) {
+        const order = key & 0xffff;
+        const x = corner.x + order % side;
+        const z = corner.y + std.intdiv(order, side);
+        const pooled = pooledIn(list, n, x, z);
+        const column = derived.$[pooled];
+        const pool = poolIn(list, n, x, z);
+        const inTile = (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1));
+        const spot = least + d.vec2i(d.i32(x), d.i32(z));
+        const bed = bedOf(column, pooled);
+        const amount = waterOver(column, bed, pool, inTile, spot);
+        const surface = bed + amount;
+        const kind = std.select(d.u32(Water.dry), std.select(d.u32(Water.pool), d.u32(Water.sea), seaOver(column, pool, inTile, surface, spot)), amount > WET);
+        word = waterWord(kind, surface);
       }
-      const chosen = derivedIn(list, n, corner.x + order % side, corner.y + std.intdiv(order, side)) & 0xffff;
-      let column = chosen;
-      if (mode !== RISES) column = (chosen & ~d.u32(HEIGHT_MASK)) | targets.$[lid];
-      const height = heightOf(column);
-      const sinks = mode === SINKS && height < heightOf(map.$[at]);
-      const rises = mode === RISES && height > heightOf(map.$[at]);
-      if (mode === WHOLE || sinks || rises) {
+      map.$[WATERS + at] = waterWord(word & 3, std.select(surfaceOf(word), std.min(surfaceOf(word), LEVEL), seaOf(word)));
+      layWets(at, list, n, corner, side);
+      const column = laidColumns.$[lid];
+      if (column !== KEEPS) {
         map.$[at] = column;
         std.atomicOr(relooks.$[at >>> 5], d.u32(1) << (at & 31));
       }
