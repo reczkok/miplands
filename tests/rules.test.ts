@@ -4,6 +4,7 @@ import * as blocksOf from '../src/blocks.ts';
 import { applied, compose, Mode, ruleOf } from '../src/bricks.ts';
 import { BEDROCK, Kind, SEA, STOREYS, VOLUME, woody } from '../src/cells.ts';
 import * as playerOf from '../src/player.ts';
+import { mound } from './mound.ts';
 
 /** A field of soil under `floor` with `walls` on it and a sea up to `sea`, open to edits. */
 function field(floor = 10, walls = (_x: number, _y: number, _z: number) => false, sea = 0) {
@@ -319,7 +320,7 @@ describe('a rule', () => {
       return cells;
     };
     const at = [64.5, SEA + 4, 64.5];
-    const [heap] = [blastsOf.mound([64.5, SEA + 2.5, 64.5], 5, Kind.sand)];
+    const [heap] = [mound([64.5, SEA + 2.5, 64.5], 5, Kind.sand)];
     const edits = [...shaped(blastsOf.crater(at, 6, 1)), heap!, { ...heap!, kind: Kind.ash, mode: Mode.coat }, ...shaped(blastsOf.crater(at, 4, 2))];
     // The four edits pressed into the land in order, a cell at a time
     const pressed = land();
@@ -413,7 +414,7 @@ describe('a blast', () => {
   it('heaps a mound into the air alone, and keeps a later dig through it', () => {
     const blocks = blocksOf.create();
     blocks.adopt(land(), 0, 0, 0);
-    blocks.stamp([blastsOf.mound([64.5, SEA + 4.5, 64.5], 3, Kind.sand)]);
+    blocks.stamp([mound([64.5, SEA + 4.5, 64.5], 3, Kind.sand)]);
     blocks.work();
     expect(blocks.ground(64, 64)).toBeGreaterThan(SEA + 5);
     expect(blocks.get(64, SEA + 3, 64)).toBe(Kind.soil);

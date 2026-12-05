@@ -52,24 +52,66 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('stops a held dig repeating and takes the wheel away once destroyed', () => {
+it('stops a held dig repeating and takes More’s panel away once destroyed', () => {
   vi.useFakeTimers();
   vi.stubGlobal('document', { createElement: () => new Element() });
-  const buttons = Object.fromEntries(['jump', 'down', 'dig', 'place', 'wheel'].map((b) => [b, new Element({}, { b })]));
-  const wheel = new Element({ b: new Element() });
-  const layer = new Element({ '#stick': new Element({ i: new Element() }), '#safe': new Element(), '#wheel': wheel, ...buttons });
+  const buttons = Object.fromEntries(['jump', 'down', 'up', 'dig', 'place', 'more'].map((b) => [b, new Element({}, { b })]));
+  const panel = new Element({ b: new Element() });
+  const layer = new Element({ '#stick': new Element({ i: new Element() }), '#safe': new Element(), '#panel': panel, ...buttons });
   const use = vi.fn(() => true);
   const thumbs = touchOf.create(layer as never, { move() {}, turn() {}, hold() {}, use, lift() {}, run() {} });
 
   buttons.dig!.dispatchEvent(pointer('pointerdown', 7));
   expect(buttons.dig!.classes.has('held')).toBe(true);
-  expect(wheel.kids.length).toBeGreaterThan(0);
+  expect(panel.kids.length).toBeGreaterThan(0);
   thumbs.destroy();
   vi.advanceTimersByTime(2000);
 
   expect(use).toHaveBeenCalledTimes(1);
   expect(buttons.dig!.classes.has('held')).toBe(false);
   expect(buttons.dig!.captured.size).toBe(0);
-  // Thumbs made again for a rebuilt world draw their own wheel, not a second beside this one
-  expect(wheel.kids).toHaveLength(0);
+  // Thumbs made again for a rebuilt world draw their own panel, not a second beside this one
+  expect(panel.kids).toHaveLength(0);
+});
+
+it('takes two fingers tapped together for P, and while the HUD is hidden presses no button under them', () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('document', { createElement: () => new Element() });
+  const buttons = Object.fromEntries(['jump', 'down', 'up', 'dig', 'place', 'more'].map((b) => [b, new Element({}, { b })]));
+  const layer = new Element({ '#stick': new Element({ i: new Element() }), '#safe': new Element(), '#panel': new Element({ b: new Element() }), ...buttons });
+  const use = vi.fn(() => true);
+  const run = vi.fn();
+  const thumbs = touchOf.create(layer as never, { move() {}, turn() {}, hold() {}, use, lift() {}, run });
+  /** A finger's event at `ms`, reaching the layer first, as the page's capture does, then a button it is over. */
+  const finger = (type: string, id: number, ms: number, button?: Element) => {
+    for (const target of button ? [layer, button] : [layer]) {
+      const event = Object.assign(new Event(type), { pointerId: id, clientX: 600, clientY: 300 });
+      target.dispatchEvent(Object.defineProperty(event, 'timeStamp', { value: ms }));
+    }
+  };
+
+  finger('pointerdown', 1, 0);
+  finger('pointerdown', 2, 40);
+  finger('pointerup', 1, 160);
+  finger('pointerup', 2, 170);
+  expect(run).toHaveBeenCalledWith('KeyP');
+
+  // Hidden, one finger on Dig and one beside it: P again, and no dig
+  thumbs.setBare(true);
+  finger('pointerdown', 3, 1000, buttons.dig);
+  finger('pointerdown', 4, 1030);
+  vi.advanceTimersByTime(200);
+  finger('pointerup', 3, 1180, buttons.dig);
+  finger('pointerup', 4, 1190);
+  vi.advanceTimersByTime(200);
+  expect(run).toHaveBeenCalledTimes(2);
+  expect(use).not.toHaveBeenCalled();
+
+  // Hidden, Dig alone still digs, once its wait shows no second finger
+  finger('pointerdown', 5, 2000, buttons.dig);
+  vi.advanceTimersByTime(200);
+  finger('pointerup', 5, 2200, buttons.dig);
+  expect(use).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenCalledTimes(2);
+  thumbs.destroy();
 });

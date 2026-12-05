@@ -132,7 +132,7 @@ it('refuses an edit past the window’s spaces and keeps the existing water', as
   }
   const [was, revision] = [loam.blocks.get(px, y0, pz), loam.blocks.bricks.revision];
   const heard: Unadmitted[] = [];
-  loam.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, { source: { cause: 'heap', edit: 0, stroke: 0 }, told: (answer) => heard.push(answer) });
+  loam.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, { source: { cause: 'place', edit: 0, stroke: 0 }, told: (answer) => heard.push(answer) });
   for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
   expect(heard).toEqual([{ kind: 'refused', reason: 'window-spaces' }]);
   expect(loam.blocks.bricks.revision).toBe(revision);

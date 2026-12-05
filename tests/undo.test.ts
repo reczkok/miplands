@@ -6,9 +6,10 @@ import * as brushesOf from '../src/brushes.ts';
 import { CELLS, placeOf, SIDE, type Source } from '../src/bricks.ts';
 import { Kind } from '../src/cells.ts';
 import { faceNear, landOf, worldBlocks } from './brushworld.ts';
+import { mound } from './mound.ts';
 
 const CHARGE: Source = { cause: 'charge', edit: 1, stroke: 0 };
-const HEAP: Source = { cause: 'heap', edit: 2, stroke: 0 };
+const HEAP: Source = { cause: 'place', edit: 2, stroke: 0 };
 const DIG: Source = { cause: 'dig', edit: 3, stroke: 0 };
 
 /** Every rule and opening the blocks' bricks hold, by brick and tile, an empty brick left out. */
@@ -65,7 +66,7 @@ it('lands a heap laid over a carve on the land the carve’s undo puts back', ()
   const { root, blocks, brushes, target, tick, apply, without } = scene();
   apply(tick('sphere', true));
   brushes.lift();
-  const heap = blastsOf.mound([target.x + 0.5, target.y + 0.5, target.z + 0.5], 4, Kind.sand);
+  const heap = mound([target.x + 0.5, target.y + 0.5, target.z + 0.5], 4, Kind.sand);
   for (const heaped of [blocks, without]) heaped.stamp([heap], undefined, { source: HEAP });
   blocks.work();
   without.work();
@@ -81,7 +82,7 @@ it('lands a heap the cells a pad wrote took in on the land the pad’s undo puts
   apply(tick('level', false));
   brushes.lift();
   // A heap filling only the air, over the pad: the filled cells it covers take in its sand and stay as they are
-  const heap = blastsOf.mound([target.x + 0.5, target.y + 0.5, target.z + 0.5], 7, Kind.sand);
+  const heap = mound([target.x + 0.5, target.y + 0.5, target.z + 0.5], 7, Kind.sand);
   for (const heaped of [blocks, without]) heaped.stamp([heap], undefined, { source: HEAP });
   blocks.work();
   without.work();

@@ -6,7 +6,7 @@
  */
 import { Kind } from './cells.ts';
 import { draw, lightOf, TALL, WIDE, type Light } from './cubes.ts';
-import { paint, signed } from './icons.ts';
+import { paint } from './icons.ts';
 import { PHONE, VIEW_DEFAULT, WATER_DEFAULT } from './reach.ts';
 
 /**
@@ -19,35 +19,35 @@ const SETTINGS = {
     icon: 'tree',
     values: ['low', 'medium', 'high', 'max'],
     words: ['Low', 'Medium', 'High', 'Max'],
-    tells: ['the world at half size, without twigs or falling leaves, and from the next load without clouds', 'the world at two thirds, without twigs or falling leaves', 'the world at two thirds, with twigs and falling leaves', 'the world at full size, every twig and falling leaf'],
+    tells: ['half resolution, no twigs or falling leaves, and from the next load no clouds: the lightest', 'two-thirds resolution, no twigs or falling leaves', 'two-thirds resolution, every twig and falling leaf', 'full resolution, every twig and falling leaf'],
     stacks: true,
   },
   view: {
     label: 'View distance',
     icon: 'far',
     values: [1, 1.5, 2],
-    words: ['1×', '1.5×', '2×'],
-    tells: ['the land’s detail steps down as near as it comes, the lightest on the GPU', 'the land’s detail steps down half again as far out, from the next load', 'the land’s detail steps down twice as far out, from the next load'],
+    words: ['Near', 'Far', 'Farthest'],
+    tells: ['the land keeps its detail close by: the lightest', 'the land keeps its detail half again as far, from the next load', 'the land keeps its detail twice as far, from the next load'],
   },
   water: {
     label: 'Water',
     icon: 'drop',
     values: [1, 2, 4],
     words: ['Light', 'Smooth', 'Smoothest'],
-    tells: ['water and lava move in 60 steps a second and rest a short way past you, the lightest on the GPU', 'water and lava move in twice the steps, smoother at the same pace, and from the next load a flood runs on twice as far past you', 'water and lava move in four times the steps, smoothest at the same pace, and from the next load a flood runs on four times as far past you'],
+    tells: ['water and lava flow in 60 steps a second and settle a short way past you: the lightest', 'smoother flow, and from the next load a flood keeps running twice as far from you', 'smoothest flow, and from the next load a flood keeps running four times as far from you'],
   },
-  fps: { label: 'Frame rate', icon: 'clock', values: [30, 60, 0], words: ['30', '60', 'Max'], tells: ['thirty frames a second, a cooler device', 'sixty frames a second', 'as many frames as the screen shows'] },
-  world: { label: 'Resolution', icon: 'grid', values: [0.75, 0.9, 1], words: ['75%', '90%', '100%'], tells: ['the world drawn at three quarters, then stretched', 'the world drawn at nine tenths, then stretched', 'the world drawn at the quality’s full size'] },
+  fps: { label: 'Frame rate', icon: 'clock', values: [30, 60, 0], words: ['30', '60', 'Max'], tells: ['thirty frames a second: cooler and quieter', 'sixty frames a second', 'as many frames as the screen shows'] },
+  world: { label: 'Resolution', icon: 'grid', values: [0.75, 0.9, 1], words: ['75%', '90%', '100%'], tells: ['the world drawn at three quarters and scaled up, for speed', 'the world drawn at nine tenths and scaled up, for speed', 'the world drawn at the quality’s full size'] },
   budget: {
-    label: 'Dynamic resolution',
+    label: 'Keep it smooth',
     icon: 'gauge',
     values: [0, 6, 8, 12],
-    words: ['Off', '6 ms', '8 ms', '12 ms'],
-    tells: ['the world keeps its size', 'the world drawn smaller while a frame takes over 6 ms', 'the world drawn smaller while a frame takes over 8 ms', 'the world drawn smaller while a frame takes over 12 ms'],
+    words: ['Off', 'Strong', 'Medium', 'Light'],
+    tells: ['the resolution never drops', 'lowers the resolution as soon as frames slow: the smoothest', 'lowers the resolution when frames slow', 'lowers the resolution only when frames slow a lot'],
   },
-  puffs: { label: 'Big charge smoke', icon: 'smoke', values: ['full', 'flat'], words: ['Full', 'Flat'], tells: ['the plume lit at every pixel', 'each puff lit once, lighter on the GPU'] },
+  puffs: { label: 'Explosion smoke', icon: 'smoke', values: ['full', 'flat'], words: ['Detailed', 'Simple'], tells: ['smoke lit in full detail', 'simpler smoke, lighter on the graphics'] },
   look: { label: 'Look speed', icon: 'eye', values: [0.5, 0.75, 1, 1.5, 2], words: ['0.5×', '0.75×', '1×', '1.5×', '2×'], tells: ['the view turns at half speed', 'the view turns at three quarters', 'the view turns as far as the mouse or thumb moves', 'the view turns half again as fast', 'the view turns twice as fast'] },
-  bob: { label: 'View bob', icon: 'jump', values: [false, true], words: ['Off', 'On'], tells: ['the view holds still as you walk and swim', 'the view bobs with your steps and strokes'] },
+  bob: { label: 'Head bob', icon: 'jump', values: [false, true], words: ['Off', 'On'], tells: ['the view holds still as you walk and swim', 'the view bobs with your steps and strokes'] },
   hints: { label: 'Hints', icon: 'scroll', values: [false, true], words: ['Off', 'On'], tells: ['no prompts and no first steps', 'a prompt once, the first time each move can be done, and a few first steps'] },
   invert: { label: 'Invert look', icon: 'flip', values: [false, true], words: ['Off', 'On'], tells: ['pushing up looks up', 'pushing up looks down, as a plane’s stick does'] },
   buttons: { label: 'Buttons', icon: 'hand', values: [0.85, 1, 1.2], words: ['Small', 'Medium', 'Large'], tells: ['the thumbs’ buttons a size smaller', 'the thumbs’ buttons as made', 'the thumbs’ buttons a size larger'], thumb: true },
@@ -57,10 +57,10 @@ type Settings = typeof SETTINGS;
 export type Name = keyof Settings;
 export type Values = { -readonly [K in Name]: Settings[K]['values'][number] };
 
-/** The book's pages of settings, by their tabs' names. */
-const GROUPS: Readonly<Record<string, readonly Name[]>> = {
-  graphics: ['quality', 'view', 'water', 'fps', 'world', 'budget', 'puffs'],
-  controls: ['look', 'invert', 'bob', 'hints', 'buttons', 'stick'],
+/** The book's pages of settings, by their tabs' names: each its lines, then under a heading the rarer ones. */
+const GROUPS: Readonly<Record<string, { readonly lines: readonly Name[]; readonly advanced?: readonly Name[] }>> = {
+  graphics: { lines: ['quality', 'view', 'water', 'fps'], advanced: ['world', 'budget', 'puffs'] },
+  controls: { lines: ['look', 'invert', 'bob', 'hints', 'buttons', 'stick'] },
 };
 
 /** Whether the page is served from this machine or the local network, as while it is made, where hints start off. */
@@ -175,8 +175,9 @@ export function create(
     const of = (n: number) => `<b>${setting.words[n]}:</b> ${setting.tells[n]}`;
     // The choice stays the player's where the GPU holds less, which the page loaded with
     const held = offered.indexOf(loaded[name] as Values[Name]);
-    const lowered = () => (held >= 0 && held !== chosen() ? `. This GPU holds ${setting.words[held]} at most, which the page loaded with` : '');
-    told(line, () => (pointed >= 0 ? of(pointed) : chosen() >= 0 ? of(chosen()) : `<b>${setting.label}:</b> set by the address`) + lowered());
+    const lowered = () => (held >= 0 && held !== chosen() ? `. This graphics card reaches ${setting.words[held]} at most, so the game loaded with that` : '');
+    const byAddress = () => (fixed.has(name) ? '. Set by the address' : '');
+    told(line, () => (pointed >= 0 ? of(pointed) : chosen() >= 0 ? of(chosen()) + byAddress() : `<b>${setting.label}:</b> set by the address`) + lowered());
     const slots = offered.map((_, n) => {
       const slot = document.createElement('button');
       slot.type = 'button';
@@ -205,13 +206,12 @@ export function create(
         slot.setAttribute('aria-checked', String(n === chosen()));
         slot.tabIndex = n === Math.max(0, chosen()) ? 0 : -1;
       });
-      value.innerHTML = signed(chosen() >= 0 ? setting.words[chosen()]! : (words[name] ?? String(values[name])));
+      value.textContent = chosen() >= 0 ? setting.words[chosen()]! : (words[name] ?? String(values[name]));
       if (current === line) say(line);
     };
     if (fixed.has(name)) {
       // The address's own value, shown and not changed
       line.classList.add('fixed');
-      line.title = 'Set by the address';
       slots.forEach((slot) => (slot.disabled = true));
       show();
       return line;
@@ -232,6 +232,7 @@ export function create(
     slots.forEach((slot, n) => slot.addEventListener('click', () => pick(n)));
     // The arrow keys move along the choices, as a radio group's do
     choices.addEventListener('keydown', (event) => {
+      if (!(event.target as HTMLElement).classList.contains('slot')) return;
       const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
       if (!step) return;
       event.preventDefault();
@@ -243,25 +244,35 @@ export function create(
     return line;
   };
 
-  const groups = Object.entries(GROUPS).map(([group, names]) => {
+  const groups = Object.entries(GROUPS).map(([group, { lines, advanced }]) => {
     const rows = document.createElement('div');
     rows.className = 'rows';
     rows.dataset.group = group;
-    rows.append(...names.map(line));
+    rows.append(...lines.map(line));
+    if (advanced) {
+      const heading = document.createElement('h3');
+      heading.className = 'sub';
+      heading.textContent = 'Advanced';
+      rows.append(heading, ...advanced.map(line));
+    }
     return rows;
   });
-  const other = document.createElement('div');
-  other.className = 'rows';
-  other.dataset.group = 'other';
-  other.innerHTML = `<div class="line">${labelOf('Hints', 'scroll')}<div class="strip"><button type="button" class="press">Show again</button></div><span class="value"></span></div>`;
-  const again = other.firstElementChild as HTMLElement;
-  told(again, () => '<b>Show again:</b> every prompt and the first steps start over, and hints turn on');
-  again.querySelector('button')!.addEventListener('click', () => {
-    hints();
-    picks.get('hints')?.((SETTINGS.hints.values as readonly boolean[]).indexOf(true));
-    again.querySelector('.value')!.textContent = 'from the start';
-  });
-  page.replaceChildren(...groups, other, foot);
+  // Hints' line also starts them over, beside its choices
+  const hinted = groups.flatMap((rows) => [...rows.children]).find((line) => line.querySelector('[aria-label="Hints"]'));
+  if (hinted) {
+    const again = document.createElement('button');
+    again.type = 'button';
+    again.className = 'press';
+    again.textContent = 'Show again';
+    again.addEventListener('pointerenter', () => (tell.innerHTML = '<b>Show again:</b> every prompt and the first steps start over, and hints turn on'));
+    again.addEventListener('click', () => {
+      hints();
+      picks.get('hints')?.((SETTINGS.hints.values as readonly boolean[]).indexOf(true));
+      again.textContent = 'Shown again';
+    });
+    hinted.querySelector('.strip')!.append(again);
+  }
+  page.replaceChildren(...groups, foot);
   paint(page);
 
   return {

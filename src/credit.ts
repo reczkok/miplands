@@ -5,8 +5,8 @@
 
 const DOCS = 'https://docs.swmansion.com/typegpu-kit/';
 /** The logo's size in its own pixels, and how high over its foot the middle of its "KIT" stands, the ice under the letters counted. */
-const LOGO = [72, 31] as const;
-const MIDDLE = 12.5;
+const LOGO = [74, 33] as const;
+const MIDDLE = 13.5;
 /** The HUD's cell in CSS pixels, as `--u` has it: 2 on a 1440-tall screen, never under 1. */
 export const cell = () => Math.min(2, Math.max(1, Math.min(innerWidth, innerHeight) / 720));
 

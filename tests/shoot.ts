@@ -1,6 +1,7 @@
 import { brackenPictures, unpackBracken } from '../src/bracken.ts';
 import { frames } from '@typegpu/kit';
 import { offscreenSurface } from '@typegpu/kit/testing';
+import { checkpoints } from './checkpoint.ts';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -233,8 +234,10 @@ export async function stage(width: number, height: number, options?: Options & {
   /** Runs frames at once, before what compiles behind them has. */
   early?: boolean;
   frameTiming?(began: number, recorded: number, completed: number): void;
+  /** The shot's name for its checkpoints under `FAST=1`, and its test's `import.meta.url`: see `checkpoint.ts`. */
+  checkpoint?: { name: string; source: string };
 }) {
-  const { seeded = process.env.SEEDED === '1', frameTiming, early = false, ...sceneOptions } = options ?? {};
+  const { seeded = process.env.SEEDED === '1', frameTiming, early = false, checkpoint, ...sceneOptions } = options ?? {};
   if (seeded) seedStage();
   // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; BUDGET, in
   // milliseconds, is the page's `?budget=`, which times passes
@@ -244,6 +247,7 @@ export async function stage(width: number, height: number, options?: Options & {
     ...(STORAGE_BUFFERS > 8 ? { limits: { maxStorageBuffersPerShaderStage: STORAGE_BUFFERS } } : {}),
     ...(process.env.DAWN_FLAGS ? { dawn: process.env.DAWN_FLAGS.split(';') } : {}),
   });
+  const kept = process.env.FAST === '1' && checkpoint ? checkpoints(root, checkpoint.name, checkpoint.source) : undefined;
   const surface = offscreenSurface(root, { width, height, format: 'rgba8unorm' });
   // UPSCALE draws the world that many times smaller per side than the preset says, to time a size;
   // RESOLVE and WORLD, in percent, are the page's `?resolve=` and `?world=`
@@ -265,6 +269,7 @@ export async function stage(width: number, height: number, options?: Options & {
     loam,
     /** Runs frames `dt` seconds apart, letting the GPU finish each. */
     async run(count: number, dt = 1 / 60) {
+      kept?.begin();
       for (let n = 0; n < count; n++) {
         const began = frameTiming ? wallClock() : 0;
         loop.run(seconds);
@@ -295,15 +300,24 @@ export async function stage(width: number, height: number, options?: Options & {
       await root.device.queue.onSubmittedWorkDone();
       return (wallClock() - began) / count;
     },
-    pixels: () => pixelsOf(root, surface.texture),
+    pixels: () => (kept ? kept.real(() => pixelsOf(root, surface.texture)) : pixelsOf(root, surface.texture)),
+    /** Before the frames of a picture the shot saves; see `checkpoint.ts`. */
+    mark: () => kept?.mark(),
+    /** Once that picture is read. */
+    release: () => kept?.release(),
     async shoot(name: string) {
       savePng(name, surface.width, surface.height, await pixelsOf(root, surface.texture));
     },
+    /** Frees the stage; with a checkpoint, once its recording is kept. */
     destroy() {
-      loop.destroy();
-      loam.destroy();
-      surface.destroy();
-      root.destroy();
+      const free = () => {
+        loop.destroy();
+        loam.destroy();
+        surface.destroy();
+        root.destroy();
+      };
+      if (!kept) return free();
+      return kept.finish().then(free);
     },
   };
 }

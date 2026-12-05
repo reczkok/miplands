@@ -41,16 +41,18 @@ it('keeps a reach the adapter holds', async () => {
 });
 
 it('refuses a step the address asks for that the adapter cannot hold', async () => {
-  const view = await page('?view=2', {});
+  // Without the developer switch the address's step is no flag at all
+  expect((await page('?view=2', {})).reach.decide(limitsOf()).view).toBe(1);
+  const view = await page('?dev&view=2', {});
   expect(() => view.reach.decide(limitsOf({ maxStorageBufferBindingSize: 200_000_000, maxBufferSize: 200_000_000 }))).toThrow('This GPU’s limits cannot hold View distance 2×: load without ?view= or with ?view=1.5.');
-  const water = await page('?water=4', {});
+  const water = await page('?dev&water=4', {});
   expect(() => water.reach.decide(limitsOf())).toThrow('This GPU’s limits cannot hold Water 4×: load without ?water= or with ?water=2.');
 });
 
 it('names each step’s needs as the modules sized by it do', async () => {
   for (const view of [1, 1.5, 2] as const) {
     for (const water of [1, 2, 4] as const) {
-      const { reach } = await page(`?view=${view}&water=${water}`, {});
+      const { reach } = await page(`?dev&view=${view}&water=${water}`, {});
       reach.decide();
       const [{ LARGEST_BINDING }, { STORAGE_BUFFERS }] = await Promise.all([import('../src/faces.ts'), import('../src/fluid.ts')]);
       expect([LARGEST_BINDING, STORAGE_BUFFERS], `View ${view}×, Water ${water}×`).toEqual([reach.NEEDS.view[view], reach.NEEDS.water[water]]);
@@ -59,11 +61,11 @@ it('names each step’s needs as the modules sized by it do', async () => {
 }, 60_000);
 
 it('loads with the default graphics, forgetting the saved and the address’s, and nothing else', async () => {
-  const { reach, replace, saved } = await page('?view=2&water=4&fly', { quality: 'max', view: 2, look: 1.5 });
+  const { reach, replace, saved } = await page('?dev&view=2&water=4&fly', { quality: 'max', view: 2, look: 1.5 });
   expect(reach.graphicsChosen()).toBe(true);
   reach.loadDefaultGraphics();
   expect(saved()).toEqual({ look: 1.5 });
-  expect(replace).toHaveBeenCalledExactlyOnceWith(new URL('https://loam.test/?fly='));
+  expect(replace).toHaveBeenCalledExactlyOnceWith(new URL('https://loam.test/?dev=&fly='));
   // With none chosen, the stop screen offers no such key
   expect((await page('', { look: 1.5 })).reach.graphicsChosen()).toBe(false);
 });

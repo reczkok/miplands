@@ -11,7 +11,7 @@ const DEFAULT = { maxStorageBufferBindingSize: 134217728, maxBufferSize: 2684354
 // View the largest binding the page checks the adapter for
 it.each(VIEWS)('loads at View %s× on the least device the page takes for it', async (view) => {
   vi.resetModules();
-  Object.assign(globalThis, { location: { search: `?view=${view}&water=1` } });
+  Object.assign(globalThis, { location: { search: `?dev&view=${view}&water=1` } });
   const { LARGEST_BINDING } = await import('../src/faces.ts');
   const { createScene } = await import('../src/scene.ts');
   const { gpuRoot } = await import('@typegpu/kit/testing/dawn');

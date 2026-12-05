@@ -1,3 +1,5 @@
+import { flag, flagged } from './dev.ts';
+
 /**
  * How far the land's levels reach, decided once as the page loads, before any module that sizes
  * its buffers or shaders by it is evaluated: `?view=1.5` in the address, else the saved View
@@ -33,15 +35,14 @@ export type Limits = Pick<GPUSupportedLimits, 'maxStorageBufferBindingSize' | 'm
 /** A phone, by its coarse pointer and small screen. */
 export const PHONE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 600;
 
-const address = () => new URLSearchParams(globalThis.location?.search ?? '');
 const offeredOf = <T extends number>(offered: readonly T[], asked: unknown) => (offered as readonly unknown[]).includes(asked) ? (asked as T) : undefined;
 
 /** The reach the page loads with: how many times today's each level's map reaches. Until `decide`, the address's, else the nearest. */
-export let VIEW: View = offeredOf(VIEWS, Number(address().get('view'))) ?? VIEWS[0];
+export let VIEW: View = offeredOf(VIEWS, Number(flag('view'))) ?? VIEWS[0];
 /** The View distance a first visit takes, as `decide` finds it. */
 export let VIEW_DEFAULT: View = VIEWS[0];
 /** The Water step the page loads with, which sizes the awake tiles' buffers. Until `decide`, the address's, else the first. */
-export let WATER: Water = offeredOf(WATER_STEPS, Number(address().get('water'))) ?? WATER_STEPS[0];
+export let WATER: Water = offeredOf(WATER_STEPS, Number(flag('water'))) ?? WATER_STEPS[0];
 /** The Water step a first visit takes, as `decide` finds it. */
 export let WATER_DEFAULT: Water = WATER_STEPS[0];
 
@@ -65,7 +66,6 @@ export interface Reach {
  * limits cannot hold. Without `limits` takes the asked steps as they are, as tests do.
  */
 export function decide(limits?: Limits): Reach {
-  const query = address();
   let saved: Record<string, unknown> = {};
   try {
     saved = JSON.parse(globalThis.localStorage?.getItem('loam.options') ?? '{}') as typeof saved;
@@ -73,7 +73,7 @@ export function decide(limits?: Limits): Reach {
     // Unreadable, the defaults stand
   }
   // As the page's settings take the quality: the address's, profiling's max, the saved, a phone's or a desk's
-  const quality = query.get('quality') ?? (query.has('profile') ? 'max' : typeof saved.quality === 'string' ? saved.quality : PHONE ? 'medium' : 'high');
+  const quality = flag('quality') ?? (flagged('profile') ? 'max' : typeof saved.quality === 'string' ? saved.quality : PHONE ? 'medium' : 'high');
   /**
    * A setting chosen as the page loads: the address's, today's while profiling unless the address
    * asks for another, the saved, else the first on a phone and the quality's on a desk; then the
@@ -81,8 +81,8 @@ export function decide(limits?: Limits): Reach {
    */
   const choose = <T extends number>(name: 'view' | 'water', offered: readonly T[], byQuality: Readonly<Record<string, T>>, holds: (step: T) => boolean, words: (step: T) => string) => {
     const fallback = PHONE ? offered[0]! : (byQuality[quality] ?? offered[0]!);
-    const fixed = offeredOf(offered, Number(query.get(name)));
-    const asked = fixed ?? (query.has('profile') ? offered[0]! : (offeredOf(offered, saved[name]) ?? fallback));
+    const fixed = offeredOf(offered, Number(flag(name)));
+    const asked = fixed ?? (flagged('profile') ? offered[0]! : (offeredOf(offered, saved[name]) ?? fallback));
     if (holds(asked)) return { value: asked, fallback };
     const lower = offered.filter((step) => step < asked && holds(step)).at(-1);
     if (fixed !== undefined) throw new Error(`This GPU’s limits cannot hold ${words(asked)}: load without ?${name}=${lower === undefined ? '' : ` or with ?${name}=${lower}`}.`);
@@ -120,9 +120,8 @@ const savedOptions = (): Record<string, unknown> => {
 
 /** Whether the address or the saved settings choose any of the graphics settings. */
 export function graphicsChosen() {
-  const query = address();
   const saved = savedOptions();
-  return GRAPHICS.some((name) => query.has(name) || name in saved);
+  return GRAPHICS.some((name) => flagged(name) || name in saved);
 }
 
 /** Forgets the saved graphics settings, takes them out of the address, and loads the page again with the defaults. */

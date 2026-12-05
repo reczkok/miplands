@@ -29,7 +29,7 @@ function topOf(loam: Loam, x: number, z: number): Aim {
 }
 
 /**
- * The page's commands, given in one world and recorded: a dig, a place, a heap, five Level pads,
+ * The page's commands, given in one world and recorded: a dig, a place, five Level pads,
  * the last undone, and a charge set down to burst. Each replay applies the records as they were
  * resolved, and lands on the bricks the recording left, twice over.
  */
@@ -60,7 +60,6 @@ it('replays the commands a session accepted to the bricks they left, twice', asy
   };
   await give(at('dig', 6, 0));
   await give(at('place', 8, 0));
-  await give(at('heap', 12, 4));
   for (const dx of [16, 17, 18]) await give({ command: 'tick', tick: tick(dx, -6) });
   await give({ command: 'lift' });
   for (const dx of [20, 21]) await give({ command: 'tick', tick: tick(dx, 8) });
@@ -68,7 +67,7 @@ it('replays the commands a session accepted to the bricks they left, twice', asy
   await give({ command: 'undo' });
   await give(at('set', -10, 6));
   const commands = recorder.acts.map((done) => ('command' in done ? done.command : done.act));
-  expect(commands).toEqual(['dig', 'place', 'heap', 'tick', 'tick', 'tick', 'lift', 'tick', 'tick', 'lift', 'undo', 'set']);
+  expect(commands).toEqual(['dig', 'place', 'tick', 'tick', 'tick', 'lift', 'tick', 'tick', 'lift', 'undo', 'set']);
   // The charge bursts in the seconds after
   const end = clock + 6;
   await frames(Math.round((end - clock) / STEP));

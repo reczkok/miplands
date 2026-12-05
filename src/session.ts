@@ -4,9 +4,9 @@ import type { Aim, Command, Loam } from './scene.ts';
 
 /**
  * A session's record for tests to replay: the eye's path frame by frame and every act on the
- * world with the state it was done from, saved as one JSON file. Acts are kept from the page's
- * load whether or not a recording runs, so a file holds all that changed the world; the path is
- * kept only while recording.
+ * world with the state it was done from, saved as one JSON file. The page makes one under the
+ * developer switch, which keeps acts from the load whether or not a recording runs, so a file holds
+ * all that changed the world; the path is kept only while recording.
  */
 
 /** What each frame of the path holds, in order. */
@@ -39,7 +39,7 @@ const ROOM = LONGEST * 240;
 export type Act = 'select' | 'skip' | 'toggleFlying' | 'toggleUpscale' | 'toggleSmooth' | 'toggleLevels' | 'freezeWater' | 'freezeHour' | 'toggleBrushes';
 
 /** The acts on the world older files hold in place of commands, which a replay resolves at their recorded aim. */
-export type Aimed = 'dig' | 'place' | 'throwCharge' | 'setCharge' | 'throwBig' | 'raise' | 'spring' | 'brush' | 'lift' | 'undo' | 'redo';
+export type Aimed = 'dig' | 'place' | 'throwCharge' | 'setCharge' | 'throwBig' | 'spring' | 'brush' | 'lift' | 'undo' | 'redo';
 
 /** The frame's time and the stance a record was made from, which a replay puts back first. */
 export interface Stance {

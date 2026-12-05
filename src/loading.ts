@@ -5,6 +5,7 @@
  * adapter, decides the land's reach from the adapter's limits, and only then fetches the world's
  * script, whose modules size their buffers and shaders by that reach.
  */
+import { NAME } from './name.ts';
 import { credit } from './credit.ts';
 import { createHarbour } from './harbour.ts';
 import { decide } from './reach.ts';
@@ -17,8 +18,11 @@ document.body.classList.toggle('touch', touch);
 // Safari zooms on a double tap or a pinch whatever touch-action says, unless its gestures are refused
 for (const kind of ['gesturestart', 'dblclick']) document.addEventListener(kind, (event) => event.preventDefault(), { passive: false });
 
-// The HUD's texel, which the cover's words and the HUD are drawn in
-const fit = () => document.documentElement.style.setProperty('--t', `${texel()}px`);
+// The HUD's texel, which the cover's words and the HUD are drawn in, and one device pixel, which the thumbs' cells and walls are whole numbers of
+const fit = () => {
+  document.documentElement.style.setProperty('--t', `${texel()}px`);
+  document.documentElement.style.setProperty('--dp', `${1 / devicePixelRatio}px`);
+};
 fit();
 addEventListener('resize', fit);
 
@@ -48,6 +52,11 @@ function mount(words?: string) {
   const heard = new AbortController();
   // What the game is made with, in a corner while the world loads
   screen.append(credit(() => texel() / 2, heard.signal));
+  // The name over the island, which the picture fits under
+  const name = document.createElement('h1');
+  name.className = 'name';
+  name.textContent = NAME;
+  screen.append(name);
   if (words !== undefined) {
     const told = document.createElement('p');
     told.className = 'again ink';
@@ -91,6 +100,20 @@ export const loading = {
     cover.leave();
     cover.destroy();
   },
+  /** Says on the cover that the load is slow, under why it loads again if it does. */
+  stalled() {
+    const screen = document.querySelector('#loading');
+    if (!screen || screen.querySelector('.slow')) return;
+    const slow = document.createElement('span');
+    slow.className = 'slow';
+    slow.textContent = 'Still building the world: slower devices take up to a minute.';
+    const told = screen.querySelector('.again');
+    if (told) return void told.append(document.createElement('br'), slow);
+    const line = document.createElement('p');
+    line.className = 'again ink';
+    line.append(slow);
+    screen.append(line);
+  },
   /** Takes the cover away at once, as a stop does, so its message shows over the canvas. */
   stop() {
     cover.leave();
@@ -108,14 +131,14 @@ export const loading = {
 let adapter: GPUAdapter | undefined;
 export const negotiated = () => adapter!;
 
-/** Asks for the adapter and decides the reach by its limits: undefined when the world can load, else why it cannot. */
-async function negotiate(): Promise<string | undefined> {
+/** Asks for the adapter and decides the reach by its limits: undefined when the world can load, else why it cannot, as a heading and a sentence. */
+async function negotiate(): Promise<readonly [string, string] | undefined> {
   adapter = (await navigator.gpu?.requestAdapter()) ?? undefined;
-  if (!adapter) return 'This browser offers no WebGPU adapter. Miplands needs WebGPU: try Chrome, Edge or Safari 26.';
+  if (!adapter) return [`${NAME} needs WebGPU.`, 'Open it in Chrome, Edge or Safari 26 on a recent computer or phone.'];
   try {
     decide(adapter.limits);
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return [`${NAME} cannot load on this graphics card.`, error instanceof Error ? error.message : String(error)];
   }
 }
 const negotiating = negotiate();
@@ -125,6 +148,6 @@ requestAnimationFrame(() =>
     const refused = await negotiating;
     if (refused === undefined) return void import('./index.ts');
     loading.stop();
-    say('Miplands cannot load here.', [refused, navigator.userAgent]);
+    say(...refused, [navigator.userAgent]);
   }),
 );

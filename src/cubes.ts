@@ -130,10 +130,11 @@ export function cubePixels(strip: Strip, kind: (typeof KINDS)[number], light: Li
   return pixels;
 }
 
+/** Draws a cube into `canvas`, on a context kept on the CPU: the settings read their cubes back to ghost and shade them. */
 export function draw(canvas: HTMLCanvasElement, strip: ImageData, kind: (typeof KINDS)[number], light: Light) {
   canvas.width = WIDE;
   canvas.height = TALL;
-  canvas.getContext('2d')!.putImageData(new ImageData(cubePixels(strip, kind, light), WIDE, TALL), 0, 0);
+  canvas.getContext('2d', { willReadFrequently: true })!.putImageData(new ImageData(cubePixels(strip, kind, light), WIDE, TALL), 0, 0);
 }
 
 /** The sun's light and the sky's on a cube, by day and by the moon, at a luminance of 1. */

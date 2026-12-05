@@ -4,6 +4,7 @@ import * as blocksOf from '../src/blocks.ts';
 import * as bricksOf from '../src/bricks.ts';
 import { CELLS, CLOSED, type Delta, SIDE } from '../src/bricks.ts';
 import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
+import { mound } from './mound.ts';
 
 /** The revision a reader was handed, which each of its deltas carries. */
 function revisionOf(deltas: readonly Delta[]) {
@@ -42,7 +43,7 @@ it('replays its journal onto an empty store as the same bricks, and hands two re
     const pick = random();
     if (pick < 0.4) blocks.place([[x, y, z, [Kind.air, Kind.stone, Kind.lamp, Kind.wood][Math.floor(random() * 4)]!]]);
     else if (pick < 0.6) blocks.stamp(blastsOf.crater([x + 0.5, y, z + 0.5], 2 + random() * 6, n, random() < 0.5 ? blastsOf.HEAVY : undefined));
-    else if (pick < 0.8) blocks.stamp([blastsOf.mound([x + 0.5, y, z + 0.5], 2 + random() * 4, Kind.sand)]);
+    else if (pick < 0.8) blocks.stamp([mound([x + 0.5, y, z + 0.5], 2 + random() * 4, Kind.sand)]);
     else if (pick < 0.9) {
       const [bx, by, bz] = [Math.floor(x / SIDE), Math.floor(y / SIDE), Math.floor(z / SIDE)];
       kept.push([bx, by, bz, every, every.map((cell) => blocks.bricks.ruleAt(bx * SIDE + (cell % SIDE), by * SIDE + (cell >> 8), bz * SIDE + ((cell >> 4) % SIDE)))]);

@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { placeOf } from '../src/bricks.ts';
 import { it, vi } from 'vitest';
 import * as falls from '../src/falls.ts';
@@ -28,7 +30,20 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
     const create = falls.create;
     vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({ ...create(...args), record() {} }));
   }
-  const shot = await stage(w, h, { ...QUALITY[quality], upscale });
+  // FAST=1 saves the GPU a second before each saved frame and, next time, runs only those seconds on the GPU
+  const inputs = ['SCALE', 'QUALITY', 'AT', 'UNTIL', 'VIEWS', 'HOURS', 'HOUR', 'VIEW_HOLD', 'VIEW_EVERY', 'REPLAY_HOUR', 'NOFALLS', 'NOLAKES', 'NOTES', 'CENSUS', 'CENSUS_BOX', 'CENSUS_EVERY', 'CENSUS_WAIT', 'MAPS', 'RIM_DUMP', 'RIM_BOX'];
+  const keyed = createHash('sha256').update(readFileSync(process.env.SESSION!)).update(JSON.stringify(inputs.map((name) => process.env[name] ?? ''))).digest('hex');
+  const checkpoint = { name: `replay ${basename(process.env.SESSION!, '.json')} ${keyed.slice(0, 12)}`, source: import.meta.url };
+  const shot = await stage(w, h, { ...QUALITY[quality], upscale, checkpoint });
+  /** Runs the GPU from a second before a saved frame, under `FAST=1`, and lets it rest again once none is that near. */
+  const LEAD = 1;
+  let live = false;
+  const near = (seconds: number) => {
+    const soon = at.some((t) => seconds >= t - LEAD);
+    if (soon && !live) shot.mark();
+    else if (!soon && live) shot.release();
+    live = soon;
+  };
   const water = Number(new URLSearchParams(session.start.state.query).get('water'));
   if (water > 0) shot.loam.fluid.steps = water;
   for (let n = 0; n < 300 && !shot.loam.blocks.ready; n++) await shot.run(1);
@@ -40,7 +55,7 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
   let noted = -1;
   const frameAt = async (seconds: number) => {
     const due = at.findIndex((t) => seconds >= t - 1e-4);
-    if (due < 0) return;
+    if (due < 0) return near(seconds);
     savePng(`${tag}-${at[due]}s`, w, h, await shot.pixels());
     // RIM_DUMP names a file that takes, at each saved frame, the window's columns in RIM_BOX, `x0,z0,x1,z1`:
     // their terrain ground, the ground the water sees, its depth, its depth before the last step and the flow it kept
@@ -58,6 +73,7 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
       appendFileSync(process.env.RIM_DUMP, `${lines.join('\n')}\n`);
     }
     at.splice(due, 1);
+    near(seconds);
   };
   // CENSUS names a file that takes all the water in the tiles CENSUS_BOX, `x0,z0,x1,z1`, before the
   // session, as it ends and once every tile sleeps after the views
@@ -99,10 +115,18 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
     writeFileSync(`${process.env.MAPS}-${name}.json`, JSON.stringify({ origin: [origin.x, origin.y], origin1: [shot.loam.terrain.origins[1]!.x, shot.loam.terrain.origins[1]!.y], span: SPAN, eye, head: lake?.head, drawn: lake?.drawn, water: lake?.water, ledger: lake?.ledger, awake: shot.loam.fluid.pooled.awake, tiles }));
   };
   const views = (process.env.VIEWS ?? '').split(';').filter(Boolean).map((view) => view.split(',').map(Number));
+  // A view's frames are saved every `each` and at its end; the GPU runs from LEAD seconds before each
+  const saves = (frame: number) => (each > 0 && frame % each === 0) || frame === held;
+  const nearSave = (frame: number) => Array.from({ length: LEAD * 60 }, (_, k) => frame + k).some(saves);
   for (const [n, [x, y, z, yaw, pitch]] of views.entries()) {
     if (!shot.loam.player.flying) shot.loam.player.toggleFlying();
     for (const at of hours ?? [process.env.HOUR ? Number(process.env.HOUR) : undefined]) {
       for (let frame = 0; frame < held; frame++) {
+        if (nearSave(frame + 1) !== live) {
+          if (live) shot.release();
+          else shot.mark();
+          live = !live;
+        }
         shot.loam.player.position.splice(0, 3, x!, y!, z!);
         shot.loam.player.face(yaw!, pitch!);
         if (at !== undefined) shot.loam.day.hour = at;
@@ -116,6 +140,7 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
     }
     await dump(`${n}`, [x!, y!, z!]);
   }
+  if (live) shot.release();
   if (generated) {
     // CENSUS_EVERY counts again every that many seconds of the wait, CENSUS_WAIT seconds at most
     const every = Number(process.env.CENSUS_EVERY ?? 0) * 60;
@@ -131,5 +156,5 @@ it.skipIf(!process.env.SESSION)('replays a recorded session', async () => {
   notes.push(`bricks ${storeHash(shot.loam.blocks.bricks)} at revision ${shot.loam.blocks.bricks.revision}`);
   writeFileSync(outputPath(`${tag}.txt`), notes.join('\n'));
   if (lakeNotes) appendFileSync(lakeNotes, notes.join('\n') + '\n');
-  shot.destroy();
+  await shot.destroy();
 }, 3_600_000);

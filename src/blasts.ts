@@ -134,22 +134,6 @@ export function crater(at: readonly number[], radius: number, seed: number, form
   });
 }
 
-/** Shapes stamps at once. */
-function shaped(shaping: Generator<void, Shape[]>) {
-  for (;;) {
-    const step = shaping.next();
-    if (step.done) return step.value;
-  }
-}
-
-/** A mound of `kind` raised on the ground at a point, a dome that fills only the air. */
-export function mound(at: readonly number[], radius: number, kind: number): Shape {
-  const [shape] = shaped(shapesOf(at, [Math.ceil(radius) + 1, Math.ceil(radius) + 1, Math.ceil(radius) + 1], [[kind, Mode.fill]], (dx, dy, dz) =>
-    dy > -radius * 0.6 && Math.sqrt(dx * dx + dy * dy * 2.56 + dz * dz) < radius ? 0 : -1,
-  ));
-  return shape!;
-}
-
 interface World {
   solid(x: number, y: number, z: number): boolean;
 }

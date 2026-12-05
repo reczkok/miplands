@@ -45,7 +45,7 @@ import * as recipesOf from './recipes.ts';
 import * as treesOf from './trees.ts';
 import { row, type Rows } from './rows.ts';
 import * as highlightOf from './highlight.ts';
-import { barky, CEILING, Kind, kindInWord, laidOf, leafy as leafKind, LEVEL, NEAR, SEA, STOREYS, VOLUME, welling, woody } from './cells.ts';
+import { barky, CEILING, Kind, kindInWord, leafy as leafKind, LEVEL, NEAR, SEA, STOREYS, VOLUME, welling, woody } from './cells.ts';
 import * as ghostOf from './ghost.ts';
 import * as playerOf from './player.ts';
 import * as shadowOf from './shadow.ts';
@@ -124,8 +124,6 @@ const BIG = {
 export const CATCHUP = 0.1;
 /** How far, in cells, the view shakes at most, and how fast a shake dies. */
 const SHAKE = { reach: 0.35, dies: 5 };
-/** How wide a mound the raise tool heaps. */
-const MOUND = 2.6;
 /** Where, in radii from a burst, the cells lie whose kinds its chips show. */
 const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0, -0.2, 0.4], [0, -0.2, -0.4]] as const;
 /** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
@@ -1905,7 +1903,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       if (verb === 'big') {
         const live = blasts.burning.filter((charge) => charge.big).length + flashes.filter((flash) => flash.heat).length;
         if (live < BIG_MOST) return { command: 'big', eye, facing, velocity: player.gliding ? [...player.velocity] : [...calm] };
-        options.tell?.(`${BIG_MOST} big charges at a time`);
+        options.tell?.(`${BIG_MOST} big bombs at a time`);
         return;
       }
       if (!aim.found) return;
@@ -1921,8 +1919,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           if (welling(selected) && sources.counts.wells >= WELLS.most) return void options.tell?.(`${WELLS.most} springs and drains at most: dig one up first`);
           if (player.overlaps(...side)) return;
           return { command: 'place', cell: side, kind: selected };
-        case 'heap':
-          return { command: 'heap', centre: [side[0] + 0.5, side[1] + 0.5, side[2] + 0.5], kind: laidOf(selected) };
         case 'set':
         case 'spring':
           return { command: verb, cell: side };
@@ -1951,19 +1947,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         case 'place':
           edit(...command.cell, command.kind, 'place');
           return true;
-        case 'heap': {
-          const shape = blastsOf.mound(command.centre, MOUND, command.kind);
-          // The heap leaves the player standing where they are, not inside it
-          blocksOf.eachMarked(shape, (x, y, z) => {
-            if (player.overlaps(x, y, z)) {
-              const [sx, , sz] = shape.size;
-              const bit = blocksOf.stampIndex(x - shape.min[0], y - shape.min[1], z - shape.min[2], sx, sz);
-              shape.bits[bit >> 5]! &= ~(1 << (bit & 31));
-            }
-          });
-          blocks.stamp([shape], undefined, { source: { cause: 'heap', edit: 0, stroke: 0 }, told: answered });
-          return true;
-        }
         case 'throw':
           blasts.throw(command.eye, command.facing);
           return true;
@@ -2151,17 +2134,16 @@ export interface Aim {
 }
 
 /** The verbs on the world a player aims or throws, which `command` resolves. */
-export type Verb = 'dig' | 'place' | 'heap' | 'throw' | 'set' | 'big' | 'spring';
+export type Verb = 'dig' | 'place' | 'throw' | 'set' | 'big' | 'spring';
 
 /**
  * A player's command on the world with its target resolved, as the session records it and a
- * replay applies it: a cell, a heap's centre, a charge's flight, a brush's tick, or the stroke's
+ * replay applies it: a cell, a charge's flight, a brush's tick, or the stroke's
  * end and its history. A spring no key opens now; recordings of it still replay.
  */
 export type Command =
   | { readonly command: 'dig' | 'set' | 'spring'; readonly cell: Vec }
   | { readonly command: 'place'; readonly cell: Vec; readonly kind: number }
-  | { readonly command: 'heap'; readonly centre: Vec; readonly kind: number }
   | { readonly command: 'throw'; readonly eye: Vec; readonly facing: Vec }
   | { readonly command: 'big'; readonly eye: Vec; readonly facing: Vec; readonly velocity: Vec }
   | { readonly command: 'tick'; readonly tick: brushesOf.Tick }

@@ -1,11 +1,11 @@
 import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
 import type { Blocks } from '../src/blocks.ts';
 import * as brushesOf from '../src/brushes.ts';
 import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
 import * as sourcesOf from '../src/sources.ts';
 import { generated, height, landOf, worldBlocks } from './brushworld.ts';
+import { mound } from './mound.ts';
 
 const PLACE = { source: { cause: 'place', edit: 1, stroke: 0 } } as const;
 
@@ -101,7 +101,7 @@ it('lights the lamps nearest the player, heaped ones too once the volume shows t
 
   // A heap of lamps fills only the air, so past the volume its lamps wait until a volume shows them
   const [hx, hz] = [400, 40];
-  blocks.stamp([blastsOf.mound([hx + 0.5, height(hx, hz), hz + 0.5], 3, Kind.lamp)]);
+  blocks.stamp([mound([hx + 0.5, height(hx, hz), hz + 0.5], 3, Kind.lamp)]);
   blocks.work();
   run([hx, 60, hz]);
   expect(sources.counts.lamps).toBe(20);

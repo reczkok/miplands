@@ -1,3 +1,4 @@
+import { NAME } from './name.ts';
 import { brackenPictures } from './bracken.ts';
 import * as web from '@typegpu/kit/web';
 import type { TgpuRoot } from 'typegpu';
@@ -11,6 +12,7 @@ import { KINDS, patterns } from './cubes.ts';
 import { loading, negotiated } from './loading.ts';
 import { paced } from './pace.ts';
 import { createScene, type Loam, QUALITY, type Verb } from './scene.ts';
+import { dev, flag, flagged, remember } from './dev.ts';
 import * as sessionOf from './session.ts';
 import { BRUSH_NAMES, inverseOf, toolOf } from './tools.ts';
 import * as touchOf from './touch.ts';
@@ -20,8 +22,8 @@ import * as uiOf from './ui.ts';
 const MOVES = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'];
 
 const canvas = document.querySelector('canvas')!;
+canvas.ariaLabel = `${NAME}, a world of blocks`;
 const readout = document.querySelector<HTMLElement>('#readout')!;
-const query = new URLSearchParams(location.search);
 // The loading cover lands a block for each compile
 gpu.observeCompiles({ ask: (entry) => loading.ask(entry), start: (entry) => loading.start(entry), settle: (entry) => loading.settle(entry) });
 /** Resolves once the page's side below is made, which each generation's world is built after. */
@@ -35,7 +37,7 @@ gpu.begin(
     await prepared;
     return host(root, generation);
   },
-  { recovering: () => loading.show('The graphics device stopped. Building the world again…'), stopped: () => loading.stop() },
+  { recovering: () => loading.show('The graphics stopped. Building the world again…'), stalled: () => loading.stalled(), stopped: () => loading.stop() },
 );
 /** Whether the page runs from the home screen, which fills the screen without asking. */
 const installed = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
@@ -44,38 +46,40 @@ const installed = matchMedia('(display-mode: fullscreen), (display-mode: standal
  * the stage on `window.loam`, and `window.loamTime()`, which times the frame and the main pass's
  * parts in the views `measure.ts` names and resolves with the lines it measured.
  */
-const profiling = query.has('profile');
+const profiling = flagged('profile');
 /** With `?quality=low`, `medium`, `high` or `max`: that graphics preset, drawn at its own size while profiling too. */
-const named = query.get('quality');
+const named = flag('quality');
 const preset = named !== null && Object.hasOwn(QUALITY, named) ? (named as keyof typeof QUALITY) : undefined;
-const [profiledWidth = 2560, profiledHeight = 1440] = (query.get('profile') || '2560x1440').split('x').map(Number);
-const stats = profiling || query.has('stats');
+const [profiledWidth = 2560, profiledHeight = 1440] = (flag('profile') || '2560x1440').split('x').map(Number);
+const stats = profiling || flagged('stats');
 /** `?wheel` shows the last wheel event in the readout: whether it read as a mouse or a trackpad, and its deltas. */
-const wheelShown = query.has('wheel');
+const wheelShown = flagged('wheel');
 /** With `?resolve=85`, a world drawn smaller resolves to 85% of the screen per side, which the finish scales up. */
-const resolvedPercent = Number(query.get('resolve'));
+const resolvedPercent = Number(flag('resolve'));
 const resolved = resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent / 100 : undefined;
 /** With `?world=90`, the world is drawn at 90% of the preset's size per side. */
-const worldPercent = Number(query.get('world'));
+const worldPercent = Number(flag('world'));
 /** With `?budget=6`, the world is drawn smaller, down to half per side, while the picture's GPU time runs over 6 ms. */
-const budgetMs = Number(query.get('budget'));
+const budgetMs = Number(flag('budget'));
 /** The frames a second the loop may run, `?fps=30|60|max`. */
-const fpsAsked = query.get('fps');
+const fpsAsked = flag('fps');
 /**
  * The settings the address fixes for the visit: its flags, `?puffs=flat` among them, and while
  * profiling every graphics setting, at full size and every refresh unless asked, so timings hold.
  */
 const fixed: Partial<Record<optionsOf.Name, unknown>> = {
   quality: preset ?? (profiling ? 'max' : undefined),
-  view: VIEWS.find((view) => view === Number(query.get('view'))) ?? (profiling ? 1 : undefined),
-  water: WATER_STEPS.find((water) => water === Number(query.get('water'))) ?? (profiling ? 1 : undefined),
+  view: VIEWS.find((view) => view === Number(flag('view'))) ?? (profiling ? 1 : undefined),
+  water: WATER_STEPS.find((water) => water === Number(flag('water'))) ?? (profiling ? 1 : undefined),
   fps: fpsAsked === 'max' ? 0 : Number(fpsAsked) > 0 ? Number(fpsAsked) : profiling ? 0 : undefined,
   world: worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : profiling ? 1 : undefined,
   budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
-  puffs: query.get('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
+  puffs: flag('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
 };
 /** The player's settings, the View distance and Water step as chosen: the page loads with them as far as the adapter's limits hold, `VIEW` and `WATER`. */
 const settings = optionsOf.load(fixed);
+remember();
+document.querySelector<HTMLElement>('#dev')!.hidden = !dev();
 let fps = settings.fps;
 /** How many times smaller per side the world is drawn than shown. */
 const smallerOf = (preset: (typeof QUALITY)[keyof typeof QUALITY]) => preset.upscale / ('share' in preset ? preset.share : 1);
@@ -122,8 +126,10 @@ const firstOf = ({ brush, pad, grade }: Loam['brushes']) => {
   if (brush !== 'grade') return undefined;
   return grade.end ? { word: 'Grade', icon: 'heap' } : grade.start ? { word: 'End', icon: 'heap' } : undefined;
 };
+/** The acts only the developer switch's keys do. */
+const DEV_ACTS = new Set<sessionOf.Act>(['toggleUpscale', 'toggleSmooth', 'toggleLevels', 'freezeWater', 'freezeHour']);
 /** The keys that do a verb the hints teach. */
-const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyQ: 'heap', KeyR: 'water', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
+const VERBS: Record<string, hintsOf.Verb> = { KeyG: 'charge', KeyB: 'set', KeyM: 'big', KeyR: 'water', KeyT: 'hour', Tab: 'brushes', KeyW: 'walk', KeyA: 'walk', KeyS: 'walk', KeyD: 'walk' };
 /** Choosing a block, which a tapped cube does as keys 1 to 9 do; the scene sets it once attached. */
 let choose = (_kind: number) => {};
 /** Goes back into play at a desk, as a click beside the book does. */
@@ -155,6 +161,8 @@ const ui = uiOf.create(patterned, {
   closed: (gesture) => gesture && resume(),
 });
 ui.select(Kind.soil);
+// ?photo starts the visit with the HUD hidden, for a recording, and needs no developer switch, whose chip would show
+if (new URLSearchParams(location.search).has('photo')) ui.bare();
 /** The hours of the evening, when skipping to the morning is offered. */
 const DUSK = [18, 20.5] as const;
 /** Goes into the world from the loading screen, once attached. */
@@ -167,9 +175,11 @@ let playing = false;
 let dived = false;
 /** The hour a day begins, the days begun and the hour last frame. */
 const DAWN = 6;
+/** The hour a visit starts at: the afternoon, with golden hour some seven minutes in. */
+const ARRIVAL = 14;
 let days = 1;
 let dawned = Number.NaN;
-/** The session's record, which `O` starts and stops, and what the readout says of it until when. */
+/** The session's record, kept from the load under the developer switch, which `O` starts and stops, and what the readout says of it until when. */
 let session: ReturnType<typeof sessionOf.create> | undefined;
 let said = { words: '', until: 0 };
 /** The wheel's turns, which pick the hotbar's blocks, or size a brush, or with Shift set its strength. */
@@ -199,7 +209,7 @@ let kept:
 
 /** Sizes the thumbs' buttons and puts the stick on its side, as the settings say. */
 const fit = () => {
-  document.querySelector<HTMLElement>('#touch')!.style.setProperty('--s', String(settings.buttons));
+  document.body.style.setProperty('--s', String(settings.buttons));
   thumbs?.setStickSide(settings.stick);
   ui.hand(settings.stick);
 };
@@ -253,9 +263,9 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         world = scene;
         scene.preview = !ui.bared;
         if (load) load.scene = performance.now();
-        const recorder = sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale });
+        const recorder = dev() ? sessionOf.create(scene, { width: () => canvas.clientWidth, height: () => canvas.clientHeight, upscale: () => upscale }) : undefined;
         session = recorder;
-        Object.assign(window, { loam: stage });
+        if (dev()) Object.assign(window, { loam: stage });
         if (profiling && watching && timing) {
           Object.assign(window, { loam: stage, loamLoad: load, loamTime: (options?: Parameters<typeof timing.timeViews>[2]) => timing.timeViews(scene, watching, options) });
         }
@@ -267,7 +277,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
 
         const { brushes, player } = scene;
         // ?at=x,y,z,yaw,pitch starts the first visit there, flying; a world built again keeps its own place
-        const at = (query.get('at') ?? '').split(',').filter(Boolean).map(Number);
+        const at = (flag('at') ?? '').split(',').filter(Boolean).map(Number);
         if (!kept && at.length >= 3 && at.every(Number.isFinite)) {
           player.position.splice(0, 3, at[0]!, at[1]!, at[2]!);
           player.face(at[3] ?? 0, at[4] ?? 0);
@@ -288,10 +298,16 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         const lift = () => {
           if (!brushes.stroking) return;
           brushes.lift();
-          recorder.command({ command: 'lift' });
+          recorder?.command({ command: 'lift' });
+        };
+        /** Hides the HUD for a recording, the brush's ring and ghost with it, or shows them again: P at a desk, Hide or a two-finger tap by thumb. */
+        const photo = () => {
+          ui.bare();
+          scene.preview = !ui.bared;
+          thumbs?.setBare(ui.bared);
         };
         // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
-        scene.pace = Number(query.get('speed') ?? 1) || 1;
+        scene.pace = Number(flag('speed') ?? 1) || 1;
         /** A brush's name as the HUD says it. */
         const named = (brush: string) => `${toolOf(brush).name} brush`;
         /** Names the tool in hand over the bar. */
@@ -308,7 +324,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             const { is, reason, level, lake, cut, fill } = brushes.pad;
             const size = `size ${brushes.radius}`;
             if (is === 'none') return 'No land in reach';
-            if (is === 'aiming') return `${size} · ${touching ? 'Sample' : 'Click'} to set height`;
+            if (is === 'aiming') return `${size} · ${touching ? 'Pick' : 'Click'} to set height`;
             const at = `${lake ? 'Lakebed · ' : ''}height ${level} · ${size}`;
             if (is === 'ready') return `${at} · cut ${cut} fill ${fill} · ${touching ? 'Tap or hold Level' : 'Click or hold to level · Right-click to resample'}`;
             return `${at} · ${is === 'pending' ? 'Wait for the land' : reason}`;
@@ -331,6 +347,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         const actions: Record<string, [sessionOf.Act, () => void] | undefined> = {
           KeyF: ['toggleFlying', () => player.toggleFlying()],
           KeyT: ['skip', () => ui.tell(scene.day.skip())],
+          // The developer's: the picture's size and smoothing, the levels' colours, and still water or hours
           KeyU: ['toggleUpscale', () => ui.tell((upscale = scene.toggleUpscale()) === 1 ? 'Full size' : `Drawn ${Math.round(100 / upscale)}%`)],
           KeyV: ['toggleSmooth', () => ui.tell(scene.toggleSmooth() ? 'TAA on' : 'TAA off')],
           KeyL: ['toggleLevels', () => scene.toggleLevels()],
@@ -343,12 +360,12 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           }],
         };
         /** The keys that give a command on the world, by the verb each gives. */
-        const commands: Record<string, Verb | undefined> = { KeyG: 'throw', KeyB: 'set', KeyM: 'big', KeyQ: 'heap' };
+        const commands: Record<string, Verb | undefined> = { KeyG: 'throw', KeyB: 'set', KeyM: 'big' };
         /** Does a verb where the player aims and records it, and says whether the world accepted it. */
         const give = (verb: Verb) => {
           gpu.did(verb);
           const done = scene.use(verb);
-          if (done) recorder.command(done);
+          if (done) recorder?.command(done);
           return !!done;
         };
         pace = (to) => {
@@ -356,7 +373,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           used('speed');
         };
         choose = (kind) => {
-          recorder.act('select', kind);
+          recorder?.act('select', kind);
           scene.select(kind);
           ui.select(kind);
         };
@@ -377,14 +394,14 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         const press = (code: string, shift = false) => {
           // - and = slow and speed flight
           if ((code === 'Minus' || code === 'Equal') && player.flying) pace(player.pace + (code === 'Equal' ? 1 : -1));
-          if (code === 'BracketLeft' || code === 'BracketRight') {
+          if (dev() && (code === 'BracketLeft' || code === 'BracketRight')) {
             scene.pace = Math.min(64, scene.pace * (code === 'BracketRight' ? 2 : 0.5));
             return ui.tell(scene.pace === 1 ? 'Time at its own pace' : `Time ×${scene.pace}`);
           }
           const command = actions[code];
-          if (command) {
+          if (command && (dev() || !DEV_ACTS.has(command[0]))) {
             const [act, run] = command;
-            recorder.act(act);
+            recorder?.act(act);
             gpu.did(act);
             run();
           }
@@ -396,7 +413,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           if (code === 'KeyR') {
             lift();
             if (!brushes.on) {
-              recorder.act('toggleBrushes');
+              recorder?.act('toggleBrushes');
               brushes.toggle();
             }
             ui.tell(named(brushes.choose(brushes.brush === 'water' ? 'fill' : 'water')));
@@ -416,7 +433,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           if (brushes.on && code === 'KeyZ') {
             lift();
             const done = shift ? brushes.redo() : brushes.undo();
-            if (done) recorder.command({ command: shift ? 'redo' : 'undo' });
+            if (done) recorder?.command({ command: shift ? 'redo' : 'undo' });
             ui.tell(done ? (shift ? 'Land stroke redone' : 'Land stroke undone') : shift ? 'No land stroke to redo' : 'No land stroke to undo');
           }
         };
@@ -482,11 +499,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             if (event.code === 'KeyH' && !event.repeat) return ui.book(true, 'ways');
             // Esc opens the settings, from the start screen too; in play the browser also lets go of the pointer
             if (event.code === 'Escape' && !event.repeat) return ui.book(true, 'graphics');
-            if (event.code === 'KeyP' && !event.repeat) {
-              ui.bare();
-              scene.preview = !ui.bared;
-            }
-            if (event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
+            if (event.code === 'KeyP' && !event.repeat) photo();
+            if (recorder && event.code === 'KeyO' && !event.repeat) said = { words: recorder.toggle(), until: performance.now() + 4000 };
             if (!live()) return;
             if (event.code === 'Tab') event.preventDefault();
             if (MOVES.includes(event.code)) {
@@ -555,9 +569,13 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
             hold: (code, down) => (down ? player.keys.add(code) : player.keys.delete(code)),
             use,
             lift,
-            run: (code, shift) => press(code, shift),
+            run: (code, shift) => (code === 'KeyP' ? photo() : press(code, shift)),
           }, [document.querySelector<HTMLElement>('#corner')!]);
+          thumbs.setBare(ui.bared);
           layer.addEventListener('pointerdown', () => !playing && play(), { ...listen, capture: true });
+          // A phone plays best filling the screen, which only a touch may ask for, as it ends, and a page
+          // put on the home screen already does; either may be refused
+          if (!installed) addEventListener('pointerup', () => void document.documentElement.requestFullscreen?.().catch(() => {}), { ...listen, capture: true, once: true });
           fit();
         };
         /** Asks for the pointer from the gesture that called, which a browser may refuse. */
@@ -569,8 +587,6 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           playing = true;
           hints.begin();
           ui.playing(true);
-          // A phone plays best filling the screen, which a page put on the home screen already does; either may be refused
-          if (!installed) document.documentElement.requestFullscreen?.().catch(() => {});
         };
         enter = () => {
           if (touching) play();
@@ -580,7 +596,8 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         if (touching || matchMedia('(pointer: coarse)').matches) thumbsOn();
         canvas.addEventListener('pointerdown', (event) => event.pointerType === 'touch' && thumbsOn(), listen);
 
-        // A world built again takes the last one's place, moves, hour and tool
+        // A world built again takes the last one's place, moves, hour and tool; a new visit arrives in the afternoon
+        if (!kept) scene.day.hour = ARRIVAL;
         if (kept) {
           const { flying, pace: flown, hour, hastened, kind, brush, caught } = kept;
           // The wisps caught stay caught
@@ -677,7 +694,7 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
           const { towards } = scene.day;
           ui.light([towards.x, towards.y, towards.z], body.yaw, scene.day.night);
           const { brushes } = scene;
-          thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable, radius: brushes.radius, strength: brushes.strength, widest: brushes.sizes.at(-1), first: brushes.on ? firstOf(brushes) : undefined }, untried);
+          thumbs?.update(body.flying ? 'flight' : body.gliding ? 'wings' : falling ? 'fall' : body.can.lift ? 'swim' : 'foot', { brush: brushes.on ? brushes.brush : undefined, undo: brushes.undoable, redo: brushes.redoable, radius: brushes.radius, strength: brushes.strength, widest: brushes.sizes.at(-1), first: brushes.on ? firstOf(brushes) : undefined }, untried);
           held();
         }
 
@@ -696,17 +713,17 @@ function host(root: TgpuRoot, generation: gpu.Generation) {
         if (brushes.on) {
           // A spring or a drain stands one at a time, so the brushes lay stone for them
           for (const tick of brushes.ticks(frame.dt, laidOf(scene.selected))) {
-            if (brushes.apply(tick)) session!.command({ command: 'tick', tick });
+            if (brushes.apply(tick)) session?.command({ command: 'tick', tick });
           }
         }
-        if (session!.on) {
-          const stopped = session!.frame(frame);
+        if (session?.on) {
+          const stopped = session.frame(frame);
           if (stopped) said = { words: stopped, until: performance.now() + 8000 };
-        } else session!.now = frame.time;
+        } else if (session) session.now = frame.time;
         if (frame.index % 15 !== 0) return;
         const { player } = scene;
         const flight = stats && player.flying ? `${Math.round(player.speed)} cells/s · ` : '';
-        const recording = session!.on ? `● REC ${clockOf(session!.seconds / 60)} · ` : '';
+        const recording = session?.on ? `● REC ${clockOf(session.seconds / 60)} · ` : '';
         const note = performance.now() < said.until ? `${said.words} · ` : '';
         const { frozen } = scene;
         // The tool and what it does stand over the bar; the readout gives the brush's numbers for diagnostics only

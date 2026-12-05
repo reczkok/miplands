@@ -21,7 +21,7 @@ the HUD.
 | WASD, Space | Move, jump or swim up. Press Space in a fall to open wings. Dive for speed, climb to spend it and hold Shift to stoop. |
 | F, - and =, Alt | Toggle flight, change its speed or fly faster. In flight, Space rises and Shift descends. |
 | Left click, right click, 1–9, wheel | Dig, place or select a block. |
-| G, B, M, Q | Throw, place or throw a big charge, or heap blocks. |
+| G, B, M | Throw a bomb, plant a bomb or throw a big bomb. |
 | Tab, 1–5, X, R, Z, Shift+Z | Toggle brushes; with brushes on, pick a brush by its number or its tile in the bar, cycle the brush, take the water brush (again: fill), undo or redo a land stroke. A sphere adds the block picked before. Hold a mouse button to paint: the left takes away and the right adds, as with blocks. The wheel or , and . set radius; Shift with them sets strength. By touch, More → Smaller, Bigger and Strength. |
 | T, J, N | Jump to the next lighting preset, hold the hour or stop water. |
 | L, U, V, O | Tint LODs, toggle draw scale or TAA, or start and stop a session recording. |
@@ -41,6 +41,8 @@ The Dawn bench appends labelled results to the tracked `shots/benchcost.txt` led
 
 ## Debug and replay
 
+`?dev` turns on the developer switch, which this browser keeps until `?dev=0`; a DEV chip shows while it is on. Every flag below, the debug keys (`O` record, `[` `]` time speed, `J`, `N`, `U`, `V`, `L`), the compile list and `window.loam` need it, and a flag without it is ignored: `?dev&profile`, `?dev&gpu=lean`, `?dev&at=…`.
+
 Use `?stats` for the readout; `window.loam` holds the stage. `?wheel` adds the last wheel event to the readout, read as a mouse or a trackpad, with its raw deltas. Add `?quality=low`, `medium` or
 `max` to choose a graphics preset.
 `?profile=2560x1440` opens the GPU debug panel and exposes `loamTime()`. In Vite dev, run
@@ -49,7 +51,7 @@ page bench. It sets the scene to 1.5× upscale. See `DESIGN.md` for the timing p
 
 To replay a current O recording offscreen, run
 `SESSION=/absolute/path/recording.json AT=2,5 npx vitest run --project shots tests/replay.shot.ts`.
-For page replay, open the recording's scene query with `debug` enabled and give
+For page replay, open the recording's scene query with `dev` on and give
 `(await import('/tests/replay.page.ts')).start` a served recording URL, capture times, a POST sink
 and a tag. Pass an empty capture list for playback alone. The sink is supplied by the caller.
 

@@ -153,7 +153,7 @@ export const welling = (kind: number) => {
   'use gpu';
   return ((WELLING.$ >>> kind) & 1) !== 0;
 };
-/** The kind a heap or a brush lays for a kind: stone for a spring or a drain, which only stand one at a time. */
+/** The kind a brush lays for a kind: stone for a spring or a drain, which only stand one at a time. */
 export const laidOf = (kind: number) => (welling(kind) ? Kind.stone : kind);
 
 /** The leaves a grove's tree grows, as a column's tree holds them in 2 bits: their place here. */

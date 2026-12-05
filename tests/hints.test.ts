@@ -29,8 +29,8 @@ it('walks the trail in the first visit only, and ends it once most steps are tak
   let kept: hintsOf.Saved | undefined;
   const first = hintsOf.create({ uses: { walk: 1, speed: 1 }, skipped: [], told: ['dig', 'place'] }, (saved) => (kept = saved));
   first.begin();
-  // Dig waits for a cell in reach with blocks in hand, keeping the time it was shown meanwhile
-  expect(run(first, still, 4)).toEqual({ prompt: undefined, step: undefined });
+  // Dig shows before a cell is in reach, and waits while a brush is in hand, keeping the time it was shown meanwhile
+  expect(run(first, still, 4)).toEqual({ prompt: undefined, step: 'dig' });
   expect(run(first, aiming, 4)).toEqual({ prompt: undefined, step: 'dig' });
   expect(run(first, { ...aiming, editing: true }, 30).step).toBeUndefined();
   // A step left too long gives way to the next, which stays untried; place follows only a dig
@@ -44,6 +44,15 @@ it('walks the trail in the first visit only, and ends it once most steps are tak
   const next = hintsOf.create(kept);
   expect(run(next, still, 4).step).toBeUndefined();
   expect(next.untried()).toContain('dig');
+});
+
+it('holds the dusk prompt back while the first steps walk', () => {
+  const dusk = { ...still, flying: false, dusk: true };
+  const first = hintsOf.create({ uses: { walk: 1 }, skipped: [] });
+  first.begin();
+  expect(run(first, dusk, 60)).toMatchObject({ prompt: undefined, step: 'dive' });
+  // Each step left 25 s, the trail gives out at 100 s, and the hour comes
+  expect(run(first, dusk, 45)).toEqual({ prompt: 'hour', step: undefined });
 });
 
 it('names only keys the page binds, and binds no key it never names', async () => {

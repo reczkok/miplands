@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs';
 import type { Plugin } from 'vite';
+import { NAME } from './src/name.ts';
 
 /** The game's name, which may yet change, and the address it is published at, which link previews need whole. */
-const NAME = 'Miplands';
 const SITE = 'https://miplands.vercel.app';
-const DESCRIPTION = 'A block-world sandbox in your browser, made with TypeGPU Kit.';
+const DESCRIPTION = 'Dig, build, glide and flood a world of blocks, right in your browser.';
 /** The link preview's picture, in `public/`, and its size. */
-const PREVIEW = { path: 'og.jpg', width: 1200, height: 630, alt: `A lake under snowy peaks in ${NAME}, a world of blocks` };
+const PREVIEW = { path: 'og.jpg', width: 1200, height: 630, alt: `A lone tree by a lake at golden hour in ${NAME}, a world of blocks` };
 const KIT = (JSON.parse(readFileSync(new URL('node_modules/@typegpu/kit/package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 const MANIFEST = {

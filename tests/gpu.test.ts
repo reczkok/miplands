@@ -87,9 +87,9 @@ it('builds the world again on a new device after each loss, twice a page, then s
 });
 
 it("lists only the latest session's compiles after each loss, leaving no timer of the last", async () => {
-  // With `?compile=debug` each session lists its compiles four times a second while the list shows
+  // With `?dev&compile=debug` each session lists its compiles four times a second while the list shows
   const page = spies();
-  vi.stubGlobal('location', { search: '?compile=debug' });
+  vi.stubGlobal('location', { search: '?dev&compile=debug' });
   vi.stubGlobal('window', {});
   const listed = vi.fn();
   vi.doMock('../src/stop.ts', () => ({ showing: () => true, list: listed, hide: vi.fn(), say: vi.fn() }));
@@ -120,7 +120,7 @@ it("lists only the latest session's compiles after each loss, leaving no timer o
 
 it('keeps no more compiles pending than `?compile=` lets, however many are asked at once', async () => {
   spies();
-  vi.stubGlobal('location', { search: '?compile=2' });
+  vi.stubGlobal('location', { search: '?dev&compile=2' });
   const gpu = await import('../src/gpu.ts');
   const { device } = fakeDevice();
   let pending = 0;

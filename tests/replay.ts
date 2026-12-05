@@ -36,7 +36,7 @@ function standOn(loam: Loam, row: Row) {
 }
 
 /** The verbs of the acts on the world older files hold, resolved at the aim they were done at. */
-const VERBS: Partial<Record<Aimed, Verb>> = { dig: 'dig', place: 'place', throwCharge: 'throw', setCharge: 'set', throwBig: 'big', raise: 'heap', spring: 'spring' };
+const VERBS: Partial<Record<Aimed, Verb>> = { dig: 'dig', place: 'place', throwCharge: 'throw', setCharge: 'set', throwBig: 'big', spring: 'spring' };
 
 /** The command an older file's act on the world gave, from its recorded aim and tick; nothing for an act, or one the land refuses. */
 function commandOf(loam: Loam, done: Done): Command | undefined {

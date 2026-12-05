@@ -66,7 +66,15 @@ it('shoots the falls style bench', async () => {
     const create = falls.create;
     vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({ ...create(...args), record() {} }));
   }
-  const shot = await stage(WIDTH, HEIGHT, { upscale: 1, smooth: false, seeded: true });
+  const shot = await stage(WIDTH, HEIGHT, {
+    upscale: 1,
+    smooth: false,
+    seeded: true,
+    // FAST=1 saves the GPU at each saved picture's frames and, next time, runs only those on the GPU
+    ...(TIME === 0 && process.env.DUMP !== '1'
+      ? { checkpoint: { name: `falls-style ${ONLY ?? 'all'} ${WHEN ?? 'all'} ${WIDTH}x${HEIGHT}${process.env.NOFALLS === '1' ? ' nofalls' : ''}`, source: import.meta.url } }
+      : {}),
+  });
   try {
     const { loam } = shot;
     const { player, blocks } = loam;
@@ -130,26 +138,33 @@ it('shoots the falls style bench', async () => {
       writeFileSync(`${OUT}timing${process.env.NOFALLS === '1' ? '-nofalls' : ''}.txt`, `${timings.join('\n')}\n`);
     };
     if (TIME > 0) await time('A');
-    // Every pose runs its frames whether saved or not, so each sees the same water and time in any run
+    // Every pose runs its frames whether saved or not, so each sees the same water and time in any run;
+    // the bench stops once it has saved every picture asked for
+    let left = (ONLY ?? Object.keys(POSES)).filter((pose) => pose in POSES).length * (WHEN ? 1 : Object.keys(HOURS).length);
     const shoot = async (poses: (keyof typeof POSES)[]) => {
       for (const [when, hour] of Object.entries(HOURS)) {
         loam.day.hour = hour;
         for (const pose of poses) {
+          const saved = !(WHEN && WHEN !== when) && !(ONLY && !ONLY.includes(pose));
+          if (saved) shot.mark();
           stand(pose);
           loam.settle();
           for (let n = 0; n < 60; n++) {
             stand(pose);
             await shot.run(1);
           }
-          if ((WHEN && WHEN !== when) || (ONLY && !ONLY.includes(pose))) continue;
+          if (!saved) continue;
           const png = new PNG({ width: WIDTH, height: HEIGHT });
           png.data.set(await shot.pixels());
+          shot.release();
           writeFileSync(`${OUT}${pose}-${when}.png`, PNG.sync.write(png));
+          if (--left === 0) return;
         }
       }
     };
     const late = LATE.flat() as readonly string[];
     if (TIME === 0) await shoot((Object.keys(POSES) as (keyof typeof POSES)[]).filter((pose) => !late.includes(pose)));
+    if (left === 0) return;
     // Each later piece goes in once the poses before are shot, and its water finds its way down by day
     for (const [n, poses] of LATE.entries()) {
       if (ONLY && !ONLY.some((pose) => LATE.slice(n).flat().includes(pose as never))) return;
@@ -171,10 +186,12 @@ it('shoots the falls style bench', async () => {
           }
         });
       }
-      if (TIME === 0) await shoot([...poses]);
-      else for (const pose of poses) if (pose !== 'H2') await time(pose);
+      if (TIME === 0) {
+        await shoot([...poses]);
+        if (left === 0) return;
+      } else for (const pose of poses) if (pose !== 'H2') await time(pose);
     }
   } finally {
-    shot.destroy();
+    await shot.destroy();
   }
 }, 900_000);

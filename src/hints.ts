@@ -7,7 +7,7 @@
  */
 
 /** The verbs the HUD teaches. */
-export type Verb = 'walk' | 'dig' | 'place' | 'wings' | 'dive' | 'fly' | 'speed' | 'charge' | 'set' | 'big' | 'heap' | 'water' | 'hour' | 'brushes';
+export type Verb = 'walk' | 'dig' | 'place' | 'wings' | 'dive' | 'fly' | 'speed' | 'charge' | 'set' | 'big' | 'water' | 'hour' | 'brushes';
 
 /** The first visit's path, in order. */
 export const TRAIL: readonly Verb[] = ['dig', 'place', 'wings', 'dive', 'charge'];
@@ -21,6 +21,8 @@ const TOLD = 8;
 const CALM = 2.5;
 /** Seconds a prompt stays after its moment passes, and the trail waits after it. */
 const LINGER = 1.5;
+/** Seconds of play before the dusk prompt may come while the trail still walks. */
+const DUSK_AFTER = 120;
 
 /** What the player is doing this frame, as far as prompts care. */
 export interface Moment {
@@ -41,18 +43,24 @@ export interface Moment {
 /** Whether digging or placing a block can be done now: blocks in hand, a cell in reach. */
 const building = (moment: Moment) => moment.aiming && !moment.editing;
 
-/** The prompt a moment calls for, most pressing first; place only once a dig has gone through. */
+/**
+ * The prompt a moment calls for, most pressing first; place only once a dig has gone through, and
+ * the hour last, once the trail is done or play has gone on a while.
+ */
 const MOMENTS: readonly [Verb, (moment: Moment, tried: (verb: Verb) => boolean) => boolean][] = [
   ['dive', (moment) => moment.gliding],
   ['wings', (moment) => moment.falling],
   ['walk', (moment) => !moment.gliding && !moment.flying],
   ['speed', (moment) => moment.flying],
-  ['hour', (moment) => moment.dusk],
   ['dig', building],
   ['place', (moment, tried) => building(moment) && tried('dig')],
+  ['hour', (moment) => moment.dusk],
 ];
-/** The trail's steps that wait for their moment, hidden and their time held until it comes. */
-const WAITS: Partial<Record<Verb, (moment: Moment) => boolean>> = { dig: building, place: building };
+/**
+ * The trail's steps that wait for their moment, hidden and their time held until it comes: dig
+ * while a brush is in hand, whose words say to look down for a block, and place till one is in reach.
+ */
+const WAITS: Partial<Record<Verb, (moment: Moment) => boolean>> = { dig: (moment) => !moment.editing, place: building };
 
 /** What a page saves of the hints. */
 export interface Saved {
@@ -65,7 +73,7 @@ export interface Saved {
 }
 
 /** Every verb the HUD teaches, in the book's order. */
-export const VERBS: readonly Verb[] = ['walk', 'dig', 'place', 'wings', 'dive', 'fly', 'speed', 'heap', 'brushes', 'water', 'charge', 'set', 'big', 'hour'];
+export const VERBS: readonly Verb[] = ['walk', 'dig', 'place', 'wings', 'dive', 'fly', 'speed', 'brushes', 'water', 'charge', 'set', 'big', 'hour'];
 
 /** Creates the hints from what was saved, calling `keep` with what to save whenever it changes. */
 export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: Saved) => void = () => {}) {
@@ -82,6 +90,8 @@ export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: S
   let calm = Infinity;
   let shown = 0;
   let showing: Verb | undefined;
+  /** Seconds played this visit. */
+  let played = 0;
   const up = new Map<Verb, number>();
   const count = (verb: Verb) => uses[verb] ?? 0;
   const taught = (verb: Verb) => count(verb) > 0 || told.has(verb);
@@ -123,7 +133,9 @@ export function create(saved: Saved = { uses: {}, skipped: [] }, keep: (saved: S
     update(dt: number, moment: Moment) {
       calm += dt;
       if (!moment.playing) return { prompt: undefined, step: undefined };
-      const wanted = MOMENTS.find(([verb, now]) => !taught(verb) && now(moment, (tried) => count(tried) > 0))?.[0];
+      played += dt;
+      const patient = step() === undefined || played > DUSK_AFTER;
+      const wanted = MOMENTS.find(([verb, now]) => !taught(verb) && (verb !== 'hour' || patient) && now(moment, (tried) => count(tried) > 0))?.[0];
       // A prompt already up stays through the action; a new one waits for a calm moment
       if (wanted && (wanted === prompt || calm > CALM)) {
         prompt = wanted;

@@ -187,7 +187,7 @@ export function placeOf(key: number, into: [number, number] = [0, 0]): readonly 
 }
 
 /** Why the land changed: a command of the player's, or what the world did on its own. */
-export type Cause = 'place' | 'dig' | 'heap' | 'tick' | 'charge' | 'reaction' | 'fell' | 'sweep' | 'undo' | 'redo';
+export type Cause = 'place' | 'dig' | 'tick' | 'charge' | 'reaction' | 'fell' | 'sweep' | 'undo' | 'redo';
 
 /** Who changes the bricks, which every delta of theirs carries: why, the command, and the stroke it is a tick of, 0 for none. */
 export interface Source {

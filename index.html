@@ -8,11 +8,18 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="%BASE_URL%manifest.webmanifest" />
-    <link rel="icon" href="/icon-192.png" />
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title></title>
     <link rel="preload" href="/bracken-cut.woff" as="font" type="font/woff" crossorigin />
     <style>
+      /* The game's face, which the HUD, the book and the cover's words are set in; Future draws only the cover's name, the wordmark */
+      @font-face {
+        font-family: 'Bracken Cut';
+        src: url('/bracken-cut.woff') format('woff');
+        font-display: block;
+      }
       @font-face {
         font-family: Future;
         src: url('/future-narrow.ttf');
@@ -31,13 +38,16 @@
         overflow: hidden;
         background: #10141c;
         color: #fff;
-        font: calc(var(--u) * 13) / 1.4 Future, ui-sans-serif, sans-serif;
+        /* The HUD's words in the book's face, Bracken Cut: an em 10 glyph pixels, each --ft, a tenth of the size asked for, on whole device pixels */
+        --ft: round(calc(var(--u) * 1.3), var(--dp, 1px));
+        font: calc(var(--ft) * 10) / 1.4 'Bracken Cut', monospace;
+        -webkit-font-smoothing: none;
         user-select: none;
         -webkit-user-select: none;
         -webkit-touch-callout: none;
         /*
-         * The HUD's one system: every button, wheel slot, chip and the pace a plate the world shows
-         * through, a bevel and a dark rim, its picture beside or over a 13 px word in the ink outline;
+         * The HUD's one system: every button, panel slot, chip and the pace a plate the world shows
+         * through, a bevel and a dark rim, its picture beside or over a word in the ink outline;
          * one spacing unit, every edge on it and on the safe area
          */
         --e: 16px;
@@ -52,8 +62,6 @@
         --bevel: inset 0 2px 0 rgb(255 255 255 / 0.16), inset 0 -2px 0 rgb(0 0 0 / 0.22);
         --pressed: inset 0 2px 0 rgb(0 0 0 / 0.3), inset 0 -2px 0 rgb(255 255 255 / 0.12);
         --ink: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
-        /* A plainly readable face for sentences and names in the book, beside the pixel font's headings */
-        --read: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
         --ink-1: drop-shadow(1px 0 0 #000) drop-shadow(-1px 0 0 #000) drop-shadow(0 1px 0 #000) drop-shadow(0 -1px 0 #000);
       }
       /* At a desk the unit is the HUD's cell */
@@ -84,10 +92,14 @@
         margin: 0;
         pointer-events: none;
       }
-      /* A one-cell black outline round text and icons alike, so they read on sky, sand and water */
+      /* A black outline a glyph pixel wide round text and icons alike, and a shadow under it, so they read on sky, snow, sand and water */
       .ink {
+        --o: var(--ft);
         color: #fff;
-        filter: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
+        filter: drop-shadow(var(--o) 0 0 #000) drop-shadow(calc(var(--o) * -1) 0 0 #000) drop-shadow(0 var(--o) 0 #000) drop-shadow(0 calc(var(--o) * -1) 0 #000) drop-shadow(0 calc(var(--o) * 2) 0 #0008);
+      }
+      #hotbar {
+        --o: var(--u);
       }
       i[data-i] {
         display: inline-block;
@@ -109,22 +121,17 @@
         padding: 0 calc(var(--u) * 3);
         margin: 0 calc(var(--u) * 2);
         border: calc(var(--u) * 2) solid currentColor;
-        font-size: calc(var(--u) * 10);
+        --ft: round(down, var(--u), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         font-weight: normal;
         line-height: 1;
+        text-transform: capitalize;
         white-space: nowrap;
         vertical-align: middle;
       }
       .key i[data-i] {
         width: calc(var(--u) * 9);
         height: calc(var(--u) * 9);
-      }
-      /* A letter the font draws like a digit, redrawn as the font's glyph would sit: an em's half wide, on its baseline */
-      .key svg {
-        width: 0.5em;
-        height: 0.625em;
-        translate: 0 0.0625em;
-        fill: currentColor;
       }
       #readout {
         top: calc(var(--et) + var(--chip) + var(--g));
@@ -182,23 +189,13 @@
         min-width: calc(var(--u) * 30);
         margin-left: auto;
         text-align: right;
-        font-size: calc(var(--u) * 13);
         color: var(--glow);
         white-space: nowrap;
       }
       body.touch #pace .value {
         min-width: 0;
-        font-size: 15px;
-      }
-      /* The font's percent and times signs, drawn on the pixel grid */
-      .sign {
-        display: inline-block;
-        width: 0.66em;
-        height: 0.66em;
-        margin-left: -0.3em;
-      }
-      .sign.times {
-        margin-left: 0.08em;
+        --ft: round(1.5px, var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
       }
       /* The readout stands under flight's pace */
       body:has(#pace:not([hidden])) #readout {
@@ -220,7 +217,8 @@
         top: calc(50% + var(--u) * 28);
         left: 50%;
         translate: -50%;
-        font-size: calc(var(--u) * 22);
+        --ft: round(calc(var(--u) * 2.2), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         transition: opacity 0.4s;
         animation: breathe 1.8s ease-in-out infinite;
       }
@@ -252,7 +250,8 @@
         display: flex;
         align-items: center;
         gap: calc(var(--u) * 3);
-        font-size: calc(var(--u) * 15);
+        --ft: round(calc(var(--u) * 1.5), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         white-space: nowrap;
         transition: opacity 0.3s;
       }
@@ -270,7 +269,8 @@
         gap: calc(var(--u) * 8);
         padding: 0;
         list-style: none;
-        font-size: calc(var(--u) * 15);
+        --ft: round(calc(var(--u) * 1.5), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         transition: opacity 0.5s;
       }
       #trail li {
@@ -293,7 +293,8 @@
         opacity: 0.5;
       }
       #trail li.now {
-        font-size: calc(var(--u) * 19);
+        --ft: round(calc(var(--u) * 1.9), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         color: var(--glow);
       }
       #trail li.now::before {
@@ -306,6 +307,14 @@
       #trail li:not(.now) span {
         display: none;
       }
+      #trail li.head {
+        --ft: round(calc(var(--u) * 1.2), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
+        opacity: 0.8;
+      }
+      #trail li.head::before {
+        display: none;
+      }
       #trail li i[data-i] {
         width: calc(var(--u) * 14);
         height: calc(var(--u) * 14);
@@ -316,7 +325,8 @@
         right: var(--er);
         width: calc(var(--u) * 100);
         height: calc(var(--u) * 54);
-        font-size: calc(var(--u) * 14);
+        --ft: round(calc(var(--u) * 1.4), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
       }
       #sky .dot {
         position: absolute;
@@ -347,8 +357,8 @@
         top: 26%;
         left: 50%;
         translate: -50%;
-        font-size: calc(var(--u) * 24);
-        letter-spacing: 0.06em;
+        --ft: round(calc(var(--u) * 2.4), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         opacity: 0;
         transition: opacity 1.2s;
       }
@@ -364,7 +374,8 @@
         display: grid;
         justify-items: center;
         gap: calc(var(--u) * 3);
-        font-size: max(14px, calc(var(--u) * 13));
+        --ft: round(max(1.4px, calc(var(--u) * 1.3)), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
         white-space: nowrap;
       }
       /* With a brush: its name and what it would do there, and under them its strokes and the way back */
@@ -372,17 +383,13 @@
         color: var(--glow);
       }
       #label .how {
-        font-size: max(12px, calc(var(--u) * 11));
+        --ft: round(max(1.2px, calc(var(--u) * 1.1)), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
       }
-      /* By thumb the block's name and the hotbar centred in the room the buttons leave, on the bottom edge */
-      body.touch :is(#hotbar, #label) {
-        left: calc((var(--el) + 100vw - var(--er) - var(--cluster) - var(--g)) / 2);
-      }
-      body.touch:has(#touch.lefty) :is(#hotbar, #label) {
-        left: calc((var(--el) + var(--cluster) + var(--g) + 100vw - var(--er)) / 2);
-      }
+      /* By thumb the block's name under the hotbar, which stands on the top edge */
       body.touch #label {
-        bottom: calc(var(--eb) + 52px + var(--g));
+        top: calc(var(--et) + 56px);
+        bottom: auto;
       }
       /* Blocks as cubes */
       #hotbar {
@@ -422,7 +429,8 @@
         position: absolute;
         right: 2px;
         bottom: 0;
-        font-size: max(10px, calc(var(--u) * 9));
+        --ft: round(max(1px, calc(var(--u) * 0.9)), var(--dp, 1px));
+        font-size: calc(var(--ft) * 10);
       }
       /* Pixel cubes on whole cells: the chosen one lifted and bobbing, the rest sunk a little */
       .cube {
@@ -452,29 +460,28 @@
           animation: none;
         }
       }
-      /* By thumb the hotbar is a strip of slots on shared edges, the chosen one lit */
+      /* By thumb the hotbar is a strip of slots on shared edges along the top edge, between the chips and the day, the chosen one lit */
       body.touch #hotbar {
-        bottom: var(--eb);
+        top: var(--et);
+        bottom: auto;
         gap: 0;
-        padding-left: 2px;
+        padding-left: var(--wall);
       }
-      body.touch .cube {
-        box-sizing: content-box;
-        width: 30px;
-        height: 34px;
-        padding: 4px;
-        margin-left: -2px;
-        border: 2px solid var(--rim);
+      body.touch :is(.cube, .tile) {
+        box-sizing: border-box;
+        width: round(46px, var(--dp, 1px));
+        height: round(50px, var(--dp, 1px));
+        padding: 6px;
+        margin-left: calc(var(--wall) * -1);
         background: var(--plate);
         box-shadow: var(--bevel);
+        opacity: 1;
         scale: none;
         translate: none;
         animation: none;
       }
-      body.touch .cube.chosen {
+      body.touch :is(.cube, .tile).chosen {
         position: relative;
-        z-index: 1;
-        border-color: var(--glow);
         background-color: rgb(255 226 122 / 0.22);
       }
       /* The settings and the book, chips on a shared edge in the top left, each its key or picture and its word */
@@ -496,12 +503,21 @@
         height: var(--chip);
         padding: 0 calc(var(--u) * 7) 0 calc(var(--u) * 5);
         gap: calc(var(--u) * 5);
-        font-size: calc(var(--u) * 13);
         cursor: pointer;
         pointer-events: auto;
       }
       #esc {
         margin-right: -2px;
+      }
+      /* The developer switch, on while the address or this browser keeps it */
+      #dev {
+        grid-column: 1 / -1;
+        justify-self: start;
+        margin: 0;
+        color: var(--glow);
+      }
+      #dev[hidden] {
+        display: none;
       }
       #tab i[data-i] {
         width: calc(var(--u) * 14);
@@ -517,14 +533,29 @@
         background: rgb(255 255 255 / 0.22);
         box-shadow: var(--pressed);
       }
+      body.touch #esc {
+        margin-right: calc(var(--wall) * -1);
+      }
+      /* By thumb the chips are their pictures */
       body.touch :is(#tab, #esc) {
-        padding: 0 12px 0 10px;
-        gap: 8px;
-        font-size: 13px;
+        width: 48px;
+        height: 48px;
+        padding: 0;
+        justify-content: center;
+      }
+      body.touch :is(#tab, #esc) .word {
+        display: none;
+      }
+      /* Flight's pace is wider than the two pictures: the chips stay side by side over it */
+      body.touch #corner {
+        grid-template-columns: auto 1fr;
+      }
+      body.touch #tab {
+        justify-self: start;
       }
       body.touch :is(#tab, #esc) i[data-i] {
-        width: 20px;
-        height: 20px;
+        width: 24px;
+        height: 24px;
       }
       #esc:focus-visible,
       #tab:focus-visible {
@@ -532,327 +563,374 @@
         outline-offset: calc(var(--u) * 3);
       }
       /*
-       * The book: every page on one dark board, its top pinned where Graphics centres it, or high
-       * enough for the credit under it, so a tab never moves the tabs; a cell that grows with the
-       * screen and texels on whole pixels
+       * The book, a ledger: every page on one leather board under binder tabs, the page shown cut
+       * from the board, each line a picture, a name, a dotted leader and how. One face, Bracken Cut;
+       * one texel, --t, which every length is a whole number of; one keycap. The sheet's top stands
+       * where the tallest page centres it, so a tab never moves the tabs.
        */
       #book {
-        --u: var(--wide-u);
-        --c: var(--wide-c);
-        --book-top: max(var(--et), min(calc(50vh - var(--u) * 150), calc(100vh - var(--u) * 376)));
-        --book-bottom: calc(var(--bottom) + var(--u) * 16);
+        --face: #3c2a1d;
+        --face-hi: #5b412c;
+        --lip: #24180f;
+        --rim: #0d0906;
+        --tab: #2a1d14;
+        --text: #f4ead7;
+        --muted: #a8977c;
+        --gold: #f0c75e;
+        --icon: #e2cda6;
+        --dot: rgb(244 234 215 / 0.2);
+        --key: #ece2c8;
+        --key-hi: #fffaf0;
+        --key-lip: #ad9a76;
+        --key-ink: #2a2018;
+        --lit: #d4602a;
+        --focus: #ffe27a;
+        /* The tallest page's sheet, its tabs and board, which the top centres */
+        --tallest: calc(var(--t) * 308);
+        --sheet-top: max(round(up, var(--top), var(--t)) + var(--t) * 8, round(down, (100dvh - var(--tallest)) / 2, var(--t)));
+        /* Room under the sheet for the screen's foot: Click beside the book, and the credit */
+        --foot: max(round(up, var(--bottom), var(--t)), var(--t) * 12);
+        --sheet-bottom: calc(var(--foot) + var(--t) * 12);
         inset: 0;
         display: grid;
-        justify-content: center;
+        justify-items: center;
         align-content: start;
-        gap: calc(var(--u) * 18);
-        overflow-y: auto;
-        padding: var(--book-top) var(--right) var(--book-bottom) var(--left);
-        background: #0005;
+        gap: calc(var(--t) * 12);
+        overflow: hidden;
+        padding: var(--sheet-top) max(round(up, var(--right), var(--t)), var(--t) * 16) var(--sheet-bottom) max(round(up, var(--left), var(--t)), var(--t) * 16);
+        background: rgb(10 8 6 / 0.36);
         pointer-events: auto;
+        /* The face's em is 10 texels and its line 10: capitals 7 tall from the second row, the baseline on the eighth */
+        font: calc(var(--t) * 10) / calc(var(--t) * 10) 'Bracken Cut', monospace;
+        -webkit-font-smoothing: none;
+        color: var(--text);
       }
-      #book[hidden] {
-        display: none;
-      }
-      body.touch #book {
-        gap: 10px;
-        padding-left: var(--el);
-        padding-right: var(--er);
-      }
-      /* The ways: under each heading a list in two columns, a line each, its picture, its name and how */
-      #book .ways {
-        display: grid;
-        grid-template-columns: auto repeat(2, max(16px, calc(var(--u) * 8)) auto auto);
-        column-gap: max(8px, calc(var(--u) * 4));
-        row-gap: calc(var(--c) * 7);
-      }
-      #book .ways section {
-        display: grid;
-        grid-column: 1 / -1;
-        grid-template-columns: subgrid;
-        align-items: center;
-      }
-      #book .ways h3 {
-        align-self: start;
-        margin: 0 max(4px, calc(var(--u) * 4)) 0 0;
-        line-height: max(24px, calc(var(--u) * 11));
-        font-weight: normal;
-        font-size: max(13px, calc(var(--u) * 11));
-        color: var(--glow);
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
-      }
-      #book .ways ul {
-        display: grid;
-        grid-column: 2 / -1;
-        grid-template-columns: subgrid;
-        margin: 0;
-        padding: 0;
-        list-style: none;
-      }
-      #book .ways li {
-        display: grid;
-        grid-column: span 3;
-        grid-template-columns: subgrid;
-        align-items: center;
-        min-height: max(24px, calc(var(--u) * 11));
-        font: max(14px, calc(var(--u) * 8)) / 1.2 var(--read);
-        color: #b7ada0;
-        white-space: nowrap;
-      }
-      #book .ways li > i[data-i] {
-        width: 100%;
-        height: auto;
-        aspect-ratio: 1;
-      }
-      /* The left column's ways keep a heading's width from the right column's pictures */
-      #book .ways li:nth-child(odd) span {
-        padding-right: max(10px, calc(var(--u) * 6));
-      }
-      #book .ways li b {
-        font-weight: 600;
-        color: #f4eee4;
-      }
-      /* The moves not tried yet, counted once the first steps are done */
-      #book .ways .tries {
-        grid-column: 1 / -1;
-        justify-self: center;
-        margin: 0;
-        font: max(14px, calc(var(--u) * 8)) / 1.2 var(--read);
-        color: var(--glow);
-      }
-      /* A narrow board: one column of ways under their headings, each instruction wrapping beside its name */
-      @media (max-width: 960px) {
-        #book .ways {
-          grid-template-columns: max(16px, calc(var(--u) * 8)) auto minmax(0, 1fr);
-          row-gap: calc(var(--c) * 3);
-        }
-        #book .ways h3 {
-          grid-column: 1 / -1;
-          margin-top: calc(var(--c) * 4);
-        }
-        #book .ways ul {
-          grid-column: 1 / -1;
-        }
-        #book .ways li {
-          padding-block: 2px;
-        }
-        #book .ways li span {
-          white-space: normal;
-        }
-        #book .ways li:nth-child(odd) span {
-          padding-right: 0;
-        }
-      }
-      #book .ways li.untried > i[data-i] {
-        color: var(--glow);
-        animation: bob 0.8s steps(2) infinite;
-      }
-      @keyframes bob {
-        50% {
-          translate: 0 calc(var(--u) * -2);
-        }
-      }
-      /* At a desk the keys, sized to the words beside them */
-      #book .ways .key {
-        min-width: 1.6em;
-        height: 1.6em;
-        padding: 0 0.35em;
-        margin: 0 0.4em 0 0;
-        border-width: 2px;
-        box-sizing: border-box;
-        font: 0.75em / 1 Future, ui-sans-serif, sans-serif;
-      }
-      #book footer {
-        grid-column: 1 / -1;
-        max-width: calc(var(--u) * 300);
-        margin-top: calc(var(--c) * 4);
-        justify-self: center;
-        font: max(13px, calc(var(--u) * 6)) / 1.5 var(--read);
-        color: #b7ada0;
-        text-align: center;
-      }
-      /* The book's tabs, and the pages under them */
-      #book nav button,
-      #book .slot,
-      #book .press {
-        all: unset;
-        cursor: pointer;
-      }
-      #book nav button {
-        padding: calc(var(--u) * 3) calc(var(--u) * 7);
-        border-bottom: calc(var(--u) * 2) solid transparent;
-        white-space: nowrap;
-        font-size: calc(var(--u) * 13);
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-        opacity: 0.7;
-      }
-      #book nav .shut {
-        opacity: 1;
-      }
-      #book nav button[aria-pressed='true'] {
-        opacity: 1;
-        color: var(--glow);
-        border-bottom-color: var(--glow);
-      }
+      #book[hidden],
       #book [hidden] {
         display: none !important;
       }
-      /* The header holds still and the page under it scrolls, the board never taller than the screen */
-      #book .board {
+      #book :is(h3, ul, p) {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        font: inherit;
+      }
+      #book button {
+        all: unset;
+        box-sizing: border-box;
+        cursor: pointer;
+      }
+      #book i[data-i] {
+        display: block;
+        width: auto;
+        height: auto;
+      }
+      /* An icon is its grid's cells in texels */
+      #book i[data-i] svg {
+        width: calc(var(--t) * var(--w));
+        height: calc(var(--t) * var(--h));
+        translate: none;
+      }
+      #book .sheet {
         display: flex;
         flex-direction: column;
-        align-items: center;
-        box-sizing: border-box;
-        max-height: calc(100dvh - var(--book-top) - var(--book-bottom));
-        gap: calc(var(--u) * 12);
-        padding: calc(var(--c) * 8) calc(var(--c) * 10) calc(var(--c) * 7);
-        background: #3d291b;
-        border: calc(var(--c) * 2) solid #6a4628;
-        box-shadow:
-          0 0 0 calc(var(--u) * 1) #000,
-          inset 0 var(--c) 0 #ffffff14,
-          0 calc(var(--c) * 2) 0 calc(var(--u) * 1) #0008;
+        width: min(calc(var(--t) * 608), 100%);
+        max-height: calc(100dvh - var(--sheet-top) - var(--sheet-bottom));
       }
+      /* Binder tabs on the board's top edge, 2 apart from 16 in; Close, its key and its word, at the end */
       #book nav {
-        display: grid;
-        grid-template-columns: 1fr auto 1fr;
-        align-items: center;
-        align-self: stretch;
+        display: flex;
+        align-items: flex-end;
         flex: none;
-        gap: calc(var(--u) * 12);
+        height: calc(var(--t) * 20);
+        padding: 0 calc(var(--t) * 16);
       }
       #book nav .tabs {
         display: flex;
-        gap: calc(var(--u) * 12);
+        align-items: flex-end;
+        gap: calc(var(--t) * 2);
+      }
+      #book nav .tabs button {
+        position: relative;
+        display: flex;
+        gap: calc(var(--t) * 4);
+        height: calc(var(--t) * 18);
+        padding: calc(var(--t) * 5) calc(var(--t) * 8) 0;
+        white-space: nowrap;
+        color: var(--muted);
+        background: var(--tab);
+        box-shadow:
+          inset var(--t) 0 0 var(--rim),
+          inset calc(var(--t) * -1) 0 0 var(--rim),
+          inset 0 var(--t) 0 var(--rim);
+        clip-path: polygon(var(--t) 0, calc(100% - var(--t)) 0, 100% var(--t), 100% 100%, 0 100%, 0 var(--t));
+      }
+      #book nav .tabs button:hover {
+        color: var(--text);
+      }
+      /* The page shown is cut from the board: 3 taller, over the board's rim, in its face and lit edge */
+      #book nav .tabs button[aria-pressed='true'] {
+        z-index: 1;
+        height: calc(var(--t) * 21);
+        margin-bottom: calc(var(--t) * -1);
+        padding-top: calc(var(--t) * 6);
+        color: var(--text);
+        background: var(--face);
+        box-shadow:
+          inset var(--t) 0 0 var(--rim),
+          inset calc(var(--t) * -1) 0 0 var(--rim),
+          inset 0 var(--t) 0 var(--rim),
+          inset 0 calc(var(--t) * 2) 0 var(--face-hi);
+      }
+      /* The moves not tried yet, counted once the first steps are done */
+      #book nav .count {
+        color: var(--gold);
+      }
+      #book nav .count:empty {
+        display: none;
       }
       #book nav .shut {
-        justify-self: end;
         display: flex;
-        align-items: center;
-        gap: calc(var(--u) * 7);
+        align-items: flex-start;
+        gap: calc(var(--t) * 4);
+        align-self: center;
+        margin-left: auto;
+        height: calc(var(--t) * 16);
       }
-      #book nav .shut i[data-i] {
-        width: calc(var(--u) * 9);
-        height: calc(var(--u) * 9);
+      #book nav .shut > span {
+        padding-top: calc(var(--t) * 2);
+        text-shadow: var(--t) var(--t) 0 rgb(0 0 0 / 0.6);
       }
-      #book :is(.ways, .options) {
+      #book nav .shut .key {
+        margin: 0;
+      }
+      /* The board: a slab, its top edge lit, a lip under it and a hard shadow, no blur */
+      #book .board {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        padding: calc(var(--t) * 14) calc(var(--t) * 16) calc(var(--t) * 18);
+        background: var(--face);
+        box-shadow:
+          inset 0 0 0 var(--t) var(--rim),
+          inset 0 calc(var(--t) * -5) 0 var(--lip),
+          inset 0 calc(var(--t) * 2) 0 var(--face-hi),
+          0 calc(var(--t) * 4) 0 rgb(0 0 0 / 0.35);
+      }
+      /* The page under the tabs scrolls, the board never taller than the screen */
+      #book :is(.ways, .rows) {
         min-height: 0;
         overflow-y: auto;
         overscroll-behavior: contain;
+        scrollbar-width: thin;
+        scrollbar-color: var(--face-hi) transparent;
       }
-      #book .options {
+      /* The ways on two facing pages, a fold between them: what a first visit needs, then the rest */
+      #book .ways {
         display: grid;
-        gap: calc(var(--u) * 12);
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        column-gap: calc(var(--t) * 24);
+        row-gap: calc(var(--t) * 12);
+        align-items: start;
       }
-      /* Each line a label, a strip of blocks on the slots every page shares, and the chosen's name */
+      #book .ways .page {
+        position: relative;
+        display: grid;
+        row-gap: calc(var(--t) * 12);
+      }
+      #book .ways .page + .page::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: calc(var(--t) * -13);
+        width: calc(var(--t) * 2);
+        background: linear-gradient(90deg, var(--lip) 50%, rgb(255 255 255 / 0.07) 50%);
+      }
+      /* Each group its heading, then its lines */
+      #book .ways section {
+        position: relative;
+        display: grid;
+        row-gap: calc(var(--t) * 6);
+      }
+      /* An etched line between groups, in the middle of the gap: a dark texel over a lit one */
+      #book .ways section + section::before,
+      #book .rows .sub::before,
+      #book .foot::before {
+        content: '';
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: calc(var(--t) * -7);
+        height: calc(var(--t) * 2);
+        background: linear-gradient(var(--lip) 50%, rgb(255 255 255 / 0.07) 50%);
+      }
+      #book :is(.ways h3, .rows .sub) {
+        color: var(--gold);
+      }
+      #book .ways ul {
+        display: grid;
+        row-gap: calc(var(--t) * 4);
+      }
+      /*
+       * A line is a key tall: its picture, its name, a dotted leader on the baseline, then how. A name
+       * too long for the line wraps 12 apart, and the leader and how stand on its last line.
+       */
+      #book .ways li {
+        display: grid;
+        grid-template-columns: calc(var(--t) * 10) auto minmax(calc(var(--t) * 6), 1fr) auto;
+        column-gap: calc(var(--t) * 4);
+        align-items: end;
+      }
+      #book .ways li > i[data-i] {
+        align-self: start;
+        margin-top: calc(var(--t) * 2);
+        color: var(--icon);
+      }
+      #book .ways li > b {
+        padding: var(--t) 0 calc(var(--t) * 3);
+        line-height: calc(var(--t) * 12);
+        font-weight: normal;
+      }
+      #book .leader {
+        height: var(--t);
+        margin-bottom: calc(var(--t) * 6);
+        background: linear-gradient(90deg, var(--dot) var(--t), transparent var(--t)) right / calc(var(--t) * 3) 100% repeat-x;
+      }
+      #book .ways li > span {
+        margin-right: calc(var(--t) * -1);
+        white-space: nowrap;
+        color: var(--muted);
+      }
+      /* A strut a key tall, so a how of words alone stands on the key's baseline too */
+      #book .ways li > span::before {
+        content: '';
+        display: inline-block;
+        height: calc(var(--t) * 16);
+        vertical-align: calc(var(--t) * -6);
+      }
+      #book .ways li.untried > i[data-i] {
+        color: var(--gold);
+        animation: hop 0.8s steps(2) infinite;
+      }
+      @keyframes hop {
+        50% {
+          translate: 0 calc(var(--t) * -2);
+        }
+      }
+      #book .ways footer {
+        grid-column: 1 / -1;
+        line-height: calc(var(--t) * 20);
+        color: var(--muted);
+      }
+      #book .ways footer .key {
+        vertical-align: baseline;
+      }
+      /*
+       * The keycap: 16 tall, a 12 face over a 3 lip in a 1 rim, the face's top row lit, its corners
+       * cut; the text's baseline 10 down, on the line's. A mouse button is a mouse, the button lit.
+       */
+      #book :is(.key, .press) {
+        display: inline-block;
+        box-sizing: border-box;
+        min-width: calc(var(--t) * 13);
+        height: calc(var(--t) * 16);
+        margin: 0 var(--t);
+        padding: calc(var(--t) * 2) calc(var(--t) * 3) calc(var(--t) * 4) calc(var(--t) * 4);
+        border: 0;
+        font: inherit;
+        text-align: center;
+        text-transform: capitalize;
+        white-space: nowrap;
+        vertical-align: top;
+        color: var(--key-ink);
+        background: var(--key);
+        box-shadow:
+          inset 0 0 0 var(--t) var(--rim),
+          inset 0 calc(var(--t) * -4) 0 var(--key-lip),
+          inset 0 calc(var(--t) * 2) 0 var(--key-hi);
+        clip-path: polygon(var(--t) 0, calc(100% - var(--t)) 0, 100% var(--t), 100% calc(100% - var(--t)), calc(100% - var(--t)) 100%, var(--t) 100%, 0 calc(100% - var(--t)), 0 var(--t));
+      }
+      #book .press {
+        text-transform: none;
+      }
+      #book .key.glyph {
+        padding: calc(var(--t) * 2) calc(var(--t) * 3) 0;
+      }
+      /* By thumb a key is the touch button's copy: its picture and its word */
+      #book .key.chip {
+        display: inline-flex;
+        gap: calc(var(--t) * 3);
+        padding: calc(var(--t) * 2) calc(var(--t) * 4) 0 calc(var(--t) * 3);
+        text-transform: none;
+      }
+      /* Pressed, the face drops 2 into the lip */
+      #book .press:active:not(:disabled),
+      #book .shut:active .key,
+      body.touch #book .shut:active {
+        padding-top: calc(var(--t) * 4);
+        box-shadow:
+          inset 0 0 0 var(--t) var(--rim),
+          inset 0 calc(var(--t) * -2) 0 var(--key-lip),
+          inset 0 calc(var(--t) * 3) 0 var(--key-lip);
+      }
+      /* The settings: each line a picture, a name, a leader to its choices' blocks and the choice's name */
+      #book .options {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
       #book .rows {
         display: grid;
-        grid-template-columns: auto auto auto;
-        row-gap: calc(var(--c) * 2);
+        align-self: center;
+        width: min(calc(var(--t) * 424), 100%);
+        row-gap: calc(var(--t) * 4);
+      }
+      /* The rarer ones under their own heading, an etched line over it */
+      #book .rows .sub {
+        position: relative;
+        margin: calc(var(--t) * 8) 0 calc(var(--t) * 2);
       }
       #book .line {
         display: grid;
-        grid-column: 1 / -1;
-        grid-template-columns: subgrid;
-        align-items: center;
-        column-gap: calc(var(--c) * 14);
-        padding: calc(var(--c) * 3) calc(var(--c) * 6);
+        grid-template-columns: calc(var(--t) * 10) auto minmax(calc(var(--t) * 6), 1fr) auto calc(var(--t) * 56);
+        column-gap: calc(var(--t) * 4);
+        align-items: end;
+        margin: 0 calc(var(--t) * -4);
+        padding: 0 calc(var(--t) * 4);
       }
       body:not(.touch) #book .line.thumb {
         display: none;
       }
+      /* The line the foot tells of, a band as high as a line's choices; Quality's stacks rise out of it */
       #book .line.current {
-        background: #00000030;
-      }
-      #book .line label,
-      #book .value,
-      #book .slot canvas,
-      #book .press {
-        filter: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
+        background: linear-gradient(rgb(0 0 0 / 0.16) 0 0) bottom / 100% calc(var(--t) * 22) no-repeat;
       }
       #book .line label {
-        display: flex;
-        align-items: center;
-        gap: calc(var(--u) * 7);
-        min-width: calc(var(--u) * 184);
-        font-size: calc(var(--u) * 12);
-        white-space: nowrap;
-        color: #ece6dc;
+        display: contents;
       }
-      #book .line label i {
-        width: calc(var(--u) * 12);
-        height: calc(var(--u) * 12);
-        opacity: 0.55;
+      #book .line label > i[data-i] {
+        margin-bottom: calc(var(--t) * 8);
+        color: var(--icon);
+      }
+      #book .line label > span {
+        margin-bottom: calc(var(--t) * 7);
+        white-space: nowrap;
+      }
+      #book .line label::after {
+        content: '';
+        height: var(--t);
+        margin: 0 calc(var(--t) * 6) calc(var(--t) * 9) 0;
+        background: linear-gradient(90deg, var(--dot) var(--t), transparent var(--t)) right / calc(var(--t) * 3) 100% repeat-x;
       }
       #book .value {
-        min-width: calc(var(--u) * 56);
-        font-size: calc(var(--u) * 13);
-        color: var(--glow);
+        margin: 0 0 calc(var(--t) * 7) calc(var(--t) * 8);
         white-space: nowrap;
+        color: var(--gold);
       }
       #book .value.applying {
         opacity: 0.5;
-      }
-      #book .strip {
-        display: grid;
-        grid-template-columns: repeat(var(--slots), calc(var(--c) * 25));
-        justify-items: center;
-        align-items: end;
-      }
-      #book .slot {
-        position: relative;
-        display: grid;
-        line-height: 0;
-      }
-      #book .slot canvas {
-        width: calc(var(--c) * 16);
-        height: auto;
-        image-rendering: pixelated;
-      }
-      #book .slot[aria-checked='true'] .ghost,
-      #book .slot[aria-checked='false'] .lit {
-        display: none;
-      }
-      #book .slot:not([aria-checked='true'], :disabled):hover canvas {
-        translate: 0 calc(var(--c) * -1);
-      }
-      #book .slot:not(:disabled):active canvas {
-        translate: 0 var(--c);
-      }
-      #book .slot[aria-checked='true']::after {
-        content: '';
-        position: absolute;
-        left: calc(50% - var(--c) * 5);
-        bottom: calc(var(--c) * -3);
-        width: calc(var(--c) * 10);
-        height: calc(var(--u) * 2);
-        background: var(--glow);
-      }
-      #book .slot:focus-visible,
-      #book .press:focus-visible,
-      #book nav button:focus-visible {
-        outline: calc(var(--u) * 2) solid var(--glow);
-        outline-offset: calc(var(--u) * 1);
-      }
-      /* Quality's stacks stand on the line its label and value stand on */
-      #book .strip.stacks {
-        padding-top: calc(var(--c) * 4);
-      }
-      #book .line:has(.stacks) {
-        align-items: end;
-      }
-      #book .line:has(.stacks) > label,
-      #book .line:has(.stacks) > .value {
-        margin-bottom: calc(var(--c) * 6);
-      }
-      #book .press {
-        grid-column: 1 / -1;
-        justify-self: start;
-        border: calc(var(--u) * 2) solid #fff;
-        padding: calc(var(--u) * 2) calc(var(--u) * 8);
-        font-size: calc(var(--u) * 11);
       }
       #book .fixed > * {
         opacity: 0.6;
@@ -860,31 +938,205 @@
       #book .fixed .slot {
         cursor: default;
       }
-      /* What the line under the pointer does, and the frames a second, on every page */
+      /* Each choice a block on a slot every line shares, the chosen lit over a gold bar, the rest ghosts */
+      #book .strip {
+        display: grid;
+        grid-template-columns: repeat(var(--slots), calc(var(--t) * 22));
+        align-items: end;
+      }
+      #book .slot {
+        position: relative;
+        display: grid;
+        justify-items: center;
+        align-content: end;
+        min-height: calc(var(--t) * 22);
+        padding-bottom: calc(var(--t) * 4);
+        line-height: 0;
+      }
+      /* A block in the book's ink, a cube texel round it, and its shadow two texels under */
+      #book .slot canvas {
+        width: calc(var(--c) * 32);
+        height: auto;
+        image-rendering: pixelated;
+        filter: drop-shadow(var(--c) 0 0 var(--rim)) drop-shadow(calc(var(--c) * -1) 0 0 var(--rim)) drop-shadow(0 var(--c) 0 var(--rim)) drop-shadow(0 calc(var(--c) * -1) 0 var(--rim)) drop-shadow(0 calc(var(--c) * 2) 0 rgb(0 0 0 / 0.45));
+      }
+      #book .slot[aria-checked='true'] .ghost,
+      #book .slot[aria-checked='false'] .lit {
+        display: none;
+      }
+      #book .slot:not([aria-checked='true'], :disabled):hover canvas {
+        translate: 0 calc(var(--t) * -1);
+      }
+      #book .slot:not(:disabled):active canvas {
+        translate: 0 var(--t);
+      }
+      #book .slot[aria-checked='true']::after {
+        content: '';
+        position: absolute;
+        left: calc(50% - var(--t) * 5);
+        bottom: var(--t);
+        width: calc(var(--t) * 10);
+        height: calc(var(--t) * 2);
+        background: var(--gold);
+      }
+      /* A press beside a line's choices, as Hints' Show again: a key that drops when pressed */
+      #book .strip .press {
+        grid-column: 3 / -1;
+        justify-self: start;
+        margin: 0 0 calc(var(--t) * 3) calc(var(--t) * 4);
+        padding-right: calc(var(--t) * 4);
+      }
+      /* Under every settings page what the line under the pointer does, a sentence, and the frames a second */
       #book .foot {
-        justify-self: stretch;
+        position: relative;
+        flex: none;
         display: flex;
         align-items: baseline;
-        gap: calc(var(--u) * 16);
-        padding-inline: calc(var(--c) * 6);
-        color: #d8cfc0;
+        gap: calc(var(--t) * 16);
+        margin-top: calc(var(--t) * 12);
       }
       #book .tell {
         flex: 1;
         width: 0;
-        margin: 0;
-        font: max(14px, calc(var(--u) * 7)) / 1.3 var(--read);
-        color: #978c7c;
+        min-height: calc(var(--t) * 10);
+        color: var(--muted);
       }
       #book .tell b {
         font-weight: normal;
-        color: #b5aa98;
+        color: var(--text);
       }
       #book .fps {
-        margin-left: auto;
         white-space: nowrap;
-        font-size: max(11px, calc(var(--u) * 10));
-        opacity: 0.6;
+        color: var(--muted);
+      }
+      #book .slot:focus-visible,
+      #book nav .shut:focus-visible {
+        outline: calc(var(--t) * 2) solid var(--focus);
+        outline-offset: var(--t);
+      }
+      /* A cut key or tab shows the focus inside its rim; the page's own tab, focused on open, shows it already */
+      #book .press:focus-visible {
+        box-shadow:
+          inset 0 0 0 var(--t) var(--focus),
+          inset 0 calc(var(--t) * -4) 0 var(--key-lip);
+      }
+      #book nav .tabs button:focus-visible {
+        color: var(--focus);
+        box-shadow: inset 0 0 0 var(--t) var(--focus);
+      }
+      #book nav .tabs button[aria-pressed='true']:focus-visible {
+        color: var(--text);
+        box-shadow:
+          inset var(--t) 0 0 var(--rim),
+          inset calc(var(--t) * -1) 0 0 var(--rim),
+          inset 0 var(--t) 0 var(--rim),
+          inset 0 calc(var(--t) * 2) 0 var(--face-hi);
+      }
+      /* In the screen's foot, on the book's axis: Click beside the book, a dot, and what the game is made with */
+      #book .colophon {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: var(--foot);
+        display: flex;
+        justify-content: center;
+        align-items: baseline;
+        text-shadow: var(--t) var(--t) 0 rgb(0 0 0 / 0.6);
+      }
+      #book .beside {
+        opacity: 0.8;
+      }
+      #book .beside::after {
+        content: '·';
+        margin: 0 calc(var(--t) * 6);
+        color: var(--muted);
+      }
+      #book.in-play .beside {
+        display: none;
+      }
+      #book .credit {
+        font: inherit;
+        color: var(--text);
+        filter: none;
+      }
+      #book .credit img {
+        margin-left: calc(var(--t) * 3);
+      }
+      /* By thumb at the end of How to play, under its last line */
+      #book .ways > .credit {
+        grid-column: 1 / -1;
+        justify-self: center;
+        margin-top: calc(var(--t) * 4);
+        text-shadow: none;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #book .ways li.untried > i[data-i] {
+          animation: none;
+        }
+      }
+      /* By thumb: one line a row beside the headings, tabs, Close and every choice 22 texels, 44 pixels, tall */
+      body.touch #book {
+        --sheet-top: max(round(up, var(--top), var(--t)), var(--t) * 8);
+        --sheet-bottom: max(round(up, var(--bottom), var(--t)), var(--t) * 8);
+      }
+      body.touch #book .sheet {
+        width: min(calc(var(--t) * 374), 100%);
+      }
+      body.touch #book .ways {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      body.touch #book .ways .page + .page::before {
+        top: calc(var(--t) * -7);
+        bottom: auto;
+        left: 0;
+        right: 0;
+        width: auto;
+        height: calc(var(--t) * 2);
+        background: linear-gradient(var(--lip) 50%, rgb(255 255 255 / 0.07) 50%);
+      }
+      body.touch #book nav {
+        height: calc(var(--t) * 24);
+      }
+      body.touch #book .board {
+        padding: calc(var(--t) * 10) calc(var(--t) * 16) calc(var(--t) * 12);
+      }
+      body.touch #book nav .tabs button {
+        height: calc(var(--t) * 22);
+        padding-top: calc(var(--t) * 7);
+      }
+      body.touch #book nav .tabs button[aria-pressed='true'] {
+        height: calc(var(--t) * 25);
+        padding-top: calc(var(--t) * 8);
+      }
+      body.touch #book nav .shut {
+        gap: calc(var(--t) * 3);
+        height: calc(var(--t) * 22);
+        padding: calc(var(--t) * 5) calc(var(--t) * 6) 0 calc(var(--t) * 5);
+        color: var(--key-ink);
+        background: var(--key);
+        box-shadow:
+          inset 0 0 0 var(--t) var(--rim),
+          inset 0 calc(var(--t) * -4) 0 var(--key-lip),
+          inset 0 calc(var(--t) * 2) 0 var(--key-hi);
+        clip-path: polygon(var(--t) 0, calc(100% - var(--t)) 0, 100% var(--t), 100% calc(100% - var(--t)), calc(100% - var(--t)) 100%, var(--t) 100%, 0 calc(100% - var(--t)), 0 var(--t));
+      }
+      body.touch #book nav .shut > i[data-i] {
+        margin-top: calc(var(--t) * -1);
+      }
+      body.touch #book nav .shut > span {
+        padding-top: 0;
+        text-shadow: none;
+      }
+      body.touch #book nav .shut:active {
+        padding-top: calc(var(--t) * 7);
+      }
+      body.touch #book .press {
+        height: calc(var(--t) * 22);
+        padding-top: calc(var(--t) * 5);
+        margin-bottom: 0;
+      }
+      body.touch #book .press:active {
+        padding-top: calc(var(--t) * 7);
       }
       /* What the game is made with: in a corner of the loading screen, and under the book */
       .credit {
@@ -904,51 +1156,18 @@
         margin-left: calc(var(--u) * 5);
         image-rendering: pixelated;
       }
-      #book > .credit {
-        justify-self: center;
-      }
-      #book .beside {
-        margin: 0;
-        justify-self: center;
-        font-size: calc(var(--u) * 11);
-        opacity: 0.7;
-      }
-      #book.in-play .beside {
-        visibility: hidden;
-      }
-      /* Short screens: the lines and the board's margins a little tighter, so Graphics fits a 360-tall phone */
-      @media (max-height: 420px) {
-        #book {
-          gap: calc(var(--u) * 10);
-        }
-        #book .board {
-          gap: calc(var(--u) * 6);
-          padding-block: calc(var(--c) * 5) calc(var(--c) * 4);
-        }
-        #book .options {
-          gap: calc(var(--u) * 6);
-        }
-        #book .line {
-          padding-block: calc(var(--c) * 1);
-        }
-      }
       body.touch #book footer,
       body.touch .desk,
-      body:not(.touch) .thumb {
+      body.touch #book .desk,
+      body:not(.touch) .thumb,
+      body:not(.touch) #book .thumb {
         display: none;
-      }
-      body.touch #book nav button {
-        font-size: 14px;
-      }
-      @media (prefers-reduced-motion: reduce) {
-        #book .ways li.untried > i[data-i] {
-          animation: none;
-        }
       }
 
       /*
-       * Touch: a stick under the left thumb, under the right a strip of slots, Place, Dig and Jump,
-       * More over Jump, and its wheel a grid of the rarer verbs beside it
+       * Touch: a stick under the left thumb; under the right the cluster, Place, Dig and Jump the
+       * biggest cells in the corner, over Place More, over Dig and Jump the air's pair while the body
+       * has one; More's panel of the rarer verbs over the cluster
        */
       #touch {
         inset: 0;
@@ -956,17 +1175,39 @@
         touch-action: none;
         --sr: var(--er);
         --sb: var(--eb);
-        /* The buttons' size, as the settings say, and the step between slots sharing an edge */
-        --s: 1;
-        --tile: calc(72px * var(--s));
-        --step: calc(var(--tile) - 2px);
+        /* The panel's slots, and the step between the cluster's columns */
+        --tile: round(calc(66px * var(--s)), var(--dp, 1px));
+        --step: calc(var(--big) - var(--wall));
+        --over: calc(var(--sb) + var(--big) - var(--wall));
       }
+      /*
+       * By thumb every cell, the buttons, the panel's slots, the hotbar's and the chips, is the
+       * Ledger's leather framed by one opaque wall on whole device pixels, which a neighbour overlaps
+       * exactly, so two cells share one wall. A cell held, lit, hot or chosen stands over its
+       * neighbours, its gold frame whole. The page's script sets --dp, one device pixel, as the
+       * screen's density changes; --bt is the words' texel, on whole device pixels too
+       */
       body.touch {
-        --cluster: 212px;
+        /* The buttons' size, as the settings say, and the cluster's cells, the strokes and Jump big, the row over them low */
+        --s: 1;
+        --big: round(calc(80px * var(--s)), var(--dp, 1px));
+        --low: round(calc(64px * var(--s)), var(--dp, 1px));
+        --wall: round(2px, var(--dp, 1px));
+        --wall-ink: #0d0906;
+        --bt: round(down, calc(1.5px * var(--s)), var(--dp, 1px));
+        --bevel: inset 0 var(--wall) 0 #5b412c, inset 0 calc(var(--wall) * -1) 0 #24180f;
+        --pressed: inset 0 var(--wall) 0 #24180f, inset 0 calc(var(--wall) * -1) 0 #5b412c;
       }
-      /* In flight Up and Down stand as a pair by the edge, the tool's two strokes beside them */
-      body.touch:has(#touch.flying) {
-        --cluster: 282px;
+      body.touch :is(#touch, #hotbar, #corner) {
+        --plate: rgb(60 42 29 / 0.82);
+        --glow: #f0c75e;
+      }
+      body.touch :is(#touch button, #panel .slot, #tab, #esc, .cube, .tile) {
+        border: var(--wall) solid var(--wall-ink);
+      }
+      body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #tab:active, #esc:active, .cube.chosen, .tile.chosen) {
+        z-index: 1;
+        border-color: var(--glow);
       }
       /* Left-handed: the buttons by the left thumb, mirrored */
       #touch.lefty {
@@ -976,7 +1217,7 @@
       #touch[hidden] {
         display: none;
       }
-      /* The part of the screen clear of the island and the home bar, which the stick and the wheel keep to */
+      /* The part of the screen clear of the island and the home bar, which the stick keeps to */
       #safe {
         position: absolute;
         inset: var(--top) var(--right) var(--bottom) var(--left);
@@ -1018,7 +1259,7 @@
         display: none;
       }
       /* The plate, after the buttons' and the chips' resets */
-      :is(#touch button, #wheel .wedge, #tab, #esc, #pace) {
+      :is(#touch button, #panel .slot, #tab, #esc, #pace) {
         box-sizing: border-box;
         border: 2px solid var(--rim);
         background: var(--plate);
@@ -1035,8 +1276,8 @@
       body.touch :is(#tab, #esc, #pace) > * {
         filter: var(--ink-1);
       }
-      /* A button or a wheel slot: its picture over its word */
-      :is(#touch button, #wheel .wedge) {
+      /* A button or a panel slot: its picture over its word */
+      :is(#touch button, #panel .slot) {
         box-sizing: border-box;
         width: var(--tile);
         height: var(--tile);
@@ -1044,72 +1285,80 @@
         grid-template-rows: auto auto;
         place-content: center;
         justify-items: center;
-        gap: 7px;
       }
-      :is(#touch button, #wheel .wedge) i[data-i] {
+      :is(#touch button, #panel .slot) i[data-i] {
         width: calc(28px * var(--s));
         height: calc(28px * var(--s));
       }
-      :is(#touch button, #wheel .wedge, #wheel) :is(i[data-i], span, b) {
-        filter: var(--ink-1);
+      body.touch :is(#touch button, #panel .slot, #tab, #esc) {
+        color: #f4ead7;
+        font: calc(var(--bt) * 10) / calc(var(--bt) * 10) 'Bracken Cut', monospace;
+        -webkit-font-smoothing: none;
+        gap: calc(var(--bt) * 3);
       }
-      :is(#touch button, #wheel .wedge) span {
-        font-size: 13px;
-        line-height: 1;
+      body.touch :is(#touch button, #panel .slot, #tab, #esc) :is(span, i[data-i]) {
+        filter: none;
+        font-size: inherit;
+        line-height: inherit;
       }
-      #touch button.held {
-        background: rgb(255 255 255 / 0.22);
-        box-shadow: var(--pressed);
+      body.touch :is(#touch button, #panel .slot, #tab, #esc) i[data-i] {
+        color: #e2cda6;
       }
-      #touch button.moment {
-        border-color: var(--glow);
+      body.touch :is(#touch button.moment, #panel .slot.lit) :is(span, i[data-i]) {
         color: var(--glow);
       }
-      #touch [data-b='jump'] {
+      body.touch #touch button.held {
+        z-index: 2;
+        background: #5b412c;
+        box-shadow: var(--pressed);
+      }
+      /* The cluster */
+      #touch :is([data-b='jump'], [data-b='dig'], [data-b='place']) {
+        width: var(--big);
+        height: var(--big);
+        bottom: var(--sb);
+      }
+      #touch :is([data-b='up'], [data-b='down'], [data-b='more']) {
+        width: var(--big);
+        height: var(--low);
+        bottom: var(--over);
+      }
+      #touch :is([data-b='up'], [data-b='down'], [data-b='more']) i[data-i] {
+        width: calc(22px * var(--s));
+        height: calc(22px * var(--s));
+      }
+      #touch :is([data-b='jump'], [data-b='up']) {
         inset-inline-end: var(--sr);
-        bottom: var(--sb);
       }
-      #touch [data-b='dig'] {
+      #touch :is([data-b='dig'], [data-b='down']) {
         inset-inline-end: calc(var(--sr) + var(--step));
-        bottom: var(--sb);
       }
-      #touch [data-b='place'] {
-        inset-inline-end: calc(var(--sr) + var(--step) * 2);
-        bottom: var(--sb);
-      }
-      #touch [data-b='down'] {
-        inset-inline-end: calc(var(--sr) + var(--step));
-        bottom: var(--sb);
-      }
-      #touch.flying [data-b='dig'] {
+      #touch :is([data-b='place'], [data-b='more']) {
         inset-inline-end: calc(var(--sr) + var(--step) * 2);
       }
-      #touch.flying [data-b='place'] {
-        inset-inline-end: calc(var(--sr) + var(--step) * 3);
+      /* The hint over the cluster, clear of the hotbar on the top edge */
+      body.touch #cue {
+        top: auto;
+        bottom: calc(var(--eb) + var(--big) + var(--low) + 10px);
       }
-      #touch [data-b='wheel'] {
-        inset-inline-end: var(--sr);
-        bottom: calc(var(--sb) + var(--tile) + var(--g));
-      }
-      /* The wheel spreads its slots over the whole layer, each where the script sets it */
-      #wheel {
+      /* More's panel spreads its slots over the whole layer, each where the script sets it */
+      #panel {
         position: absolute;
         inset: 0;
         pointer-events: none;
       }
-      #wheel[hidden] {
+      #panel[hidden] {
         display: none;
       }
-      /* While the wheel is open it stands alone over the world */
-      body:has(#wheel:not([hidden])) :is(#corner, #sky, #cue, #trail, #label, #hotbar) {
+      /* While the panel is open it stands alone over the world */
+      body:has(#panel:not([hidden])) :is(#corner, #sky, #cue, #told, #trail, #label, #hotbar, #crosshair) {
         visibility: hidden;
       }
-      #wheel .wedge {
+      #panel .slot {
         position: absolute;
-        translate: -50% -50%;
       }
       /* Not tried yet: a glowing pixel in the slot's corner */
-      #wheel .wedge.untried::after {
+      #panel .slot.untried::after {
         content: '';
         position: absolute;
         top: 6px;
@@ -1120,24 +1369,36 @@
         box-shadow: 0 0 0 1px #000;
       }
       /* A slot that does nothing now, dim; its words say why */
-      #wheel .wedge.off :is(i[data-i], span) {
+      #panel .slot.off :is(i[data-i], span) {
         opacity: 0.35;
       }
-      #wheel .wedge.hot {
+      body.touch #panel .slot.hot {
         background: var(--glow);
         box-shadow: var(--pressed);
-        color: #241a06;
       }
-      #wheel .wedge.hot :is(i[data-i], span) {
-        filter: none;
+      body.touch #panel .slot.hot :is(span, i[data-i]) {
+        color: #2a2018;
       }
-      #wheel b {
+      /* A number between a pair's halves, sunk into the leather */
+      body.touch #panel .slot.value {
+        background: rgb(36 24 15 / 0.9);
+        box-shadow: none;
+      }
+      #panel b {
         position: absolute;
-        translate: -50% -100%;
-        font-size: 14px;
-        font-weight: normal;
-        color: var(--glow);
+        font: calc(var(--bt) * 10) / calc(var(--bt) * 10) 'Bracken Cut', monospace;
+        -webkit-font-smoothing: none;
+        color: #f4ead7;
+        filter: var(--ink-1);
         white-space: nowrap;
+      }
+      /* Bare, for a recording: nothing over the picture, the thumbs' cells unseen where they stand and still taking their thumbs; More and its panel gone */
+      #hud.bare > :not(#touch, #turn),
+      #hud.bare #touch :is(#stick, #panel, [data-b='more']) {
+        display: none;
+      }
+      #hud.bare #touch button {
+        opacity: 0;
       }
       /* Above the thumbs' layer, which covers the screen to take the stick and the look */
       body.touch :is(#hotbar, #corner) {
@@ -1150,7 +1411,8 @@
         z-index: 30;
         display: none;
         place-items: center;
-        font-size: 20px;
+        --ft: 2px;
+        font-size: calc(var(--ft) * 10);
         background: #000c;
       }
       @media (orientation: portrait) {
@@ -1161,11 +1423,6 @@
       }
 
       /* The loading screen: Harbour light's cover, its words in Bracken Cut, a texel (--t) a glyph pixel */
-      @font-face {
-        font-family: 'Bracken Cut';
-        src: url('/bracken-cut.woff') format('woff');
-        font-display: block;
-      }
       body.loading #hud {
         visibility: hidden;
       }
@@ -1183,18 +1440,39 @@
         text-shadow: var(--outline);
         filter: none;
       }
+      /* On the cover's axis at its foot, one line as under the book, only as wide as its words and logo */
       #loading > .credit {
-        right: calc(var(--t) * 12 + round(up, var(--right), var(--t)));
+        left: 0;
+        right: 0;
+        width: fit-content;
+        margin-inline: auto;
         bottom: calc(var(--t) * 12 + round(up, var(--bottom), var(--t)));
         opacity: 0.8;
         pointer-events: auto;
       }
+      /* Inline on the words' line, whatever the cover does with its art's images */
       #loading > .credit img {
+        display: inline;
         margin-left: calc(var(--t) * 3);
       }
-      /* Why the world loads again, at the top of a cover that comes back after a lost device */
-      #loading > .again {
+      /* The name over the island, the wordmark in Future with the cover's outline */
+      #loading > .name {
+        position: absolute;
         top: calc(var(--t) * 12 + round(up, var(--top), var(--t)));
+        left: 0;
+        right: 0;
+        --size: min(calc(var(--t) * 26), 8vh, 9vw);
+        height: var(--size);
+        margin: 0;
+        font: var(--size) / var(--size) Future, sans-serif;
+        letter-spacing: 0.12em;
+        text-align: center;
+        text-transform: uppercase;
+        text-shadow: var(--outline), 0 calc(var(--t) * 2) #29312980;
+      }
+      /* Why the world loads again, at the top of a cover that comes back after a lost device, under the name */
+      #loading > .again {
+        top: calc(var(--t) * 44 + round(up, var(--top), var(--t)));
         left: calc(var(--t) * 12 + round(up, var(--left), var(--t)));
         right: calc(var(--t) * 12 + round(up, var(--right), var(--t)));
         text-align: center;
@@ -1241,7 +1519,7 @@
     </style>
   </head>
   <body class="loading">
-    <canvas aria-label="Miplands, a world of blocks"></canvas>
+    <canvas></canvas>
     <div id="hud">
       <p id="readout" hidden></p>
       <div id="crosshair" aria-hidden="true"></div>
@@ -1253,8 +1531,9 @@
       <p id="label" class="ink"></p>
       <div id="hotbar" class="ink"></div>
       <div id="corner">
-        <button id="esc" type="button" aria-controls="book"><b class="key desk">Esc</b><i class="thumb" data-i="gear"></i><span class="word">options</span></button>
-        <button id="tab" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span class="word">help</span></button>
+        <button id="esc" type="button" aria-controls="book"><b class="key desk">Esc</b><i class="thumb" data-i="gear"></i><span class="word">Options</span></button>
+        <button id="tab" type="button" aria-expanded="false" aria-controls="book"><b class="key desk">H</b><i data-i="book"></i><span class="word">Help</span></button>
+        <b id="dev" class="key ink" hidden title="Developer switch on: ?dev=0 turns it off">DEV</b>
         <div id="pace" hidden aria-label="flight speed"><b class="key desk">-</b><span class="track"></span><b class="key desk">=</b><span class="value"></span></div>
       </div>
       <div id="touch" hidden>
@@ -1262,10 +1541,11 @@
         <div id="stick" hidden><i></i></div>
         <button type="button" data-b="jump"><i data-i="jump"></i><span>Jump</span></button>
         <button type="button" data-b="down" hidden><i data-i="dive"></i><span>Down</span></button>
+        <button type="button" data-b="up" hidden><i data-i="fly"></i><span>Up</span></button>
         <button type="button" data-b="dig"><i data-i="dig"></i><span>Dig</span></button>
         <button type="button" data-b="place"><i data-i="place"></i><span>Place</span></button>
-        <button type="button" data-b="wheel"><i data-i="more"></i><span>More</span></button>
-        <div id="wheel" hidden><b></b></div>
+        <button type="button" data-b="more"><i data-i="more"></i><span>More</span></button>
+        <div id="panel" hidden><b></b></div>
       </div>
       <section id="book" hidden aria-label="What you can do, and the settings"></section>
       <p id="turn" class="ink">Turn the phone sideways</p>

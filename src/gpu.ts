@@ -1,7 +1,7 @@
 /**
  * The game's device session and its GPU devices, each watched from its creation: its pipeline
- * compiles are recorded, paced on a phone's GPU, one at a time with `?compile=serial` and listed
- * over the loading screen with `?compile=debug`. A lost device builds the world again on a new
+ * compiles are recorded, paced on a phone's GPU, one at a time with `?dev&compile=serial` and listed
+ * over the loading screen with `?dev&compile=debug`. A lost device builds the world again on a new
  * one in the page, as `machine.ts` allows; a loss past that, or anything else that fails, stops on
  * a message that names the compiles still pending, the adapter, the browser and what the game was
  * doing, so one screenshot tells where it stopped.
@@ -10,9 +10,11 @@
  * the page holds once, the wrapped pass encoders and the pacer's wake, is taken by the first and
  * kept; importing this file reads, writes and listens to nothing.
  */
+import { NAME } from './name.ts';
 import { tgpu, type TgpuRoot } from 'typegpu';
 import { type Event, NEGOTIATING, RECOVERIES, type State, transition } from './machine.ts';
 import { graphicsChosen, holds, loadDefaultGraphics, required } from './reach.ts';
+import { dev, flag } from './dev.ts';
 import { isGpuLoss } from './rows.ts';
 import * as screen from './stop.ts';
 import { featuresOf, off } from './suspects.ts';
@@ -20,7 +22,7 @@ import { tally, type Tally } from './tally.ts';
 
 /** Phones' GPUs, as Chrome names their vendors and architectures: Adreno, Mali, Xclipse and PowerVR. */
 const PHONE_GPU = /^(qualcomm|arm|samsung|img-tec|imagination|mediatek)$|adreno|mali|valhall|bifrost|xclipse|powervr/i;
-/** With compiles pending and none settled for this long, the list shows even without `?compile=debug`. */
+/** With compiles pending and none settled for this long, the list shows even without `?compile=debug`, or the cover says the load is slow. */
 const STALLED = 25_000;
 /** How many frames apart the GPU's progress is checked. */
 const CHECKED = 30;
@@ -117,7 +119,7 @@ function inFlight(asked: string | null, phone: boolean) {
 /** Takes what the page holds once, the first time a session begins. */
 function install(): Page {
   if (page) return page;
-  const asked = new URLSearchParams(location.search).get('compile');
+  const asked = flag('compile');
   const phone = /Android/i.test(navigator.userAgent);
   const taken: Page = { asked, serial: asked === 'serial', debug: asked === 'debug' || asked === 'serial', phone, inFlight: inFlight(asked, phone), waiting: [] };
   page = taken;
@@ -283,9 +285,10 @@ export interface Hosted {
 }
 /** Builds a generation's world on `root`. */
 export type Build = (root: TgpuRoot, generation: Generation) => Hosted | Promise<Hosted>;
-/** What the page shows as the session moves: the cover again while the world is built again, and the stop. */
+/** What the page shows as the session moves: the cover again while the world is built again, a line while compiles stall, and the stop. */
 export interface Cover {
   recovering(): void;
+  stalled?(): void;
   stopped(): void;
 }
 
@@ -347,7 +350,7 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
         if (reason !== 'destroyed') fail(new Error(`The GPU device was lost: ${message}`));
       });
       if (taken.debug) show(session);
-      else stalled(session);
+      else stalled(session, cover);
       alive.hosting = Promise.resolve(build(root, generation));
       await alive.hosting;
     } catch (error) {
@@ -415,13 +418,17 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
   };
 }
 
-/** Lists the compiles once they have been pending with none settled for `STALLED`, unless the session settles first. */
-function stalled(session: Diagnostics) {
+/**
+ * Once compiles have been pending with none settled for `STALLED`, unless the session settles
+ * first, lists them under the developer switch, or else has the cover say the load is slow.
+ */
+function stalled(session: Diagnostics, cover: Cover) {
   setTimeout(function check() {
     if (session !== current || session.stopped || session.ready || screen.showing()) return;
     const now = performance.now();
-    if (session.pending.size > 0 && now - session.moved > STALLED) show(session);
-    else setTimeout(check, 1000);
+    if (session.pending.size === 0 || now - session.moved <= STALLED) return void setTimeout(check, 1000);
+    if (dev()) show(session);
+    else cover.stalled?.();
   }, 1000);
 }
 
@@ -434,22 +441,24 @@ function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostic
   if (stopped.why === 'error') {
     const message = stopped.error instanceof Error ? stopped.error.message : String(stopped.error);
     const failed = session?.failed.flatMap(({ label, message }) => [`${label} failed:`, ...errorLines(message)]) ?? [];
-    return screen.say('Miplands stopped.', [...(failed.length ? failed : errorLines(message)), ...record], [reload, ...(stopped.phase === 'warming' ? defaults : [])]);
+    const warming = stopped.phase === 'warming' ? defaults : [];
+    return screen.say(`${NAME} stopped.`, `Something went wrong. Reload to try again${warming.length ? ', or load with the default graphics' : ''}.`, [...(failed.length ? failed : errorLines(message)), ...record], [reload, ...warming]);
   }
   if (stopped.why === 'lost') {
-    const { phase } = stopped.signature;
+    const warming = stopped.signature.phase === 'warming';
     return screen.say(
-      phase === 'warming' ? 'The graphics device stopped while building the world.' : 'The graphics device stopped.',
+      warming ? 'The graphics stopped while building the world.' : 'The graphics stopped.',
+      warming && defaults.length ? 'Reload to try again, or load with the default graphics.' : 'Reload to carry on. If it keeps happening, choose a lower Quality in Options.',
       [
         stopped.repeated ? 'It stopped at the same point as the time before.' : `It stopped ${RECOVERIES + 1} times since the page loaded.`,
-        'If it stops again, open the address with ?compile=serial and send a screenshot.',
+        'Testing? Open the address with ?dev&compile=serial and send a screenshot of these details.',
         ...record,
       ],
-      [reload, ...(phase === 'warming' ? defaults : [])],
+      [reload, ...(warming ? defaults : [])],
     );
   }
-  if (stopped.why === 'short') return screen.say('Miplands cannot load again here.', [stopped.message, navigator.userAgent], [reload]);
-  if (stopped.why === 'no adapter') return screen.say('The graphics device is gone.', ['The browser offers no WebGPU adapter now.', navigator.userAgent], [reload]);
+  if (stopped.why === 'short') return screen.say(`${NAME} cannot load again here.`, stopped.message, [navigator.userAgent], [reload]);
+  if (stopped.why === 'no adapter') return screen.say('The graphics are gone.', 'The browser offers no graphics device now. Reload to try again.', [navigator.userAgent], [reload]);
 }
 
 /**
