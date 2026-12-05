@@ -1,9 +1,9 @@
-import * as blocksOf from '../src/blocks.ts';
-import type { Shape } from '../src/blocks.ts';
-import type { Land, Tick } from '../src/brushes.ts';
-import * as ghostOf from '../src/ghost.ts';
+import * as blocksOf from '../src/world/blocks.ts';
+import type { Shape } from '../src/world/blocks.ts';
+import type { Land, Tick } from '../src/tools/brushes.ts';
+import * as ghostOf from '../src/tools/ghost.ts';
 import { d } from 'typegpu';
-import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
+import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
 
 /**
  * A small world for the brushes' tests: a volume at the origin over rolling land with a terrace

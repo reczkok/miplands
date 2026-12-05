@@ -1,8 +1,8 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { stampIndex, type Shape } from '../src/blocks.ts';
-import { Mode, SIDE, tileKey } from '../src/bricks.ts';
-import { Kind, VOLUME, woody } from '../src/cells.ts';
-import * as pools from '../src/pools.ts';
+import { stampIndex, type Shape } from '../src/world/blocks.ts';
+import { Mode, SIDE, tileKey } from '../src/world/bricks.ts';
+import { Kind, VOLUME, woody } from '../src/world/cells.ts';
+import * as pools from '../src/water/pools.ts';
 import { landed } from './shoot.ts';
 
 function box(x: number, y: number, z: number, width: number, height: number, kind: number, mode: number): Shape {
@@ -18,12 +18,12 @@ function box(x: number, y: number, z: number, width: number, height: number, kin
 it('bounds GPU-derived intervals across adjacent tiles and successive edits', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  const { terrain, blocks } = loam;
+  const { scene } = shot;
+  const { terrain, blocks } = scene;
   const [eyeX, eyeY, eyeZ] = [-20, 255, -4004];
-  loam.holdAt([eyeX!, eyeY!, eyeZ!]);
+  scene.holdAt([eyeX!, eyeY!, eyeZ!]);
   await shot.run(22);
-  loam.freezeWater();
+  scene.freezeWater();
 
   let seed = 95917;
   const next = (n: number) => {
@@ -63,11 +63,11 @@ it('bounds GPU-derived intervals across adjacent tiles and successive edits', as
       const kind = [Kind.air, Kind.stone, Kind.wood][next(3)]!;
       shapes.push(box(x + next(17) - 8, ground + next(37) - 14, z + next(17) - 8, 1 + next(3), 1 + next(3), kind, mode));
     }
-    loam.blocks.stamp(shapes);
+    scene.blocks.stamp(shapes);
     await shot.run(7);
-    expect(loam.blocks.working).toBe(false);
+    expect(scene.blocks.working).toBe(false);
     const resident = (await terrain.pools.read()).words;
-    const living = (await loam.fluid.cells.read()).columns;
+    const living = (await scene.fluid.cells.read()).columns;
     for (const [tx, tz] of tiles) {
       const tile = blocks.bricks.tile(tx, tz);
       const slot = terrain.claimedOf(tx, tz);

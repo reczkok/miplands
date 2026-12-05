@@ -2,9 +2,9 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { d } from 'typegpu';
 import { it } from 'vitest';
-import { VOLUME } from '../src/cells.ts';
-import { edgeOf } from '../src/edges.ts';
-import { SPAWN } from '../src/scene.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import { edgeOf } from '../src/water/edges.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { handOverBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -22,21 +22,21 @@ it('shoots the hand-over as a basin fills past a step', async () => {
   const dir = `${OUT}/${LABEL}/`;
   mkdirSync(dir, { recursive: true });
   const shot = await stage(WIDTH, HEIGHT, { upscale: 1, smooth: process.env.SMOOTH === '1', seeded: true });
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  loam.day.hour = 12;
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  scene.day.hour = 12;
   const [sx, , sz] = SPAWN.position;
   player.toggleFlying();
   player.position.splice(0, 3, sx, 120, sz);
   for (let n = 0; n < 300 && !(blocks.ready && blocks.ground(Math.floor(sx), Math.floor(sz)) > 0); n++) await shot.run(1);
-  const bench = handOverBench(blocks, loam.fluid, Math.floor(sx) - 7, Math.floor(sz) - 30);
+  const bench = handOverBench(blocks, scene.fluid, Math.floor(sx) - 7, Math.floor(sz) - 30);
   const stand = () => {
     player.velocity.fill(0);
     player.face(0, -0.35);
     player.position.splice(0, 3, bench.upper[0] + 0.5, bench.floor + 6, bench.lower[1] + 9);
   };
   const tops = async () => {
-    const { columns } = await loam.fluid.cells.read();
+    const { columns } = await scene.fluid.cells.read();
     return [bench.upper, bench.lower].map(([x, z]) => {
       const cell = columns[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!;
       return [blocks.ground(x, z), blocks.ground(x, z) + cell.water] as const;
@@ -57,7 +57,7 @@ it('shoots the hand-over as a basin fills past a step', async () => {
       frame += EVERY;
       const [upper, lower] = await tops();
       const edge = edgeOf(d.vec2f(...upper!), d.vec2f(...lower!));
-      lines.push([frame, upper![1].toFixed(3), lower![1].toFixed(3), (upper![0] - lower![1]).toFixed(3), edge.kind, edge.foot.toFixed(3), edge.joined.toFixed(3), loam.stats().falls.listed].join(' '));
+      lines.push([frame, upper![1].toFixed(3), lower![1].toFixed(3), (upper![0] - lower![1]).toFixed(3), edge.kind, edge.foot.toFixed(3), edge.joined.toFixed(3), scene.stats().falls.listed].join(' '));
       const png = new PNG({ width: WIDTH, height: HEIGHT });
       png.data.set(await shot.pixels());
       writeFileSync(`${dir}${String(k).padStart(3, '0')}.png`, PNG.sync.write(png));

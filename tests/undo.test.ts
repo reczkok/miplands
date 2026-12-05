@@ -1,10 +1,10 @@
 import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import type { Blocks } from '../src/blocks.ts';
-import * as brushesOf from '../src/brushes.ts';
-import { CELLS, placeOf, SIDE, type Source } from '../src/bricks.ts';
-import { Kind } from '../src/cells.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import type { Blocks } from '../src/world/blocks.ts';
+import * as brushesOf from '../src/tools/brushes.ts';
+import { CELLS, placeOf, SIDE, type Source } from '../src/world/bricks.ts';
+import { Kind } from '../src/world/cells.ts';
 import { faceNear, landOf, worldBlocks } from './brushworld.ts';
 import { mound } from './mound.ts';
 

@@ -3,8 +3,8 @@ import { frames } from '@typegpu/kit';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d } from 'typegpu';
 import { expect, it } from 'vitest';
-import { answerOf, create, settledOf, State } from '../src/basin.ts';
-import { Kind, VOLUME } from '../src/cells.ts';
+import { answerOf, create, settledOf, State } from '../src/tools/basin.ts';
+import { Kind, VOLUME } from '../src/world/cells.ts';
 import { landed } from './shoot.ts';
 
 const WIDTH = 256;
@@ -115,8 +115,8 @@ it('finds a sealed basin past 16,384, records all its sheets in frame one, and f
 it('starts a fill in a live 136 × 136 room', async () => {
   const shot = await landed(160, 90);
   try {
-    const { loam } = shot;
-    const { player, blocks, brushes } = loam;
+    const { scene } = shot;
+    const { player, blocks, brushes } = scene;
     if (!player.flying) player.toggleFlying();
     const [x0, , z0] = blocks.corner;
     const ox = x0 + VOLUME / 2;
@@ -126,8 +126,8 @@ it('starts a fill in a live 136 × 136 room', async () => {
     for (let z = oz - r - 1; z <= oz + r; z++) for (let x = ox - r - 1; x <= ox + r; x++) ground = Math.max(ground, blocks.top(x, z) ?? blocks.ground(x, z));
     const floor = ground + 4;
     for (let z = oz - r - 1; z <= oz + r; z++) for (let x = ox - r - 1; x <= ox + r; x++) {
-      loam.put(x, floor - 1, z, Kind.stone);
-      if (x === ox - r - 1 || x === ox + r || z === oz - r - 1 || z === oz + r) for (let y = floor; y < floor + 4; y++) loam.put(x, y, z, Kind.stone);
+      scene.put(x, floor - 1, z, Kind.stone);
+      if (x === ox - r - 1 || x === ox + r || z === oz - r - 1 || z === oz + r) for (let y = floor; y < floor + 4; y++) scene.put(x, y, z, Kind.stone);
     }
     player.position.splice(0, 3, ox + 0.5, floor + 5.5, oz + 0.5);
     player.velocity.fill(0);

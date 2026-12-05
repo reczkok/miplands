@@ -1,5 +1,5 @@
 import { it } from 'vitest';
-import { SPAWN } from '../src/scene.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { tallBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -17,9 +17,9 @@ const SPEED = 30;
 it('shoots the tall fall as its column comes back into the window', async () => {
   const shot = await stage(960, 540, { upscale: 1, smooth: false, seeded: true });
   try {
-    const { loam } = shot;
-    const { player, blocks } = loam;
-    loam.day.hour = 12;
+    const { scene } = shot;
+    const { player, blocks } = scene;
+    scene.day.hour = 12;
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
@@ -36,7 +36,7 @@ it('shoots the tall fall as its column comes back into the window', async () => 
       player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
       player.position.splice(0, 3, ...eye);
     };
-    loam.fluid.pour(bench.pour[0], bench.pour[2], { water: 4, reach: 1.5, seconds: 1e6, y: bench.pour[1] });
+    scene.fluid.pour(bench.pour[0], bench.pour[2], { water: 4, reach: 1.5, seconds: 1e6, y: bench.pour[1] });
     standAt(NEAR);
     for (let n = 0; n < 20; n++) {
       standAt(NEAR);

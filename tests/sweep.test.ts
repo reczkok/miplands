@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import * as playerOf from '../src/player.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 const { RADIUS } = playerOf;
 

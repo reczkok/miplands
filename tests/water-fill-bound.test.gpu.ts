@@ -1,8 +1,8 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { type EditDraft, stampIndex, type Shape } from '../src/blocks.ts';
-import { create as makeBricks, Mode, ruleOf, SIDE, tileKey } from '../src/bricks.ts';
-import { Kind } from '../src/cells.ts';
-import { recordIn } from '../src/pools.ts';
+import { type EditDraft, stampIndex, type Shape } from '../src/world/blocks.ts';
+import { create as makeBricks, Mode, ruleOf, SIDE, tileKey } from '../src/world/bricks.ts';
+import { Kind } from '../src/world/cells.ts';
+import { recordIn } from '../src/water/pools.ts';
 import { landed } from './shoot.ts';
 
 function sphere(x: number, y: number, z: number, radius: number) {
@@ -43,15 +43,15 @@ function sphere(x: number, y: number, z: number, radius: number) {
 it('admits a radius-48 stone Fill using known plain and forest voxel kinds', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  const { blocks, terrain } = loam;
-  loam.freezeWater();
+  const { scene } = shot;
+  const { blocks, terrain } = scene;
+  scene.freezeWater();
 
   for (const [label, cx, seedY, cz] of [['plain', 4104, 246, -2040], ['forest', -20, 255, -4004]] as const) {
-    loam.holdAt([cx, seedY, cz]);
+    scene.holdAt([cx, seedY, cz]);
     await shot.run(22);
     const y = blocks.ground(cx, cz) + 35;
-    loam.holdAt([cx, y + 10, cz]);
+    scene.holdAt([cx, y + 10, cz]);
     await shot.run(20);
     const { shape, draft } = sphere(cx, y, cz, 48);
     const result = await terrain.water.reserveEdit(draft);

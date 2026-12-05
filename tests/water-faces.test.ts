@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import * as fluid from '../src/fluid.ts';
-import { AWAKE } from '../src/terrain.ts';
+import * as fluid from '../src/water/fluid.ts';
+import { AWAKE } from '../src/terrain/terrain.ts';
 
 it('encodes face kinds separately from their awake indices', () => {
   expect(fluid).toHaveProperty('FACE');

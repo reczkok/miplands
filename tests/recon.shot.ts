@@ -3,14 +3,14 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { constants, PerformanceObserver, type PerformanceEntry } from 'node:perf_hooks';
 import { instrument, type GpuCommand } from '@typegpu/kit/debug/recording';
 import { it, onTestFinished } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import { SEA } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import { SEA } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
 import { PNG } from 'pngjs';
 import { globals } from 'webgpu';
 import { paceDawnPolls, place, stage } from './shoot.ts';
-import { VIEWS } from '../src/views.ts';
+import { VIEWS } from '../src/app/views.ts';
 
 /**
  * The ledger's benches, each run at every world scale WORLDS lists, in percent, in one process, so
@@ -88,7 +88,7 @@ function ownTimes(passes: GpuCommand[], floor: bigint) {
   });
 }
 
-/** The Loam module and line that began a pass: the first frame in `src/` on the stack. */
+/** The Miplands module and line that began a pass: the first frame in `src/` on the stack. */
 function siteOf() {
   const [prepare, limit] = [Error.prepareStackTrace, Error.stackTraceLimit];
   Error.stackTraceLimit = 24;
@@ -178,17 +178,17 @@ function observeGc() {
   };
 }
 
-const landOf = (shot: Shot, x: number, z: number) => shot.loam.terrain.landAt(Math.floor(x), Math.floor(z)) ?? 0;
+const landOf = (shot: Shot, x: number, z: number) => shot.scene.terrain.landAt(Math.floor(x), Math.floor(z)) ?? 0;
 
 function pin(shot: Shot, eye: readonly number[]) {
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   player.velocity.fill(0);
   player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]!), eye[2]!);
 }
 
 function look(shot: Shot, eye: readonly number[], target: readonly number[]) {
   const [dx, dy, dz] = [eye[0]! - target[0]!, eye[1]! - target[1]!, eye[2]! - target[2]!];
-  shot.loam.player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
+  shot.scene.player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
 }
 
 async function standAt(shot: Shot, eye: readonly number[], target: readonly number[], seconds = 3) {
@@ -197,7 +197,7 @@ async function standAt(shot: Shot, eye: readonly number[], target: readonly numb
     pin(shot, eye);
     await shot.run(1);
   }
-  shot.loam.settle();
+  shot.scene.settle();
   for (let n = 0; n < 60; n++) {
     pin(shot, eye);
     await shot.run(1);
@@ -206,7 +206,7 @@ async function standAt(shot: Shot, eye: readonly number[], target: readonly numb
 
 /** Where a pond's bank is lowest just past it: its first bank column along the way out, as waterbench's breach. */
 function breachOf(shot: Shot) {
-  const ground = (x: number, z: number) => shot.loam.blocks.ground(Math.floor(x), Math.floor(z));
+  const ground = (x: number, z: number) => shot.scene.blocks.ground(Math.floor(x), Math.floor(z));
   let best = { at: [0, 0] as [number, number], out: [0, 0] as [number, number], low: Infinity };
   for (let k = 0; k < 64; k++) {
     const angle = (k / 64) * Math.PI * 2;
@@ -319,8 +319,8 @@ it('records the reconstruction benches at each world scale', async () => {
 
   /** A straight flight at `path.speed`, `path.lift` over the land ahead. */
   async function fly(shot: Shot, path: typeof CRUISE | typeof TOP) {
-    const { player } = shot.loam;
-    const ground = (x: number, z: number) => shot.loam.terrain.heightAt(x, z) ?? 0;
+    const { player } = shot.scene;
+    const ground = (x: number, z: number) => shot.scene.terrain.heightAt(x, z) ?? 0;
     const { from, towards: to, speed, seconds, lift, pitch } = path;
     const length = Math.hypot(to[0] - from[0], to[1] - from[1]);
     const [dx, dz] = [(to[0] - from[0]) / length, (to[1] - from[1]) / length];
@@ -348,8 +348,8 @@ it('records the reconstruction benches at each world scale', async () => {
   }
 
   async function dive(shot: Shot) {
-    const { player } = shot.loam;
-    const ground = (x: number, z: number) => shot.loam.terrain.heightAt(x, z) ?? 0;
+    const { player } = shot.scene;
+    const ground = (x: number, z: number) => shot.scene.terrain.heightAt(x, z) ?? 0;
     const { at: [x0, z0], height, down, on, level, lift, seconds } = DIVE;
     const yaw = Math.PI;
     await place(shot, { name: 'dive', hour: 16.5, at: [x0, z0], lift: height, yaw, pitch: -1.1 });
@@ -374,11 +374,11 @@ it('records the reconstruction benches at each world scale', async () => {
 
   /** A big charge thrown straight down onto `target` from 45 cells over it, the eye held at `eye`; `seconds` at 30 frames a second from the throw. */
   async function charge(shot: Shot, eye: readonly number[], target: readonly number[], seen: readonly number[], seconds: number) {
-    const { loam } = shot;
+    const { scene } = shot;
     const before = await sample(shot, BEFORE, () => pin(shot, eye), 1 / 30);
     pin(shot, [target[0]!, target[1]! + 45, target[2]!]);
-    loam.player.face(loam.player.yaw, -Math.PI / 2 + 0.01);
-    loam.use('big');
+    scene.player.face(scene.player.yaw, -Math.PI / 2 + 0.01);
+    scene.use('big');
     pin(shot, eye);
     look(shot, eye, seen);
     return { before, after: await sample(shot, seconds * 30, () => pin(shot, eye), 1 / 30) };
@@ -403,7 +403,7 @@ it('records the reconstruction benches at each world scale', async () => {
       shot?.destroy();
       shot = undefined;
     }
-    shot?.loam.setWorld(world / 100);
+    shot?.scene.setWorld(world / 100);
     benchNow = bench;
     stillOf = `${out}/${label}-w${w}-${preset}${clouds ? '' : '-noclouds'}-${bench}`;
     if (bench === 'spawn') {
@@ -416,12 +416,12 @@ it('records the reconstruction benches at each world scale', async () => {
       if (process.env.PARTS === '1') {
         const mainOf = (taken: Sample[]) => taken.reduce((sum, x) => sum + x.passes!.reduce((own, pass, n) => own + ((pass.label ?? '').endsWith(' main') ? x.own![n]! : 0), 0), 0) / taken.length;
         const rows = [`${label} ${revision} ${preset}${clouds ? '' : ' no-clouds'} spawn main ${mainOf(held).toFixed(3)}; without`];
-        for (const part of s.loam.parts) {
-          s.loam.omitPart(part);
+        for (const part of s.scene.parts) {
+          s.scene.omitPart(part);
           await s.run(30);
           rows.push(`${part} ${mainOf(await sample(s, 90)).toFixed(3)}`);
         }
-        s.loam.omitPart();
+        s.scene.omitPart();
         appendFileSync(`${out}/ledger.txt`, `${rows.join(', ')}\n`);
         process.stderr.write(`${rows.join(', ')}\n`);
       }
@@ -431,41 +431,41 @@ it('records the reconstruction benches at each world scale', async () => {
     } else if (bench === 'glide') {
       const s = shot ?? (await fresh());
       await place(s, VIEWS.find((view) => view.name === 'glide')!);
-      report(bench, await sample(s, GLIDE.seconds * 60, () => s.loam.player.turn(GLIDE.turn, 0)));
+      report(bench, await sample(s, GLIDE.seconds * 60, () => s.scene.player.turn(GLIDE.turn, 0)));
     } else if (bench === 'grove') {
       const s = shot ?? (await fresh());
       await place(s, { name: 'grove', hour: 14, at: GROVE.at, lift: GROVE.lift, yaw: GROVE.yaw, pitch: GROVE.pitch });
-      const eye = [...s.loam.player.eye];
+      const eye = [...s.scene.player.eye];
       const [rx, rz] = [Math.cos(GROVE.yaw), -Math.sin(GROVE.yaw)];
       report(bench, await sample(s, GROVE.seconds * 60, (n) => {
         const t = (n / 60) * GROVE.speed;
         pin(s, [eye[0]! + rx * t, eye[1]!, eye[2]! + rz * t]);
-        s.loam.player.face(GROVE.yaw, GROVE.pitch);
+        s.scene.player.face(GROVE.yaw, GROVE.pitch);
       }));
     } else if (bench === 'dive') {
       report(bench, await dive(shot ?? (await fresh())));
     } else if (bench === 'charge') {
       const s = shot ?? (await fresh());
-      s.loam.freezeHour();
+      s.scene.freezeHour();
       const [bx, , bz] = SPAWN.position.map(Math.floor) as [number, number, number];
       const [fx, , fz] = facing(SPAWN.yaw, 0);
       await place(s, { name: 'charge', hour: 16.5, at: [bx - fx! * CHARGE.away, bz - fz! * CHARGE.away], lift: CHARGE.lift, yaw: SPAWN.yaw, pitch: 0 });
       const ground = landOf(s, bx, bz);
-      const eye = s.loam.player.eye;
+      const eye = s.scene.player.eye;
       const { before, after } = await charge(s, eye, [bx + 0.5, ground + 1, bz + 0.5], [bx + 0.5, ground + CHARGE.looks / 8, bz + 0.5], CHARGE.seconds);
       const median = at(sortedOf(before.map((x) => x.gpu!)), 0.5);
       report(bench, after, `, calm before ${median.toFixed(2)}`);
-      s.loam.freezeHour();
+      s.scene.freezeHour();
     } else if (bench === 'lake') {
       const s = await fresh();
       await place(s, { name: 'lake', hour: 12, at: [TARN.at[0], TARN.at[1]], height: TARN.surface + 30, yaw: 0, pitch: -0.3 });
-      s.loam.freezeHour();
+      s.scene.freezeHour();
       const { at: bank, out } = breachOf(s);
       const y = landOf(s, bank[0], bank[1]);
       const eye = [bank[0] + out[0] * 26 - out[1] * 18, TARN.surface + 14, bank[1] + out[1] * 26 + out[0] * 18];
       await standAt(s, eye, [bank[0], TARN.surface, bank[1]]);
       const before = await sample(s, BEFORE, () => pin(s, eye));
-      s.loam.blast([Math.floor(bank[0]) + 0.5, y, Math.floor(bank[1]) + 0.5], 8);
+      s.scene.blast([Math.floor(bank[0]) + 0.5, y, Math.floor(bank[1]) + 0.5], 8);
       const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
       report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
       s.destroy();
@@ -476,8 +476,8 @@ it('records the reconstruction benches at each world scale', async () => {
       const ahead = facing(SPAWN.yaw, 0);
       const way = [ahead[0]!, ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!)) as [number, number];
       await place(s, { name: 'sea', hour: 12, at: [hx, hz], height: 70, yaw: 0, pitch: -0.3 });
-      s.loam.freezeHour();
-      const groundAt = (along: number) => s.loam.blocks.ground(Math.floor(hx + way[0] * along), Math.floor(hz + way[1] * along));
+      s.scene.freezeHour();
+      const groundAt = (along: number) => s.scene.blocks.ground(Math.floor(hx + way[0] * along), Math.floor(hz + way[1] * along));
       let shore = 0;
       while (shore < 200 && groundAt(shore) >= SEA) shore++;
       const spot = [hx + way[0] * (shore + 8), hz + way[1] * (shore + 8)] as const;
@@ -485,7 +485,7 @@ it('records the reconstruction benches at each world scale', async () => {
       const eye = [spot[0] - way[0] * 24 - way[1] * 6, SEA + 12, spot[1] - way[1] * 24 + way[0] * 6];
       await standAt(s, eye, [spot[0] + way[0] * 60, SEA, spot[1] + way[1] * 60]);
       const before = await sample(s, BEFORE, () => pin(s, eye));
-      s.loam.blocks.stamp(blastsOf.crater([Math.floor(spot[0]) + 0.5, y, Math.floor(spot[1]) + 0.5], 48, 1, blastsOf.HEAVY));
+      s.scene.blocks.stamp(blastsOf.crater([Math.floor(spot[0]) + 0.5, y, Math.floor(spot[1]) + 0.5], 48, 1, blastsOf.HEAVY));
       const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
       report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
       s.destroy();

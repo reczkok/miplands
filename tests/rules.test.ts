@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import * as blocksOf from '../src/blocks.ts';
-import { applied, compose, Mode, ruleOf } from '../src/bricks.ts';
-import { BEDROCK, Kind, SEA, STOREYS, VOLUME, woody } from '../src/cells.ts';
-import * as playerOf from '../src/player.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import * as blocksOf from '../src/world/blocks.ts';
+import { applied, compose, Mode, ruleOf } from '../src/world/bricks.ts';
+import { BEDROCK, Kind, SEA, STOREYS, VOLUME, woody } from '../src/world/cells.ts';
+import * as playerOf from '../src/sim/player.ts';
 import { mound } from './mound.ts';
 
 /** A field of soil under `floor` with `walls` on it and a sea up to `sea`, open to edits. */

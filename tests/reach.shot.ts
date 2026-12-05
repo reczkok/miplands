@@ -1,8 +1,8 @@
 import { appendFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { QUALITY } from '../src/scene.ts';
-import { facing } from '../src/player.ts';
-import type { View } from '../src/views.ts';
+import { QUALITY } from '../src/app/scene.ts';
+import { facing } from '../src/sim/player.ts';
+import type { View } from '../src/app/views.ts';
 import { changeOf, outputPath, place, savePng, stage } from './shoot.ts';
 
 /**
@@ -27,7 +27,7 @@ const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.len
 it.runIf(process.env.TIME === '1')('times the grass reach', { timeout: 1_800_000 }, async () => {
   const tag = process.env.TAG ?? 'now';
   const shot = await stage(2560, 1440, { ...QUALITY.high, seeded: false });
-  const { loam } = shot;
+  const { scene } = shot;
   const queued = async () => {
     const times: number[] = [];
     for (let n = 0; n < SAMPLES; n++) times.push((await shot.timed())[1]);
@@ -35,13 +35,13 @@ it.runIf(process.env.TIME === '1')('times the grass reach', { timeout: 1_800_000
   };
   for (const pose of POSES.filter(({ name }) => !ONLY || ONLY.includes(name))) {
     await place(shot, pose);
-    if (!loam.frozen.hour) loam.freezeHour();
+    if (!scene.frozen.hour) scene.freezeHour();
     await shot.run(120);
     const whole = await queued();
-    loam.omitPart('detail');
+    scene.omitPart('detail');
     await shot.run(30);
     const without = await queued();
-    loam.omitPart();
+    scene.omitPart();
     appendFileSync(outputPath('reach/cost.txt'), `${tag} view ${process.env.VIEW ?? 1} ${pose.name}: frame ${whole.toFixed(2)} ms, without detail ${without.toFixed(2)}, detail ${(whole - without).toFixed(2)}\n`);
   }
   shot.destroy();
@@ -51,7 +51,7 @@ it.runIf(process.env.POP === '1')('pops no blades as the eye crosses a cell', { 
   const tag = process.env.TAG ?? 'now';
   const [w, h] = [2560, 1440];
   const shot = await stage(w, h, { ...QUALITY.high, seeded: true });
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   for (const pose of POSES.filter(({ name }) => !ONLY || ONLY.includes(name))) {
     await place(shot, pose);
     const [x, y] = [Math.floor(player.position[0] / 2) * 2 + Number(process.env.FROM ?? 1.98), player.position[1]];
@@ -75,7 +75,7 @@ it.skipIf(process.env.TIME === '1' || process.env.POP === '1')('shoots the grass
   const tag = process.env.TAG ?? 'now';
   const [w, h] = [2560, 1440];
   const shot = await stage(w, h, { ...QUALITY.high, seeded: true });
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   for (const pose of POSES.filter(({ name }) => !ONLY || ONLY.includes(name))) {
     await place(shot, pose);
     await shot.run(30);

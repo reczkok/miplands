@@ -3,9 +3,9 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { constants, PerformanceObserver, type PerformanceEntry } from 'node:perf_hooks';
 import { instrument, type GpuCommand } from '@typegpu/kit/debug/recording';
 import { it, onTestFinished } from 'vitest';
-import { VIEW, WATER } from '../src/reach.ts';
-import { QUALITY } from '../src/scene.ts';
-import { towards } from '../src/sky.ts';
+import { VIEW, WATER } from '../src/app/reach.ts';
+import { QUALITY } from '../src/app/scene.ts';
+import { towards } from '../src/render/sky.ts';
 import { outputPath, paceDawnPolls, place, stage } from './shoot.ts';
 
 /**
@@ -138,12 +138,12 @@ it('records frame cost along flights and held views', async () => {
   paceDawnPolls();
   const gc = observeGc();
   const shot = await stage(2560, 1440, { ...quality, seeded: false });
-  const { loam } = shot;
-  const { player } = loam;
+  const { scene } = shot;
+  const { player } = scene;
   const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: new URL('..', import.meta.url), encoding: 'utf8' }).trim();
   const ledger = new URL('../shots/benchcost.txt', import.meta.url);
   const detail: string[] = [`${new Date().toISOString()} ${revision} ${label} ${preset} water ${WATER}× view ${VIEW}×${timer ? ', every pass timed' : ''}`];
-  const ground = (x: number, z: number) => loam.terrain.heightAt(x, z) ?? 0;
+  const ground = (x: number, z: number) => scene.terrain.heightAt(x, z) ?? 0;
   const eyeAt = (x: number, eye: number, z: number) => player.position.splice(0, 3, x, eye - player.eyeHeight, z);
 
   let minors = 0;
@@ -219,13 +219,13 @@ it('records frame cost along flights and held views', async () => {
     const mainOf = (taken: Sample[]) => taken.reduce((sum, s) => sum + s.passes!.reduce((own, pass, n) => own + (nameOf(pass) === 'main' ? s.own![n]! : 0), 0), 0) / taken.length;
     const whole = mainOf(samples);
     const rows = [`  main ${whole.toFixed(2)} ms a frame; without each part:`];
-    for (const part of loam.parts) {
-      loam.omitPart(part);
+    for (const part of scene.parts) {
+      scene.omitPart(part);
       await shot.run(30);
       const without = mainOf(await sample(HELD_SAMPLES / 2));
       rows.push(`    ${part}: ${without.toFixed(2)} (${(without - whole).toFixed(2)})`);
     }
-    loam.omitPart();
+    scene.omitPart();
     detail.push(...rows);
   }
 
@@ -280,11 +280,11 @@ it('records frame cost along flights and held views', async () => {
             return (slice.reduce((sum, s) => sum + s.passes!.reduce((own, pass, n) => own + (nameOf(pass) === 'main' ? s.own![n]! : 0), 0), 0) / slice.length).toFixed(2);
           }).join(' ');
         detail.push(`  main each second: ${mainEach(samples)}`);
-        for (const part of loam.parts) {
-          loam.omitPart(part);
+        for (const part of scene.parts) {
+          scene.omitPart(part);
           detail.push(`    without ${part}: ${mainEach(await flown())}`);
         }
-        loam.omitPart();
+        scene.omitPart();
       }
       continue;
     }

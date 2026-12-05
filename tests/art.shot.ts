@@ -1,9 +1,9 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { PNG } from 'pngjs';
-import { unpackBracken } from '../src/bracken.ts';
-import { cubePixels, KINDS, lightOf, WIDE, TALL } from '../src/cubes.ts';
-import { QUALITY } from '../src/scene.ts';
+import { unpackBracken } from '../src/render/bracken.ts';
+import { cubePixels, KINDS, lightOf, WIDE, TALL } from '../src/app/cubes.ts';
+import { QUALITY } from '../src/app/scene.ts';
 import { compose } from './art-stage.ts';
 import { outputPath, savePng, stage } from './shoot.ts';
 
@@ -34,7 +34,7 @@ it.runIf(!!process.env.ART_VIEW)('photographs the block art', async () => {
       return;
     }
     const path = outputPath(`${prefix}-${Math.round(scale * 100)}.rgba`);
-    const { position } = shot.loam.player;
+    const { position } = shot.scene.player;
     const x = position[0];
     for (let i = 0; i < 48; i++) {
       position[0] = x + i * 0.025;

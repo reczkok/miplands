@@ -1,8 +1,8 @@
 import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
-import { create as makeBricks, Mode, ruleOf, SIDE, tileKey } from '../src/bricks.ts';
-import { Kind } from '../src/cells.ts';
-import { create, POOLS } from '../src/pools.ts';
+import { create as makeBricks, Mode, ruleOf, SIDE, tileKey } from '../src/world/bricks.ts';
+import { Kind } from '../src/world/cells.ts';
+import { create, POOLS } from '../src/water/pools.ts';
 
 it('charges a whole draft at once and cancels before any publication', async () => {
   const { root } = recordingRoot();

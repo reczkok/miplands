@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { QUALITY } from '../src/scene.ts';
+import { Kind } from '../src/world/cells.ts';
+import { QUALITY } from '../src/app/scene.ts';
 import { landed } from './shoot.ts';
 
 /**
@@ -17,10 +17,10 @@ const PAD = Number(process.env.PAD ?? 60);
 
 it('times brush feedback under load', async () => {
   const shot = await landed(2560, 1440, { ...QUALITY.max });
-  const { loam } = shot;
-  const { player, brushes, blocks } = loam;
+  const { scene } = shot;
+  const { player, brushes, blocks } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.freezeHour();
+  scene.freezeHour();
   const [x, z] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   const ground = blocks.holds(x, z) ? blocks.ground(x, z) : (blocks.top(x, z) ?? 0);
   const eye = [x + 0.5, ground + 40, z + 40.5];
@@ -69,12 +69,12 @@ it('times brush feedback under load', async () => {
   const durations: number[] = [];
   const load = () => {
     if (LOAD !== 'busy') return;
-    if (frames % 900 === 0) loam.setOffBig([x + 90.5, ground, z + 0.5]);
-    if (frames % 600 === 0) for (const [dx, dz] of [[-6, -10], [6, -10], [0, -16]]) loam.fluid.pour(x + dx, z + dz, { water: 6, reach: 3, seconds: 20 });
+    if (frames % 900 === 0) scene.setOffBig([x + 90.5, ground, z + 0.5]);
+    if (frames % 600 === 0) for (const [dx, dz] of [[-6, -10], [6, -10], [0, -16]]) scene.fluid.pour(x + dx, z + dz, { water: 6, reach: 3, seconds: 20 });
     if (frames % 40 === 20) {
       const turn = ++blasts * 2.4;
       const [bx, bz] = [x + Math.round(Math.cos(turn) * 40), z + Math.round(Math.sin(turn) * 40)];
-      loam.blast([bx + 0.5, blocks.holds(bx, bz) ? blocks.ground(bx, bz) : ground, bz + 0.5], 4);
+      scene.blast([bx + 0.5, blocks.holds(bx, bz) ? blocks.ground(bx, bz) : ground, bz + 0.5], 4);
     }
   };
   /** One frame as the game runs it, `each` given the seconds since the last; padded under `slow`. */

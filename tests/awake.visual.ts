@@ -1,11 +1,11 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import { LEVEL, SEA, VOLUME } from '../src/cells.ts';
-import { APART, FADE, FADING, QUARTERED } from '../src/faces.ts';
-import { facing } from '../src/player.ts';
-import { FAR, FOV, nearFor, SPAWN } from '../src/scene.ts';
-import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import { LEVEL, SEA, VOLUME } from '../src/world/cells.ts';
+import { APART, FADE, FADING, QUARTERED } from '../src/render/faces.ts';
+import { facing } from '../src/sim/player.ts';
+import { FAR, FOV, nearFor, SPAWN } from '../src/app/scene.ts';
+import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain/terrain.ts';
 import { outputPath, depthsOf, savePng, stage } from './shoot.ts';
 
 const NOTES = outputPath('awake.txt');
@@ -31,8 +31,8 @@ const AHEAD = facing(SPAWN.yaw, 0);
 const along = (distance: number) => [HX + AHEAD[0]! * distance, HZ + AHEAD[2]! * distance] as const;
 
 async function groundAt(shot: Shot, [x, z]: readonly [number, number]) {
-  for (let n = 0; n < 300 && shot.loam.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
-  return shot.loam.terrain.landAt(x, z)!;
+  for (let n = 0; n < 300 && shot.scene.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
+  return shot.scene.terrain.landAt(x, z)!;
 }
 
 /** Whether the waterline holds water at each of its pixels. */
@@ -62,16 +62,16 @@ async function linesOf(root: Shot['root'], texture: GPUTexture) {
  * it holds none within one of its cells either.
  */
 async function judge(shot: Shot, side: 'finer' | 'coarser') {
-  const { loam, root } = shot;
-  const { terrain } = loam;
-  const depth = root.unwrap(loam.screen.textures.depth)!;
-  const lineTexture = root.unwrap(loam.screen.textures.waterline)!;
-  const nearestTexture = root.unwrap(loam.screen.textures.nearest)!;
+  const { scene, root } = shot;
+  const { terrain } = scene;
+  const depth = root.unwrap(scene.screen.textures.depth)!;
+  const lineTexture = root.unwrap(scene.screen.textures.waterline)!;
+  const nearestTexture = root.unwrap(scene.screen.textures.nearest)!;
   const [depths, nearests, lines, maps, pixels] = await Promise.all([depthsOf(root, depth), depthsOf(root, nearestTexture), linesOf(root, lineTexture), terrain.maps.read(), shot.pixels()]);
   const waters = maps.slice(WATERS);
-  const eye = loam.player.eye;
+  const eye = scene.player.eye;
   const near = nearFor(eye[1]! - (terrain.heightAt(eye[0]!, eye[2]!) ?? eye[1]!));
-  const ahead = facing(loam.player.yaw, loam.player.pitch);
+  const ahead = facing(scene.player.yaw, scene.player.pitch);
   const across = Math.hypot(ahead[0], ahead[2]);
   const right = [-ahead[2] / across, 0, ahead[0] / across];
   const up = [-ahead[0] * ahead[1], across * across, -ahead[2] * ahead[1]].map((v) => v / across);
@@ -174,38 +174,38 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
  */
 async function watch(name: string, distance: number, circling: boolean) {
   const shot = await stage(WIDTH, HEIGHT);
-  const { loam } = shot;
-  loam.player.toggleFlying();
-  loam.player.position.splice(0, 3, ...along(0), 120);
-  for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
+  const { scene } = shot;
+  scene.player.toggleFlying();
+  scene.player.position.splice(0, 3, ...along(0), 120);
+  for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
   let shore: readonly [number, number] | undefined;
   for (let n = 4; !shore && n < 120; n++) if ((await groundAt(shot, along(n))) < SEA) shore = along(n);
   const lift = distance / 4;
   /** Stands the eye `distance` back from the shore, turned `angle` about it from the spawn's view, looking at it. */
   const place = (angle: number) => {
     const turned = facing(SPAWN.yaw + angle, 0);
-    loam.player.position.splice(0, 3, shore![0] - turned[0]! * distance, SEA + lift, shore![1] - turned[2]! * distance);
-    loam.player.face(SPAWN.yaw + angle, -Math.atan2(lift, distance));
+    scene.player.position.splice(0, 3, shore![0] - turned[0]! * distance, SEA + lift, shore![1] - turned[2]! * distance);
+    scene.player.face(SPAWN.yaw + angle, -Math.atan2(lift, distance));
   };
   place(0);
   await shot.run(2);
-  for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
+  for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
   // The scene sets the player on the ground in the frame after the land arrives
   await shot.run(2);
   place(0);
-  loam.day.hour = 12;
+  scene.day.hour = 12;
   await shot.run(270);
-  loam.blocks.stamp(blastsOf.crater([shore![0], await groundAt(shot, shore!), shore![1]], 48, 1, blastsOf.HEAVY));
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  scene.blocks.stamp(blastsOf.crater([shore![0], await groundAt(shot, shore!), shore![1]], 48, 1, blastsOf.HEAVY));
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   const counts: string[] = [];
   let [holes, wide, worst] = [0, 0, 0];
   for (let second = 0.5; second <= 60; second += 0.5) {
     place(circling ? (second / 60) * Math.PI * 2 : 0);
-    loam.day.hour = 12;
+    scene.day.hour = 12;
     await shot.run(28);
     const found = { holes: 0, coarsened: 0, wide: 0, samples: [] as string[], marked: new Uint8Array() };
     for (const side of ['finer', 'coarser'] as const) {
-      loam.showBands(side);
+      scene.showBands(side);
       await shot.run(1);
       const judged = await judge(shot, side);
       found.holes += judged.holes;
@@ -214,7 +214,7 @@ async function watch(name: string, distance: number, circling: boolean) {
       found.samples.push(...judged.samples);
       if (judged.holes + judged.wide >= found.holes + found.wide - judged.holes - judged.wide) found.marked = judged.marked;
     }
-    loam.showBands();
+    scene.showBands();
     counts.push(`${found.holes}/${found.coarsened}/${found.wide}`);
     if (found.holes + found.wide > holes + wide || second === 0.5) {
       if (found.samples.length) note(`${name} ${second} s:\n${found.samples.join('\n')}`);
@@ -224,8 +224,8 @@ async function watch(name: string, distance: number, circling: boolean) {
     holes = Math.max(holes, found.holes);
     wide = Math.max(wide, found.wide);
   }
-  const p = loam.fluid.pooled;
-  const { lost } = await loam.sea.runs();
+  const p = scene.fluid.pooled;
+  const { lost } = await scene.sea.runs();
   note(`${name} holes/coarsened/wide each half second: ${counts.join(' ')}`);
   note(`${name}: most holes ${holes}, most wide coarsened ${wide}${holes + wide ? ` (worst at ${worst} s)` : ''}; runs lost ${lost}; awake ${p.awake}, woken ${p.woken}, slept ${p.slept}, waiting ${p.waiting}`);
   await shot.shoot(`awake-${name}-60s`);

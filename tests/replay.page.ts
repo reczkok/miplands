@@ -1,4 +1,4 @@
-import type { Session } from '../src/session.ts';
+import type { Session } from '../src/app/session.ts';
 import { replay } from './replay.ts';
 
 // Replays a session on the page, loaded with `?debug` and the session's own query: the host's
@@ -8,7 +8,7 @@ import { replay } from './replay.ts';
 export async function start(file: string, at: number[], sink: string, tag: string) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const w = window as any;
-  const stage = w.loam;
+  const stage = w.miplands;
   const { root, loop, surface } = stage;
   const session = (await (await fetch(file)).json()) as Session;
   const canvas = document.querySelector('canvas')!;
@@ -30,7 +30,7 @@ export async function start(file: string, at: number[], sink: string, tag: strin
   surface.pause();
   let seconds = loop.seconds as number;
   const driver = {
-    loam: stage.scene,
+    scene: stage.scene,
     async run(dt: number) {
       loop.run(seconds);
       if (due.length) {

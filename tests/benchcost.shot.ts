@@ -4,8 +4,8 @@ import { constants, performance, PerformanceObserver, type PerformanceEntry } fr
 import { setImmediate } from 'node:timers/promises';
 import { getHeapSpaceStatistics } from 'node:v8';
 import { it, onTestFinished } from 'vitest';
-import { QUALITY } from '../src/scene.ts';
-import { towards } from '../src/sky.ts';
+import { QUALITY } from '../src/app/scene.ts';
+import { towards } from '../src/render/sky.ts';
 import { outputPath, paceDawnPolls, place, stage, withoutOf } from './shoot.ts';
 
 /**
@@ -133,8 +133,8 @@ it('records frame and queue-completion wall time', async () => {
   for (const view of views) {
     await place(shot, { ...view, wait: 3 });
     // The sun held where it stands, so the shadows' layers stay drawn
-    if (!shot.loam.frozen.hour) shot.loam.freezeHour();
-    const { player } = shot.loam;
+    if (!shot.scene.frozen.hour) shot.scene.freezeHour();
+    const { player } = shot.scene;
     if ('fly' in view) {
       // One pace up with the fast key held: ten times flight's speed
       player.keys.add('KeyW');
@@ -168,9 +168,9 @@ it('records frame and queue-completion wall time', async () => {
     const spread = `p10 ${sorted[36]!.toFixed(2)}, p90 ${sorted[324]!.toFixed(2)}, p99 ${p99.toFixed(2)}, max ${max.toFixed(2)}`;
     appendFileSync(ledger, `${label} ${view.name}: ${record}, gpu ${queued} (${spread}, eye ${eye}${speed})\n`);
 
-    const { width, height } = shot.loam.screen.regions.depth;
+    const { width, height } = shot.scene.screen.regions.depth;
     appendFileSync(out,
-      `${view.name}: draw ${width}x${height}, hour ${shot.loam.day.hour.toFixed(2)}, eye ${eye}, yaw ${player.yaw.toFixed(2)}, pitch ${player.pitch.toFixed(2)}${speed}\n` +
+      `${view.name}: draw ${width}x${height}, hour ${shot.scene.day.hour.toFixed(2)}, eye ${eye}, yaw ${player.yaw.toFixed(2)}, pitch ${player.pitch.toFixed(2)}${speed}\n` +
       `  ${record}, queue-completion wall time ${queued} (${spread})\n`,
     );
     if (gc) {

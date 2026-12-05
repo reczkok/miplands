@@ -1,9 +1,9 @@
 import { d, std, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
-import { Edge, edgeOf } from '../src/edges.ts';
-import { flightOf, groundFallsIn, reachesIn } from '../src/falls.ts';
-import { WET } from '../src/fluid.ts';
-import { SPAWN } from '../src/scene.ts';
+import { Edge, edgeOf } from '../src/water/edges.ts';
+import { flightOf, groundFallsIn, reachesIn } from '../src/water/falls.ts';
+import { WET } from '../src/water/fluid.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { cascadeBench, cornersBench, diagonalBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -18,8 +18,8 @@ const WAYS = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(1, 0), d.vec2i(-1, 0), d
 it('meets the quads of water over uneven steps at one height on their shared edges', async () => {
   const shot = await stage(320, 180, { upscale: 1, smooth: false, seeded: true });
   try {
-    const { loam, root } = shot;
-    const { player, blocks, fluid } = loam;
+    const { scene, root } = shot;
+    const { player, blocks, fluid } = scene;
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
@@ -37,11 +37,11 @@ it('meets the quads of water over uneven steps at one height on their shared edg
         if (id.x >= d.u32(box.x) || id.y >= d.u32(box.y)) return;
         const column = origin.$ + d.vec2i(id.xy);
         const here = fluid.columnAt(column);
-        if (here.x < 0 || here.y <= WET || here.z > 0) return;
+        if (here.x < 0 || here.y <= WET) return;
         for (let s = 0; s < 2; s++) {
           const side = SIDES.$[s];
           const there = fluid.columnAt(column + d.vec2i(side));
-          if (there.x < 0 || there.y <= WET || there.z > 0) continue;
+          if (there.x < 0 || there.y <= WET) continue;
           if (edgeOf(d.vec2f(here.x, here.x + here.y), d.vec2f(there.x, there.x + there.y)).kind !== Edge.submerged) continue;
           std.atomicAdd(counts.$[0], 1);
           let gap = d.f32(0);
@@ -74,8 +74,8 @@ it('meets the quads of water over uneven steps at one height on their shared edg
 it('meets the falls down a diagonal stair at their lips', async () => {
   const shot = await stage(320, 180, { upscale: 1, smooth: false, seeded: true });
   try {
-    const { loam, root } = shot;
-    const { player, blocks, fluid } = loam;
+    const { scene, root } = shot;
+    const { player, blocks, fluid } = scene;
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
@@ -93,11 +93,11 @@ it('meets the falls down a diagonal stair at their lips', async () => {
         if (id.x >= d.u32(box.x) || id.y >= d.u32(box.y)) return;
         const column = origin.$ + d.vec2i(id.xy);
         const here = fluid.columnAt(column);
-        if (here.x < 0 || here.y <= WET || here.z > 0) return;
+        if (here.x < 0 || here.y <= WET) return;
         for (let w = 0; w < 4; w++) {
           const way = WAYS.$[w];
           const there = fluid.columnAt(column + way);
-          if (there.x < 0 || there.z > 0 || here.x + here.y <= there.x + there.y) continue;
+          if (there.x < 0 || here.x + here.y <= there.x + there.y) continue;
           // A side handing over to a submerged one rises part way with the water below, by design
           const side = edgeOf(d.vec2f(here.x, here.x + here.y), d.vec2f(there.x, there.x + there.y));
           if (side.kind !== Edge.open || side.joined > 0) continue;
@@ -107,11 +107,11 @@ it('meets the falls down a diagonal stair at their lips', async () => {
             let lip = d.f32(-1e9);
             for (let n = 0; n < 4; n++) {
               const high = fluid.columnAt(corner - d.vec2i(n & 1, n >> 1));
-              if (high.x < 0 || high.y <= WET || high.z > 0) continue;
+              if (high.x < 0 || high.y <= WET) continue;
               for (let k = 1; k < 3; k++) {
                 const m = n ^ k;
                 const low = fluid.columnAt(corner - d.vec2i(m & 1, m >> 1));
-                if (low.x < 0 || low.z > 0 || low.x + low.y >= high.x + high.y) continue;
+                if (low.x < 0 || low.x + low.y >= high.x + high.y) continue;
                 if (edgeOf(d.vec2f(high.x, high.x + high.y), d.vec2f(low.x, low.x + low.y)).kind === Edge.open) lip = std.max(lip, high.x + high.y);
               }
             }
@@ -142,8 +142,8 @@ it('meets the falls down a diagonal stair at their lips', async () => {
 it('lands each fall of a full-strength cascade on the next tread', async () => {
   const shot = await stage(320, 180, { upscale: 1, smooth: false, seeded: true });
   try {
-    const { loam, root } = shot;
-    const { player, blocks, fluid } = loam;
+    const { scene, root } = shot;
+    const { player, blocks, fluid } = scene;
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
@@ -175,7 +175,7 @@ it('lands each fall of a full-strength cascade on the next tread', async () => {
           const flies = flightOf(fall.z, fall.x, fall.y, cascade, reachOf(column, side, fall.y));
           const lands = fluid.columnAt(column + way * d.i32(std.max(std.ceil(flies.x * flies.y), 1)));
           const tread = fluid.columnAt(column + way);
-          const under = std.max(tread.x + tread.z + tread.y - (lands.x + lands.z + lands.y), 0);
+          const under = std.max(tread.x + tread.y - (lands.x + lands.y), 0);
           std.atomicAdd(counts.$[0], 1);
           if (under > 0.3) std.atomicAdd(counts.$[1], 1);
           std.atomicMax(counts.$[2], d.u32(std.min(under, 1000) * 1000));

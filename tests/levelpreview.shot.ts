@@ -9,11 +9,11 @@ import { landed } from './shoot.ts';
  */
 it('shows level previews', async () => {
   const shot = await landed(1280, 720);
-  const { loam } = shot;
-  const { player, brushes, blocks } = loam;
+  const { scene } = shot;
+  const { player, brushes, blocks } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.freezeHour();
-  loam.day.hour = 10;
+  scene.freezeHour();
+  scene.day.hour = 10;
   const [sx, sz] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   const groundOf = (x: number, z: number) => blocks.ground(x, z);
   /** The spread of the tops over a square about a column, inside the volume. */

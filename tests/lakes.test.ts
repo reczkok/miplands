@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { tileKey } from '../src/bricks.ts';
-import { create, find, OTHER, outsideOf, SEA_STILL, SURVEYED } from '../src/lakes.ts';
+import { tileKey } from '../src/world/bricks.ts';
+import { create, find, OTHER, outsideOf, SEA_STILL, SURVEYED } from '../src/water/lakes.ts';
 
 it('blends a tile only toward the tiles beside it the reservoir owns and has drawn', () => {
   // Three tiles in a row along x, their beds wholly under the water

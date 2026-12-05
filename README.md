@@ -1,65 +1,83 @@
-# Loam
+# Miplands
 
-Loam is a desktop WebGPU voxel sandbox built with `@typegpu/kit`. Walk, fly or glide through
-woods and mountains, dig and build, and change where water and lava flow.
+Miplands is a browser-based WebGPU voxel sandbox built with [TypeGPU](https://docs.swmansion.com/TypeGPU/) and [`@typegpu/kit`](https://docs.swmansion.com/typegpu-kit/). Walk, swim, fly, or glide across procedural mountains, forests, canyons, and lakes, sculpt the land with blocks, brushes, and charges, and watch finite-volume water flow and carve across levels of detail.
+
+Live demo: [miplands.vercel.app](https://miplands.vercel.app)
+
+## Highlights
+
+- **Clipmap terrain & editable volume:** A seeded GPU world feeds eight 256×256 clipmaps (`2^k` spacing) around an editable 128³ brick-backed volume with incremental scrolling, overhangs, and cross-LOD edit preservation.
+- **Finite-volume GPU water:** Shallow-water flow runs at 1/60 s in the player window and spills into 512 awake 16×16 far tiles backed by a GPU page-allocated interval store, with waterfalls, ripples, caustics, reflections, and underwater shafts.
+- **Procedural trees with carrying wood:** Recipe oaks, jungle giants, palms, and spires share placement between editable near voxels and coarse ring boxes, with baked carrying wood so distant crowns stay supported without floating.
+- **Atmosphere & volumetric clouds:** View-aligned 152-slice volumetric haze and shafts, per-pixel low mist, a drifting high cloud sheet, and GPU-grown heaped voxel clouds rendered via indirect GPU culling.
+- **Single-submission WebGPU frame:** Reversed-Z depth, nearest-depth dithered LOD hand-off, three snapped sun shadow cascades, TAA upscale, Karis-weighted bloom, adaptive exposure, and automatic WebGPU device-loss recovery.
+
+## Quick start
+
+Requires Node.js 22+ and a WebGPU-capable browser (Chrome, Edge, or Safari with WebGPU).
 
 ```sh
 npm ci
 npm run dev
+```
+
+Verify and build:
+
+```sh
 npm run typecheck
 npm test
 npm run build
 ```
 
+## Architecture
+
+`src/` is organized into eight domains with no runtime import cycles:
+
+| Directory | Responsibility |
+| --- | --- |
+| `src/world/` | Seeded terrain & biome generation (`land/`), procedural recipe trees (`recipes/`), voxel block kinds (`cells.ts`), brick edit store (`blocks.ts`, `bricks.ts`), and brush rules |
+| `src/terrain/` | Clipmap & volume streaming (`terrain.ts`, `core/`), GPU edit derivation and bed laying (`editor/`), horizon shading (`horizon.ts`), and sun shadow cascades (`shadow.ts`) |
+| `src/water/` | Finite-volume fluid solver & awake-tile residency (`fluid/`), GPU interval record pools (`pools/`), water surface optics, shoreline & underwater rendering (`water.ts`, `plane.ts`, `surface.ts`, `optics.ts`, `beneath.ts`), waterfalls (`falls.ts`), and caustics |
+| `src/render/` | Face meshing, culling & material shading (`faces/`), volumetric heaped clouds & indirect culler (`clouds/`), high cloud sheet (`sheet.ts`), sky & volumetric air (`sky.ts`), grass, foliage, pebbles, and TAA |
+| `src/effects/` | Particles, blast craters & shockwaves, falling leaves, motes, plumes, mushroom clouds, and sorted smoke |
+| `src/sim/` | Player movement & collision (`player.ts`, `collision.ts`), thermals & wind (`air.ts`), wading stilts, wisps, and birds |
+| `src/tools/` | Sculpting & water brushes (`brushes.ts`, `fill-state.ts`, `level-state.ts`), GPU brush ghost preview (`ghost.ts`), basin solver, and block highlight |
+| `src/app/` | Scene composition (`scene.ts`), gameplay actions (`actions.ts`), WebGPU device lifecycle & recovery (`gpu.ts`), settings, touch & desktop HUD, loading screen, and session recording (`session.ts`) |
+
+See [DESIGN.md](DESIGN.md) for engineering notes on LOD transitions, water simulation, rendering passes, and budgets.
+
 ## Play
 
-Click the picture to take the mouse. Press Esc to release it. H opens the controls and P hides
-the HUD.
+Click the canvas to lock the pointer; press `Esc` to release it. `H` opens the controls and `P` hides the HUD. Touch controls activate automatically on touch devices.
 
 | Input | Action |
 | --- | --- |
-| WASD, Space | Move, jump or swim up. Press Space in a fall to open wings. Dive for speed, climb to spend it and hold Shift to stoop. |
-| F, - and =, Alt | Toggle flight, change its speed or fly faster. In flight, Space rises and Shift descends. |
-| Left click, right click, 1–9, wheel | Dig, place or select a block. |
-| G, B, M | Throw a bomb, plant a bomb or throw a big bomb. |
-| Tab, 1–5, X, R, Z, Shift+Z | Toggle brushes; with brushes on, pick a brush by its number or its tile in the bar, cycle the brush, take the water brush (again: fill), undo or redo a land stroke. A sphere adds the block picked before. Hold a mouse button to paint: the left takes away and the right adds, as with blocks. The wheel or , and . set radius; Shift with them sets strength. By touch, More → Smaller, Bigger and Strength. |
-| T, J, N | Jump to the next lighting preset, hold the hour or stop water. |
-| L, U, V, O | Tint LODs, toggle draw scale or TAA, or start and stop a session recording. |
+| `W A S D`, `Space` | Move, jump, or swim up. Press `Space` while falling to open wings; dive for speed, climb to spend it, and hold `Shift` to stoop. |
+| `F`, `-` / `=`, `Alt` | Toggle flight, adjust flight speed, or boost. In flight, `Space` rises and `Shift` descends. |
+| Left click, right click, `1`–`9`, wheel | Dig, place, or select a block. |
+| `G`, `B`, `M` | Throw a charge, plant a charge, or throw a big charge. |
+| `Tab`, `1`–`5`, `X`, `R`, `Z`, `Shift+Z` | Toggle brushes; pick or cycle brushes, switch to the water brush (again for fill), undo or redo a stroke. Hold left mouse to carve and right mouse to add. Wheel or `,` / `.` sets radius; `Shift` sets strength. |
+| `T`, `J`, `N` | Cycle time-of-day presets, hold the hour, or pause water. |
+| `L`, `U`, `V`, `O` | Tint LODs, toggle draw scale or TAA, or start/stop a session recording (with `?dev`). |
 
-## Checks and captures
+## Tests, captures & developer flags
 
-`npm test` runs the ordinary CPU and Dawn correctness suite. `npm run test:visual` runs the
-opt-in rendered checks. `npm run shots` captures the gallery under `shots/generated/gallery/`.
-`ONLY=forest-edge,stilts-wide` selects gallery views, `WIDTH=1280` sets output size, and
-`SPOTS='x,z,yaw,pitch,lift,hour'` frames a custom view. `SEEDED=1` fixes the harness random
-sequence and terrain budget clock for repeatable captures.
+- `npm test` runs the CPU unit tests and Dawn headless WebGPU correctness suite.
+- `npm run test:visual` runs the opt-in rendered visual regression suite.
+- `npm run shots` captures gallery stills under `shots/generated/gallery/`. Select views with `ONLY=forest-edge,stilts-wide`, set width with `WIDTH=1280`, or frame a custom spot with `SPOTS='x,z,yaw,pitch,lift,hour'`. `SEEDED=1` fixes randomness and terrain budget timing.
 
-Run focused diagnostics with `npx vitest run --project shots tests/fly.shot.ts`. `OUT` for fly,
-grain and crown captures names a subdirectory under `shots/generated/`.
+In the browser, `?dev` enables developer mode (persisted until `?dev=0`), unlocking:
 
-The Dawn bench appends labelled results to the tracked `shots/benchcost.txt` ledger. Add each timing hold’s `gpu-lock stamp` to that ledger.
+- `?stats` — frame and world diagnostics readout (`?wheel` adds wheel/trackpad deltas)
+- `?quality=low|medium|high|max`, `?view=1|1.5|2`, `?water=1|2|4`, `?at=x,y,z,yaw,pitch`
+- `?profile=2560x1440` — opens the GPU debug panel and exposes `window.miplands`, `window.miplandsDebug`, and `window.miplandsTime()`
+- Session replay: `SESSION=/path/to/recording.json AT=2,5 npx vitest run --project shots tests/replay.shot.ts`
 
-## Debug and replay
+## Assets & credits
 
-`?dev` turns on the developer switch, which this browser keeps until `?dev=0`; a DEV chip shows while it is on. Every flag below, the debug keys (`O` record, `[` `]` time speed, `J`, `N`, `U`, `V`, `L`), the compile list and `window.loam` need it, and a flag without it is ignored: `?dev&profile`, `?dev&gpu=lean`, `?dev&at=…`.
+- Block face textures in `art/bracken/` bake into `public/blocks.png` via `python3 tools/art.py`. To regenerate the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py`, and `tools/bracken-props.py` (requires Python, Pillow, and NumPy).
+- Font: Kenney Future Narrow (CC0) from [Kenney Fonts](https://kenney.nl/assets/kenney-fonts).
 
-Use `?stats` for the readout; `window.loam` holds the stage. `?wheel` adds the last wheel event to the readout, read as a mouse or a trackpad, with its raw deltas. Add `?quality=low`, `medium` or
-`max` to choose a graphics preset.
-`?profile=2560x1440` opens the GPU debug panel and exposes `loamTime()`. In Vite dev, run
-`(await import('/tests/perf.page.ts')).bench(window.loam.scene, window.loamDebug)` for the
-page bench. It sets the scene to 1.5× upscale. See `DESIGN.md` for the timing protocol.
+## License
 
-To replay a current O recording offscreen, run
-`SESSION=/absolute/path/recording.json AT=2,5 npx vitest run --project shots tests/replay.shot.ts`.
-For page replay, open the recording's scene query with `dev` on and give
-`(await import('/tests/replay.page.ts')).start` a served recording URL, capture times, a POST sink
-and a tag. Pass an empty capture list for playback alone. The sink is supplied by the caller.
-
-## Assets and history
-
-- The 32×32 block faces in `art/bracken/` bake into `public/blocks.png` with `python3 tools/art.py`. To redraw the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py` and `tools/bracken-props.py` in that order with Python, Pillow and NumPy. `python3 tools/bracken-proofs.py <directory>` writes a native and 4× contact sheet.
-- The CC0 font is Kenney Future Narrow. [Kenney Fonts](https://kenney.nl/assets/kenney-fonts)
-
-The design notes explain the current game. [Current design](DESIGN.md)
-
-The repository log collects one entry per round. [Round log](LOG.md)
+[MIT](LICENSE)

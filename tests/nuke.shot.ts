@@ -1,7 +1,7 @@
 import { it } from 'vitest';
-import { facing } from '../src/player.ts';
-import { SPAWN } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { HOURS } from '../src/render/sky.ts';
 import { place, savePng, stage } from './shoot.ts';
 
 /**
@@ -21,21 +21,21 @@ const VIEWS = {
 async function film(name: string, view: (typeof VIEWS)[keyof typeof VIEWS], hour: number) {
   const shot = await stage(WIDTH, HEIGHT, { aim: false, clouds: true });
   try {
-    const { loam } = shot;
-    loam.freezeHour();
+    const { scene } = shot;
+    scene.freezeHour();
     const [bx, , bz] = SPAWN.position.map(Math.floor) as [number, number, number];
     const [fx, , fz] = facing(SPAWN.yaw, 0);
     const [ex, ez] = [bx - fx * view.away, bz - fz * view.away];
     await place(shot, { name, hour, at: [ex, ez], lift: view.lift, yaw: SPAWN.yaw, pitch: 0 });
-    const { player, blocks } = loam;
+    const { player, blocks } = scene;
     const eye = [...player.position];
     // From the air the volume is held round the burst, so its crater is cut; on the ground it stays
     // round the eye, whose land the near view needs, and the far land under the burst stands in
     if (view.held) {
-      loam.holdAt([bx, 0, bz]);
+      scene.holdAt([bx, 0, bz]);
       for (let n = 0; n < 400 && !(blocks.ready && blocks.holds(bx, bz) && blocks.ground(bx, bz) > 0); n++) await shot.run(1, 1 / 30);
     }
-    const ground = view.held ? blocks.ground(bx, bz) : (loam.terrain.landAt(bx, bz) ?? 0);
+    const ground = view.held ? blocks.ground(bx, bz) : (scene.terrain.landAt(bx, bz) ?? 0);
     const pitch = Math.atan2(ground + view.looks - player.eye[1], view.away);
     const hold = () => {
       player.velocity.fill(0);
@@ -44,7 +44,7 @@ async function film(name: string, view: (typeof VIEWS)[keyof typeof VIEWS], hour
     };
     hold();
     await shot.run(30, 1 / 30);
-    loam.setOffBig([bx + 0.5, ground, bz + 0.5]);
+    scene.setOffBig([bx + 0.5, ground, bz + 0.5]);
     let t = 0;
     for (const time of TIMES) {
       while (t < time - 1e-6) {

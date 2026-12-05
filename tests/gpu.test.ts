@@ -51,14 +51,14 @@ afterEach(() => {
 
 it('reads, writes and listens to nothing as it is imported', async () => {
   const page = spies();
-  await import('../src/gpu.ts');
+  await import('../src/app/gpu.ts');
   const touched = [page.localStorage, page.sessionStorage].flatMap((storage) => Object.values(storage)).filter((spy) => spy.mock.calls.length);
   expect({ touched, listened: page.document.addEventListener.mock.calls.length + page.addEventListener.mock.calls.length, made: page.document.createElement.mock.calls.length }).toEqual({ touched: [], listened: 0, made: 0 });
 });
 
 it('builds the world again on a new device after each loss, twice a page, then stops on the screen', async () => {
   const page = spies();
-  const gpu = await import('../src/gpu.ts');
+  const gpu = await import('../src/app/gpu.ts');
   const devices = [fakeDevice(), fakeDevice(), fakeDevice()];
   page.navigator.gpu.requestAdapter.mockImplementation(async () => adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device));
   const hosted = devices.map(() => ({ destroy: vi.fn(), run: vi.fn(() => Promise.reject(new Error('destroyed'))) }));
@@ -92,10 +92,10 @@ it("lists only the latest session's compiles after each loss, leaving no timer o
   vi.stubGlobal('location', { search: '?dev&compile=debug' });
   vi.stubGlobal('window', {});
   const listed = vi.fn();
-  vi.doMock('../src/stop.ts', () => ({ showing: () => true, list: listed, hide: vi.fn(), say: vi.fn() }));
+  vi.doMock('../src/app/stop.ts', () => ({ showing: () => true, list: listed, hide: vi.fn(), say: vi.fn() }));
   vi.useFakeTimers();
   try {
-    const gpu = await import('../src/gpu.ts');
+    const gpu = await import('../src/app/gpu.ts');
     const devices = [fakeDevice(), fakeDevice(), fakeDevice()];
     page.navigator.gpu.requestAdapter.mockImplementation(async () => adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device));
     const session = gpu.begin(adapterOf(devices[0]!.device), [], (_root, generation) => {
@@ -121,7 +121,7 @@ it("lists only the latest session's compiles after each loss, leaving no timer o
 it('keeps no more compiles pending than `?compile=` lets, however many are asked at once', async () => {
   spies();
   vi.stubGlobal('location', { search: '?dev&compile=2' });
-  const gpu = await import('../src/gpu.ts');
+  const gpu = await import('../src/app/gpu.ts');
   const { device } = fakeDevice();
   let pending = 0;
   let most = 0;
@@ -153,10 +153,10 @@ it('lists the compiles once none has settled for 25 s, not while every compile i
     vi.resetModules();
     spies();
     const listed = vi.fn();
-    vi.doMock('../src/stop.ts', () => ({ showing: () => listed.mock.calls.length > 0, list: listed, hide: vi.fn(), say: vi.fn() }));
+    vi.doMock('../src/app/stop.ts', () => ({ showing: () => listed.mock.calls.length > 0, list: listed, hide: vi.fn(), say: vi.fn() }));
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     try {
-      const gpu = await import('../src/gpu.ts');
+      const gpu = await import('../src/app/gpu.ts');
       const { device } = fakeDevice();
       const made: (() => void)[] = [];
       vi.mocked(device.createRenderPipelineAsync).mockImplementation(() => new Promise((resolve) => made.push(() => resolve({} as GPURenderPipeline))));

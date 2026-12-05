@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answerOf, LEAVE, Mode, ruleOf, tellsTrees } from '../src/bricks.ts';
+import { answerOf, LEAVE, Mode, ruleOf, tellsTrees } from '../src/world/bricks.ts';
 import {
   barky,
   floored,
@@ -15,9 +15,9 @@ import {
   welling,
   withKindInWord,
   woody,
-} from '../src/cells.ts';
-import { faceKindOf, kindShade } from '../src/faces.ts';
-import { crownOf, treeTemplateOf, treeTurnOf, treeWordOf } from '../src/recipes.ts';
+} from '../src/world/cells.ts';
+import { faceKindOf, kindShade } from '../src/render/faces.ts';
+import { crownOf, treeTemplateOf, treeTurnOf, treeWordOf } from '../src/world/recipes.ts';
 
 const KINDS = Object.values(Kind);
 /** A fixed run of words to fill the other fields with. */

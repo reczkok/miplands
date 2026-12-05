@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import { SPAWN } from '../src/scene.ts';
-import { DAY, towards } from '../src/sky.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { DAY, towards } from '../src/render/sky.ts';
 import { place, stage } from './shoot.ts';
 
 /**
@@ -47,19 +47,19 @@ it('runs the day through sunset', async () => {
   for (const name of PICKED) {
     const view = VIEWS[name];
     const shot = await stage(WIDTH, HEIGHT, { seeded: true, clouds: CLOUDS });
-    const { loam } = shot;
+    const { scene } = shot;
     await place(shot, { name, hour: FROM, at: AT, ...view, ...(LIFT === undefined ? {} : { lift: LIFT }) });
-    const eye = [...loam.player.position];
+    const eye = [...scene.player.position];
     const hold = () => {
-      loam.player.velocity.fill(0);
-      loam.player.position.splice(0, 3, ...eye);
-      loam.player.face(view.yaw, view.pitch);
+      scene.player.velocity.fill(0);
+      scene.player.position.splice(0, 3, ...eye);
+      scene.player.face(view.yaw, view.pitch);
     };
-    loam.day.hour = FROM;
+    scene.day.hour = FROM;
     const lines = ['hour,lightY,night,r,g,b,change'];
     const changes: { change: number; hour: number; before: Uint8Array; after: Uint8Array }[] = [];
     let last: Uint8Array | undefined;
-    while (loam.day.hour < TO && loam.day.hour >= FROM - 0.01) {
+    while (scene.day.hour < TO && scene.day.hour >= FROM - 0.01) {
       for (let n = 0; n < EVERY; n++) {
         hold();
         await shot.run(1, 1 / 60);
@@ -75,9 +75,9 @@ it('runs the day through sunset', async () => {
       }
       const count = WIDTH * HEIGHT;
       const mean = change / (count * 3);
-      const hour = loam.day.hour;
+      const hour = scene.day.hour;
       for (const snap of SNAPS) if (hour >= snap && hour - snap < (EVERY * 24) / DAY / 60) save(`${name}-at-${snap.toFixed(2)}.png`, pixels);
-      lines.push([hour.toFixed(4), loam.day.towards.y.toFixed(4), loam.day.night.toFixed(3), ...sum.map((s) => (s / count).toFixed(2)), mean.toFixed(3)].join(','));
+      lines.push([hour.toFixed(4), scene.day.towards.y.toFixed(4), scene.day.night.toFixed(3), ...sum.map((s) => (s / count).toFixed(2)), mean.toFixed(3)].join(','));
       if (last) {
         changes.push({ change: mean, hour, before: last, after: pixels });
         changes.sort((a, b) => b.change - a.change);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DRAFT } from '../src/cells.ts';
-import * as playerOf from '../src/player.ts';
+import { DRAFT } from '../src/world/cells.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 /** A pool with its floor at 10 and its surface `DRAFT` under 20, as the sea's, and a bank `high` cells over 20 east of x 5. */
 function pool(high: number) {

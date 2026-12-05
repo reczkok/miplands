@@ -2,13 +2,13 @@ import { frames } from '@typegpu/kit';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d, tgpu, type TgpuBuffer, type TgpuRoot } from 'typegpu';
 import { expect, it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import * as blocksOf from '../src/blocks.ts';
-import { Mode, SIDE } from '../src/bricks.ts';
-import { HEIGHT_MASK, Kind, STOREYS, VOLUME } from '../src/cells.ts';
-import * as editorOf from '../src/editor.ts';
-import { heightOf, kindOf, shapeBox, treeOf, turnOf } from '../src/land.ts';
-import * as terrainOf from '../src/terrain.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import * as blocksOf from '../src/world/blocks.ts';
+import { Mode, SIDE } from '../src/world/bricks.ts';
+import { HEIGHT_MASK, Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
+import * as editorOf from '../src/terrain/editor.ts';
+import { heightOf, kindOf, shapeBox, treeOf, turnOf } from '../src/world/land.ts';
+import * as terrainOf from '../src/terrain/terrain.ts';
 
 const { LEVELS, MARGIN, SPAN, STEP } = terrainOf;
 

@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { Kind } from '../src/cells.ts';
+import { Kind } from '../src/world/cells.ts';
 import { changeOf, landed } from './shoot.ts';
 
 /**
@@ -12,10 +12,10 @@ import { changeOf, landed } from './shoot.ts';
  */
 it('times how brushes respond', async () => {
   const shot = await landed(640, 360);
-  const { loam } = shot;
-  const { player, brushes, blocks } = loam;
+  const { scene } = shot;
+  const { player, brushes, blocks } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.freezeHour();
+  scene.freezeHour();
   const [sx, sz] = [Math.floor(player.position[0]), Math.floor(player.position[2])];
   const groundOf = (x: number, z: number) => (blocks.holds(x, z) ? blocks.ground(x, z) : (blocks.top(x, z) ?? 0));
   const rows: string[] = [];

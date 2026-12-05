@@ -1,8 +1,8 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import tgpu, { d } from 'typegpu';
-import { tileKey } from '../src/bricks.ts';
-import { SEA } from '../src/cells.ts';
-import { columnAt, heightOf } from '../src/land.ts';
+import { tileKey } from '../src/world/bricks.ts';
+import { SEA } from '../src/world/cells.ts';
+import { columnAt, heightOf } from '../src/world/land.ts';
 
 /** The generator's height and still over a square of `SPAN` columns about the lake, at spacing 1, read on its own device. */
 async function generated(corner: [number, number], SPAN: number) {

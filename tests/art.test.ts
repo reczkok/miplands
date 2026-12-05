@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { expect, it } from 'vitest';
 import manifest from '../art/bracken/faces.json';
-import { brackenFaces, brackenPictures, brackenTiles, brackenWidths, flowerLayer, unpackBracken } from '../src/bracken.ts';
-import { Kind } from '../src/cells.ts';
+import { brackenFaces, brackenPictures, brackenTiles, brackenWidths, flowerLayer, unpackBracken } from '../src/render/bracken.ts';
+import { Kind } from '../src/world/cells.ts';
 
 const read = (path: string) => PNG.sync.read(readFileSync(new URL(path, import.meta.url)));
 

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { HEIGHT_AT, PAGE, POOL_PAGES, REGION_AT, STARTS } from '../src/faces.ts';
+import { Kind } from '../src/world/cells.ts';
+import { HEIGHT_AT, PAGE, POOL_PAGES, REGION_AT, STARTS } from '../src/render/faces.ts';
 import { landed } from './shoot.ts';
 
 type Shot = Awaited<ReturnType<typeof landed>>;
@@ -19,9 +19,9 @@ async function read(shot: Shot, buffer: GPUBuffer, offset: number, size: number)
 
 /** Level 0's faces in the pool over the cells from `x, z` to `x + 8, z + 8`, as `x y z shape` keys. */
 async function tileFaces(shot: Shot, x: number, z: number) {
-  const { loam, root } = shot;
-  const fills = await read(shot, root.unwrap(loam.faces.pages), (1 + POOL_PAGES) * 4, POOL_PAGES * 4);
-  const words = await read(shot, root.unwrap(loam.faces.list), STARTS[1]! * 16, POOL_PAGES * PAGE * 16);
+  const { scene, root } = shot;
+  const fills = await read(shot, root.unwrap(scene.faces.pages), (1 + POOL_PAGES) * 4, POOL_PAGES * 4);
+  const words = await read(shot, root.unwrap(scene.faces.list), STARTS[1]! * 16, POOL_PAGES * PAGE * 16);
   const keys: string[] = [];
   for (const [page, fill] of fills.entries()) {
     for (let k = 0; k < fill; k++) {
@@ -35,24 +35,24 @@ async function tileFaces(shot: Shot, x: number, z: number) {
 
 /** The cells of a whole tile of level 0's map some way east of the player, where its faces list. */
 function tileNear(shot: Shot) {
-  const { loam } = shot;
-  const origin = loam.terrain.origins[0]!;
-  const x = origin.x + Math.ceil((loam.player.position[0]! + 32 - origin.x) / 8) * 8;
-  const z = origin.y + Math.floor((loam.player.position[2]! - origin.y) / 8) * 8;
+  const { scene } = shot;
+  const origin = scene.terrain.origins[0]!;
+  const x = origin.x + Math.ceil((scene.player.position[0]! + 32 - origin.x) / 8) * 8;
+  const z = origin.y + Math.floor((scene.player.position[2]! - origin.y) / 8) * 8;
   return [x, z] as const;
 }
 
 it('lists a tile of more faces than a tile could take before whole, in one pool every ring takes from', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
+  const { scene } = shot;
   const [x, z] = tileNear(shot);
   let top = 0;
-  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) top = Math.max(top, loam.blocks.ground(x + i, z + j));
+  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) top = Math.max(top, scene.blocks.ground(x + i, z + j));
   // Stone in a three-dimensional checkerboard over the tile: every block alone, six faces each
-  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) for (let y = top + 2; y < top + 18; y++) if ((i + j + y) % 2 === 0) loam.put(x + i, y, z + j, Kind.stone);
+  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) for (let y = top + 2; y < top + 18; y++) if ((i + j + y) % 2 === 0) scene.put(x + i, y, z + j, Kind.stone);
   await shot.run(30);
   const faces = await tileFaces(shot, x, z);
-  const { regions, pool, casters } = loam.faces.capacity;
+  const { regions, pool, casters } = scene.faces.capacity;
   shot.destroy();
   expect(faces.length).toBeGreaterThan(32 * PAGE);
   expect(regions.map(({ lost, kept }) => lost + kept)).toEqual(regions.map(() => 0));
@@ -65,24 +65,24 @@ it('lists a tile of more faces than a tile could take before whole, in one pool 
 
 it("keeps a tile's last list when the pool cannot hold its new one, reports the loss, and lists it once there is room", async () => {
   const shot = await landed(320, 180);
-  const { loam, root } = shot;
-  const pages = root.unwrap(loam.faces.pages);
+  const { scene, root } = shot;
+  const pages = root.unwrap(scene.faces.pages);
   const [x, z] = tileNear(shot);
   const [bx, bz] = [x + 3, z + 3];
-  const ground = loam.blocks.ground(bx, bz);
+  const ground = scene.blocks.ground(bx, bz);
   const before = await tileFaces(shot, x, z);
   // The pool left with no free page; no tile gives one back, as nothing scrolls and every tile listing again holds land
   const [free] = await read(shot, pages, 0, 4);
   root.device.queue.writeBuffer(pages, 0, new Int32Array([0]));
-  loam.put(bx, ground + 1, bz, Kind.stone);
+  scene.put(bx, ground + 1, bz, Kind.stone);
   await shot.run(10);
   const kept = await tileFaces(shot, x, z);
-  const short = loam.faces.capacity.regions[1]!;
+  const short = scene.faces.capacity.regions[1]!;
   const [left] = await read(shot, pages, 0, 4);
   root.device.queue.writeBuffer(pages, 0, new Int32Array([free!]));
   await shot.run(10);
   const after = await tileFaces(shot, x, z);
-  const listed = loam.faces.capacity.regions[1]!;
+  const listed = scene.faces.capacity.regions[1]!;
   shot.destroy();
 
   expect(left).toBe(0);
@@ -98,8 +98,8 @@ it("keeps a tile's last list when the pool cannot hold its new one, reports the 
 
 it("opens every page of the rings' tiles in view, though one tile's chain holds the whole pool", async () => {
   const shot = await landed(320, 180);
-  const { loam, root } = shot;
-  const [chunks, clusters, pages] = [loam.faces.viewChunks, loam.faces.clusters, loam.faces.pages].map((buffer) => root.unwrap(buffer));
+  const { scene, root } = shot;
+  const [chunks, clusters, pages] = [scene.faces.viewChunks, scene.faces.clusters, scene.faces.pages].map((buffer) => root.unwrap(buffer));
   const NONE = 0xffffffff;
   /** The runs the next frame opens, a tile and a page each. */
   const opened = async () => {

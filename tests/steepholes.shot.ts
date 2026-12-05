@@ -20,15 +20,15 @@ const VIEWS = (process.env.VIEWS ?? '0,-4000,2500,0,-1.1;2600,-6200,3000,-0.6,-1
 
 it('shows no sky through the land from high over steep woods', async () => {
   const shot = await stage(WIDTH, HEIGHT);
-  const { loam, root } = shot;
+  const { scene, root } = shot;
   const lines: string[] = [];
-  if (SHOW === 'levels') loam.toggleLevels();
-  else if (SHOW === 'finer' || SHOW === 'coarser') loam.showBands(SHOW);
+  if (SHOW === 'levels') scene.toggleLevels();
+  else if (SHOW === 'finer' || SHOW === 'coarser') scene.showBands(SHOW);
   try {
     for (const [i, [x, z, lift, yaw, pitch]] of VIEWS.entries()) {
       await place(shot, { name: `steep-${i}`, hour: HOUR, at: [x, z], lift, yaw, pitch });
-      const texture = root.unwrap(loam.screen.textures.depth);
-      const { width, height } = loam.screen.regions.depth;
+      const texture = root.unwrap(scene.screen.textures.depth);
+      const { width, height } = scene.screen.regions.depth;
       let worst = { count: -1, frame: 0, holes: new Uint8Array(), pixels: new Uint8Array() };
       const counts: number[] = [];
       for (let n = 0; n < FRAMES; n++) {
@@ -56,7 +56,7 @@ it('shows no sky through the land from high over steep woods', async () => {
         }
       }
       savePng(`${name}-holes`, WIDTH, HEIGHT, marked);
-      const [px, py, pz] = loam.player.position;
+      const [px, py, pz] = scene.player.position;
       lines.push(`view ${i} (${x},${z} lift ${lift} yaw ${yaw} pitch ${pitch}, eye ${px!.toFixed(0)},${py!.toFixed(0)},${pz!.toFixed(0)}): sky pixels per frame ${counts.join(' ')}, worst frame ${worst.frame}`);
     }
   } finally {

@@ -1,7 +1,7 @@
 import { offscreenSurface, recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
-import { createScene } from '../src/scene.ts';
-import { settled } from '../src/rows.ts';
+import { createScene } from '../src/app/scene.ts';
+import { settled } from '../src/app/rows.ts';
 
 /**
  * The generator's heavy functions, by name and the start of their WGSL parameters, as other
@@ -73,8 +73,8 @@ it('calls the generator once in each kernel', async () => {
     return createComputePipelineAsync(descriptor);
   };
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
-  const loam = await createScene(root, surface);
-  await settled(loam.rows);
+  const scene = await createScene(root, surface);
+  await settled(scene.rows);
 
   const copies = Object.fromEntries(
     Object.entries(kernels)
@@ -122,7 +122,7 @@ it('calls the generator once in each kernel', async () => {
     scrollVolume: 101,
     seaRing: 216,
   });
-  loam.destroy();
+  scene.destroy();
   surface.destroy();
   root.destroy();
 });

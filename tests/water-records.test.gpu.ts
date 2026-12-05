@@ -1,7 +1,7 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d, tgpu } from 'typegpu';
 import { expect, it, onTestFinished } from 'vitest';
-import { create } from '../src/pools.ts';
+import { create } from '../src/water/pools.ts';
 
 async function fixture() {
   const root = await gpuRoot();

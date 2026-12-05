@@ -6,23 +6,23 @@ import { place, stage } from './shoot.ts';
 it('lays a big crater as its cells', async () => {
   const REACH = 60;
   const shot = await stage(640, 360, { seeded: false });
-  const { loam } = shot;
+  const { scene } = shot;
   const [x, z] = [-3486, -5506];
   await place(shot, { name: 'crater', hour: 12, at: [x, z], height: 60, yaw: 0, pitch: -0.3 });
-  const { player } = loam;
+  const { player } = scene;
   const pin = (eye: readonly number[]) => player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]!), eye[2]!);
-  const ground = loam.terrain.landAt(x, z)!;
+  const ground = scene.terrain.landAt(x, z)!;
   // Held over it, so the volume holds the whole crater whatever the blast shoves
   const over = [x, ground + 70, z];
-  for (let n = 0; n < 300 && !loam.blocks.holds(x - REACH, z - REACH); n++) {
+  for (let n = 0; n < 300 && !scene.blocks.holds(x - REACH, z - REACH); n++) {
     pin(over);
     await shot.run(1);
   }
   const before = new Map<number, number>();
-  for (let dz = -REACH; dz <= REACH; dz++) for (let dx = -REACH; dx <= REACH; dx++) before.set(dz * 1000 + dx, loam.blocks.ground(x + dx, z + dz));
+  for (let dz = -REACH; dz <= REACH; dz++) for (let dx = -REACH; dx <= REACH; dx++) before.set(dz * 1000 + dx, scene.blocks.ground(x + dx, z + dz));
   pin([x, ground + 45, z]);
   player.face(player.yaw, -Math.PI / 2 + 0.01);
-  loam.use('big');
+  scene.use('big');
   for (let n = 0; n < 400; n++) {
     pin(over);
     await shot.run(1);
@@ -33,10 +33,10 @@ it('lays a big crater as its cells', async () => {
   for (let dz = -REACH; dz <= REACH; dz++) {
     for (let dx = -REACH; dx <= REACH; dx++) {
       const [cx, cz] = [x + dx, z + dz];
-      const laid = loam.terrain.landAt(cx, cz);
-      if (laid === undefined || !loam.blocks.holds(cx, cz)) continue;
+      const laid = scene.terrain.landAt(cx, cz);
+      if (laid === undefined || !scene.blocks.holds(cx, cz)) continue;
       seen++;
-      const cells = loam.blocks.ground(cx, cz);
+      const cells = scene.blocks.ground(cx, cz);
       if (cells <= before.get(dz * 1000 + dx)! - 10) deeper++;
       if (laid !== cells) differ.push(`${cx},${cz}: laid ${laid}, cells ${cells}`);
     }

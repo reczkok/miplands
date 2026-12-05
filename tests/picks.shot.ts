@@ -1,9 +1,9 @@
 import { it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import { SEA } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
-import { VIEWS, type View } from '../src/views.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import { SEA } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
+import { VIEWS, type View } from '../src/app/views.ts';
 import { place, savePng, stage } from './shoot.ts';
 
 /**
@@ -25,8 +25,8 @@ type Shot = Awaited<ReturnType<typeof stage>>;
 /** Where the land along the start's view first dips under the sea: the shore the crater and the coast stand at. */
 async function shoreOf(shot: Shot) {
   const ground = async ([x, z]: readonly [number, number]) => {
-    for (let n = 0; n < 300 && shot.loam.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
-    return shot.loam.terrain.landAt(x, z)!;
+    for (let n = 0; n < 300 && shot.scene.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
+    return shot.scene.terrain.landAt(x, z)!;
   };
   for (let n = 4; n < 120; n++) if ((await ground(along(n))) < SEA) return { at: along(n), distance: n, ground };
   throw new Error('No shore ahead of the start');
@@ -65,8 +65,8 @@ const SITUATIONS: Situation[] = [
       const bed = await shore.ground(shore.at);
       return {
         name: 'blasted-bank', hour: 12, at: along(shore.distance + BANK), yaw: SPAWN.yaw + Math.PI, pitch: -Math.atan2(BANK / 4, BANK), height: SEA + BANK / 4, wait: 8,
-        before(loam) {
-          loam.blocks.stamp(blastsOf.crater([shore.at[0], bed, shore.at[1]], 48, 1, blastsOf.HEAVY));
+        before(scene) {
+          scene.blocks.stamp(blastsOf.crater([shore.at[0], bed, shore.at[1]], 48, 1, blastsOf.HEAVY));
         },
       };
     },

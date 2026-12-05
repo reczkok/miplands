@@ -1,12 +1,12 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { it } from 'vitest';
-import type { Session } from '../src/session.ts';
-import { SPAWN, UPSCALE } from '../src/scene.ts';
-import { facing } from '../src/player.ts';
-import { Kind, SEA, VOLUME } from '../src/cells.ts';
-import type { Loam } from '../src/scene.ts';
-import { towards } from '../src/sky.ts';
-import type { View } from '../src/views.ts';
+import type { Session } from '../src/app/session.ts';
+import { SPAWN, UPSCALE } from '../src/app/scene.ts';
+import { facing } from '../src/sim/player.ts';
+import { Kind, SEA, VOLUME } from '../src/world/cells.ts';
+import type { Scene } from '../src/app/scene.ts';
+import { towards } from '../src/render/sky.ts';
+import type { View } from '../src/app/views.ts';
 import { replay, rowsOf } from './replay.ts';
 import { outputPath, place, savePng, stage } from './shoot.ts';
 
@@ -101,8 +101,8 @@ function shimmerOf(a: Uint8Array, b: Uint8Array) {
  * The water in the columns within 2 of `x, z`, read from the GPU: per column its depth, how fast
  * it runs and the most it flows out a side, in cells a second.
  */
-async function waterNear(loam: Loam, x: number, z: number) {
-  const { columns } = await loam.fluid.cells.read();
+async function waterNear(scene: Scene, x: number, z: number) {
+  const { columns } = await scene.fluid.cells.read();
   const near: { water: number; runs: number; out: number }[] = [];
   for (let cz = Math.floor(z) - 2; cz <= Math.floor(z) + 2; cz++) {
     for (let cx = Math.floor(x) - 2; cx <= Math.floor(x) + 2; cx++) {
@@ -138,7 +138,7 @@ async function costOf(shot: Shot, hold: () => void, name: string) {
  */
 async function measureHeld(shot: Shot, name: string, hold: () => void, target: readonly [number, number], side: number, spot: readonly [number, number]) {
   const { width: w, height: h } = shot.surface;
-  let previous = await waterNear(shot.loam, ...target);
+  let previous = await waterNear(shot.scene, ...target);
   let [changed, runs, out, still] = [0, 0, 0, 0];
   const crops: Uint8Array[] = [];
   let [grain, shimmer] = [0, 0];
@@ -162,7 +162,7 @@ async function measureHeld(shot: Shot, name: string, hold: () => void, target: r
     }
     crops.push(crop);
     if (crops.length > 2) crops.shift();
-    const water = await waterNear(shot.loam, ...target);
+    const water = await waterNear(shot.scene, ...target);
     const frameRuns = Math.max(0, ...water.map((cell) => cell.runs));
     changed = Math.max(changed, ...water.map((cell, at) => Math.abs(cell.water - (previous[at]?.water ?? cell.water))));
     runs += frameRuns / FRAMES;
@@ -181,7 +181,7 @@ async function measureHeld(shot: Shot, name: string, hold: () => void, target: r
 
 /** A hold of the eye at `eye` facing `yaw` and `pitch`. */
 function holder(shot: Shot, eye: readonly number[], yaw: number, pitch: number) {
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   return () => {
     player.position.splice(0, 3, ...eye);
     player.velocity.fill(0);
@@ -199,19 +199,19 @@ it.skipIf(!process.env.SESSION)('measures the water grain of a recording', async
   const { width, height, devicePixelRatio, upscale } = session.start.state.page;
   const scale = Number(process.env.SCALE ?? 1);
   const shot = await stage(Math.round(width * devicePixelRatio * scale), Math.round(height * devicePixelRatio * scale), { upscale, shafts: !process.env.NOSHAFTS });
-  const { loam } = shot;
-  if (process.env.WATER) loam.fluid.steps = Number(process.env.WATER);
-  for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
-  await replay({ loam, run: (dt) => shot.run(1, dt) }, session);
-  if (!!last.flying !== loam.player.flying) loam.player.toggleFlying();
-  loam.freezeHour();
-  if (process.env.NOTAA) loam.toggleSmooth();
-  if (process.env.NOUPSCALE) loam.toggleUpscale();
+  const { scene } = shot;
+  if (process.env.WATER) scene.fluid.steps = Number(process.env.WATER);
+  for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
+  await replay({ scene, run: (dt) => shot.run(1, dt) }, session);
+  if (!!last.flying !== scene.player.flying) scene.player.toggleFlying();
+  scene.freezeHour();
+  if (process.env.NOTAA) scene.toggleSmooth();
+  if (process.env.NOUPSCALE) scene.toggleUpscale();
   const hold = holder(shot, [last.playerX, last.playerY, last.playerZ], last.playerYaw, last.playerPitch);
   if (process.env.POUR) {
     const [ax, , az] = facing(last.playerYaw, 0);
     const ahead = Number(process.env.AHEAD ?? 3);
-    loam.fluid.pour(last.eyeX + ax * ahead, last.eyeZ + az * ahead, { water: Number(process.env.POUR), reach: 1.5, seconds: 1e6 });
+    scene.fluid.pour(last.eyeX + ax * ahead, last.eyeZ + az * ahead, { water: Number(process.env.POUR), reach: 1.5, seconds: 1e6 });
   }
   for (let n = 0; n < Number(process.env.WARM ?? 30); n++) {
     hold();
@@ -219,7 +219,7 @@ it.skipIf(!process.env.SESSION)('measures the water grain of a recording', async
   }
   const name = `${process.env.TAG ?? 'session'}-${LABEL}`;
   if (process.env.COST) {
-    loam.freezeWater();
+    scene.freezeWater();
     await costOf(shot, hold, name);
   } else {
     // Where the middle of the picture meets the sea's level, under which the gate reads the water
@@ -250,17 +250,17 @@ const RIVER_VIEWS = [
 
 it.skipIf(!process.env.RIVER)("measures the grain of a river at the recording's hour and size", async () => {
   const shot = await stage(3728, 2006, { upscale: UPSCALE });
-  const { loam } = shot;
-  loam.day.hour = 17.9;
-  loam.freezeHour();
-  if (!loam.player.flying) loam.player.toggleFlying();
+  const { scene } = shot;
+  scene.day.hour = 17.9;
+  scene.freezeHour();
+  if (!scene.player.flying) scene.player.toggleFlying();
   const yaw = Math.atan2(-(MOUTH[0] - SPRING[0]), -(MOUTH[1] - SPRING[1]));
   const [ax, , az] = facing(yaw, 0);
   let surface = SEA + 2;
   const pose = (view: (typeof RIVER_VIEWS)[number]) => holder(shot, [RIVER[0] - ax * view.back, surface + view.lift, RIVER[1] - az * view.back], yaw, view.pitch);
   const far = pose(RIVER_VIEWS.at(-1)!);
   far();
-  for (let n = 0; n < 300 && !(loam.blocks.ready && loam.blocks.ground(...SPRING) > 0); n++) await shot.run(1);
+  for (let n = 0; n < 300 && !(scene.blocks.ready && scene.blocks.ground(...SPRING) > 0); n++) await shot.run(1);
   const length = Math.hypot(MOUTH[0] - SPRING[0], MOUTH[1] - SPRING[1]);
   const dug = new Set<string>();
   for (let along = 0; along <= length; along += 0.5) {
@@ -268,20 +268,20 @@ it.skipIf(!process.env.RIVER)("measures the grain of a river at the recording's 
       const [x, z] = [Math.floor(SPRING[0] + ax * along - az * side), Math.floor(SPRING[1] + az * along + ax * side)];
       if (dug.has(`${x},${z}`)) continue;
       dug.add(`${x},${z}`);
-      const ground = loam.blocks.ground(x, z);
-      if (ground > SEA) loam.put(x, ground - 1, z, Kind.air);
+      const ground = scene.blocks.ground(x, z);
+      if (ground > SEA) scene.put(x, ground - 1, z, Kind.air);
     }
   }
   await shot.run(2);
-  loam.fluid.pour(SPRING[0], SPRING[1], { water: Number(process.env.POUR ?? 15), reach: 1, seconds: 1e6 });
+  scene.fluid.pour(SPRING[0], SPRING[1], { water: Number(process.env.POUR ?? 15), reach: 1, seconds: 1e6 });
   // The spring's water runs down to the sea before the views
   for (let n = 0; n < Number(process.env.WARM ?? 600); n++) {
     far();
     await shot.run(1, 1 / 60);
   }
   const [x, z] = RIVER.map(Math.floor) as [number, number];
-  surface = loam.blocks.ground(x, z) + Math.max(...(await waterNear(loam, x + 0.5, z + 0.5)).map((cell) => cell.water));
-  if (process.env.COST) loam.freezeWater();
+  surface = scene.blocks.ground(x, z) + Math.max(...(await waterNear(scene, x + 0.5, z + 0.5)).map((cell) => cell.water));
+  if (process.env.COST) scene.freezeWater();
   for (const view of RIVER_VIEWS.filter(({ name }) => !ONLY || ONLY.includes(name))) {
     const hold = pose(view);
     for (let n = 0; n < 30; n++) {
@@ -297,12 +297,12 @@ it.skipIf(!process.env.RIVER)("measures the grain of a river at the recording's 
 
 it.skipIf(!!process.env.SESSION || !!process.env.RIVER)('measures the water grain', async () => {
   const shot = await stage(WIDTH, HEIGHT, { smooth: !process.env.NOTAA, upscale: UPSCALE });
-  const { loam } = shot;
+  const { scene } = shot;
   const lines: string[] = [];
   for (const spot of SPOTS) {
     if (ONLY && !ONLY.includes(spot.name)) continue;
     await place(shot, spot);
-    const start = [...loam.player.position];
+    const start = [...scene.player.position];
     const [dx, , dz] = facing(spot.yaw ?? SPAWN.yaw, 0);
     let grain = 0;
     let shimmer = 0;
@@ -312,8 +312,8 @@ it.skipIf(!!process.env.SESSION || !!process.env.RIVER)('measures the water grai
     const moved = new Float32Array(WIDTH * HEIGHT);
     let before: Uint8Array | undefined;
     for (let n = 0; n < FRAMES; n++) {
-      if (process.env.MOVE) loam.player.position.splice(0, 3, start[0]! + dx * 45 * (n / 60), start[1]!, start[2]! + dz * 45 * (n / 60));
-      else loam.player.position.splice(0, 3, ...start);
+      if (process.env.MOVE) scene.player.position.splice(0, 3, start[0]! + dx * 45 * (n / 60), start[1]!, start[2]! + dz * 45 * (n / 60));
+      else scene.player.position.splice(0, 3, ...start);
       await shot.run(1, 1 / 60);
       full = await shot.pixels();
       crop = cropOf(full, spot.crop);

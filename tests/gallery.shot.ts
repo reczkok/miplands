@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { QUALITY } from '../src/scene.ts';
-import { GOLDEN } from '../src/views.ts';
+import { QUALITY } from '../src/app/scene.ts';
+import { GOLDEN } from '../src/app/views.ts';
 import { DEFAULT_GALLERY, GALLERY_VIEWS, type GalleryView } from './fixtures/gallery.ts';
 import { outputPath, place, savePng, stage } from './shoot.ts';
 
@@ -101,7 +101,7 @@ it('captures the gallery', async () => {
     const capture = async (name: string, framing?: GalleryView['crop']) => {
       const pixels = await shot.pixels();
       savePng(`${DIR}/${name}`, WIDTH, HEIGHT, pixels);
-      notes.push(`${name}: ${JSON.stringify(shot.loam.stats())} at ${shot.loam.player.position.map(Math.round).join(',')}`);
+      notes.push(`${name}: ${JSON.stringify(shot.scene.stats())} at ${shot.scene.player.position.map(Math.round).join(',')}`);
       frames.push(shrink(pixels));
       if (WIDTH < 1600) return;
       const [cx, cy] = framing

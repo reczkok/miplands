@@ -1,12 +1,12 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { instrument, type GpuCommand } from '@typegpu/kit/debug/recording';
 import { it, onTestFinished } from 'vitest';
-import { SEA } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import type { Session } from '../src/session.ts';
-import { SPAWN, UPSCALE } from '../src/scene.ts';
-import { HOURS, towards } from '../src/sky.ts';
-import { DAWN, GOLDEN, VIEWS, type View } from '../src/views.ts';
+import { SEA } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import type { Session } from '../src/app/session.ts';
+import { SPAWN, UPSCALE } from '../src/app/scene.ts';
+import { HOURS, towards } from '../src/render/sky.ts';
+import { DAWN, GOLDEN, VIEWS, type View } from '../src/app/views.ts';
 import { replay, rowsOf } from './replay.ts';
 import { flickerShare, outputPath, place, savePng, stage } from './shoot.ts';
 
@@ -163,7 +163,7 @@ async function measure(shot: Shot, name: string, pose: (n: number) => void) {
 
 /** Holds the eye where `place` or the replay left it, or turns or flies it on from there. */
 function poser(shot: Shot) {
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   const home = [...player.position];
   const [yaw, pitch] = [player.yaw, player.pitch];
   const [ax, , az] = facing(yaw, 0);
@@ -184,12 +184,12 @@ it('measures flicker with the eye held', async () => {
     const scale = Number(process.env.SCALE ?? 0.5);
     const timer = process.env.COST ? passTimer() : undefined;
     const shot = await stage(Math.round(width * devicePixelRatio * scale), Math.round(height * devicePixelRatio * scale), { upscale });
-    for (let n = 0; n < 300 && !shot.loam.blocks.ready; n++) await shot.run(1);
-    await replay({ loam: shot.loam, run: (dt) => shot.run(1, dt) }, session);
+    for (let n = 0; n < 300 && !shot.scene.blocks.ready; n++) await shot.run(1);
+    await replay({ scene: shot.scene, run: (dt) => shot.run(1, dt) }, session);
     const last = rowsOf(session).at(-1)!;
-    if (!!last.flying !== shot.loam.player.flying) shot.loam.player.toggleFlying();
-    if (process.env.HELD) shot.loam.freezeHour();
-    if (process.env.NOTAA) shot.loam.toggleSmooth();
+    if (!!last.flying !== shot.scene.player.flying) shot.scene.player.toggleFlying();
+    if (process.env.HELD) shot.scene.freezeHour();
+    if (process.env.NOTAA) shot.scene.toggleSmooth();
     const name = `${process.env.TAG ?? 'session'}${suffix}`;
     lines.push(timer ? await cost(shot, timer, name, poser(shot)) : await measure(shot, name, poser(shot)));
     shot.destroy();

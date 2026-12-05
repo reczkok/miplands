@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { it, vi } from "vitest";
-import { Kind, SEA } from "../src/cells.ts";
-import * as motesOf from "../src/motes.ts";
-import { QUALITY, SPAWN } from "../src/scene.ts";
+import { Kind, SEA } from "../src/world/cells.ts";
+import * as motesOf from "../src/effects/motes.ts";
+import { QUALITY, SPAWN } from "../src/app/scene.ts";
 import { outputPath, pixelsOf, savePng, stage } from "./shoot.ts";
 
 /**
@@ -37,8 +37,8 @@ if (OFF) {
 /** A stage near spawn and the moves the films and the timings share. */
 async function rig(width: number, height: number, frameTiming?: (began: number, recorded: number, completed: number) => void) {
   const shot = await stage(width, height, { ...QUALITY.medium, aim: false, frameTiming });
-  const { loam } = shot;
-  const { player, blocks, terrain, day, fluid } = loam;
+  const { scene } = shot;
+  const { player, blocks, terrain, day, fluid } = scene;
   let recording: ReturnType<typeof spawn> | undefined;
 
   const frames = async (count: number, dt = 1 / 30) => {
@@ -78,7 +78,7 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
     player.keys.delete(key);
   };
   const settle = async (count = 12) => {
-    loam.settle();
+    scene.settle();
     await frames(count, 1 / 60);
   };
   const [sx, , sz] = SPAWN.position;
@@ -120,7 +120,7 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
   await frames(90);
 
   return {
-    shot, loam, player, blocks, day, frames, until, lookAt, groundAt, hoverAt, drop, tap, settle, lake, turf, cliff,
+    shot, scene, player, blocks, day, frames, until, lookAt, groundAt, hoverAt, drop, tap, settle, lake, turf, cliff,
     record(name: string) {
       recording = spawn("ffmpeg", ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-r", "30", "-i", "-", "-vf", "scale=1280:-2", "-c:v", "libx264", "-crf", "20", "-preset", "slow", "-pix_fmt", "yuv420p", outputPath(`motes/${name}-${TAG}.mp4`)]);
     },

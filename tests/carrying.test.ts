@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { BENCH, HELD, joined, libraryOf, type Mass, rowOf } from '../src/recipes.ts';
+import { Kind } from '../src/world/cells.ts';
+import { BENCH, HELD, joined, libraryOf, type Mass, rowOf } from '../src/world/recipes.ts';
 
 type V3 = [number, number, number];
 type Box = { low: V3; high: V3 };

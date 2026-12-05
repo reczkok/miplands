@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { Kind, VOLUME } from '../src/cells.ts';
+import { Kind, VOLUME } from '../src/world/cells.ts';
 import { landed } from './shoot.ts';
 
 const wrap = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
@@ -7,14 +7,14 @@ const wrap = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
 it('carries water upward and keeps the floor’s flow when a roof is lowered over a running channel', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  const { fluid } = loam;
-  const x = Math.floor(loam.player.position[0]!) + 7;
-  const z = Math.floor(loam.player.position[2]!) + 7;
-  const floor = Math.max(loam.blocks.ground(x, z), loam.blocks.ground(x + 1, z)) + 5;
+  const { scene } = shot;
+  const { fluid } = scene;
+  const x = Math.floor(scene.player.position[0]!) + 7;
+  const z = Math.floor(scene.player.position[2]!) + 7;
+  const floor = Math.max(scene.blocks.ground(x, z), scene.blocks.ground(x + 1, z)) + 5;
   for (let cx = x; cx <= x + 1; cx++) {
-    loam.put(cx, floor - 1, z, Kind.stone);
-    loam.put(cx, floor + 5, z, Kind.stone);
+    scene.put(cx, floor - 1, z, Kind.stone);
+    scene.put(cx, floor + 5, z, Kind.stone);
   }
   await shot.run(8);
   const deckAt = (all: Awaited<ReturnType<typeof fluid.cells.read>>, cx: number, bottom: number) => {
@@ -36,10 +36,10 @@ it('carries water upward and keeps the floor’s flow when a roof is lowered ove
   const total = upstream.water + downstream.water + deckAt(before, x, floor + 6).water;
 
   // Stop fixed steps while the edit is applied so only the remap can change water or flow.
-  loam.put(x, floor + 1, z, Kind.stone);
-  loam.put(x, floor + 2, z, Kind.stone);
-  loam.put(x, floor + 3, z, Kind.stone);
-  loam.put(x, floor + 4, z, Kind.stone);
+  scene.put(x, floor + 1, z, Kind.stone);
+  scene.put(x, floor + 2, z, Kind.stone);
+  scene.put(x, floor + 3, z, Kind.stone);
+  scene.put(x, floor + 4, z, Kind.stone);
   await shot.run(8, 0);
   const result = await fluid.cells.read();
   const lower = deckAt(result, x, floor);

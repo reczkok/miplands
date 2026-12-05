@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { it } from 'vitest';
-import { LEVEL, SEA } from '../src/cells.ts';
-import { SPAWN } from '../src/scene.ts';
+import { LEVEL, SEA } from '../src/world/cells.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { landed, outputPath, pixelsOf, savePng } from './shoot.ts';
 
 /**
@@ -16,9 +16,9 @@ const BOB = 0.35;
 
 it('films the eye passing through the surface', { timeout: 900_000 }, async () => {
   const shot = await landed(WIDTH, HEIGHT);
-  const { loam } = shot;
-  const { player, blocks, terrain, day, fluid } = loam;
-  if (!loam.frozen.hour) loam.freezeHour();
+  const { scene } = shot;
+  const { player, blocks, terrain, day, fluid } = scene;
+  if (!scene.frozen.hour) scene.freezeHour();
   day.hour = 11;
   const land = (x: number, z: number) => terrain.landAt(x, z) ?? SEA;
   const [sx, , sz] = SPAWN.position;
@@ -46,7 +46,7 @@ it('films the eye passing through the surface', { timeout: 900_000 }, async () =
   let mean = LEVEL;
   const surface = () => {
     const depths = fluid.depthsAt(x, z);
-    const there = depths ? (depths.ground ?? blocks.ground(Math.floor(x), Math.floor(z))) + depths.lava + depths.water : LEVEL;
+    const there = depths ? (depths.ground ?? blocks.ground(Math.floor(x), Math.floor(z))) + depths.water : LEVEL;
     mean += (there - mean) * 0.05;
     return mean;
   };

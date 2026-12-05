@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import * as hintsOf from '../src/hints.ts';
+import * as hintsOf from '../src/app/hints.ts';
 
 const still: hintsOf.Moment = { playing: true, aiming: false, editing: false, falling: false, gliding: false, flying: true, dusk: false };
 const aiming = { ...still, flying: false, aiming: true };
@@ -57,11 +57,11 @@ it('holds the dusk prompt back while the first steps walk', () => {
 
 it('names only keys the page binds, and binds no key it never names', async () => {
   const { readFileSync } = await import('node:fs');
-  const { KINDS } = await import('../src/cubes.ts');
-  const { deskLines } = await import('../src/ui.ts');
+  const { KINDS } = await import('../src/app/cubes.ts');
+  const { deskLines } = await import('../src/app/ui.ts');
   const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
   const page = read('src/index.ts');
-  const bound = page + read('src/player.ts');
+  const bound = page + read('src/sim/player.ts');
   const shown = new Set(
     [...deskLines().join(' ').matchAll(/<b class="key"(?: data-key="([^"]+)")?>([^<]*)/g), ...read('index.html').matchAll(/<b class="key desk">()([^<]+)<\/b>/g)].flatMap(([, drawn, label]) => drawn || label || []),
   );

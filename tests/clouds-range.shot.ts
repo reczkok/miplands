@@ -1,8 +1,8 @@
 import { it } from 'vitest';
-import { BASE_Y, CUBE } from '../src/clouds.ts';
-import { facing } from '../src/player.ts';
-import { FOV, SPAWN } from '../src/scene.ts';
-import { HOURS, towards } from '../src/sky.ts';
+import { BASE_Y, CUBE } from '../src/render/clouds.ts';
+import { facing } from '../src/sim/player.ts';
+import { FOV, SPAWN } from '../src/app/scene.ts';
+import { HOURS, towards } from '../src/render/sky.ts';
 import { heaps } from './heaps.ts';
 import { place, savePng, stage } from './shoot.ts';
 
@@ -81,10 +81,10 @@ async function cross() {
   const eye = (t: number) => [ex + ax * mix(-750, 750, t), CROSS.height, ez + az * mix(-750, 750, t)] as const;
   const shot = await stage(WIDTH, HEIGHT, { aim: false, clouds: true });
   try {
-    shot.loam.freezeHour();
+    shot.scene.freezeHour();
     const [x, y, z] = eye(0);
     await place(shot, { name: 'cross', hour: GOLDEN, at: [x, z], height: y, yaw: SPAWN.yaw, pitch: CROSS.pitch });
-    const { player } = shot.loam;
+    const { player } = shot.scene;
     const bands = HANDOVERS.map((handover) => ({ ...handover, row: rowAt(handover.distance) - STRIP.top, changes: [] as number[] }));
     const all: number[] = [];
     let last: Uint8Array | undefined;
@@ -102,7 +102,7 @@ async function cross() {
         for (const band of bands) band.changes.push(changed(last, strip, STRIP.width, Math.max(0, band.row - 10), band.row + 10));
       }
       last = strip;
-      most = most.map((count, level) => Math.max(count, shot.loam.banks!.farCount[level]!));
+      most = most.map((count, level) => Math.max(count, shot.scene.banks!.farCount[level]!));
     }
     process.stderr.write(`\ncross: rows ${STRIP.top}–${STRIP.bottom}, change a frame mean ${percent(mean(all))}, largest over its neighbours ${spikes(all)}; most far columns listed ${most.join(' / ')}\n`);
     for (const band of bands) {
@@ -123,9 +123,9 @@ async function heap(name: string, hour: number) {
   const frames = 150;
   const shot = await stage(WIDTH, HEIGHT, { aim: false, clouds: true });
   try {
-    shot.loam.freezeHour();
+    shot.scene.freezeHour();
     await place(shot, { name, hour, at: [ex, ez], height: 900, yaw: SPAWN.yaw, pitch: 0 });
-    const { banks, player } = shot.loam;
+    const { banks, player } = shot.scene;
     const masks = await banks!.columns.read();
     const [wx, wz] = banks!.drift;
     // The biggest heap ahead, flown through across the low sun at its thickest column's middle

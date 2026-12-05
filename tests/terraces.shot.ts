@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import { SPAWN } from '../src/scene.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { fallsBench, terracesBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -35,15 +35,15 @@ it('shoots the terraced slope', async () => {
   const dir = `${OUT}/${LABEL}/`;
   mkdirSync(dir, { recursive: true });
   const shot = await stage(WIDTH, HEIGHT, { upscale: 1, smooth: false, seeded: true });
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  loam.day.hour = 12;
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  scene.day.hour = 12;
   const [sx, , sz] = SPAWN.position;
   player.toggleFlying();
   player.position.splice(0, 3, sx, 120, sz);
   for (let n = 0; n < 300 && !(blocks.ready && blocks.ground(Math.floor(sx), Math.floor(sz)) > 0); n++) await shot.run(1);
-  const bench = fallsBench(blocks, loam.fluid, Math.floor(sx) - 16, Math.floor(sz) - 40);
-  const terraces = terracesBench(blocks, loam.fluid, Math.floor(sx) + 24, Math.floor(sz) - 44);
+  const bench = fallsBench(blocks, scene.fluid, Math.floor(sx) - 16, Math.floor(sz) - 40);
+  const terraces = terracesBench(blocks, scene.fluid, Math.floor(sx) + 24, Math.floor(sz) - 44);
   for (let n = 0; n < Number(process.env.SETTLE ?? 80); n++) await shot.run(30);
   const save = async (name: string) => {
     const png = new PNG({ width: WIDTH, height: HEIGHT });

@@ -1,7 +1,7 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d, std, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
-import * as poolsOf from '../src/pools.ts';
+import * as poolsOf from '../src/water/pools.ts';
 
 /** The pages the test's heap holds, and the takers, each asking one to five pages: far past the heap. */
 const PAGES = 300;

@@ -2,8 +2,8 @@ import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { writeFileSync } from 'node:fs';
 import tgpu, { d, std } from 'typegpu';
 import { it } from 'vitest';
-import { SEA } from '../src/cells.ts';
-import { columnAt, heightOf, OPEN, openCellOf, UNBLASTED } from '../src/land.ts';
+import { SEA } from '../src/world/cells.ts';
+import { columnAt, heightOf, OPEN, openCellOf, UNBLASTED } from '../src/world/land.ts';
 import { outputPath, savePng } from './shoot.ts';
 
 /** The generator's still water about the spawn at a coarse spacing: a map and the lowland lakes' sizes. */

@@ -1,4 +1,4 @@
-import * as playerOf from '../src/player.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 /**
  * Scripted walks, jumps, sprints, swims, a haul, a glide and flights over one course, for the

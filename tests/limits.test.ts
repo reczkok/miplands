@@ -1,8 +1,8 @@
 import { expect, it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { FACES } from '../src/ghost.ts';
-import { BENCH, farBoxesOf, libraryOf, TEMPLATES, treeTemplateOf, treeWordOf } from '../src/recipes.ts';
-import { WIDEST } from '../src/rules.ts';
+import { Kind } from '../src/world/cells.ts';
+import { FACES } from '../src/tools/ghost.ts';
+import { BENCH, farBoxesOf, libraryOf, TEMPLATES, treeTemplateOf, treeWordOf } from '../src/world/recipes.ts';
+import { WIDEST } from '../src/world/rules.ts';
 
 it("names every template of the library in a tree's word", () => {
   const { templates } = libraryOf(BENCH);

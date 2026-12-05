@@ -1,4 +1,4 @@
-import { Mode, type Shape, stampIndex } from '../src/blocks.ts';
+import { Mode, type Shape, stampIndex } from '../src/world/blocks.ts';
 
 /** A dome of `kind` on the ground at a point that fills only the air: the tests' stamp of a fill, as a brush lays one. */
 export function mound(at: readonly number[], radius: number, kind: number): Shape {

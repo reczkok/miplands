@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { CLASSES, INPUTS, MODES, matches, ROWS, transition } from '../src/modes.ts';
-import * as playerOf from '../src/player.ts';
+import { CLASSES, INPUTS, MODES, matches, ROWS, transition } from '../src/sim/modes.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 describe('the transition table', () => {
   it('matches every key with exactly one row, and every row with some key', () => {

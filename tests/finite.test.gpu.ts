@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
-import { facing } from '../src/player.ts';
+import { facing } from '../src/sim/player.ts';
 import { badPixels, halvesOf, place, stage } from './shoot.ts';
-import { VIEWS } from '../src/views.ts';
+import { VIEWS } from '../src/app/views.ts';
 
 /** The pitches of the sweep through the horizon, a hundredth of a radian apart, and the yaws it is taken at. */
 const PITCHES = Array.from({ length: 61 }, (_, n) => (n - 30) / 100);
@@ -23,9 +23,9 @@ async function blackPixels(root: Parameters<typeof halvesOf>[0], texture: GPUTex
  */
 it('keeps every target finite through the views, the horizon and a roll', async () => {
   const shot = await stage(640, 360);
-  const { loam, root } = shot;
-  const { player } = loam;
-  const [hdr, lit] = [loam.screen.textures.hdr, loam.screen.textures.lit].map((texture) => root.unwrap(texture));
+  const { scene, root } = shot;
+  const { player } = scene;
+  const [hdr, lit] = [scene.screen.textures.hdr, scene.screen.textures.lit].map((texture) => root.unwrap(texture));
   const broken: string[] = [];
   const check = async (where: string, composite = true) => {
     const found = (await badPixels(root, hdr!, Number.POSITIVE_INFINITY)).broken;
@@ -35,9 +35,9 @@ it('keeps every target finite through the views, the horizon and a roll', async 
 
   player.toggleFlying();
   for (const hour of [22, 19]) {
-    loam.day.hour = hour;
+    scene.day.hour = hour;
     player.position.splice(0, 3, 4672.5, 70, -2895.5);
-    for (let n = 0; n < 30 && !loam.blocks.ready; n++) await shot.run(1);
+    for (let n = 0; n < 30 && !scene.blocks.ready; n++) await shot.run(1);
     for (let turn = 0; turn < 24; turn++) {
       player.face(turn * 0.27, -0.6 + (turn % 5) * 0.3);
       await shot.run(1);

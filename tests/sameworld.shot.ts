@@ -4,11 +4,11 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { d, std, tgpu, type TgpuBuffer, type TgpuRoot } from 'typegpu';
 import { it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import * as blocksOf from '../src/blocks.ts';
-import * as editorOf from '../src/editor.ts';
-import { columnAt, downhillOf, trunkOf, turnOf } from '../src/land.ts';
-import * as terrainOf from '../src/terrain.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import * as blocksOf from '../src/world/blocks.ts';
+import * as editorOf from '../src/terrain/editor.ts';
+import { columnAt, downhillOf, trunkOf, turnOf } from '../src/world/land.ts';
+import * as terrainOf from '../src/terrain/terrain.ts';
 
 /**
  * Dumps what the generator gives, word for word, to `OUT`: every level's columns over tiles near

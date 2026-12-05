@@ -1,5 +1,5 @@
-import { FAR, nearFor } from '../../src/scene.ts';
-import type { View } from '../../src/views.ts';
+import { FAR, nearFor } from '../../src/app/scene.ts';
+import type { View } from '../../src/app/views.ts';
 import { changeOf, depthsOf, place, stage } from '../shoot.ts';
 
 export const [WIDTH, HEIGHT] = [1280, 720];
@@ -31,13 +31,13 @@ function farMask(depths: Float32Array, stride: number, size: readonly [number, n
  */
 export async function settled(view: View, factor = 1, stepSeconds = 0) {
   const shot = await stage(WIDTH, HEIGHT, { upscale: factor });
-  const { loam } = shot;
-  const { player } = loam;
+  const { scene } = shot;
+  const { player } = scene;
   await place(shot, view);
-  const hour = loam.day.hour;
+  const hour = scene.day.hour;
   const step = async (count: number, dt = stepSeconds) => {
     for (let frame = 0; frame < count; frame++) {
-      loam.day.hour = hour;
+      scene.day.hour = hour;
       await shot.run(1, dt);
     }
   };
@@ -47,9 +47,9 @@ export async function settled(view: View, factor = 1, stepSeconds = 0) {
   player.position.splice(0, 3, ...home);
   await step(SETTLE);
   const eye = player.eye;
-  const near = nearFor(eye[1] - (loam.terrain.surfaceAt(eye[0], eye[2])?.height ?? eye[1]));
-  const depth = shot.root.unwrap(loam.screen.textures.depth);
-  const { width, height } = loam.screen.regions.depth;
+  const near = nearFor(eye[1] - (scene.terrain.surfaceAt(eye[0], eye[2])?.height ?? eye[1]));
+  const depth = shot.root.unwrap(scene.screen.textures.depth);
+  const { width, height } = scene.screen.regions.depth;
   const mask = farMask(await depthsOf(shot.root, depth), depth.width, [width, height], near);
   return { shot, step, home, mask };
 }

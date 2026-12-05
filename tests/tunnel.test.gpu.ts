@@ -1,17 +1,17 @@
 import { expect, it } from 'vitest';
-import { Kind, SEA } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
 import { landed, pixelsOf } from './shoot.ts';
 
 type Shot = Awaited<ReturnType<typeof landed>>;
 
 /** A column of the lake at least four deep ahead of the player, along the view, and the view's way. */
-function lakeAhead(loam: Shot['loam']) {
-  const [dx, , dz] = facing(loam.player.yaw, 0);
-  const [x0, , z0] = loam.player.position;
+function lakeAhead(scene: Shot['scene']) {
+  const [dx, , dz] = facing(scene.player.yaw, 0);
+  const [x0, , z0] = scene.player.position;
   for (let ahead = 4; ahead < 80; ahead++) {
     const [x, z] = [Math.floor(x0! + dx * ahead), Math.floor(z0! + dz * ahead)];
-    if (loam.blocks.ground(x, z) <= SEA - 4) return { x, z };
+    if (scene.blocks.ground(x, z) <= SEA - 4) return { x, z };
   }
   throw new Error('no lake ahead');
 }
@@ -29,12 +29,12 @@ async function blueness(shot: Shot) {
 
 it('floods a tunnel dug under the lake from a shaft: the body swims in it and the eye sees the water', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  const { x, z } = lakeAhead(loam);
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  const { x, z } = lakeAhead(scene);
   const bed = blocks.ground(x, z);
   const dig = (x0: number, x1: number, y0: number, y1: number, cz: number) => {
-    for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) loam.put(cx, y, cz, Kind.air);
+    for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) scene.put(cx, y, cz, Kind.air);
   };
   // A shaft eight down through the bed, and a tunnel two tall eight along x from its foot under
   // six cells of rock; beside it, a tunnel the same but sealed, which stays dry
@@ -60,16 +60,16 @@ it('floods a tunnel dug under the lake from a shaft: the body swims in it and th
 
 it('swims in a tunnel blasted down through the lake floor with small charges, then sideways', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  const { x, z } = lakeAhead(loam);
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  const { x, z } = lakeAhead(scene);
   const bed = blocks.ground(x, z);
   // Charges set on the floor under the feet, each burst lowering it, then along x at the foot
   for (let n = 0; n < 3; n++) {
     player.position.splice(0, 3, x + 0.5, blocks.ground(x, z) + 0.2, z + 0.5);
     player.face(0, -1.55);
     await shot.run(2);
-    loam.use('set');
+    scene.use('set');
     await shot.run(200);
   }
   const foot = blocks.ground(x, z);
@@ -80,7 +80,7 @@ it('swims in a tunnel blasted down through the lake floor with small charges, th
     player.position.splice(0, 3, along + 0.5, foot + 0.1, z + 0.5);
     player.face(-Math.PI / 2, -0.2);
     await shot.run(2);
-    loam.use('set');
+    scene.use('set');
     await shot.run(200);
   }
   await shot.run(300);

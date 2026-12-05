@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { Plugin } from 'vite';
-import { NAME } from './src/name.ts';
+import { NAME } from './src/app/name.ts';
 
 /** The game's name, which may yet change, and the address it is published at, which link previews need whole. */
 const SITE = 'https://miplands.vercel.app';
@@ -35,7 +35,7 @@ export function site(): Plugin {
   const meta = (key: 'name' | 'property', pairs: Record<string, string | number>) =>
     Object.entries(pairs).map(([name, content]) => ({ tag: 'meta', attrs: { [key]: name, content: String(content) }, injectTo: 'head' as const }));
   return {
-    name: 'loam-site',
+    name: 'miplands-site',
     config: () => ({ define: { 'import.meta.env.KIT_VERSION': JSON.stringify(KIT) } }),
     transformIndexHtml: (html) => ({
       html: html.replace('<title></title>', `<title>${NAME}</title>`),

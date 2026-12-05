@@ -1,18 +1,18 @@
 import { expect, it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { BEDROCK, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/cells.ts';
-import { heightOf } from '../src/land.ts';
-import { facing } from '../src/player.ts';
-import { SPAWN, type Loam } from '../src/scene.ts';
-import { DIRECTION_SHIFT, faceKindOf, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, POOL_PAGES, REGION_AT, REGIONS, ROOF, STARTS } from '../src/faces.ts';
-import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { BEDROCK, HEIGHT_MASK, Kind, KIND_SHIFT, SEA, STOREYS, VOLUME } from '../src/world/cells.ts';
+import { heightOf } from '../src/world/land.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN, type Scene } from '../src/app/scene.ts';
+import { DIRECTION_SHIFT, faceKindOf, FLAT, GROUND, HEIGHT_AT, HUNG, PAGE, POOL_PAGES, REGION_AT, REGIONS, ROOF, STARTS } from '../src/render/faces.ts';
+import { HANDLES, LEVELS, SPAN, STEP, WATERS } from '../src/terrain/terrain.ts';
 import { stoneBall } from './fixtures/edits.ts';
 import { landed, stage } from './shoot.ts';
-import { hover } from '../src/views.ts';
-import { settled } from '../src/rows.ts';
+import { hover } from '../src/app/views.ts';
+import { settled } from '../src/app/rows.ts';
 
 /** The levels' map words, and each listed cell's index with its run list in place of where it lies. */
-async function mapsOf(terrain: Loam['terrain']) {
+async function mapsOf(terrain: Scene['terrain']) {
   const all = new Uint32Array(await terrain.maps.read());
   const lists: number[] = [];
   for (let i = 0; i < WATERS; i++) {
@@ -23,7 +23,7 @@ async function mapsOf(terrain: Loam['terrain']) {
 }
 
 /** The middle of a cell of level 5, some kilometres around the player, high on a range's slope: over 300 cells up, falling 60 to 250 across 128, under land 80 higher. */
-async function tallSlope(terrain: Loam['terrain']) {
+async function tallSlope(terrain: Scene['terrain']) {
   const level = 5;
   const maps = await terrain.maps.read();
   const origin = terrain.origins[level]!;
@@ -51,8 +51,8 @@ function voxelOf(volume: { origin: { x: number; y: number; z: number }; voxels: 
 
 it('draws a day and a night, a walk over a level border and edits without a WebGPU error', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { player } = loam;
+  const { scene } = shot;
+  const { player } = scene;
   const lit = async () => {
     const pixels = await shot.pixels();
     let sum = 0;
@@ -61,22 +61,22 @@ it('draws a day and a night, a walk over a level border and edits without a WebG
   };
 
   await shot.run(30);
-  const counts = loam.stats().faces;
+  const counts = scene.stats().faces;
   expect(counts).toHaveLength(REGIONS);
   expect(Math.min(...counts)).toBeGreaterThan(5_000);
-  expect(loam.stats().lost).toEqual(counts.map(() => 0));
+  expect(scene.stats().lost).toEqual(counts.map(() => 0));
   expect(await lit()).toBeGreaterThan(0.08);
 
   // Dusk: the hour that follows golden hour in `skip` is night
-  loam.day.skip();
-  loam.settle();
+  scene.day.skip();
+  scene.settle();
   await shot.run(30);
-  expect(loam.day.dark).toBe(true);
+  expect(scene.day.dark).toBe(true);
   expect(await lit()).toBeGreaterThan(0.01);
 
   const [x, y, z] = player.position.map(Math.floor) as [number, number, number];
-  loam.put(x + 2, y, z, Kind.lamp);
-  loam.put(x, y - 1, z + 2, Kind.air);
+  scene.put(x + 2, y, z, Kind.lamp);
+  scene.put(x, y - 1, z + 2, Kind.air);
   player.toggleFlying();
   player.position[0] += 40;
   await shot.run(4);
@@ -90,7 +90,7 @@ it('generates the same levels from the same seed', async () => {
   for (let n = 0; n < 2; n++) {
     const shot = await stage(64, 36);
     await shot.run(2);
-    maps.push((await mapsOf(shot.loam.terrain)).words);
+    maps.push((await mapsOf(shot.scene.terrain)).words);
     shot.destroy();
   }
   const [first, second] = maps as [Uint32Array, Uint32Array];
@@ -102,7 +102,7 @@ it('generates the same levels from the same seed', async () => {
 
 it('mirrors on the CPU the land the level map describes', async () => {
   const shot = await landed(320, 180);
-  const { blocks, terrain } = shot.loam;
+  const { blocks, terrain } = shot.scene;
   const map = await terrain.maps.read();
   const origin = terrain.origins[0]!;
   let differing = 0;
@@ -116,9 +116,9 @@ it('mirrors on the CPU the land the level map describes', async () => {
   shot.destroy();
 });
 
-function buildTower(loam: Loam, x: number, z: number, height: number) {
-  const base = loam.blocks.ground(x, z);
-  for (let up = 0; up < height; up++) loam.put(x, base + up, z, Kind.stone);
+function buildTower(scene: Scene, x: number, z: number, height: number) {
+  const base = scene.blocks.ground(x, z);
+  for (let up = 0; up < height; up++) scene.put(x, base + up, z, Kind.stone);
   return { x, z, base, top: base + height };
 }
 
@@ -129,11 +129,11 @@ function expectTowerBoundary(volume: Parameters<typeof voxelOf>[0], { x, z, top 
 
 it('keeps a tower on the GPU, near and in the far levels, when the player leaves and returns', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const x = Math.floor(player.position[0]) + 3;
   const z = Math.floor(player.position[2]);
-  const tower = buildTower(loam, x, z, 6);
+  const tower = buildTower(scene, x, z, 6);
   const { top } = tower;
   expect(tower.base).toBeGreaterThan(SEA);
 
@@ -165,8 +165,8 @@ it('takes a tower and a blast at spawn into the volume before the laying compile
   let open!: () => void;
   const after = new Promise<void>((resolve) => (open = resolve));
   const shot = await stage(320, 180, { early: true, after });
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   for (let n = 0; n < 40 && !blocks.ready; n++) await shot.run(1);
   const x = Math.floor(player.position[0]) + 3;
   const z = Math.floor(player.position[2]);
@@ -176,14 +176,14 @@ it('takes a tower and a blast at spawn into the volume before the laying compile
     return map[(z - origin.y) * SPAN + (x - origin.x)]!;
   };
   const generated = await columnAt();
-  const tower = buildTower(loam, x, z, 6);
-  loam.blast([x - 5.5, blocks.ground(x - 6, z), z + 0.5], 3);
+  const tower = buildTower(scene, x, z, 6);
+  scene.blast([x - 5.5, blocks.ground(x - 6, z), z + 0.5], 3);
   await shot.run(3);
   expectTowerBoundary(await terrain.volume.read(), tower);
   expect(await columnAt()).toBe(generated);
 
   open();
-  await settled(loam.rows);
+  await settled(scene.rows);
   await shot.run(3);
   expect(await columnAt()).toBe(tower.top | (Kind.stone << KIND_SHIFT));
   expectTowerBoundary(await terrain.volume.read(), tower);
@@ -194,8 +194,8 @@ it('refuses a stroke before the laying compiles, changing nothing, and lays it i
   let open!: () => void;
   const after = new Promise<void>((resolve) => (open = resolve));
   const shot = await stage(320, 180, { early: true, after });
-  const { loam } = shot;
-  const { blocks, brushes, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, brushes, player, terrain } = scene;
   for (let n = 0; n < 40 && !blocks.ready; n++) await shot.run(1);
   const x = Math.floor(player.position[0]) + 6;
   const z = Math.floor(player.position[2]);
@@ -212,7 +212,7 @@ it('refuses a stroke before the laying compiles, changing nothing, and lays it i
   expect([blocks.working, blocks.ground(x, z), await columnAt()]).toEqual([false, ground, generated]);
 
   open();
-  await settled(loam.rows);
+  await settled(scene.rows);
   brushes.apply(tick);
   for (let n = 0; n < 40 && blocks.working; n++) await shot.run(1);
   await shot.run(3);
@@ -223,7 +223,7 @@ it('refuses a stroke before the laying compiles, changing nothing, and lays it i
 
 /** The faces ring level `level` listed when its count was last read back: each one's corner, height, direction, flags and size. */
 async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number) {
-  const { root, loam } = shot;
+  const { root, scene } = shot;
   const region = level + 1;
   const read = async (buffer: GPUBuffer, offset: number, size: number) => {
     const staged = root.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -236,8 +236,8 @@ async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number
     return words;
   };
   // The pool's pages hold every ring's faces, a face's region in its shade
-  const fills = await read(root.unwrap(loam.faces.pages), (1 + POOL_PAGES) * 4, POOL_PAGES * 4);
-  const words = await read(root.unwrap(loam.faces.list), STARTS[1]! * 16, POOL_PAGES * PAGE * 16);
+  const fills = await read(root.unwrap(scene.faces.pages), (1 + POOL_PAGES) * 4, POOL_PAGES * 4);
+  const words = await read(root.unwrap(scene.faces.list), STARTS[1]! * 16, POOL_PAGES * PAGE * 16);
   const rows = Array.from(fills)
     .flatMap((fill, page) => Array.from({ length: fill }, (_, k) => page * PAGE + k))
     .filter((n) => ((words[n * 4 + 3]! >>> REGION_AT) & 0xf) === region);
@@ -250,10 +250,10 @@ async function ringFaces(shot: Awaited<ReturnType<typeof landed>>, level: number
 /** The world trees felled round the player stand nowhere in the rings, never as a tree with leaves of air. */
 it('lists no faces of air where world trees were felled', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const [px, pz] = [Math.floor(loam.player.position[0]), Math.floor(loam.player.position[2])];
+  const { scene } = shot;
+  const [px, pz] = [Math.floor(scene.player.position[0]), Math.floor(scene.player.position[2])];
   const before = (await ringFaces(shot, 0)).length;
-  for (let dz = -192; dz <= 192; dz += 8) for (let dx = -192; dx <= 192; dx += 8) loam.terrain.fell(px + dx, pz + dz);
+  for (let dz = -192; dz <= 192; dz += 8) for (let dx = -192; dx <= 192; dx += 8) scene.terrain.fell(px + dx, pz + dz);
   await shot.run(30);
   const after = await ringFaces(shot, 0);
   expect(after.length).toBeLessThan(before);
@@ -263,15 +263,15 @@ it('lists no faces of air where world trees were felled', async () => {
 
 it('lists the walls a cave meets under plain columns in the rings, and its own top and underside', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player } = loam;
+  const { scene } = shot;
+  const { blocks, player } = scene;
   // A column whose four neighbours stand as high as it does
   let x = Math.floor(player.position[0]) + 20;
   const z = Math.floor(player.position[2]);
   const ground = (i: number, j: number) => blocks.ground(i, j);
   while ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([i, j]) => ground(x + i!, z + j!) !== ground(x, z))) x++;
   const top = ground(x, z);
-  for (let y = top - 6; y < top - 3; y++) loam.put(x, y, z, Kind.air);
+  for (let y = top - 6; y < top - 3; y++) scene.put(x, y, z, Kind.air);
   await shot.run(30);
   const near = (await ringFaces(shot, 0)).filter((face) => face.flags !== 0 && Math.abs(face.x - x) <= 1 && Math.abs(face.z - z) <= 1);
   const walls = near.filter((face) => face.direction !== 2 && face.direction !== 3);
@@ -292,17 +292,17 @@ const morphWalls: {
   name: string;
   depth: number;
   faces: [direction: number, flags: number][];
-  sculpt(loam: Loam, x: number, z: number, ground: number): void;
+  sculpt(scene: Scene, x: number, z: number, ground: number): void;
 }[] = [
   {
     name: 'plain to plain',
     depth: 1,
     faces: [[0, 0]],
-    sculpt(loam, x, z, ground) {
+    sculpt(scene, x, z, ground) {
       // A stretch floats over the back row of both; under it the first cell's land stands two higher
       for (let i = x; i < x + 4; i++) {
-        for (let y = ground + 10; y < ground + 12; y++) loam.put(i, y, z + 1, Kind.stone);
-        for (let y = ground; y < ground + 2 && i < x + 2; y++) loam.put(i, y, z + 1, Kind.stone);
+        for (let y = ground + 10; y < ground + 12; y++) scene.put(i, y, z + 1, Kind.stone);
+        for (let y = ground; y < ground + 2 && i < x + 2; y++) scene.put(i, y, z + 1, Kind.stone);
       }
     },
   },
@@ -310,34 +310,34 @@ const morphWalls: {
     name: 'stretch to plain',
     depth: 1,
     faces: [[1, FLAT]],
-    sculpt(loam, x, z, ground) {
+    sculpt(scene, x, z, ground) {
       // The first cell sinks two but for one column; a stretch floats over the column beside it
       for (const [i, j] of [[x, z], [x, z + 1], [x + 1, z + 1]] as const) {
-        for (let y = ground - 2; y < ground; y++) loam.put(i, y, j, Kind.air);
+        for (let y = ground - 2; y < ground; y++) scene.put(i, y, j, Kind.air);
       }
-      for (let y = ground + 10; y < ground + 12; y++) loam.put(x + 2, y, z, Kind.stone);
+      for (let y = ground + 10; y < ground + 12; y++) scene.put(x + 2, y, z, Kind.stone);
     },
   },
   {
     name: 'plain to stretch',
     depth: 2,
     faces: [[0, 0]],
-    sculpt(loam, x, z, ground) {
+    sculpt(scene, x, z, ground) {
       // One column sinks one while the rest of its cell rises two; a stretch floats over the column
       // beside it, whose cell rises three around it
-      loam.put(x + 1, ground - 1, z, Kind.air);
+      scene.put(x + 1, ground - 1, z, Kind.air);
       for (const [i, j, rise] of [[x, z, 2], [x, z + 1, 2], [x + 1, z + 1, 2], [x + 3, z, 3], [x + 2, z + 1, 3], [x + 3, z + 1, 3]] as const) {
-        for (let y = ground; y < ground + rise; y++) loam.put(i, y, j, Kind.stone);
+        for (let y = ground; y < ground + rise; y++) scene.put(i, y, j, Kind.stone);
       }
-      for (let y = ground + 10; y < ground + 12; y++) loam.put(x + 2, y, z, Kind.stone);
+      for (let y = ground + 10; y < ground + 12; y++) scene.put(x + 2, y, z, Kind.stone);
     },
   },
 ];
 
 it.each(morphWalls)('lists the morph wall from $name', async ({ depth, faces, sculpt }) => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   // Two cells of level 1 side by side on flat land, four columns by two
   const origin = terrain.origins[1]!;
   let x = Math.floor(player.position[0]) + 20;
@@ -346,7 +346,7 @@ it.each(morphWalls)('lists the morph wall from $name', async ({ depth, faces, sc
   const flat = (i: number) => Array.from({ length: 8 }, (_, n) => blocks.ground(i + (n & 3), z + (n >> 2))).every((height) => height === blocks.ground(i, z));
   while (!flat(x)) x += 2;
   const ground = blocks.ground(x, z);
-  sculpt(loam, x, z, ground);
+  sculpt(scene, x, z, ground);
   await shot.run(30);
   const between = (await ringFaces(shot, 0)).filter((face) => face.x === x + 2 && face.z === z && face.y === ground - depth && face.direction < 2);
   expect(between.map(({ direction, flags }) => [direction, flags])).toEqual(faces);
@@ -355,11 +355,11 @@ it.each(morphWalls)('lists the morph wall from $name', async ({ depth, faces, sc
 
 /** The volume's faces when its count was last read back: each one's corner, height, direction and kind. */
 async function volumeFaces(shot: Awaited<ReturnType<typeof landed>>) {
-  const { root, loam } = shot;
-  const count = loam.faces.counts[0]!;
+  const { root, scene } = shot;
+  const count = scene.faces.counts[0]!;
   const staged = root.device.createBuffer({ size: count * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const encoder = root.device.createCommandEncoder();
-  encoder.copyBufferToBuffer(root.unwrap(loam.faces.list), STARTS[0]! * 16, staged, 0, count * 16);
+  encoder.copyBufferToBuffer(root.unwrap(scene.faces.list), STARTS[0]! * 16, staged, 0, count * 16);
   root.device.queue.submit([encoder.finish()]);
   await staged.mapAsync(GPUMapMode.READ);
   const words = new Uint32Array(staged.getMappedRange().slice(0));
@@ -371,7 +371,7 @@ async function volumeFaces(shot: Awaited<ReturnType<typeof landed>>) {
 }
 
 /** A column by the player whose four neighbours stand as high as it does, and its ground. */
-function flatColumn(blocks: Loam['blocks'], player: Loam['player']) {
+function flatColumn(blocks: Scene['blocks'], player: Scene['player']) {
   let x = Math.floor(player.position[0]) + 20;
   const z = Math.floor(player.position[2]);
   const ground = (i: number, j: number) => blocks.ground(i, j);
@@ -381,9 +381,9 @@ function flatColumn(blocks: Loam['blocks'], player: Loam['player']) {
 
 it('lists the walls round a leaf set into the ground, which its holes show', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const [x, z, top] = flatColumn(loam.blocks, loam.player);
-  loam.put(x, top - 1, z, Kind.leaf);
+  const { scene } = shot;
+  const [x, z, top] = flatColumn(scene.blocks, scene.player);
+  scene.put(x, top - 1, z, Kind.leaf);
   await shot.run(30);
   // Each face of the four cells beside it and the one under it that looks into the leaf's cell
   const into = (await volumeFaces(shot))
@@ -395,15 +395,15 @@ it('lists the walls round a leaf set into the ground, which its holes show', asy
 
 it('shades a top as the look of the land only where it is of the kind the land made there', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const [x, z, top] = flatColumn(loam.blocks, loam.player);
-  const lawn = loam.blocks.get(x, top - 1, z);
+  const { scene } = shot;
+  const [x, z, top] = flatColumn(scene.blocks, scene.player);
+  const lawn = scene.blocks.get(x, top - 1, z);
   expect(lawn).toBe(Kind.grass);
   // Stone and soil on the lawn, grass on it, and a dug top
-  loam.put(x, top, z, Kind.stone);
-  loam.put(x, top, z + 2, Kind.soil);
-  loam.put(x, top, z + 4, Kind.grass);
-  loam.put(x, top - 1, z + 6, Kind.air);
+  scene.put(x, top, z, Kind.stone);
+  scene.put(x, top, z + 2, Kind.soil);
+  scene.put(x, top, z + 4, Kind.grass);
+  scene.put(x, top - 1, z + 6, Kind.air);
   await shot.run(30);
   const tops = (await volumeFaces(shot)).filter((face) => face.x === x && face.direction === 2 && face.z >= z && face.z <= z + 6 && face.z % 2 === z % 2);
   const shaded = tops.map((face) => `${face.z - z}:${face.kind}:${face.ground}`).sort();
@@ -413,12 +413,12 @@ it('shades a top as the look of the land only where it is of the kind the land m
 
 it('generates the bedrock at the bottom of the volume and draws a pit dug down to it', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const [x, z, top] = flatColumn(blocks, player);
   expect(terrain.floor).toBe(0);
   expect(blocks.get(x, 0, z)).toBe(Kind.bedrock);
-  for (let y = top - 1; y >= 0; y--) loam.put(x, y, z, Kind.air);
+  for (let y = top - 1; y >= 0; y--) scene.put(x, y, z, Kind.air);
   await shot.run(30);
   expect(blocks.ground(x, z)).toBe(BEDROCK);
   const floor = (await volumeFaces(shot)).filter((face) => face.x === x && face.z === z && face.direction === 2 && face.y === BEDROCK);
@@ -428,12 +428,12 @@ it('generates the bedrock at the bottom of the volume and draws a pit dug down t
 
 it('keeps the air under a placed block when the volume climbs away and back', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const x = Math.floor(player.position[0]) + 3;
   const z = Math.floor(player.position[2]);
   const ground = blocks.ground(x, z);
-  loam.put(x, ground + 4, z, Kind.stone);
+  scene.put(x, ground + 4, z, Kind.stone);
   await shot.run(4);
   const gap = async () => {
     const volume = await terrain.volume.read();
@@ -492,25 +492,25 @@ function looksApart(origins: readonly { x: number; y: number }[], a: { maps: { w
 }
 
 async function settleEdits(shot: Awaited<ReturnType<typeof landed>>, frames: number, limit = 60) {
-  for (let n = 0; n < limit && shot.loam.blocks.working; n++) await shot.run(1);
+  for (let n = 0; n < limit && shot.scene.blocks.working; n++) await shot.run(1);
   await shot.run(frames);
 }
 
 it('scrolls the maps over a crater, digs and a pour to what a whole fill and the edits give', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const [x, , z] = player.position.map(Math.floor) as [number, number, number];
-  loam.blast([x + 6.5, blocks.ground(x + 6, z - 4), z - 3.5], 5);
-  for (let n = 0; n < 12; n++) loam.put(x - 3 + (n % 4), blocks.ground(x - 3 + (n % 4), z + 5) - 1, z + 5 + Math.floor(n / 4), Kind.air);
-  loam.fluid.pour(x + 6, z - 4, { water: 4, reach: 1, seconds: 2 });
+  scene.blast([x + 6.5, blocks.ground(x + 6, z - 4), z - 3.5], 5);
+  for (let n = 0; n < 12; n++) scene.put(x - 3 + (n % 4), blocks.ground(x - 3 + (n % 4), z + 5) - 1, z + 5 + Math.floor(n / 4), Kind.air);
+  scene.fluid.pour(x + 6, z - 4, { water: 4, reach: 1, seconds: 2 });
   await settleEdits(shot, 4);
-  expect(loam.fluid.depthsAt(x + 6, z - 4)?.water ?? 0).toBeGreaterThan(0);
+  expect(scene.fluid.depthsAt(x + 6, z - 4)?.water ?? 0).toBeGreaterThan(0);
   const state = async () => ({
     maps: await mapsOf(terrain),
     looks: await terrain.looks.read(),
     volume: (await terrain.volume.read()).voxels,
-    faces: [...loam.stats().faces],
+    faces: [...scene.stats().faces],
   });
   player.toggleFlying();
   // Away along x, so the edits cross level 0's edge at 128 cells and level 1's map scrolls over them
@@ -538,9 +538,9 @@ it('scrolls the maps over a crater, digs and a pour to what a whole fill and the
 
 it('keeps the volume slid by a diagonal flight equal to a full refill', async () => {
   const shot = await stage(320, 180, { smooth: false });
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
-  loam.day.hour = 11;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
+  scene.day.hour = 11;
   player.toggleFlying();
   const [x, z] = [Math.floor(SPAWN.position[0] - 140), Math.floor(SPAWN.position[2] + 60)];
   const [fx, , fz] = facing(SPAWN.yaw, 0);
@@ -558,8 +558,8 @@ it('keeps the volume slid by a diagonal flight equal to a full refill', async ()
     stoneBall(x, ground + 4, z, 10),
     stoneBall(x + 16, ground, z - 12, 7, true),
     ...Array.from({ length: 6 }, (_, k) => stoneBall(x - 10 + k * 4, ground + 4, z, 3, true)),
-  ]) loam.brushes.apply(tick);
-  loam.brushes.lift();
+  ]) scene.brushes.apply(tick);
+  scene.brushes.lift();
   await settleEdits(shot, 30, 900);
 
   const floor = terrain.floor;
@@ -592,14 +592,14 @@ it('keeps the volume slid by a diagonal flight equal to a full refill', async ()
 
 it('shapes the land beside an edit a walk comes back to as a whole fill does', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const [px, , z] = player.position.map(Math.floor) as [number, number, number];
   // A pillar a step's first column past level 0's, which a scroll keeps while it fills its neighbour again
   const x = px + 3 + ((((1 - px - 3) % STEP) + STEP) % STEP);
   const ground = blocks.ground(x, z);
   expect(ground).toBeGreaterThan(SEA);
-  for (let y = ground; y < ground + 12; y++) loam.put(x, y, z, Kind.stone);
+  for (let y = ground; y < ground + 12; y++) scene.put(x, y, z, Kind.stone);
   const around = async () => {
     const map = await terrain.maps.read();
     const origin = terrain.origins[0]!;
@@ -622,7 +622,7 @@ it('shapes the land beside an edit a walk comes back to as a whole fill does', a
 });
 
 /** The levels' map words and run lists, with where each level's map starts. */
-async function placedMapsOf(terrain: Loam['terrain']) {
+async function placedMapsOf(terrain: Scene['terrain']) {
   return { ...(await mapsOf(terrain)), origins: terrain.origins.map((origin) => [origin.x, origin.y] as const) };
 }
 
@@ -662,36 +662,36 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
     kind: Kind.soil,
   });
   const settle = async (shot: Shot) => {
-    for (let n = 0; n < 200 && shot.loam.blocks.working; n++) await shot.run(1);
+    for (let n = 0; n < 200 && shot.scene.blocks.working; n++) await shot.run(1);
     await shot.run(6);
   };
   /** Moves the eye to `to` five cells a frame, then waits for the land there. */
   const go = async (shot: Shot, to: Place) => {
-    const { position } = shot.loam.player;
+    const { position } = shot.scene.player;
     const steps = Math.max(1, Math.ceil(Math.hypot(to[0] - position[0]!, to[1] - position[1]!, to[2] - position[2]!) / 5));
     const from = [...position];
     for (let n = 1; n <= steps; n++) {
       for (let k = 0; k < 3; k++) position[k] = from[k]! + ((to[k]! - from[k]!) * n) / steps;
       await shot.run(1);
     }
-    for (let n = 0; n < 300 && !(shot.loam.blocks.ready && shot.loam.blocks.holds(Math.floor(to[0]), Math.floor(to[2]))); n++) await shot.run(1);
+    for (let n = 0; n < 300 && !(shot.scene.blocks.ready && shot.scene.blocks.holds(Math.floor(to[0]), Math.floor(to[2]))); n++) await shot.run(1);
     await settle(shot);
   };
   const stroke = async (shot: Shot, ticks: Tick[]) => {
-    for (const tick of ticks) shot.loam.brushes.apply(tick);
-    shot.loam.brushes.lift();
+    for (const tick of ticks) shot.scene.brushes.apply(tick);
+    shot.scene.brushes.lift();
     await settle(shot);
   };
 
   // A trail of lumps rising off the ground by the start, and later a second trail far off; the
   // walked world's pool holds fewer tiles than both, so walking between them evicts the other's
   const walked = await landed(320, 180, { pooled: 16 });
-  const [x, , z] = walked.loam.player.position.map(Math.floor) as [number, number, number];
-  const ground = walked.loam.blocks.ground(x + 40, z);
+  const [x, , z] = walked.scene.player.position.map(Math.floor) as [number, number, number];
+  const ground = walked.scene.blocks.ground(x + 40, z);
   const trail = (x: number, z: number, ground: number) => Array.from({ length: 14 }, (_, k) => lump(x + 30 + k * 3, ground + 2 + k * 3, z + k * 2, 4));
   const home: Place = [x, ground + 40, z];
   const far: Place = [x + 600, ground + 40, z];
-  walked.loam.player.toggleFlying();
+  walked.scene.player.toggleFlying();
   const strokes: Tick[][] = [trail(x, z, ground)];
   await go(walked, home);
   await stroke(walked, strokes[0]!);
@@ -699,16 +699,16 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
   /** The cells of each level whose run list, or listed word, differs from a fresh stage's laid whole with the same strokes where the eye now is. */
   const compared = async () => {
     const fresh = await landed(320, 180);
-    fresh.loam.player.toggleFlying();
+    fresh.scene.player.toggleFlying();
     for (const ticks of strokes) {
       const [tx, , tz] = [ticks[0]!.target.x, 0, ticks[0]!.target.z];
       await go(fresh, [tx, home[1], tz]);
       await stroke(fresh, ticks);
     }
-    fresh.loam.player.position.splice(0, 3, ...walked.loam.player.position);
-    fresh.loam.terrain.refill((1 << LEVELS) - 1);
+    fresh.scene.player.position.splice(0, 3, ...walked.scene.player.position);
+    fresh.scene.terrain.refill((1 << LEVELS) - 1);
     await settle(fresh);
-    const counts = differing(await placedMapsOf(walked.loam.terrain), await placedMapsOf(fresh.loam.terrain));
+    const counts = differing(await placedMapsOf(walked.scene.terrain), await placedMapsOf(fresh.scene.terrain));
     fresh.destroy();
     return counts;
   };
@@ -726,13 +726,13 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
   }
   // A second trail far off takes the pool from the first, which comes back derived again
   await go(walked, far);
-  strokes.push(trail(far[0], far[2], walked.loam.blocks.ground(far[0] + 40, far[2])));
+  strokes.push(trail(far[0], far[2], walked.scene.blocks.ground(far[0] + 40, far[2])));
   await stroke(walked, strokes[1]!);
   counts['far trail'] = await compared();
-  const derived = walked.loam.stats().cache!.derived;
+  const derived = walked.scene.stats().cache!.derived;
   await go(walked, home);
   counts['back to the first'] = await compared();
-  expect(walked.loam.stats().cache!.derived).toBeGreaterThan(derived);
+  expect(walked.scene.stats().cache!.derived).toBeGreaterThan(derived);
   // Edits over the listed trail: a lump on it, a dig through it, the dig undone and done again
   const [mx, my, mz] = [x + 50, ground + 22, z + 13];
   strokes.push([lump(mx, my + 4, mz, 5)]);
@@ -741,11 +741,11 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
   strokes.push([lump(mx, my, mz, 4, true)]);
   await stroke(walked, strokes[3]!);
   counts['dug through'] = await compared();
-  walked.loam.brushes.undo();
+  walked.scene.brushes.undo();
   const dig = strokes.pop()!;
   await settle(walked);
   counts.undone = await compared();
-  walked.loam.brushes.redo();
+  walked.scene.brushes.redo();
   strokes.push(dig);
   await settle(walked);
   counts.redone = await compared();
@@ -763,19 +763,19 @@ it('keeps the run lists as a whole fill lays them through walks, edits, climbs a
 // Sparks over the lake fly in front of the sea, which once covered them as if they were under it
 it('shows sparks over the water', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { player } = loam;
-  loam.day.hour = 12;
+  const { scene } = shot;
+  const { player } = scene;
+  scene.day.hour = 12;
   const [dx, , dz] = facing(player.yaw, 0);
   const [x, , z] = player.position;
   const lake = [x! + dx * 30, z! + dz * 30] as const;
-  expect(loam.blocks.ground(Math.floor(lake[0]), Math.floor(lake[1]))).toBeLessThan(SEA);
+  expect(scene.blocks.ground(Math.floor(lake[0]), Math.floor(lake[1]))).toBeLessThan(SEA);
   player.face(player.yaw, -0.25);
-  loam.settle();
+  scene.settle();
   await shot.run(20);
   const sparked = async (on: boolean) => {
     for (let n = 0; n < 6; n++) {
-      if (on) loam.effects.blast([lake[0], SEA + 2, lake[1]], 1, []);
+      if (on) scene.effects.blast([lake[0], SEA + 2, lake[1]], 1, []);
       await shot.run(1);
     }
     return shot.pixels();
@@ -794,8 +794,8 @@ it('shows sparks over the water', async () => {
 // levels sink under it where it blasted most of a cell, while no wider cell rises over its rim
 it('blasts the same crater on the GPU as on the CPU, near and in the far levels', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const [x, z] = [Math.floor(player.position[0]) + 4, Math.floor(player.position[2]) + 18];
   const ground = blocks.ground(x, z);
   expect(ground).toBeGreaterThan(SEA + 2);
@@ -807,9 +807,9 @@ it('blasts the same crater on the GPU as on the CPU, near and in the far levels'
     });
   };
   const before = await levels();
-  loam.blast([x + 0.5, ground, z + 0.5], 8);
+  scene.blast([x + 0.5, ground, z + 0.5], 8);
   // The crater goes in over a few frames, a layer at a time
-  for (let n = 0; n < 60 && loam.blocks.working; n++) await shot.run(1);
+  for (let n = 0; n < 60 && scene.blocks.working; n++) await shot.run(1);
   await shot.run(3);
 
   const volume = await terrain.volume.read();
@@ -834,8 +834,8 @@ it('blasts the same crater on the GPU as on the CPU, near and in the far levels'
 
 it('keeps a tower and a crater on a tall slope, laid once, as the volume climbs past them and back', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const [x, z] = await tallSlope(terrain);
   player.toggleFlying();
   player.position.splice(0, 3, x + 0.5, 100, z + 0.5);
@@ -853,9 +853,9 @@ it('keeps a tower and a crater on a tall slope, laid once, as the volume climbs 
   expect(ground - start).toBeGreaterThan(0);
   expect(ground - start).toBeLessThan(STOREYS);
 
-  const tower = buildTower(loam, x + 3, z, 4);
+  const tower = buildTower(scene, x + 3, z, 4);
   const crater = [x - 6, z - 6] as const;
-  loam.blast([crater[0] + 0.5, blocks.ground(...crater), crater[1] + 0.5], 5);
+  scene.blast([crater[0] + 0.5, blocks.ground(...crater), crater[1] + 0.5], 5);
   await settle();
   const profile = () => {
     const heights: number[] = [];
@@ -912,14 +912,14 @@ it('keeps a tower and a crater on a tall slope, laid once, as the volume climbs 
 
 it('lays the brush on the stretch it aims at: the floor under a deck or the deck, from above or below', async () => {
   const shot = await landed(320, 180);
-  const { loam } = shot;
-  const { blocks } = loam;
+  const { scene } = shot;
+  const { blocks } = scene;
   const settle = async () => {
     for (let n = 0; n < 200 && blocks.working; n++) await shot.run(1);
     await shot.run(6);
   };
   // Dry land a few cells from the player, with a deck nine wide floating three over its highest column
-  const [px, , pz] = loam.player.position.map(Math.floor) as [number, number, number];
+  const [px, , pz] = scene.player.position.map(Math.floor) as [number, number, number];
   let [x, z] = [px, pz];
   const square = (cx: number, cz: number, reach: number) => Array.from({ length: (2 * reach + 1) ** 2 }, (_, n) => [cx + (n % (2 * reach + 1)) - reach, cz + Math.floor(n / (2 * reach + 1)) - reach] as const);
   for (const [ox, oz] of square(0, 0, 3)) {
@@ -929,7 +929,7 @@ it('lays the brush on the stretch it aims at: the floor under a deck or the deck
   const floors = new Map(square(x, z, 9).map(([cx, cz]) => [`${cx},${cz}`, blocks.ground(cx, cz)]));
   const floor = (cx: number, cz: number) => floors.get(`${cx},${cz}`)!;
   const deck = Math.max(...square(x, z, 4).map(([cx, cz]) => floor(cx, cz))) + 3;
-  for (const [cx, cz] of square(x, z, 4)) loam.put(cx, deck, cz, Kind.stone);
+  for (const [cx, cz] of square(x, z, 4)) scene.put(cx, deck, cz, Kind.stone);
   await settle();
 
   // A ring at the deck's edge: aimed at its top, the deck's columns give its top and those past
@@ -943,11 +943,11 @@ it('lays the brush on the stretch it aims at: the floor under a deck or the deck
   // Levelled from the floor under the deck to a cell short of it, the floor rises and the deck
   // stays; levelled on the deck a cell up, the deck's top rises and the floor under it stays
   const level = (tx: number, ty: number, tz: number, to: number): Tick => ({ brush: 'level', target: { x: tx, y: ty, z: tz, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone, level: to });
-  loam.brushes.apply(level(x - 2, floor(x - 2, z) - 1, z, deck - 1));
+  scene.brushes.apply(level(x - 2, floor(x - 2, z) - 1, z, deck - 1));
   await settle();
   expect(blocks.groundNear(x - 2, z, floor(x - 2, z) - 1), 'the floor under the deck rose').toBe(deck - 1);
   expect(square(x, z, 4).map(([cx, cz]) => blocks.groundNear(cx, cz, deck)), 'the deck stayed').toEqual(square(x, z, 4).map(() => deck + 1));
-  loam.brushes.apply(level(x + 2, deck, z, deck + 2));
+  scene.brushes.apply(level(x + 2, deck, z, deck + 2));
   await settle();
   expect(blocks.groundNear(x + 2, z, deck), 'the deck rose a cell').toBe(deck + 2);
   expect(blocks.groundNear(x + 2, z, floor(x + 2, z) - 1), 'the floor under it stayed').toBe(floor(x + 2, z));

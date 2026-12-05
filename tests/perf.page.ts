@@ -1,14 +1,14 @@
 import type { GpuDebug } from '@typegpu/kit/debug';
-import { SEA } from '../src/cells.ts';
-import { placeLive, TIMED } from '../src/measure.ts';
-import { facing } from '../src/player.ts';
-import { SPAWN, type Loam } from '../src/scene.ts';
-import type { View } from '../src/views.ts';
+import { SEA } from '../src/world/cells.ts';
+import { placeLive, TIMED } from '../src/app/measure.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN, type Scene } from '../src/app/scene.ts';
+import type { View } from '../src/app/views.ts';
 
 /**
  * The bench in the page, on `?profile`: each view's frame at the size the game draws, per pass and
  * with the CPU's frame callbacks, `rounds` times. Run from the console as
- * `(await import('/tests/perf.page.ts')).bench(window.loam.scene, window.loamDebug)`; it sets the
+ * `(await import('/tests/perf.page.ts')).bench(window.miplands.scene, window.miplandsDebug)`; it sets the
  * result on `window.benched` as lines. `fast` flies F at about 440 cells a second while measured,
  * `fast-still` holds the same view.
  */
@@ -22,27 +22,27 @@ export const VIEWS: (View & { fly?: boolean })[] = [
   { name: 'fast-still', hour: 17.3, at: [3670, -2894], lift: 30, yaw: 0.85, pitch: -0.15 },
 ];
 
-export async function bench(loam: Loam, debug: GpuDebug, options: { names?: readonly string[]; rounds?: number; seconds?: number } = {}) {
+export async function bench(scene: Scene, debug: GpuDebug, options: { names?: readonly string[]; rounds?: number; seconds?: number } = {}) {
   const { names, rounds = 2, seconds = 2 } = options;
   const lines: string[] = [];
   const out = window as unknown as { benched: string[] };
   out.benched = lines;
-  if (loam.toggleUpscale() === 1) loam.toggleUpscale();
+  if (scene.toggleUpscale() === 1) scene.toggleUpscale();
   for (let round = 0; round < rounds; round++) {
     for (const view of VIEWS.filter(({ name }) => !names || names.includes(name))) {
-      await placeLive(loam, view);
+      await placeLive(scene, view);
       if (view.fly) {
-        loam.player.keys.add('KeyW');
-        loam.player.keys.add('AltLeft');
+        scene.player.keys.add('KeyW');
+        scene.player.keys.add('AltLeft');
         // One pace up with the fast key held: ten times flight's speed
-        loam.player.setPace(1);
+        scene.player.setPace(1);
         await wait(300);
         await wait(1500);
       }
       const measured = await debug.measure({ seconds, dt: 1 / 60, detail: 'pass' }).catch(() => undefined);
-      const speed = loam.player.speed;
-      loam.player.keys.clear();
-      if (view.fly) loam.player.setPace(0);
+      const speed = scene.player.speed;
+      scene.player.keys.clear();
+      if (view.fly) scene.player.setPace(0);
       if (!measured?.gpu) {
         lines.push(`${view.name} r${round}: untimed`);
         continue;

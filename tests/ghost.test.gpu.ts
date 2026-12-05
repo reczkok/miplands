@@ -4,10 +4,10 @@ import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d, std } from 'typegpu';
 import { expect, it } from 'vitest';
 import { mat4 } from 'wgpu-matrix';
-import * as brushesOf from '../src/brushes.ts';
-import { BRUSHES, type Edit, type Tick } from '../src/brushes.ts';
-import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
-import * as ghostOf from '../src/ghost.ts';
+import * as brushesOf from '../src/tools/brushes.ts';
+import { BRUSHES, type Edit, type Tick } from '../src/tools/brushes.ts';
+import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
+import * as ghostOf from '../src/tools/ghost.ts';
 import { faceNear, generated, height, landOf, POOL, spaceOf, worldBlocks } from './brushworld.ts';
 import { laidFaces, sheetFaces } from './ghostref.ts';
 

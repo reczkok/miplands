@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { createPageLedger, RECORD_PAGES, WINDOW_PAGES } from '../src/pools.ts';
+import { createPageLedger, RECORD_PAGES, WINDOW_PAGES } from '../src/water/pools.ts';
 
 it('keeps charged pages unavailable until their owner gives them back', () => {
   const ledger = createPageLedger();

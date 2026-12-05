@@ -1,8 +1,8 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import tgpu, { d, std } from 'typegpu';
 import { expect, it } from 'vitest';
-import { DRAFT } from '../src/cells.ts';
-import { columnAt, heightOf } from '../src/land.ts';
+import { DRAFT } from '../src/world/cells.ts';
+import { columnAt, heightOf } from '../src/world/land.ts';
 
 const BLOCK = 512;
 const AROUND = BLOCK + 2;

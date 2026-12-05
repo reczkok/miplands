@@ -1,10 +1,10 @@
 import { expect, it, onTestFinished } from 'vitest';
-import type { Shape } from '../src/blocks.ts';
-import { Mode, tileKey } from '../src/bricks.ts';
-import { planOf, type Tick } from '../src/brushes.ts';
-import { Kind, SEA, VOLUME } from '../src/cells.ts';
-import * as ghostOf from '../src/ghost.ts';
-import { SPAN } from '../src/terrain.ts';
+import type { Shape } from '../src/world/blocks.ts';
+import { Mode, tileKey } from '../src/world/bricks.ts';
+import { planOf, type Tick } from '../src/tools/brushes.ts';
+import { Kind, SEA, VOLUME } from '../src/world/cells.ts';
+import * as ghostOf from '../src/tools/ghost.ts';
+import { SPAN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
 const wrap = (column: number) => ((column % VOLUME) + VOLUME) % VOLUME;
@@ -26,8 +26,8 @@ const STREAM = 8 / 60;
 it('shows the water ghost on the spaces the stream pours into, under a deck and in a tunnel', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam, root } = shot;
-  const { blocks, brushes, fluid, player } = loam;
+  const { scene, root } = shot;
+  const { blocks, brushes, fluid, player } = scene;
   player.update = () => {};
   const [px, pz] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   // A hill and two rooms dry, then the same three standing in water
@@ -37,22 +37,22 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
   let floor = 0;
   for (const [x0, z0] of pads) for (let dz = 0; dz < SIDE; dz++) for (let dx = 0; dx < SIDE; dx++) floor = Math.max(floor, blocks.ground(x0 + dx, z0 + dz) + 2);
   const solid = (x: number, z: number, from: number, to: number) => {
-    for (let y = from; y < to; y++) loam.put(x, y, z, Kind.stone);
+    for (let y = from; y < to; y++) scene.put(x, y, z, Kind.stone);
   };
   for (const [n, [x0, z0]] of pads.entries()) {
     for (let dz = 0; dz < SIDE; dz++) {
       for (let dx = 0; dx < SIDE; dx++) {
         const [x, z] = [x0 + dx, z0 + dz];
         solid(x, z, floor - 6, floor);
-        for (let y = floor; y < floor + 16; y++) loam.put(x, y, z, Kind.air);
+        for (let y = floor; y < floor + 16; y++) scene.put(x, y, z, Kind.air);
         const wall = dx === 0 || dz === 0 || dx === SIDE - 1 || dz === SIDE - 1;
         if (!hilly(n)) {
           if (wall) solid(x, z, floor, floor + 9);
-          else loam.put(x, floor + 3, z, Kind.stone);
+          else scene.put(x, floor + 3, z, Kind.stone);
         } else {
           const tunnel = !wall && dz >= 5 && dz <= 7;
           solid(x, z, floor, floor + 10);
-          if (tunnel) for (let y = floor + (dx >= 7 ? 1 : 0); y < floor + 3; y++) loam.put(x, y, z, Kind.air);
+          if (tunnel) for (let y = floor + (dx >= 7 ? 1 : 0); y < floor + 3; y++) scene.put(x, y, z, Kind.air);
         }
       }
     }
@@ -102,7 +102,7 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
         const column = all.columns[wrap(z0 + dz) * VOLUME + wrap(x0 + dx)]!;
         const first = column.shelves & 0x1ffff;
         const shelves = all.spaces.slice(first, first + (column.shelves >>> 17));
-        spaces.set(`${x0 + dx},${z0 + dz}`, [{ floor: column.bottom, water: column.water }, ...shelves.map(({ floor, water }) => ({ floor, water }))]);
+        spaces.set(`${x0 + dx},${z0 + dz}`, [{ floor: column.seen, water: column.water }, ...shelves.map(({ floor, water }) => ({ floor, water }))]);
       }
     }
     return spaces;
@@ -159,8 +159,8 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
 it('shows the water ghost on tiles past the window, asleep and awake', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam, root } = shot;
-  const { blocks, brushes, fluid, player, terrain } = loam;
+  const { scene, root } = shot;
+  const { blocks, brushes, fluid, player, terrain } = scene;
   player.update = () => {};
   const [px, pz] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   const ghost = ghostOf.create(root, brushes.land.ground);
@@ -217,12 +217,12 @@ it('shows the water ghost on tiles past the window, asleep and awake', async () 
 it('keeps the drain ghost on stored water beyond the finest map across wake', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam, root } = shot;
-  const { blocks, brushes, fluid, player, terrain } = loam;
+  const { scene, root } = shot;
+  const { blocks, brushes, fluid, player, terrain } = scene;
   player.update = () => {};
   const x = 4104;
   const z = -2040;
-  loam.holdAt([x, 246, z]);
+  scene.holdAt([x, 246, z]);
   await shot.run(22);
   let lowest = Infinity;
   let highest = 0;
@@ -255,7 +255,7 @@ it('keeps the drain ghost on stored water beyond the finest map across wake', as
   fluid.pour(x, z, { y: floor + 0.5, water: 55, seconds: 0.35, reach: 5, top: floor + 1.6 });
   fluid.pour(x, z, { y: deck + 0.5, water: 55, seconds: 0.35, reach: 5, top: deck + 1.6 });
   await shot.run(30);
-  loam.holdAt([x - 192, 246, z]);
+  scene.holdAt([x - 192, 246, z]);
   await shot.run(15);
   const bx = x >> 4;
   const bz = z >> 4;
@@ -266,7 +266,7 @@ it('keeps the drain ghost on stored water beyond the finest map across wake', as
   expect(terrain.water.leases.at(key)?.state).toBe('sleeping');
   const slot = terrain.poolOf(bx, bz);
   expect(slot).toBeGreaterThanOrEqual(0);
-  loam.freezeWater();
+  scene.freezeWater();
 
   const ghost = ghostOf.create(root, brushes.land.ground);
   onTestFinished(() => ghost.destroy());

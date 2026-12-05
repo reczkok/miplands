@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { Kind, SEA } from '../src/cells.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
 import { landed, outputPath, pixelsOf, savePng } from './shoot.ts';
 
 /**
@@ -18,9 +18,9 @@ const [WIDTH, HEIGHT] = [1280, 720];
 
 it('films a swim out of the sea onto a bank', { timeout: 900_000 }, async () => {
   const shot = await landed(WIDTH, HEIGHT, { ...QUALITY.medium, aim: false });
-  const { player, blocks, terrain, day } = shot.loam;
+  const { player, blocks, terrain, day } = shot.scene;
   day.hour = 10;
-  shot.loam.freezeHour();
+  shot.scene.freezeHour();
   const [sx, , sz] = SPAWN.position;
   // The nearest stretch of sea by spawn 10 cells from its shore all round, by the land's maps
   const deep = (x: number, z: number) => (terrain.landAt(x, z) ?? SEA) < SEA - 3;

@@ -1,36 +1,36 @@
 import { expect, it } from 'vitest';
-import { Mode, type Unadmitted } from '../src/blocks.ts';
-import { Kind, VOLUME } from '../src/cells.ts';
-import { recordIn } from '../src/pools.ts';
-import { MARGIN } from '../src/terrain.ts';
+import { Mode, type Unadmitted } from '../src/world/blocks.ts';
+import { Kind, VOLUME } from '../src/world/cells.ts';
+import { recordIn } from '../src/water/pools.ts';
+import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
 const mod = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
 
 it('keeps the water a shaft shares with three rooms off it, step by step', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const [x, z] = [Math.floor(loam.player.position[0]!) + 6, Math.floor(loam.player.position[2]!) + 12];
+  const { scene } = shot;
+  const [x, z] = [Math.floor(scene.player.position[0]!) + 6, Math.floor(scene.player.position[2]!) + 12];
   // A block of stone seven across and five deep on the land, its top 22 over its highest ground
   let [low, high] = [Infinity, -Infinity];
   for (let i = 0; i < 7; i++) {
     for (let k = 0; k < 5; k++) {
-      low = Math.min(low, loam.blocks.ground(x + i, z + k));
-      high = Math.max(high, loam.blocks.ground(x + i, z + k));
+      low = Math.min(low, scene.blocks.ground(x + i, z + k));
+      high = Math.max(high, scene.blocks.ground(x + i, z + k));
     }
   }
   const floor = high;
-  for (let y = low; y < floor + 22; y++) for (let i = 0; i < 7; i++) for (let k = 0; k < 5; k++) loam.put(x + i, y, z + k, Kind.stone);
+  for (let y = low; y < floor + 22; y++) for (let i = 0; i < 7; i++) for (let k = 0; k < 5; k++) scene.put(x + i, y, z + k, Kind.stone);
   // A shaft down its second column to its floor, and three rooms off it, each three tall
-  for (let y = floor; y < floor + 22; y++) loam.put(x + 1, y, z + 2, Kind.air);
+  for (let y = floor; y < floor + 22; y++) scene.put(x + 1, y, z + 2, Kind.air);
   const rooms = [3, 9, 15];
   for (const over of rooms) {
-    for (let y = floor + over; y < floor + over + 3; y++) for (let i = 2; i < 6; i++) for (let k = 1; k < 4; k++) loam.put(x + i, y, z + k, Kind.air);
+    for (let y = floor + over; y < floor + over + 3; y++) for (let i = 2; i < 6; i++) for (let k = 1; k < 4; k++) scene.put(x + i, y, z + k, Kind.air);
   }
   await shot.run(30);
 
   const columns = Array.from({ length: 35 }, (_, n) => [x + (n % 7), z + Math.floor(n / 7)] as const);
-  const read = () => loam.fluid.cells.read();
+  const read = () => scene.fluid.cells.read();
   /** The water the block's columns hold in all their spaces, and the top of the shaft's. */
   const held = async () => {
     const { columns: cells, spaces } = await read();
@@ -48,7 +48,7 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
   const all = await read();
   const shaft = all.columns[mod(z + 2) * VOLUME + mod(x + 1)]!;
   shaft.water = 21;
-  shaft.before.x = 21;
+  shaft.before = 21;
   let wetted = 0;
   for (let i = 2; i < 6; i++) {
     for (let k = 1; k < 4; k++) {
@@ -58,14 +58,14 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
         const water = [1, 0.5, 0.3][n]!;
         const space = spaces.find((space) => space.floor === floor + over);
         if (space) space.water = water;
-        else if (cell.water === 0) cell.water = cell.before.x = water;
+        else if (cell.water === 0) cell.water = cell.before = water;
         else continue;
         wetted++;
       }
     }
   }
   expect(wetted).toBe(36);
-  loam.fluid.cells.write(all);
+  scene.fluid.cells.write(all);
 
   // While the shaft stands over the highest room's floor, no space empties to a film that dries
   const start = await held();
@@ -85,61 +85,61 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
 
 it('refuses an edit past the window’s spaces and keeps the existing water', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const [px, pz] = [Math.floor(loam.player.position[0]!), Math.floor(loam.player.position[2]!)];
+  const { scene } = shot;
+  const [px, pz] = [Math.floor(scene.player.position[0]!), Math.floor(scene.player.position[2]!)];
   // A basin five across off to the side: a deck with a rim one cell high
   const [bx, bz] = [px - 52, pz - 2];
-  const deck = loam.blocks.ground(bx + 2, bz + 2) + 8;
+  const deck = scene.blocks.ground(bx + 2, bz + 2) + 8;
   for (let i = 0; i < 5; i++) {
     for (let k = 0; k < 5; k++) {
-      loam.put(bx + i, deck, bz + k, Kind.stone);
-      if (i === 0 || k === 0 || i === 4 || k === 4) loam.put(bx + i, deck + 1, bz + k, Kind.stone);
+      scene.put(bx + i, deck, bz + k, Kind.stone);
+      if (i === 0 || k === 0 || i === 4 || k === 4) scene.put(bx + i, deck + 1, bz + k, Kind.stone);
     }
   }
   await shot.run(30);
   const inner = Array.from({ length: 9 }, (_, n) => [bx + 1 + (n % 3), bz + 1 + Math.floor(n / 3)] as const);
   /** Each inner column's water in the ground's space and in the basin's. */
   const basin = async () => {
-    const { columns, spaces } = await loam.fluid.cells.read();
+    const { columns, spaces } = await scene.fluid.cells.read();
     return inner.map(([cx, cz]) => {
       const cell = columns[mod(cz) * VOLUME + mod(cx)]!;
       const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1);
       return [cell.water, shelf?.water ?? -1] as const;
     });
   };
-  const all = await loam.fluid.cells.read();
+  const all = await scene.fluid.cells.read();
   for (const [cx, cz] of inner) {
     const cell = all.columns[mod(cz) * VOLUME + mod(cx)]!;
     const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1)!;
     shelf.water = 0.5;
   }
-  loam.fluid.cells.write(all);
+  scene.fluid.cells.write(all);
   await shot.run(20);
   const before = await basin();
   for (const [ground, held] of before) {
     expect(ground).toBe(0);
     expect(held).toBeCloseTo(0.5, 3);
   }
-  expect(loam.fluid.roomy).toBe(true);
+  expect(scene.fluid.roomy).toBe(true);
 
   // Sixteen sheets of stone over 88 by 96 columns ask for more spaces than a half holds.
-  const [x0, z0, y0] = [px - 40, pz - 48, loam.blocks.ground(px, pz) + 6];
+  const [x0, z0, y0] = [px - 40, pz - 48, scene.blocks.ground(px, pz) + 6];
   const size = [88, 31, 96] as const;
   const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32));
   for (let y = 0; y < size[1]; y += 2) for (let k = 0; k < size[2]; k++) for (let i = 0; i < size[0]; i++) {
     const bit = i + size[0] * (k + size[2] * y);
     bits[bit >> 5]! |= 1 << (bit & 31);
   }
-  const [was, revision] = [loam.blocks.get(px, y0, pz), loam.blocks.bricks.revision];
+  const [was, revision] = [scene.blocks.get(px, y0, pz), scene.blocks.bricks.revision];
   const heard: Unadmitted[] = [];
-  loam.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, { source: { cause: 'place', edit: 0, stroke: 0 }, told: (answer) => heard.push(answer) });
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  scene.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, { source: { cause: 'place', edit: 0, stroke: 0 }, told: (answer) => heard.push(answer) });
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   expect(heard).toEqual([{ kind: 'refused', reason: 'window-spaces' }]);
-  expect(loam.blocks.bricks.revision).toBe(revision);
+  expect(scene.blocks.bricks.revision).toBe(revision);
   await shot.run(30);
-  expect(loam.fluid.roomy).toBe(true);
-  expect(loam.blocks.get(px, y0, pz)).toBe(was);
-  const { columns } = await loam.fluid.cells.read();
+  expect(scene.fluid.roomy).toBe(true);
+  expect(scene.blocks.get(px, y0, pz)).toBe(was);
+  const { columns } = await scene.fluid.cells.read();
   expect(columns[mod(pz) * VOLUME + mod(px)]!.shelves >>> 17).toBe(0);
   for (const [[ground, held], [, beforeDepth]] of (await basin()).map((now, n) => [now, before[n]!] as const)) {
     expect(ground).toBe(0);
@@ -150,35 +150,35 @@ it('refuses an edit past the window’s spaces and keeps the existing water', as
 
 it('keeps the water standing on a deck as the window leaves it and comes back', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  loam.player.toggleFlying();
+  const { scene } = shot;
+  scene.player.toggleFlying();
   await shot.run(2);
-  const [px, py, pz] = loam.player.position.map(Math.floor) as [number, number, number];
+  const [px, py, pz] = scene.player.position.map(Math.floor) as [number, number, number];
   // A deck seven across eight over the land beside the eye, with a rim a cell high
   const [bx, bz] = [px + 6, pz + 6];
   let high = -Infinity;
-  for (let i = 0; i < 7; i++) for (let k = 0; k < 7; k++) high = Math.max(high, loam.blocks.ground(bx + i, bz + k));
+  for (let i = 0; i < 7; i++) for (let k = 0; k < 7; k++) high = Math.max(high, scene.blocks.ground(bx + i, bz + k));
   const deck = high + 8;
   for (let i = 0; i < 7; i++) {
     for (let k = 0; k < 7; k++) {
-      loam.put(bx + i, deck, bz + k, Kind.stone);
-      if (i === 0 || k === 0 || i === 6 || k === 6) loam.put(bx + i, deck + 1, bz + k, Kind.stone);
+      scene.put(bx + i, deck, bz + k, Kind.stone);
+      if (i === 0 || k === 0 || i === 6 || k === 6) scene.put(bx + i, deck + 1, bz + k, Kind.stone);
     }
   }
   await shot.run(30);
   const inner = Array.from({ length: 25 }, (_, n) => [bx + 1 + (n % 5), bz + 1 + Math.floor(n / 5)] as const);
-  const all = await loam.fluid.cells.read();
+  const all = await scene.fluid.cells.read();
   for (const [cx, cz] of inner) {
     const cell = all.columns[mod(cz) * VOLUME + mod(cx)]!;
     Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1)!.water = 0.5;
   }
-  loam.fluid.cells.write(all);
+  scene.fluid.cells.write(all);
   await shot.run(20);
 
   /** The deck's water: in the window's spaces over it, or in its tiles' records past the window. */
   const onDeck = async () => {
-    const { columns, spaces } = await loam.fluid.cells.read();
-    const { words } = await loam.terrain.pools.read();
+    const { columns, spaces } = await scene.fluid.cells.read();
+    const { words } = await scene.terrain.pools.read();
     const bits = new Uint32Array(1);
     const float = new Float32Array(bits.buffer);
     let [near, far] = [0, 0];
@@ -191,7 +191,7 @@ it('keeps the water standing on a deck as the window leaves it and comes back', 
         }
         continue;
       }
-      const slot = loam.terrain.claimedOf(Math.floor(cx / 16), Math.floor(cz / 16));
+      const slot = scene.terrain.claimedOf(Math.floor(cx / 16), Math.floor(cz / 16));
       const column = (cz & 15) * 16 + (cx & 15);
       for (let k = 0; ; k++) {
         const record = recordIn(words, slot, column, k);
@@ -207,10 +207,10 @@ it('keeps the water standing on a deck as the window leaves it and comes back', 
   expect(before.near).toBeCloseTo(12.5, 3);
 
   // Out of the window the deck's tiles hold its water in their records, and back in, its columns
-  loam.player.position.splice(0, 3, px + 200, py, pz);
+  scene.player.position.splice(0, 3, px + 200, py, pz);
   await shot.run(90);
   const away = await onDeck();
-  loam.player.position.splice(0, 3, px, py, pz);
+  scene.player.position.splice(0, 3, px, py, pz);
   await shot.run(90);
   const back = await onDeck();
   expect(away.near).toBe(0);
@@ -222,31 +222,31 @@ it('keeps the water standing on a deck as the window leaves it and comes back', 
 
 it('keeps a roofed column past the window at its roof, so no space overfills as it comes back', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  loam.player.toggleFlying();
+  const { scene } = shot;
+  scene.player.toggleFlying();
   // A high plain, flat at 207–208
   const [ex, ez] = [4080, -2037];
-  loam.player.position.splice(0, 3, ex, 240, ez);
+  scene.player.position.splice(0, 3, ex, 240, ez);
   await shot.run(30);
-  const origin = () => loam.terrain.origins[0]!.x;
+  const origin = () => scene.terrain.origins[0]!.x;
   const settled = origin();
   // A basin seven across on a one-cell roof over a cavern four high, a shaft between them; its
   // fourth column is the first of the tile that leaves the window as it moves back a tile
   const [x0, z0] = [settled + MARGIN + VOLUME - 20, ez];
   let ground = -Infinity;
-  for (let i = 0; i < 7; i++) for (let k = 0; k < 7; k++) ground = Math.max(ground, loam.blocks.ground(x0 + i, z0 + k));
-  loam.player.position[1] = ground + 30;
+  for (let i = 0; i < 7; i++) for (let k = 0; k < 7; k++) ground = Math.max(ground, scene.blocks.ground(x0 + i, z0 + k));
+  scene.player.position[1] = ground + 30;
   for (let i = 0; i < 7; i++) {
     for (let k = 0; k < 7; k++) {
-      for (let y = loam.blocks.ground(x0 + i, z0 + k); y < ground + 9; y++) loam.put(x0 + i, y, z0 + k, Kind.stone);
+      for (let y = scene.blocks.ground(x0 + i, z0 + k); y < ground + 9; y++) scene.put(x0 + i, y, z0 + k, Kind.stone);
       if (i === 0 || k === 0 || i === 6 || k === 6) continue;
-      for (let y = ground; y < ground + 9; y++) if (y !== ground + 4) loam.put(x0 + i, y, z0 + k, Kind.air);
+      for (let y = ground; y < ground + 9; y++) if (y !== ground + 4) scene.put(x0 + i, y, z0 + k, Kind.air);
     }
   }
-  loam.put(x0 + 3, ground + 4, z0 + 3, Kind.air);
+  scene.put(x0 + 3, ground + 4, z0 + 3, Kind.air);
   await shot.run(30);
   // The cavern full to its roof, the shaft and basin to four over it
-  const all = await loam.fluid.cells.read();
+  const all = await scene.fluid.cells.read();
   for (let i = 1; i < 6; i++) {
     for (let k = 1; k < 6; k++) {
       const cell = all.columns[mod(z0 + k) * VOLUME + mod(x0 + i)]!;
@@ -255,11 +255,11 @@ it('keeps a roofed column past the window at its roof, so no space overfills as 
       if (!shaft) all.spaces[cell.shelves & 0x1ffff]!.water = 3;
     }
   }
-  loam.fluid.cells.write(all);
-  loam.fluid.pour(x0 + 1, z0 + 1, { water: 1, reach: 0.5, seconds: 60, y: ground + 7.5 });
+  scene.fluid.cells.write(all);
+  scene.fluid.pour(x0 + 1, z0 + 1, { water: 1, reach: 0.5, seconds: 60, y: ground + 7.5 });
   /** The highest water over the block's columns in the window, over the land. */
   const peak = async () => {
-    const { columns, spaces } = await loam.fluid.cells.read();
+    const { columns, spaces } = await scene.fluid.cells.read();
     let top = -Infinity;
     for (let i = 1; i < 6; i++) {
       for (let k = 1; k < 6; k++) {
@@ -279,11 +279,11 @@ it('keeps a roofed column past the window at its roof, so no space overfills as 
   expect(steady).toBeGreaterThan(7.5);
 
   // Back a tile: the shaft stays in the window and the cavern's columns beside it go past it
-  loam.player.position[0] = ex - 24;
+  scene.player.position[0] = ex - 24;
   for (let n = 0; n < 60 && origin() !== settled - 16; n++) await shot.run(1);
   expect(origin()).toBe(settled - 16);
   await shot.run(120);
-  loam.player.position[0] = ex;
+  scene.player.position[0] = ex;
   for (let n = 0; n < 60 && origin() !== settled; n++) await shot.run(1);
   expect(origin()).toBe(settled);
   let worst = -Infinity;

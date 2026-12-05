@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
 import { it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind, SEA } from '../src/cells.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
 import { outputPath, stage } from './shoot.ts';
 
 /**
@@ -26,11 +26,11 @@ it('shows a lake draining', async () => {
   rmSync(outputPath(dir), { recursive: true, force: true });
   mkdirSync(outputPath(`${dir}/frames`), { recursive: true });
   const shot = await stage(WIDTH, HEIGHT, { seeded: false });
-  const { loam } = shot;
-  const { player, blocks, fluid } = loam;
+  const { scene } = shot;
+  const { player, blocks, fluid } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.day.hour = 11;
-  loam.freezeHour();
+  scene.day.hour = 11;
+  scene.freezeHour();
   const [hx, hy, hz] = AT;
   const away = Math.hypot(LAKE[0] - hx, LAKE[1] - hz);
   const [ux, uz] = [(hx - LAKE[0]) / away, (hz - LAKE[1]) / away];
@@ -59,8 +59,8 @@ it('shows a lake draining', async () => {
   await settle(near, 60);
   await shot.shoot(`${dir}/near-before`);
   const tick: Tick = { brush: 'sphere', target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
-  loam.brushes.apply(tick);
-  loam.brushes.lift();
+  scene.brushes.apply(tick);
+  scene.brushes.lift();
   for (let frame = 0; frame <= AFTER * 2; frame++) {
     if (frame > 0 && frame % 2 === 0) process.stdout.write(`${frame / 2}s awake ${fluid.pooled.awake}\n`);
     await shot.shoot(`${dir}/frames/${String(frame).padStart(4, '0')}`);

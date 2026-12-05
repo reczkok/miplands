@@ -1,8 +1,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { planOf, type Tick } from '../src/brushes.ts';
-import { laidOf } from '../src/cells.ts';
-import type { Session } from '../src/session.ts';
+import { planOf, type Tick } from '../src/tools/brushes.ts';
+import { laidOf } from '../src/world/cells.ts';
+import type { Session } from '../src/app/session.ts';
 import { laidFaces } from './ghostref.ts';
 import { replay } from './replay.ts';
 import { outputPath, stage } from './shoot.ts';
@@ -23,9 +23,9 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
   const last = Math.max(...whole.acts.filter((done) => ('command' in done ? done.command === 'tick' : done.act === 'brush')).map((done) => done.time));
   const session: Session = { ...whole, frames: 0, path: [], acts: whole.acts.filter((done) => done.time <= last + 1), start: { ...whole.start, time: last + 1 } };
   const shot = await stage(640, 360);
-  const { loam } = shot;
-  for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
-  const { brushes } = loam;
+  const { scene } = shot;
+  for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
+  const { brushes } = scene;
   const apply = brushes.apply.bind(brushes);
   const recorded: Tick[] = [];
   let pressed = '';
@@ -57,7 +57,7 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
     Array.from({ length: a.count }, (_, n) => n).every((n) => vectors(a, b, (plan) => [...plan.steps[n]!.centre, ...plan.steps[n]!.columns]));
   const told = (plan: Plan | undefined) => (plan ? `${plan.count} ticks, first ${[...plan.steps[0]!.centre].join(',')} reach ${plan.reach} inv${plan.inverse}` : 'none');
   let clock = 0;
-  const { blocks } = loam;
+  const { blocks } = scene;
   const corners: string[] = [];
   const run = async (dt: number) => {
     await shot.run(1, dt);
@@ -66,7 +66,7 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
     if (corners.length > 8) corners.shift();
     if (!brushes.on) return;
     const plan = brushes.plan;
-    const ticks = brushes.ticks(dt, laidOf(loam.selected));
+    const ticks = brushes.ticks(dt, laidOf(scene.selected));
     if (ticks.length > 0) {
       const tick = ticks.at(-1)!;
       tally.frames++;
@@ -131,7 +131,7 @@ it.skipIf(!process.env.SESSION)('shows each held tick in the frame it goes in', 
     }
     for (const tick of ticks) apply(tick);
   };
-  const notes = await replay({ loam, run }, session);
+  const notes = await replay({ scene, run }, session);
   // How the ticks the scene made compare with the ones the page made
   const keyOf = (tick: Tick) => `${tick.brush} ${tick.inverse} ${tick.target.x},${tick.target.y},${tick.target.z}`;
   const recordedKeys = new Set(recorded.map(keyOf));

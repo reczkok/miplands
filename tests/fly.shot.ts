@@ -1,7 +1,7 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { it } from 'vitest';
 import { mat4 } from 'wgpu-matrix';
-import { SPAWN } from '../src/scene.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { outputPath, depthsOf, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [960, 540];
@@ -36,8 +36,8 @@ it('measures pop along a flight', async () => {
   const ringsFile = outputPath(`${OUT}/rings${TAG}.txt`);
   const framesFile = outputPath(`${OUT}/frames${TAG}.txt`);
   const shot = await stage(WIDTH, HEIGHT, { smooth: Boolean(process.env.SMOOTH) });
-  const { loam } = shot;
-  const { player, view } = loam;
+  const { scene } = shot;
+  const { player, view } = scene;
   const lines: string[] = [];
   // Every matrix the scene writes, so each frame's view and projection are known after it
   let written = { view: mat4.identity(), projection: mat4.identity() };
@@ -47,11 +47,11 @@ it('measures pop along a flight', async () => {
     write(v, p);
   };
   player.toggleFlying();
-  const ground = (x: number, z: number) => loam.terrain.heightAt(x, z) ?? 0;
+  const ground = (x: number, z: number) => scene.terrain.heightAt(x, z) ?? 0;
   const keep = Number(process.env.SHOTS ?? 4);
   /** Frames saved whatever their score, as `KEEP=167,200`, to compare one frame across builds. */
   const kept = process.env.KEEP?.split(',').map(Number) ?? [];
-  if (process.env.TINT) loam.toggleLevels();
+  if (process.env.TINT) scene.toggleLevels();
 
   for (const hour of HOURS) {
     for (const route of ROUTES) {
@@ -75,15 +75,15 @@ it('measures pop along a flight', async () => {
         eased = Number.isNaN(eased) ? wanted : eased + (wanted - eased) * (wanted > eased ? 0.25 : 0.05);
         player.position.splice(0, 3, x, Math.max(eased, ground(x, z) + 3) - 1.62, z);
       };
-      loam.day.hour = hour;
+      scene.day.hour = hour;
       player.face(HEADING, -0.2);
       placeAt(0);
-      for (let n = 0; n < 200 && !(loam.blocks.ready && ground(START[0], START[1]) > 0); n++) await shot.run(1);
+      for (let n = 0; n < 200 && !(scene.blocks.ready && ground(START[0], START[1]) > 0); n++) await shot.run(1);
       placeAt(0);
       await shot.run(40, 1 / 30);
-      loam.day.hour = hour;
-      loam.settle();
-      if (process.env.HOLD && !loam.frozen.hour) loam.freezeHour();
+      scene.day.hour = hour;
+      scene.settle();
+      if (process.env.HOLD && !scene.frozen.hour) scene.freezeHour();
       await shot.run(60, 1 / 60);
 
       const frames = Math.round(route.seconds * 60);
@@ -146,9 +146,9 @@ interface Frame {
 }
 
 async function frameOf(shot: Awaited<ReturnType<typeof stage>>, written: { view: Float32Array; projection: Float32Array }): Promise<Frame> {
-  const { loam, root } = shot;
-  const texture = root.unwrap(loam.screen.textures.depth);
-  const { width, height } = loam.screen.regions.depth;
+  const { scene, root } = shot;
+  const texture = root.unwrap(scene.screen.textures.depth);
+  const { width, height } = scene.screen.regions.depth;
   if (width !== WIDTH || height !== HEIGHT) throw new Error(`drawn at ${width}x${height}`);
   const depths = await depthsOf(root, texture);
   const pixels = await shot.pixels();

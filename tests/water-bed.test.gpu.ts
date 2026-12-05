@@ -1,16 +1,16 @@
 import { d } from 'typegpu';
 import { expect, it, onTestFinished } from 'vitest';
-import { Kind, VOLUME } from '../src/cells.ts';
-import { RECORD_PAGES } from '../src/pools.ts';
-import { MARGIN } from '../src/terrain.ts';
+import { Kind, VOLUME } from '../src/world/cells.ts';
+import { RECORD_PAGES } from '../src/water/pools.ts';
+import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
 it('holds a requested tile when its bed cannot publish all of its records', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  const { fluid, terrain } = loam;
-  loam.holdAt([4104, 246, -2040]);
+  const { scene } = shot;
+  const { fluid, terrain } = scene;
+  scene.holdAt([4104, 246, -2040]);
   await shot.run(25);
   const { x: ox, y: oz } = terrain.origins[0]!;
   const x = ox + MARGIN + VOLUME + 2;
@@ -22,8 +22,8 @@ it('holds a requested tile when its bed cannot publish all of its records', asyn
 
   const offset = d.memoryLayoutOf(terrain.pools.dataType, (data) => data.heap.free).offset;
   shot.root.device.queue.writeBuffer(shot.root.unwrap(terrain.pools), offset, new Uint32Array([0]));
-  loam.put(x, ground + 2, z, Kind.stone);
-  for (let n = 0; n < 60 && loam.blocks.get(x, ground + 2, z) !== Kind.stone; n++) await shot.run(1);
+  scene.put(x, ground + 2, z, Kind.stone);
+  for (let n = 0; n < 60 && scene.blocks.get(x, ground + 2, z) !== Kind.stone; n++) await shot.run(1);
   fluid.wake(bx, bz);
   await shot.run(16);
 

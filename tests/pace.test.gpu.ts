@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { Kind, VOLUME } from '../src/cells.ts';
-import type { Loam } from '../src/scene.ts';
+import { Kind, VOLUME } from '../src/world/cells.ts';
+import type { Scene } from '../src/app/scene.ts';
 import { landed } from './shoot.ts';
 
 /** A channel's inside, its length along x and its width along z, and how high its walls stand over its floor. */
@@ -9,25 +9,25 @@ const WIDE = 2;
 const WALLS = 4;
 /** The seconds a pour runs into a channel's first column, in cells a second, and the seconds of water read after it began. */
 const POURED = 0.5;
-const RATES = { water: 36, lava: 12 };
+const RATES = { water: 36 };
 const SECONDS = [0.25, 0.5, 1, 2, 3];
 
 /**
  * Walls a channel of stone at `x, z` with its floor at `floor`, one cell of stone thick all round,
  * the ground under it filled up to the floor, so every channel holds the same water the same way.
  */
-function channel(loam: Loam, x: number, z: number, floor: number) {
+function channel(scene: Scene, x: number, z: number, floor: number) {
   for (let cz = z - 1; cz <= z + WIDE; cz++) {
     for (let cx = x - 1; cx <= x + LONG; cx++) {
       const wall = cx < x || cz < z || cx >= x + LONG || cz >= z + WIDE;
-      for (let y = loam.blocks.ground(cx, cz) - 1; y < floor + WALLS + 2; y++) loam.put(cx, y, cz, y < floor || (wall && y < floor + WALLS) ? Kind.stone : Kind.air);
+      for (let y = scene.blocks.ground(cx, cz) - 1; y < floor + WALLS + 2; y++) scene.put(cx, y, cz, y < floor || (wall && y < floor + WALLS) ? Kind.stone : Kind.air);
     }
   }
 }
 
 /** The fluid along a channel, summed across its width, column by column from its poured end. */
-async function along(loam: Loam, x: number, z: number, of: 'water' | 'lava') {
-  const columns = (await loam.fluid.cells.read()).columns;
+async function along(scene: Scene, x: number, z: number, of: 'water') {
+  const columns = (await scene.fluid.cells.read()).columns;
   const at = (cx: number, cz: number) => columns[(((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)]!;
   return Array.from({ length: LONG }, (_, i) => Array.from({ length: WIDE }, (_, j) => at(x + i, z + j)[of]).reduce((a, b) => a + b, 0));
 }
@@ -41,22 +41,22 @@ function shapeOf(profile: number[]) {
 }
 
 /**
- * At every Water setting the water and lava run at the same pace: a pour into a walled channel
+ * At every Water setting the water runs at the same pace: a pour into a walled channel
  * spreads as far after the same seconds at 1, 2 and 4 steps a 60th of a second, the finer steps
  * changing the shape by under a tenth of what was poured.
  */
 it('spreads a pour the same in the same seconds at every Water setting', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const [px, , pz] = loam.player.position.map(Math.floor) as [number, number, number];
+  const { scene } = shot;
+  const [px, , pz] = scene.player.position.map(Math.floor) as [number, number, number];
   const settings = [1, 2, 4] as const;
-  const kinds = ['water', 'lava'] as const;
-  // A channel each setting and fluid, side by side past the player on dry land, so one scene runs them all
+  const kinds = ['water'] as const;
+  // A channel each setting, side by side past the player on dry land, so one scene runs them all
   const across = settings.length * kinds.length * (WIDE + 4);
-  const columns = (await loam.fluid.cells.read()).columns;
+  const columns = (await scene.fluid.cells.read()).columns;
   const wet = (cx: number, cz: number) => {
     const cell = columns[(((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)]!;
-    return cell.water > 0.02 || cell.lava > 0;
+    return cell.water > 0.02;
   };
   const corners = [[4, -across / 2], [-4 - LONG, -across / 2], [-LONG / 2, 4], [-LONG / 2, -4 - across]].map(([dx, dz]) => [px + dx!, pz + dz!] as const);
   const [x0, z0] = corners.find(([x, z]) => {
@@ -64,24 +64,24 @@ it('spreads a pour the same in the same seconds at every Water setting', async (
     return true;
   })!;
   let floor = 0;
-  for (let cz = z0 - 1; cz <= z0 + across; cz++) for (let cx = x0 - 1; cx <= x0 + LONG; cx++) floor = Math.max(floor, loam.blocks.ground(cx, cz) + 1);
+  for (let cz = z0 - 1; cz <= z0 + across; cz++) for (let cx = x0 - 1; cx <= x0 + LONG; cx++) floor = Math.max(floor, scene.blocks.ground(cx, cz) + 1);
   const placed = settings.flatMap((speed, n) => kinds.map((kind, k) => ({ speed, kind, x: x0, z: z0 + (n * kinds.length + k) * (WIDE + 4) })));
-  for (const { x, z } of placed) channel(loam, x, z, floor);
+  for (const { x, z } of placed) channel(scene, x, z, floor);
   await shot.run(30);
-  for (const { kind, x, z } of placed) expect(Math.max(...(await along(loam, x, z, kind))), `${kind} channel dry before its pour`).toBe(0);
+  for (const { kind, x, z } of placed) expect(Math.max(...(await along(scene, x, z, kind))), `${kind} channel dry before its pour`).toBe(0);
 
   const found = new Map<string, { seconds: number; profile: number[] }[]>();
   for (const speed of settings) {
-    loam.fluid.steps = speed;
+    scene.fluid.steps = speed;
     const mine = placed.filter((one) => one.speed === speed);
-    for (const { kind, x, z } of mine) loam.fluid.pour(x + 0.5, z + 1.5, { seconds: POURED, [kind]: RATES[kind], y: floor + 0.5 });
+    for (const { kind, x, z } of mine) scene.fluid.pour(x + 0.5, z + 1.5, { seconds: POURED, [kind]: RATES[kind], y: floor + 0.5 });
     let ran = 0;
     for (const seconds of SECONDS) {
       await shot.run(Math.round((seconds - ran) * 60));
       ran = seconds;
       for (const { kind, x, z } of mine) {
         const list = found.get(`${kind} ${speed}`) ?? [];
-        list.push({ seconds, profile: await along(loam, x, z, kind) });
+        list.push({ seconds, profile: await along(scene, x, z, kind) });
         found.set(`${kind} ${speed}`, list);
       }
     }

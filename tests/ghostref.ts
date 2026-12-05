@@ -1,7 +1,7 @@
-import { Mode, stampIndex } from '../src/blocks.ts';
-import { BRUSHES, finish, type Land, openOf, type Tick } from '../src/brushes.ts';
-import { Kind, woody } from '../src/cells.ts';
-import { Tone } from '../src/ghost.ts';
+import { Mode, stampIndex } from '../src/world/blocks.ts';
+import { BRUSHES, finish, type Land, openOf, type Tick } from '../src/tools/brushes.ts';
+import { Kind, woody } from '../src/world/cells.ts';
+import { Tone } from '../src/tools/ghost.ts';
 
 /**
  * The ghost as rc 937a1d6 laid it on the CPU, frozen here for the face-set tests: its `lay`,

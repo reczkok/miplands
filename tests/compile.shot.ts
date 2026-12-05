@@ -36,12 +36,12 @@ it('compiles', async () => {
   };
   probe.destroy();
   const { stage } = await import('./shoot.ts');
-  const { QUALITY } = await import('../src/scene.ts');
+  const { QUALITY } = await import('../src/app/scene.ts');
   const began = performance.now();
   const shot = await stage(640, 360, { ...QUALITY.max, seeded: false });
   await chain;
   const total = performance.now() - began;
-  shot.loam.destroy?.();
+  shot.scene.destroy?.();
   Object.assign(proto, { createShaderModule, createComputePipelineAsync, createRenderPipelineAsync });
   writeFileSync(process.env.OUT ?? 'compile.json', JSON.stringify({ total, times }, null, 1));
 }, 600_000);

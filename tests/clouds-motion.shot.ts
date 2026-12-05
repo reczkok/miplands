@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { it } from 'vitest';
-import { facing } from '../src/player.ts';
-import { SPAWN } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { HOURS } from '../src/render/sky.ts';
 import { flickerShare, outputPath, place, savePng, stage } from './shoot.ts';
 
 /**
@@ -68,10 +68,10 @@ it('films the cloud field in motion', async () => {
   for (const run of RUNS.filter(({ name }) => !only || only.includes(name))) {
     const shot = await stage(WIDTH, HEIGHT, { aim: false, clouds: true });
     try {
-      shot.loam.freezeHour();
+      shot.scene.freezeHour();
       const [x, y, z] = run.eye(0);
       await place(shot, { name: run.name, hour: run.hour(0), at: [x, z], height: y, yaw: SPAWN.yaw, pitch: run.pitch });
-      const { player, day } = shot.loam;
+      const { player, day } = shot.scene;
       const frames: Uint8Array[] = [];
       const flickers: number[] = [];
       const changes: number[] = [];
@@ -89,7 +89,7 @@ it('films the cloud field in motion', async () => {
         frames.push(pixels);
         if (frames.length > 3) frames.shift();
         if (frames.length === 3) flickers.push(flickerShare(frames[0]!, frames[1]!, frames[2]!, 12));
-        veiled = Math.max(veiled, shot.loam.banks!.veiled);
+        veiled = Math.max(veiled, shot.scene.banks!.veiled);
       }
       const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
       const spikes = changes.map((change, n) => ({ n: n + 1, change, over: change - mean(changes.slice(Math.max(0, n - 4), n + 5)) })).sort((a, b) => b.over - a.over).slice(0, 3);

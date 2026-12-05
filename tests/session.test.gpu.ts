@@ -1,8 +1,8 @@
 import { expect, it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
-import type { Aim, Command, Loam, Verb } from '../src/scene.ts';
-import * as sessionOf from '../src/session.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
+import type { Aim, Command, Scene, Verb } from '../src/app/scene.ts';
+import * as sessionOf from '../src/app/session.ts';
 import { replay, storeHash } from './replay.ts';
 import { landed } from './shoot.ts';
 
@@ -11,20 +11,20 @@ const STEP = 1 / 60;
 /** A world the player stands still in, its blocks ready. */
 async function world() {
   const shot = await landed(160, 90);
-  shot.loam.player.update = () => {};
+  shot.scene.player.update = () => {};
   return shot;
 }
 
 /** Runs frames until the edits are in, and a second more. */
 async function settle(shot: Awaited<ReturnType<typeof world>>) {
-  for (let n = 0; n < 900 && shot.loam.blocks.working; n++) await shot.run(1, STEP);
+  for (let n = 0; n < 900 && shot.scene.blocks.working; n++) await shot.run(1, STEP);
   await shot.run(60, STEP);
 }
 
 /** Aims at the top of a column, from above. */
-function topOf(loam: Loam, x: number, z: number): Aim {
-  let y = loam.blocks.ground(x, z) + 2;
-  while (y > 0 && loam.blocks.get(x, y, z) === Kind.air) y--;
+function topOf(scene: Scene, x: number, z: number): Aim {
+  let y = scene.blocks.ground(x, z) + 2;
+  while (y > 0 && scene.blocks.get(x, y, z) === Kind.air) y--;
   return { found: true, x, y, z, nx: 0, ny: 1, nz: 0 };
 }
 
@@ -35,8 +35,8 @@ function topOf(loam: Loam, x: number, z: number): Aim {
  */
 it('replays the commands a session accepted to the bricks they left, twice', async () => {
   const shot = await world();
-  const { loam } = shot;
-  const recorder = sessionOf.create(loam, { width: () => 160, height: () => 90, upscale: () => 1 });
+  const { scene } = shot;
+  const recorder = sessionOf.create(scene, { width: () => 160, height: () => 90, upscale: () => 1 });
   let clock = 0;
   const frames = async (count: number) => {
     for (let n = 0; n < count; n++) {
@@ -45,17 +45,17 @@ it('replays the commands a session accepted to the bricks they left, twice', asy
       clock += STEP;
     }
   };
-  const [px, pz] = [Math.floor(loam.player.position[0]!), Math.floor(loam.player.position[2]!)];
-  loam.select(Kind.stone);
+  const [px, pz] = [Math.floor(scene.player.position[0]!), Math.floor(scene.player.position[2]!)];
+  scene.select(Kind.stone);
   const give = async (command: Command | undefined) => {
     expect(command).toBeDefined();
     recorder.now = clock;
-    if (loam.apply(command!)) recorder.command(command!);
+    if (scene.apply(command!)) recorder.command(command!);
     await frames(2);
   };
-  const at = (verb: Verb, dx: number, dz: number) => loam.command(verb, topOf(loam, px + dx, pz + dz));
+  const at = (verb: Verb, dx: number, dz: number) => scene.command(verb, topOf(scene, px + dx, pz + dz));
   const tick = (dx: number, dz: number): Tick => {
-    const { x, y, z } = topOf(loam, px + dx, pz + dz);
+    const { x, y, z } = topOf(scene, px + dx, pz + dz);
     return { brush: 'level', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone, level: y + 3 };
   };
   await give(at('dig', 6, 0));
@@ -79,15 +79,15 @@ it('replays the commands a session accepted to the bricks they left, twice', asy
     path: [],
     acts: JSON.parse(JSON.stringify(recorder.acts)),
   };
-  const recorded = storeHash(loam.blocks.bricks);
+  const recorded = storeHash(scene.blocks.bricks);
   shot.destroy();
 
   const hashes: string[] = [];
   for (let n = 0; n < 2; n++) {
     const again = await world();
-    await replay({ loam: again.loam, run: (dt) => again.run(1, dt) }, session);
+    await replay({ scene: again.scene, run: (dt) => again.run(1, dt) }, session);
     await settle(again);
-    hashes.push(storeHash(again.loam.blocks.bricks));
+    hashes.push(storeHash(again.scene.blocks.bricks));
     again.destroy();
   }
   expect(hashes).toEqual([recorded, recorded]);

@@ -2,18 +2,18 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { it, onTestFinished, vi } from 'vitest';
 import { globals } from 'webgpu';
-import * as blastsOf from '../src/blasts.ts';
-import { Kind, SEA, VOLUME } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
-import { VIEW, WATER } from '../src/reach.ts';
-import { AWAKE, MARGIN } from '../src/terrain.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import { Kind, SEA, VOLUME } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
+import { VIEW, WATER } from '../src/app/reach.ts';
+import { AWAKE, MARGIN } from '../src/terrain/terrain.ts';
 import { outputPath, place, stage } from './shoot.ts';
 
 // The terrain keeps its editor to itself: the bench keeps the one it makes, to time its upload
 const made = vi.hoisted(() => ({ editor: undefined as object | undefined }));
-vi.mock('../src/editor.ts', async (original) => {
-  const editor = await original<typeof import('../src/editor.ts')>();
+vi.mock('../src/terrain/editor.ts', async (original) => {
+  const editor = await original<typeof import('../src/terrain/editor.ts')>();
   return { ...editor, create: (...args: Parameters<typeof editor.create>) => (made.editor = editor.create(...args)) };
 });
 
@@ -26,7 +26,7 @@ vi.mock('../src/editor.ts', async (original) => {
  * events, SECONDS the time after, LABEL names the run in `shots/waterbench.txt`.
  */
 type Shot = Awaited<ReturnType<typeof stage>>;
-type Loam = Shot['loam'];
+type Scene = Shot['scene'];
 
 const BEFORE = 120;
 const SECONDS = Number(process.env.SECONDS ?? 20);
@@ -210,15 +210,15 @@ function wrap(timer: ReturnType<typeof timePasses>, cpu: Map<string, number>, ow
 }
 
 /** The land's height, from level 0's map. */
-const landOf = (loam: Loam, x: number, z: number) => loam.terrain.landAt(Math.floor(x), Math.floor(z)) ?? 0;
+const landOf = (scene: Scene, x: number, z: number) => scene.terrain.landAt(Math.floor(x), Math.floor(z)) ?? 0;
 
 /**
  * Where to breach a raised pond: along the way out whose ground falls lowest within 14 cells past
  * its bank, the bank's first column from `from` cells out, the way out and the lowest ground past
  * it, read from the volume's cells.
  */
-function breachOf(loam: Loam, tarn: Tarn, from = 0) {
-  const ground = (x: number, z: number) => loam.blocks.ground(Math.floor(x), Math.floor(z));
+function breachOf(scene: Scene, tarn: Tarn, from = 0) {
+  const ground = (x: number, z: number) => scene.blocks.ground(Math.floor(x), Math.floor(z));
   let best = { at: [0, 0] as [number, number], out: [0, 0] as [number, number], low: Infinity, bank: 0 };
   for (let k = 0; k < 64; k++) {
     const angle = (k / 64) * Math.PI * 2;
@@ -241,20 +241,20 @@ function breachOf(loam: Loam, tarn: Tarn, from = 0) {
   }
   if (process.env.DEBUG === '1') {
     const row = (dx: number, dz: number) => Array.from({ length: 31 }, (_, k) => ground(tarn.at[0] + dx * (k - 15) * 2, tarn.at[1] + dz * (k - 15) * 2)).join(' ');
-    const { player } = loam;
-    appendFileSync(outputPath('waterbench/debug.txt'), `${JSON.stringify({ tarn, best, player: player.position, ready: loam.blocks.ready })}\n x: ${row(1, 0)}\n z: ${row(0, 1)}\n`);
+    const { player } = scene;
+    appendFileSync(outputPath('waterbench/debug.txt'), `${JSON.stringify({ tarn, best, player: player.position, ready: scene.blocks.ready })}\n x: ${row(1, 0)}\n z: ${row(0, 1)}\n`);
   }
   return best;
 }
 
 /** The way out of a pond whose land falls lowest just past its shore, read from the maps. */
-function lowestWay(loam: Loam, tarn: Tarn) {
+function lowestWay(scene: Scene, tarn: Tarn) {
   let best = { out: [1, 0] as [number, number], low: Infinity };
   for (let k = 0; k < 64; k++) {
     const angle = (k / 64) * Math.PI * 2;
     const out = [Math.cos(angle), Math.sin(angle)] as [number, number];
     let low = Infinity;
-    for (let r = tarn.across / 2 + 6; r < tarn.across / 2 + 20; r++) low = Math.min(low, landOf(loam, tarn.at[0] + out[0] * r, tarn.at[1] + out[1] * r));
+    for (let r = tarn.across / 2 + 6; r < tarn.across / 2 + 20; r++) low = Math.min(low, landOf(scene, tarn.at[0] + out[0] * r, tarn.at[1] + out[1] * r));
     if (low < best.low) best = { out, low };
   }
   return best;
@@ -262,7 +262,7 @@ function lowestWay(loam: Loam, tarn: Tarn) {
 
 /** Stands the eye at `eye`, looking at `target`, and lets the window and the picture settle there. */
 async function standAt(shot: Shot, eye: readonly number[], target: readonly number[], seconds = 3) {
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   const [dx, dy, dz] = [eye[0]! - target[0]!, eye[1]! - target[1]!, eye[2]! - target[2]!];
   player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
   pin(shot, eye);
@@ -270,7 +270,7 @@ async function standAt(shot: Shot, eye: readonly number[], target: readonly numb
     pin(shot, eye);
     await shot.run(1);
   }
-  shot.loam.settle();
+  shot.scene.settle();
   for (let n = 0; n < 60; n++) {
     pin(shot, eye);
     await shot.run(1);
@@ -278,35 +278,35 @@ async function standAt(shot: Shot, eye: readonly number[], target: readonly numb
 }
 
 function pin(shot: Shot, eye: readonly number[]) {
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]!), eye[2]!);
 }
 
 /** Loads the land about a column, from above. */
 async function goTo(shot: Shot, x: number, z: number, height: number) {
   await place(shot, { name: 'water', hour: 12, at: [x, z], height, yaw: 0, pitch: -0.3 });
-  if (!shot.loam.frozen.hour) shot.loam.freezeHour();
+  if (!shot.scene.frozen.hour) shot.scene.freezeHour();
 }
 
 /** Digs out a box of columns, `y0` up to `y1`, along `out` from `from` for `length`, `half` either side. */
-function trench(loam: Loam, from: readonly number[], out: readonly number[], length: number, half: number, y0: number, y1: number, kind: number = Kind.air) {
+function trench(scene: Scene, from: readonly number[], out: readonly number[], length: number, half: number, y0: number, y1: number, kind: number = Kind.air) {
   const done = new Set<string>();
   for (let along = 0; along < length; along += 0.5) {
     for (let side = -half; side <= half; side += 0.5) {
       const [x, z] = [Math.floor(from[0]! + out[0]! * along - out[1]! * side), Math.floor(from[1]! + out[1]! * along + out[0]! * side)];
       if (done.has(`${x},${z}`)) continue;
       done.add(`${x},${z}`);
-      for (let y = y0; y <= y1; y++) if (kind !== Kind.air || loam.blocks.get(x, y, z) !== Kind.air) loam.put(x, y, z, kind);
+      for (let y = y0; y <= y1; y++) if (kind !== Kind.air || scene.blocks.get(x, y, z) !== Kind.air) scene.put(x, y, z, kind);
     }
   }
 }
 
 /** Water depths along a line, as last read back, for the debug notes. */
-function depthsAlong(loam: Loam, line: Line) {
+function depthsAlong(scene: Scene, line: Line) {
   return Array.from({ length: Math.ceil(line.length / 2) }, (_, k) => {
     const [x, z] = [line.from[0]! + line.out[0]! * k * 2, line.from[1]! + line.out[1]! * k * 2];
-    const water = loam.fluid.waterAt(x, z);
-    return `${loam.blocks.ground(Math.floor(x), Math.floor(z))}+${water === undefined ? '?' : water.toFixed(1)}`;
+    const water = scene.fluid.waterAt(x, z);
+    return `${scene.blocks.ground(Math.floor(x), Math.floor(z))}+${water === undefined ? '?' : water.toFixed(1)}`;
   }).join(' ');
 }
 type Line = { from: readonly number[]; out: readonly number[]; length: number };
@@ -324,10 +324,10 @@ const EVENTS: Event[] = [
     async stage(shot) {
       const tarn = TARNS.e;
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 30);
-      const { at, out } = breachOf(shot.loam, tarn);
-      const y = landOf(shot.loam, at[0], at[1]);
+      const { at, out } = breachOf(shot.scene, tarn);
+      const y = landOf(shot.scene, at[0], at[1]);
       await standAt(shot, [at[0] + out[0] * 26 - out[1] * 18, tarn.surface + 14, at[1] + out[1] * 26 + out[0] * 18], [at[0], tarn.surface, at[1]]);
-      return { act: () => shot.loam.blast([Math.floor(at[0]) + 0.5, y, Math.floor(at[1]) + 0.5], 8), line: { from: [at[0] - out[0] * 10, at[1] - out[1] * 10], out, length: 30 } };
+      return { act: () => shot.scene.blast([Math.floor(at[0]) + 0.5, y, Math.floor(at[1]) + 0.5], 8), line: { from: [at[0] - out[0] * 10, at[1] - out[1] * 10], out, length: 30 } };
     },
   },
   {
@@ -336,10 +336,10 @@ const EVENTS: Event[] = [
     async stage(shot) {
       const tarn = TARNS.d;
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 30);
-      const { at, out } = breachOf(shot.loam, tarn);
+      const { at, out } = breachOf(shot.scene, tarn);
       const from = [at[0] - out[0] * 3, at[1] - out[1] * 3];
       await standAt(shot, [at[0] + out[0] * 34 - out[1] * 10, tarn.surface + 30, at[1] + out[1] * 34 + out[0] * 10], [at[0] + out[0] * 6, tarn.surface - 2, at[1] + out[1] * 6]);
-      return { act: () => trench(shot.loam, from, out, 30, 1, Math.floor(tarn.surface) - 2, Math.floor(tarn.surface) + 6), line: { from, out, length: 34 } };
+      return { act: () => trench(shot.scene, from, out, 30, 1, Math.floor(tarn.surface) - 2, Math.floor(tarn.surface) + 6), line: { from, out, length: 34 } };
     },
   },
   {
@@ -349,17 +349,17 @@ const EVENTS: Event[] = [
     async stage(shot) {
       const tarn = TARNS.c;
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 30);
-      const { at, out } = breachOf(shot.loam, tarn);
-      trench(shot.loam, [at[0] - out[0] * 3, at[1] - out[1] * 3], out, 40, 1, Math.floor(tarn.surface) - 3, Math.floor(tarn.surface) + 8);
+      const { at, out } = breachOf(shot.scene, tarn);
+      trench(shot.scene, [at[0] - out[0] * 3, at[1] - out[1] * 3], out, 40, 1, Math.floor(tarn.surface) - 3, Math.floor(tarn.surface) + 8);
       const eye = [at[0] + out[0] * 40 - out[1] * 60, tarn.surface + 30, at[1] + out[1] * 40 + out[0] * 60];
-      const target = [at[0] + out[0] * 30, landOf(shot.loam, at[0] + out[0] * 30, at[1] + out[1] * 30), at[1] + out[1] * 30];
+      const target = [at[0] + out[0] * 30, landOf(shot.scene, at[0] + out[0] * 30, at[1] + out[1] * 30), at[1] + out[1] * 30];
       // The river runs for a while before the charge
       await standAt(shot, eye, target, 20);
       const act = () => {
-        const { player } = shot.loam;
+        const { player } = shot.scene;
         pin(shot, [target[0]!, target[1]! + 45, target[2]!]);
         player.face(player.yaw, -Math.PI / 2 + 0.01);
-        shot.loam.use('big');
+        shot.scene.use('big');
         pin(shot, eye);
         const [dx, dy, dz] = [eye[0]! - target[0]!, eye[1]! - target[1]!, eye[2]! - target[2]!];
         player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
@@ -374,17 +374,17 @@ const EVENTS: Event[] = [
     async stage(shot) {
       const tarn = TARNS.a;
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 40);
-      const way = lowestWay(shot.loam, tarn).out;
+      const way = lowestWay(shot.scene, tarn).out;
       // Near the bank, so the volume holds it
       await goTo(shot, tarn.at[0] + way[0] * tarn.across / 2, tarn.at[1] + way[1] * tarn.across / 2, tarn.surface + 20);
-      const { at, out } = breachOf(shot.loam, tarn, tarn.across / 2 - 30);
+      const { at, out } = breachOf(shot.scene, tarn, tarn.across / 2 - 30);
       const from = [at[0] - out[0] * 4, at[1] - out[1] * 4];
       let length = 4;
-      while (length < 40 && landOf(shot.loam, at[0] + out[0] * length, at[1] + out[1] * length) >= tarn.surface - 6) length++;
-      trench(shot.loam, from, out, length + 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 8);
+      while (length < 40 && landOf(shot.scene, at[0] + out[0] * length, at[1] + out[1] * length) >= tarn.surface - 6) length++;
+      trench(shot.scene, from, out, length + 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 8);
       const lip = [at[0] + out[0] * length, at[1] + out[1] * length];
       await standAt(shot, [lip[0]! + out[0] * 24 - out[1] * 14, tarn.surface + 26, lip[1]! + out[1] * 24 + out[0] * 14], [lip[0]! - out[0] * 4, tarn.surface - 6, lip[1]! - out[1] * 4], 20);
-      return { act: () => trench(shot.loam, from, out, 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 1, Kind.stone), line: { from, out, length: length + 12 } };
+      return { act: () => trench(shot.scene, from, out, 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 1, Kind.stone), line: { from, out, length: length + 12 } };
     },
   },
   {
@@ -398,7 +398,7 @@ const EVENTS: Event[] = [
       let peak = [hx, hz, -Infinity];
       for (let z = hz - 640; z <= hz + 640; z += 16) {
         for (let x = hx - 640; x <= hx + 640; x += 16) {
-          const height = shot.loam.terrain.heightAt(x, z) ?? -Infinity;
+          const height = shot.scene.terrain.heightAt(x, z) ?? -Infinity;
           if (height > peak[2]!) peak = [x, z, height];
         }
       }
@@ -408,7 +408,7 @@ const EVENTS: Event[] = [
       await standAt(shot, [px - 50, top + 60, pz - 50], [px + 20, top - 20, pz + 20], 6);
       if (process.env.DEBUG === '1') appendFileSync(outputPath('waterbench/debug.txt'), `hill-flood: peak ${px} ${pz} ${top}\n`);
       const act = () => {
-        for (const [x, z] of springs) shot.loam.fluid.pour(x!, z!, { water: 20, reach: 2, seconds: 60 });
+        for (const [x, z] of springs) shot.scene.fluid.pour(x!, z!, { water: 20, reach: 2, seconds: 60 });
       };
       return { act, line: { from: [px, pz], out: [Math.SQRT1_2, Math.SQRT1_2], length: 120 } };
     },
@@ -421,13 +421,13 @@ const EVENTS: Event[] = [
       const ahead = facing(SPAWN.yaw, 0);
       const out = [ahead[0]!, ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!));
       await goTo(shot, hx, hz, 70);
-      const groundAt = (along: number) => shot.loam.blocks.ground(Math.floor(hx + out[0]! * along), Math.floor(hz + out[1]! * along));
+      const groundAt = (along: number) => shot.scene.blocks.ground(Math.floor(hx + out[0]! * along), Math.floor(hz + out[1]! * along));
       let shore = 0;
       while (shore < 200 && groundAt(shore) >= SEA) shore++;
       const at = [hx + out[0]! * (shore + 8), hz + out[1]! * (shore + 8)];
-      const y = landOf(shot.loam, at[0]!, at[1]!);
+      const y = landOf(shot.scene, at[0]!, at[1]!);
       await standAt(shot, [at[0]! - out[0]! * 24 - out[1]! * 6, SEA + 12, at[1]! - out[1]! * 24 + out[0]! * 6], [at[0]! + out[0]! * 60, SEA, at[1]! + out[1]! * 60]);
-      return { act: () => shot.loam.blocks.stamp(blastsOf.crater([Math.floor(at[0]!) + 0.5, y, Math.floor(at[1]!) + 0.5], 48, 1, blastsOf.HEAVY)), line: { from: at, out, length: 60 } };
+      return { act: () => shot.scene.blocks.stamp(blastsOf.crater([Math.floor(at[0]!) + 0.5, y, Math.floor(at[1]!) + 0.5], 48, 1, blastsOf.HEAVY)), line: { from: at, out, length: 60 } };
     },
   },
   {
@@ -439,7 +439,7 @@ const EVENTS: Event[] = [
       const ahead = facing(SPAWN.yaw, 0);
       const out = [ahead[0]!, ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!));
       await goTo(shot, hx, hz, 70);
-      const groundAt = (along: number) => shot.loam.blocks.ground(Math.floor(hx + out[0]! * along), Math.floor(hz + out[1]! * along));
+      const groundAt = (along: number) => shot.scene.blocks.ground(Math.floor(hx + out[0]! * along), Math.floor(hz + out[1]! * along));
       let shore = 0;
       while (shore < 60 && groundAt(shore) >= SEA) shore++;
       // The basin begins 8 cells back from the first dry land, all of it dry; a channel three
@@ -449,14 +449,14 @@ const EVENTS: Event[] = [
       const at = (along: number) => [hx + out[0]! * along, hz + out[1]! * along];
       const basin = at(dry - 8);
       const plug = at(dry - 6);
-      trench(shot.loam, basin, [-out[0]!, -out[1]!], 24, 10, SEA - 5, SEA + 24);
-      trench(shot.loam, at(shore + 2), [-out[0]!, -out[1]!], shore + 2 - (dry - 8), 1, SEA - 5, SEA + 8);
-      trench(shot.loam, at(dry - 5), [-out[0]!, -out[1]!], 3, 1, SEA - 5, SEA + 2, Kind.stone);
+      trench(shot.scene, basin, [-out[0]!, -out[1]!], 24, 10, SEA - 5, SEA + 24);
+      trench(shot.scene, at(shore + 2), [-out[0]!, -out[1]!], shore + 2 - (dry - 8), 1, SEA - 5, SEA + 8);
+      trench(shot.scene, at(dry - 5), [-out[0]!, -out[1]!], 3, 1, SEA - 5, SEA + 2, Kind.stone);
       if (process.env.DEBUG === '1') appendFileSync(outputPath('waterbench/debug.txt'), `flood: shore ${shore}, dry ${dry}\n`);
       const wall = plug;
       const eye = [basin[0]! - out[0]! * 30 - out[1]! * 30, SEA + 22, basin[1]! - out[1]! * 30 + out[0]! * 30];
       await standAt(shot, eye, [basin[0]! - out[0]! * 8, SEA - 3, basin[1]! - out[1]! * 8], 6);
-      return { act: () => shot.loam.blast([wall[0]! + 0.5, SEA - 1, wall[1]! + 0.5], 6), line: { from: [wall[0]! + out[0]! * 8, wall[1]! + out[1]! * 8], out: [-out[0]!, -out[1]!], length: 36 } };
+      return { act: () => shot.scene.blast([wall[0]! + 0.5, SEA - 1, wall[1]! + 0.5], 6), line: { from: [wall[0]! + out[0]! * 8, wall[1]! + out[1]! * 8], out: [-out[0]!, -out[1]!], length: 36 } };
     },
   },
 ];
@@ -507,37 +507,37 @@ it('records frames through water events', async () => {
     if (!CAPTURE) timer.attach(shot.root.device);
     await shot.run(240);
     const cpu = new Map<string, number>();
-    const { loam } = shot;
-    wrap(timer, cpu, loam.terrain, 'record', 'terrain');
-    wrap(timer, cpu, loam.fluid, 'record', 'fluid');
-    wrap(timer, cpu, loam.faces, 'record', 'faces');
-    wrap(timer, cpu, loam.sea, 'record', 'lists');
-    wrap(timer, cpu, loam.blocks, 'work', 'stamping');
-    wrap(timer, cpu, loam.terrain, 'highestWithin', 'heights');
+    const { scene } = shot;
+    wrap(timer, cpu, scene.terrain, 'record', 'terrain');
+    wrap(timer, cpu, scene.fluid, 'record', 'fluid');
+    wrap(timer, cpu, scene.faces, 'record', 'faces');
+    wrap(timer, cpu, scene.sea, 'record', 'lists');
+    wrap(timer, cpu, scene.blocks, 'work', 'stamping');
+    wrap(timer, cpu, scene.terrain, 'highestWithin', 'heights');
     wrap(timer, cpu, made.editor!, 'upload', 'upload');
     wrap(timer, cpu, made.editor!, 'raisedWithin', 'raised');
-    // The event's own work: the stamp it starts, its effects and the lava it pours
-    wrap(timer, cpu, loam.blocks, 'stamp', 'stamp');
-    wrap(timer, cpu, loam.effects, 'blast', 'effects');
-    wrap(timer, cpu, loam.fluid, 'pour', 'pour');
+    // The event's own work: the stamp it starts, its effects and any water it pours
+    wrap(timer, cpu, scene.blocks, 'stamp', 'stamp');
+    wrap(timer, cpu, scene.effects, 'blast', 'effects');
+    wrap(timer, cpu, scene.fluid, 'pour', 'pour');
     // Tiles laid again for their water, those in the window apart: the window draws its own water
-    const watered = loam.terrain.watered;
+    const watered = scene.terrain.watered;
     const laid = { window: new Set<number>(), past: new Set<number>() };
-    loam.terrain.watered = (bx, bz) => {
-      const [x, z] = [loam.terrain.origins[0]!.x + MARGIN, loam.terrain.origins[0]!.y + MARGIN];
+    scene.terrain.watered = (bx, bz) => {
+      const [x, z] = [scene.terrain.origins[0]!.x + MARGIN, scene.terrain.origins[0]!.y + MARGIN];
       const inside = bx * 16 >= x && bz * 16 >= z && (bx + 1) * 16 <= x + VOLUME && (bz + 1) * 16 <= z + VOLUME;
       (inside ? laid.window : laid.past).add(bx * 65536 + bz);
       if (!DRY) watered(bx, bz);
     };
     const { act, line } = await event.stage(shot);
-    if (SKIP.has('lists')) loam.sea.record = () => {};
+    if (SKIP.has('lists')) scene.sea.record = () => {};
     if (SKIP.has('relist')) {
-      const raised = loam.terrain.raised;
-      Object.defineProperty(loam.terrain, 'raised', { get: () => raised });
+      const raised = scene.terrain.raised;
+      Object.defineProperty(scene.terrain, 'raised', { get: () => raised });
     }
-    const debug = (when: string) => process.env.DEBUG === '1' && appendFileSync(outputPath('waterbench/debug.txt'), `${label} ${event.name} ${when}: ${depthsAlong(loam, line)}\n`);
+    const debug = (when: string) => process.env.DEBUG === '1' && appendFileSync(outputPath('waterbench/debug.txt'), `${label} ${event.name} ${when}: ${depthsAlong(scene, line)}\n`);
     debug('before');
-    const eye = [loam.player.position[0]!, loam.player.eye[1], loam.player.position[2]!];
+    const eye = [scene.player.position[0]!, scene.player.eye[1], scene.player.position[2]!];
     type Sample = { cpu: number; queue: number; gpu: number; parts: Record<string, number>; sections: Record<string, number>; act: number; actParts: Record<string, number>; uploads: number; uploaded: Record<string, [number, number]>; laid: [number, number]; jobs: [number, number]; awake: [number, number]; passes: [string, number][] };
     const samples: Sample[] = [];
     // The editor's derive and lay jobs a frame
@@ -565,7 +565,7 @@ it('records frames through water events', async () => {
         acted = performance.now() - began;
         actParts = Object.fromEntries(cpu);
       }
-      if (FULL && n >= BEFORE) for (const [tx, tz] of full) loam.fluid.wake(tx, tz);
+      if (FULL && n >= BEFORE) for (const [tx, tz] of full) scene.fluid.wake(tx, tz);
       if (CAPTURE && n === BEFORE + CAPTURE.after) await captureHere(`${CAPTURE.file}-${event.name}`);
       if (stills.has(n - 1)) await shot.shoot(`waterbench/${label}-${event.name}-${n - 1 - BEFORE}`);
       pin(shot, eye);
@@ -590,7 +590,7 @@ it('records frames through water events', async () => {
         uploaded: Object.fromEntries([...uploads].map(([name, { bytes, calls }]) => [name, [bytes, calls]])),
         laid: [laid.window.size, laid.past.size],
         jobs: [done.derived - had.derived, done.laid - had.laid],
-        awake: [loam.fluid.pooled.stepping, loam.fluid.pooled.waiting],
+        awake: [scene.fluid.pooled.stepping, scene.fluid.pooled.waiting],
         passes: n === BEFORE || n === BEFORE + 1 ? passes : [],
       });
     }

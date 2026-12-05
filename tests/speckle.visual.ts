@@ -1,11 +1,11 @@
 import { writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { Kind, SEA } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import type { Loam } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import type { Scene } from '../src/app/scene.ts';
+import { HOURS } from '../src/render/sky.ts';
 import { badPixels, marked, outputPath, pixelsOf, savePng, stage } from './shoot.ts';
-import { hover } from '../src/views.ts';
+import { hover } from '../src/app/views.ts';
 
 /** A fullscreen browser on a 16-inch MacBook Pro at two device pixels to a CSS pixel. */
 const [WIDTH, HEIGHT] = [3456, 2234];
@@ -34,11 +34,11 @@ function speckles(pixels: Uint8Array, marks: Uint8Array) {
 }
 
 /** A wall of stone `ahead` cells along the view, as wide as the picture and higher than the eye. */
-function wallAhead(loam: Loam, x: number, y: number, z: number, ahead: number) {
-  const [dx, , dz] = facing(loam.player.yaw, 0);
+function wallAhead(scene: Scene, x: number, y: number, z: number, ahead: number) {
+  const [dx, , dz] = facing(scene.player.yaw, 0);
   for (let side = -6; side <= 6; side++) {
     const [wx, wz] = [Math.floor(x + 0.5 + dx * ahead - dz * side), Math.floor(z + 0.5 + dz * ahead + dx * side)];
-    for (let up = 0; up < 5; up++) loam.put(wx, y + up, wz, Kind.stone);
+    for (let up = 0; up < 5; up++) scene.put(wx, y + up, wz, Kind.stone);
   }
 }
 
@@ -46,19 +46,19 @@ function wallAhead(loam: Loam, x: number, y: number, z: number, ahead: number) {
  * A pit dug from the ground to under the sea, its near edge `ahead` cells along the view, as the
  * player digs one by a shore.
  */
-function pitAhead(loam: Loam, x: number, y: number, z: number, ahead: number) {
-  const [dx, , dz] = facing(loam.player.yaw, 0);
+function pitAhead(scene: Scene, x: number, y: number, z: number, ahead: number) {
+  const [dx, , dz] = facing(scene.player.yaw, 0);
   for (let along = ahead; along < ahead + 5; along++) {
     for (let side = -2; side <= 2; side++) {
       const [px, pz] = [Math.floor(x + 0.5 + dx * along - dz * side), Math.floor(z + 0.5 + dz * along + dx * side)];
-      for (let up = SEA - 4; up <= y + 3; up++) loam.put(px, up, pz, Kind.air);
+      for (let up = SEA - 4; up <= y + 3; up++) scene.put(px, up, pz, Kind.air);
     }
   }
 }
 
 /** How many pixels of the depth drawn hold the far plane: the sky, wherever nothing was drawn. */
 async function skyPixels(shot: Awaited<ReturnType<typeof stage>>) {
-  const { screen } = shot.loam;
+  const { screen } = shot.scene;
   const depths = new Float32Array((await pixelsOf(shot.root, shot.root.unwrap(screen.textures.depth))).buffer);
   const { width, height } = screen.regions.depth;
   let sky = 0;
@@ -73,27 +73,27 @@ async function skyPixels(shot: Awaited<ReturnType<typeof stage>>) {
  * past a thousand. `DIFF=1` saves the worst frame with speckles in red and hot pixels in green.
  */
 it('finds no speckles up close', async () => {
-  type Before = (loam: Loam, x: number, y: number, z: number) => void;
+  type Before = (scene: Scene, x: number, y: number, z: number) => void;
   /** Each view holds still, or walks with the keys held and turns by `turn` pointer pixels a frame. */
   const views: { name: string; hour: number; pitch: number; before?: Before; keys?: string[]; turn?: [number, number] }[] = [
     { name: 'grass', hour: GOLDEN, pitch: -0.15 },
     { name: 'down', hour: GOLDEN, pitch: -1.55 },
     { name: 'down-noon', hour: NOON, pitch: -1.55 },
-    { name: 'wall', hour: NOON, pitch: -0.1, before: (loam, x, y, z) => wallAhead(loam, x, y, z, 2) },
-    { name: 'pit', hour: NOON, pitch: -0.9, before: (loam, x, y, z) => pitAhead(loam, x, y, z, 1) },
+    { name: 'wall', hour: NOON, pitch: -0.1, before: (scene, x, y, z) => wallAhead(scene, x, y, z, 2) },
+    { name: 'pit', hour: NOON, pitch: -0.9, before: (scene, x, y, z) => pitAhead(scene, x, y, z, 1) },
     { name: 'walk-grass', hour: GOLDEN, pitch: -0.5, keys: ['KeyW'], turn: [6, 0] },
-    { name: 'strafe-wall', hour: NOON, pitch: -0.2, before: (loam, x, y, z) => wallAhead(loam, x, y, z, 2), keys: ['KeyD'], turn: [-4, 1] },
-    { name: 'turn-down', hour: NOON, pitch: -1.1, before: (loam, x, y, z) => pitAhead(loam, x, y, z, 1), turn: [18, 0] },
-    { name: 'walk-pit', hour: GOLDEN, pitch: -0.7, before: (loam, x, y, z) => pitAhead(loam, x, y, z, 3), keys: ['KeyW', 'KeyA'], turn: [3, -1] },
+    { name: 'strafe-wall', hour: NOON, pitch: -0.2, before: (scene, x, y, z) => wallAhead(scene, x, y, z, 2), keys: ['KeyD'], turn: [-4, 1] },
+    { name: 'turn-down', hour: NOON, pitch: -1.1, before: (scene, x, y, z) => pitAhead(scene, x, y, z, 1), turn: [18, 0] },
+    { name: 'walk-pit', hour: GOLDEN, pitch: -0.7, before: (scene, x, y, z) => pitAhead(scene, x, y, z, 3), keys: ['KeyW', 'KeyA'], turn: [3, -1] },
   ];
   /** The views that look down far enough that no sky belongs in the picture. */
   const downward = (pitch: number) => pitch < -0.79;
   const notes: string[] = [];
   for (const view of views) {
     const shot = await stage(WIDTH, HEIGHT);
-    const { loam } = shot;
-    const { player, blocks } = loam;
-    loam.day.hour = view.hour;
+    const { scene } = shot;
+    const { player, blocks } = scene;
+    scene.day.hour = view.hour;
     const [x, z] = [Math.floor(player.position[0]), Math.floor(player.position[2])];
     player.toggleFlying();
     player.face(player.yaw, view.pitch);
@@ -101,9 +101,9 @@ it('finds no speckles up close', async () => {
     await shot.run(1);
     const ground = blocks.ground(x, z);
     hover(player, ground, 1.7);
-    view.before?.(loam, x, ground, z);
+    view.before?.(scene, x, ground, z);
     await shot.run(6, 1 / 30);
-    loam.settle();
+    scene.settle();
     await shot.run(40, 1 / 60);
     for (const key of view.keys ?? []) player.keys.add(key);
     const counts: number[] = [];
@@ -119,7 +119,7 @@ it('finds no speckles up close', async () => {
       const pixels = await shot.pixels();
       const marks = new Uint8Array(pixels.length);
       counts.push(speckles(pixels, marks));
-      const bad = await badPixels(shot.root, shot.root.unwrap(loam.screen.textures.lit), 1000, marks);
+      const bad = await badPixels(shot.root, shot.root.unwrap(scene.screen.textures.lit), 1000, marks);
       nonFinite = Math.max(nonFinite, bad.broken);
       hot = Math.max(hot, bad.hot);
       if (bad.brightest > brightest) [brightest, where] = [bad.brightest, bad.where];

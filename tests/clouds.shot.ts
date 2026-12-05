@@ -1,10 +1,10 @@
 import { it } from 'vitest';
-import { SEA } from '../src/cells.ts';
-import { CUBE } from '../src/clouds.ts';
-import { facing } from '../src/player.ts';
-import { SPAWN } from '../src/scene.ts';
-import { HOURS, towards } from '../src/sky.ts';
-import type { View } from '../src/views.ts';
+import { SEA } from '../src/world/cells.ts';
+import { CUBE } from '../src/render/clouds.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { HOURS, towards } from '../src/render/sky.ts';
+import type { View } from '../src/app/views.ts';
 import { full, heaps } from './heaps.ts';
 import { place, savePng, stage } from './shoot.ts';
 
@@ -70,16 +70,16 @@ it('shoots the cloud field', async () => {
       for (const clouds of [false, true, false, true]) {
         const shot = await stage(WIDTH, HEIGHT, { aim: false, clouds });
         try {
-          shot.loam.freezeHour();
+          shot.scene.freezeHour();
           await place(shot, { ...look, hour: GOLDEN });
           // PACE lets the hour run that many times faster, so the land's shadow bakes on as the sun moves
           if (process.env.PACE) {
-            shot.loam.freezeHour();
-            shot.loam.pace = Number(process.env.PACE);
+            shot.scene.freezeHour();
+            shot.scene.pace = Number(process.env.PACE);
           }
           await shot.busy(60);
           const ms = await shot.busy(240);
-          process.stderr.write(`\n${name}: frame ${clouds ? 'with' : 'without'} clouds: ${ms.toFixed(3)} ms${clouds ? `, ${shot.loam.banks!.count} cubes, ${shot.loam.banks!.farCount.join('/')} far columns` : ''}\n`);
+          process.stderr.write(`\n${name}: frame ${clouds ? 'with' : 'without'} clouds: ${ms.toFixed(3)} ms${clouds ? `, ${shot.scene.banks!.count} cubes, ${shot.scene.banks!.farCount.join('/')} far columns` : ''}\n`);
         } finally {
           shot.destroy();
         }
@@ -90,11 +90,11 @@ it('shoots the cloud field', async () => {
   for (const chosen of PLACES.filter(({ name }) => !only || only.includes(name))) {
     const shot = await stage(WIDTH, HEIGHT, { aim: false, clouds: true });
     try {
-      shot.loam.freezeHour();
+      shot.scene.freezeHour();
       let look: Omit<View, 'hour'>;
       if ('near' in chosen) {
         await place(shot, { name: chosen.name, hour: GOLDEN });
-        const { banks, blocks, fluid } = shot.loam;
+        const { banks, blocks, fluid } = shot.scene;
         const [wx, wz] = banks!.drift;
         const masks = await banks!.columns.read();
         const [fx, , fz] = facing(chosen.yaw, 0);
@@ -128,7 +128,7 @@ it('shoots the cloud field', async () => {
       for (const [hour, label] of [[GOLDEN, 'golden'], [NOON, 'noon']] as const) {
         await place(shot, { ...look, hour });
         savePng(`${DIR}/${look.name}-${label}${TAG}`, WIDTH / 2, HEIGHT / 2, halved(await shot.pixels()));
-        process.stderr.write(`\n${look.name}-${label}: ${shot.loam.banks!.count} cubes face the air\n`);
+        process.stderr.write(`\n${look.name}-${label}: ${shot.scene.banks!.count} cubes face the air\n`);
       }
     } finally {
       shot.destroy();

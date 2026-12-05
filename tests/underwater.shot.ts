@@ -1,7 +1,7 @@
 import { appendFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { LEVEL, SEA } from '../src/cells.ts';
-import { SPAWN } from '../src/scene.ts';
+import { LEVEL, SEA } from '../src/world/cells.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { landed, outputPath } from './shoot.ts';
 
 /**
@@ -19,9 +19,9 @@ const SAMPLES = 240;
 
 it('shows the looks under the water', { timeout: 900_000 }, async () => {
   const shot = await landed(WIDTH, HEIGHT, { shafts: process.env.SHAFTS !== '0' });
-  const { loam } = shot;
-  const { player, blocks, terrain, day } = loam;
-  if (!loam.frozen.hour) loam.freezeHour();
+  const { scene } = shot;
+  const { player, blocks, terrain, day } = scene;
+  if (!scene.frozen.hour) scene.freezeHour();
   const land = (x: number, z: number) => terrain.landAt(x, z) ?? SEA;
   const [sx, , sz] = SPAWN.position;
   const ring = function* () {

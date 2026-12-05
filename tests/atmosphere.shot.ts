@@ -1,7 +1,7 @@
 import { it } from 'vitest';
-import { SPAWN } from '../src/scene.ts';
-import { HOURS, towards } from '../src/sky.ts';
-import type { View } from '../src/views.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { HOURS, towards } from '../src/render/sky.ts';
+import type { View } from '../src/app/views.ts';
 import { place, savePng, stage } from './shoot.ts';
 
 /**
@@ -65,7 +65,7 @@ it('shoots the air at its hours', async () => {
   for (const look of LOOKS.filter(({ name }) => !only || only.includes(name))) {
     const shot = await stage(WIDTH, HEIGHT, { aim: false });
     try {
-      shot.loam.freezeHour();
+      shot.scene.freezeHour();
       await place(shot, look);
       const pixels = await shot.pixels();
       savePng(`atmosphere/${look.name}-${TAG}`, WIDTH / 2, HEIGHT / 2, halved(pixels));

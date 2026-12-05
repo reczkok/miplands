@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { SEA } from '../src/cells.ts';
-import { QUALITY } from '../src/scene.ts';
+import { SEA } from '../src/world/cells.ts';
+import { QUALITY } from '../src/app/scene.ts';
 import { flickerShare, outputPath, place, savePng, stage } from './shoot.ts';
 
 /**
@@ -42,11 +42,11 @@ it('films a low flight across the far bands', async () => {
   const changes: string[] = [];
   let before: Uint8Array | undefined;
   try {
-    const { loam } = shot;
-    const { player } = loam;
+    const { scene } = shot;
+    const { player } = scene;
     await place(shot, { name: 'start', hour: HOUR, at: START, yaw: HEADING, pitch: PITCH, lift: LIFT });
-    if (SHOW === 'levels') loam.toggleLevels();
-    else if (SHOW === 'finer' || SHOW === 'coarser') loam.showBands(SHOW);
+    if (SHOW === 'levels') scene.toggleLevels();
+    else if (SHOW === 'finer' || SHOW === 'coarser') scene.showBands(SHOW);
     const height = player.position[1];
     const [dx, dz] = [-Math.sin(HEADING), -Math.cos(HEADING)];
     const frames = Math.round(SECONDS * 60);
@@ -54,7 +54,7 @@ it('films a low flight across the far bands', async () => {
     for (let n = 0; n <= frames; n++) {
       const [x, z] = [START[0] + 0.5 + (dx * SPEED * n) / 60, START[1] + 0.5 + (dz * SPEED * n) / 60];
       // Never under the land or the sea it crosses
-      const ground = Math.max(loam.terrain.heightAt(x, z) ?? 0, SEA);
+      const ground = Math.max(scene.terrain.heightAt(x, z) ?? 0, SEA);
       player.position.splice(0, 3, x, Math.max(height, ground + LIFT), z);
       player.velocity.fill(0);
       player.face(HEADING, PITCH);

@@ -1,5 +1,5 @@
-import type { Tick } from '../../src/brushes.ts';
-import { Kind } from '../../src/cells.ts';
+import type { Tick } from '../../src/tools/brushes.ts';
+import { Kind } from '../../src/world/cells.ts';
 
 export function stoneBall(x: number, y: number, z: number, radius: number, inverse = false): Tick {
   return {

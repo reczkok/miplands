@@ -4,11 +4,11 @@ import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import { brackenPictures, unpackBracken } from '../src/bracken.ts';
-import { Kind, SEA } from '../src/cells.ts';
-import { STORAGE_BUFFERS } from '../src/fluid.ts';
-import { settled } from '../src/rows.ts';
-import { createScene, FOV, QUALITY, SPAWN, type Options } from '../src/scene.ts';
+import { brackenPictures, unpackBracken } from '../src/render/bracken.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
+import { STORAGE_BUFFERS } from '../src/water/fluid.ts';
+import { settled } from '../src/app/rows.ts';
+import { createScene, FOV, QUALITY, SPAWN, type Options } from '../src/app/scene.ts';
 import { fallsBench } from './bench.ts';
 import { depthsOf, halvesOf, pixelsOf, stage } from './shoot.ts';
 
@@ -69,8 +69,8 @@ it(`runs the coverage check ${CHECK}`, { timeout: 1_800_000 }, async () => {
 async function smoke() {
   const [W, H] = [Number(process.env.WIDTH ?? 1600), Number(process.env.HEIGHT ?? 900)];
   const shot = await stage(W, H, { ...QUALITY.medium, aim: false, seeded: true });
-  const { loam, root } = shot;
-  const { player, blocks, terrain, screen } = loam;
+  const { scene, root } = shot;
+  const { player, blocks, terrain, screen } = scene;
   const groundAt = (x: number, z: number) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0));
   const pin = (eye: readonly number[]) => player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]), eye[2]!);
   const half = Math.atan(Math.tan(FOV / 2) * (W / H));
@@ -79,8 +79,8 @@ async function smoke() {
     const [dx, dy, dz] = [target[0]! - eye[0], target[1]! - eye[1], target[2]! - eye[2]];
     player.face(Math.atan2(-dx, -dz) + aside, Math.atan2(dy, Math.hypot(dx, dz)));
   };
-  loam.day.hour = 12;
-  loam.freezeHour();
+  scene.day.hour = 12;
+  scene.freezeHour();
   player.toggleFlying();
   const [sx, , sz] = SPAWN.position;
   const target = [Math.floor(sx) + 12.5, 0, Math.floor(sz) + 6.5];
@@ -104,14 +104,14 @@ async function smoke() {
   // Dropped from high enough to burst as it lands
   pin([target[0]!, target[1]! + 45, target[2]!]);
   player.face(player.yaw, -Math.PI / 2 + 0.01);
-  loam.use('big');
+  scene.use('big');
   const numbers: Record<string, unknown> = { size: [W, H], region, reduced, alloc, mod4: [region.width % 4, region.height % 4] };
   for (let n = 1; n <= 300; n++) {
     pin(eye);
     lookAt([target[0]!, target[1]! + LIFT, target[2]!], half + ASIDE);
     await shot.run(1, 1 / 30);
     if (n % 30 !== 0) continue;
-    numbers[`plumy${n}`] = loam.effects.plumy;
+    numbers[`plumy${n}`] = scene.effects.plumy;
     const final = await shot.pixels();
     save(`smoke-${TAG}-${n}`, W, H, final);
     save(`smoke-${TAG}-${n}-edge`, 96, H, crop(final, W, W - 96, 0, 96, H));
@@ -135,11 +135,11 @@ async function smoke() {
 async function bands() {
   const [W, H] = [1280, 720];
   const shot = await stage(W, H, { ...QUALITY.medium, aim: false, seeded: true });
-  const { loam, root } = shot;
-  const { player, blocks, screen } = loam;
+  const { scene, root } = shot;
+  const { player, blocks, screen } = scene;
   player.toggleFlying();
-  loam.day.hour = 12;
-  loam.freezeHour();
+  scene.day.hour = 12;
+  scene.freezeHour();
   const [sx, , sz] = SPAWN.position;
   const hold = () => {
     player.velocity.fill(0);
@@ -168,12 +168,12 @@ async function bands() {
   };
   await watch('boot');
   // The evening the page loads at, long enough for every band to bake at its low sun, then a jump to noon
-  loam.day.hour = 17.6;
+  scene.day.hour = 17.6;
   for (let n = 0; n < 200; n++) {
     hold();
     await shot.run(1);
   }
-  loam.day.hour = 12;
+  scene.day.hour = 12;
   await watch('skip');
   note(numbers);
   shot.destroy();
@@ -226,10 +226,10 @@ function diffPicture(a: Uint8Array, b: Uint8Array) {
 async function falls() {
   const [W, H] = [1280, 720];
   const shot = await stage(W, H, process.env.PLAIN ? { upscale: 1, smooth: false, seeded: true } : { ...QUALITY.high, aim: false, seeded: true });
-  const { loam, root } = shot;
-  const { player, blocks, screen, fluid } = loam;
-  loam.day.hour = 12;
-  loam.freezeHour();
+  const { scene, root } = shot;
+  const { player, blocks, screen, fluid } = scene;
+  scene.day.hour = 12;
+  scene.freezeHour();
   const [sx, , sz] = SPAWN.position;
   player.toggleFlying();
   player.position.splice(0, 3, sx, 120, sz);
@@ -316,9 +316,9 @@ async function froxels() {
   const surface = offscreenSurface(root, { width: W, height: H, format: 'rgba8unorm' });
   const png = PNG.sync.read(readFileSync(new URL('../public/blocks.png', import.meta.url)));
   const options: Options = { ...QUALITY.high, aim: false, blocks: brackenPictures(unpackBracken(png)) };
-  const loam = await createScene(root, surface, options);
-  await settled(loam.rows);
-  const loop = frames.create(root, (frame) => loam.frame(frame));
+  const scene = await createScene(root, surface, options);
+  await settled(scene.rows);
+  const loop = frames.create(root, (frame) => scene.frame(frame));
   let seconds = 0;
   const run = async () => {
     loop.run(seconds);
@@ -350,10 +350,10 @@ async function froxels() {
     buffer.destroy();
     return { added: added / (w * h), near: near / (w * h), woods: woods / (w * h) };
   };
-  const { player } = loam;
+  const { player } = scene;
   player.toggleFlying();
-  loam.day.hour = 12;
-  loam.freezeHour();
+  scene.day.hour = 12;
+  scene.freezeHour();
   const [sx, , sz] = SPAWN.position;
   const hold = () => {
     player.velocity.fill(0);
@@ -373,12 +373,12 @@ async function froxels() {
   }
   for (const n of [1, 3, 10, 30, 300]) save(`froxels-boot-${TAG}-${n}`, W, H, shots[n]!);
   // Dawn, then the skip to noon at the same still eye
-  loam.day.hour = 5.8;
+  scene.day.hour = 5.8;
   for (let n = 0; n < 120; n++) {
     hold();
     await run();
   }
-  loam.day.hour = 12;
+  scene.day.hour = 12;
   const skip: Record<number, { added: number; near: number; woods: number }> = {};
   const after: Record<number, Uint8Array> = {};
   for (let n = 1; n <= 300; n++) {
@@ -397,7 +397,7 @@ async function froxels() {
     skipDiffs: Object.fromEntries(keep.map((n) => [n, changed(after[n]!, after[300]!)])),
   });
   loop.destroy();
-  loam.destroy();
+  scene.destroy();
   surface.destroy();
   root.destroy();
 }
@@ -409,16 +409,16 @@ async function froxels() {
 async function dither() {
   const [W, H] = [960, 540];
   const shot = await stage(W, H, { coverage: true });
-  const { loam, root } = shot;
-  const { player } = loam;
-  const { textures } = loam.screen;
+  const { scene, root } = shot;
+  const { player } = scene;
+  const { textures } = scene.screen;
   const depth = root.unwrap(textures.depth);
   const [w, h] = [depth.width, depth.height];
-  const ground = (x: number, z: number) => loam.terrain.surfaceAt(x, z)?.height ?? 40;
+  const ground = (x: number, z: number) => scene.terrain.surfaceAt(x, z)?.height ?? 40;
   player.toggleFlying();
   const [x0, z0] = [3851.5, -2735.5];
   player.position.splice(0, 3, x0, 100, z0);
-  for (let n = 0; n < 150 && !(loam.blocks.ready && loam.blocks.ground(3851, -2736) > 0); n++) await shot.run(1);
+  for (let n = 0; n < 150 && !(scene.blocks.ready && scene.blocks.ground(3851, -2736) > 0); n++) await shot.run(1);
   await shot.run(30, 1 / 30);
   const pose = (n: number) => {
     const x = x0 + 8 * (n <= 400 ? n : 800 - n);
@@ -453,9 +453,9 @@ async function dither() {
   const picture = toned(await halvesOf(root, hdr), hdr.width, hdr.height);
   const final = await shot.pixels();
   const depths = await depthsOf(root, depth);
-  loam.toggleSmooth();
+  scene.toggleSmooth();
   const frozen = await neitherOver(64);
-  loam.toggleSmooth();
+  scene.toggleSmooth();
   const persistent: number[] = [];
   let ever = 0;
   for (let i = 0; i < w * h; i++) {

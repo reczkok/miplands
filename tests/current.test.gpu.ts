@@ -1,30 +1,30 @@
 import { expect, it } from 'vitest';
-import { Kind, SEA, VOLUME } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
+import { Kind, SEA, VOLUME } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
 import { landed } from './shoot.ts';
 
 /** The first column along the view from the player whose ground lies under the sea, and the view's way. */
-function shoreAhead(loam: Awaited<ReturnType<typeof landed>>['loam']) {
-  const [dx, , dz] = facing(loam.player.yaw, 0);
-  const [x, , z] = loam.player.position;
+function shoreAhead(scene: Awaited<ReturnType<typeof landed>>['scene']) {
+  const [dx, , dz] = facing(scene.player.yaw, 0);
+  const [x, , z] = scene.player.position;
   for (let ahead = 4; ahead < 60; ahead++) {
-    if (loam.blocks.ground(Math.floor(x! + dx * ahead), Math.floor(z! + dz * ahead)) < SEA - 1) return { ahead, dx, dz };
+    if (scene.blocks.ground(Math.floor(x! + dx * ahead), Math.floor(z! + dz * ahead)) < SEA - 1) return { ahead, dx, dz };
   }
   throw new Error('no water ahead');
 }
 
 it('reads back the drift about the player as the cells hold it, and carries the body inland down a breached trench', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const { player, fluid } = loam;
-  const { ahead, dx, dz } = shoreAhead(loam);
+  const { scene } = shot;
+  const { player, fluid } = scene;
+  const { ahead, dx, dz } = shoreAhead(scene);
   const [x, , z] = player.position;
   const at = (along: number, side = 0) => [Math.floor(x! + dx * along - dz * side), Math.floor(z! + dz * along + dx * side)] as const;
   // A trench three wide from the sea back past the player, under the sea's level
   for (let along = ahead - 24; along < ahead + 1; along++) {
     for (let side = -1; side <= 1; side++) {
       const [cx, cz] = at(along, side);
-      for (let y = SEA - 3; y < SEA + 12; y++) loam.put(cx, y, cz, Kind.air);
+      for (let y = SEA - 3; y < SEA + 12; y++) scene.put(cx, y, cz, Kind.air);
     }
   }
   const [startX, startZ] = at(ahead - 6);
@@ -36,7 +36,7 @@ it('reads back the drift about the player as the cells hold it, and carries the 
     if (drift) fastest = Math.max(fastest, Math.hypot(drift[0], drift[1]));
     if (frame !== 90) continue;
     // Mid-flood, the water stopped: the probe's drift is the cells' own
-    loam.freezeWater();
+    scene.freezeWater();
     await shot.run(4);
     const cells = (await fluid.cells.read()).columns;
     const [px, pz] = [Math.floor(player.position[0]), Math.floor(player.position[2])];
@@ -54,7 +54,7 @@ it('reads back the drift about the player as the cells hold it, and carries the 
     }
     expect(compared).toBeGreaterThan(30);
     expect(running).toBeGreaterThan(0.5);
-    loam.freezeWater();
+    scene.freezeWater();
   }
   // Inland is against the view, away from the sea
   const inland = -((player.position[0] - startX - 0.5) * dx + (player.position[2] - startZ - 0.5) * dz);

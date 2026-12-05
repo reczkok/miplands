@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { QUALITY } from '../src/scene.ts';
+import { Kind } from '../src/world/cells.ts';
+import { QUALITY } from '../src/app/scene.ts';
 import { GALLERY_VIEWS } from './fixtures/gallery.ts';
 import { outputPath, place, savePng, pixelsOf, stage } from './shoot.ts';
 
@@ -19,7 +19,7 @@ it('counts the ground kinds round the views', async () => {
     const shot = await stage(640, 360, { ...QUALITY.high, aim: false });
     try {
       await place(shot, view);
-      const { blocks } = shot.loam;
+      const { blocks } = shot.scene;
       const [x0, z0] = (view.at ?? [0, 0]).map((v) => Math.floor(v) - 48);
       const counts = new Map<number, number>();
       for (let z = z0; z < z0 + 96; z++) {
@@ -49,11 +49,11 @@ it('flies low across the far bands', async () => {
   const [seconds, every] = [Number(process.env.FLIGHT_SECONDS ?? 6), Number(process.env.EVERY ?? 2)];
   const shot = await stage(width, height, { ...QUALITY.high });
   try {
-    const { loam } = shot;
-    const { player } = loam;
+    const { scene } = shot;
+    const { player } = scene;
     const [dx, dz] = [-Math.sin(heading), -Math.cos(heading)];
     const along = (t: number) => [from[0]! + dx * speed * t, from[1]! + dz * speed * t] as const;
-    const ground = (x: number, z: number) => loam.terrain.heightAt(x, z) ?? 0;
+    const ground = (x: number, z: number) => scene.terrain.heightAt(x, z) ?? 0;
     let eased = Number.NaN;
     const move = (t: number) => {
       const [x, z] = along(t);

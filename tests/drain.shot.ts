@@ -1,10 +1,10 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { d } from 'typegpu';
 import { it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { DRAFT, Kind, SEA, VOLUME } from '../src/cells.ts';
-import { AWAKE, LEVELS, MARGIN, SETTLE as SETTLES, SETTLED_ENTRIES, SPAN as MAP, settledKeyOf, WATERS } from '../src/terrain.ts';
-import { placeOf, tileKey } from '../src/bricks.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { DRAFT, Kind, SEA, VOLUME } from '../src/world/cells.ts';
+import { AWAKE, LEVELS, MARGIN, SETTLE as SETTLES, SETTLED_ENTRIES, SPAN as MAP, settledKeyOf, WATERS } from '../src/terrain/terrain.ts';
+import { placeOf, tileKey } from '../src/world/bricks.ts';
 import { lakeNear } from './lake.ts';
 import { stage } from './shoot.ts';
 
@@ -57,10 +57,10 @@ it('drains a lake', async () => {
   const [hx, hy, hz] = hole as [number, number, number];
 
   const shot = await stage(STILLS ? 640 : 160, STILLS ? 360 : 90, { seeded: false });
-  const { loam, root } = shot;
-  const { player, blocks, terrain, fluid } = loam;
+  const { scene, root } = shot;
+  const { player, blocks, terrain, fluid } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.day.hour = 12;
+  scene.day.hour = 12;
   // EYE, `x,y,z`, stands the eye, and so the window, elsewhere
   const eye = (process.env.EYE ? process.env.EYE.split(',').map(Number) : [hx - 20, SEA + 50, hz + 0.5]) as [number, number, number];
   const look = (at: [number, number, number]) => {
@@ -378,8 +378,8 @@ it('drains a lake', async () => {
     fluid.pour(hx + 0.5, hz + 0.5, { water: rate, seconds, reach });
     log(`pour at ${hx},${hz} (${lake[(hz - corner[1]) * SPAN + hx - corner[0]] ? 'on the lake' : 'off the lake'}): ${rate} a second on ${reached} columns for ${seconds} s, ${poured.toFixed(1)} cells`);
   } else {
-    loam.brushes.apply(tick);
-    loam.brushes.lift();
+    scene.brushes.apply(tick);
+    scene.brushes.lift();
   }
   if (FIND) since = 0;
   for (let n = 0; n < 120; n++) {

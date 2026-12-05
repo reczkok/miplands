@@ -1,7 +1,7 @@
 import { it } from 'vitest';
-import { facing } from '../src/player.ts';
-import { SPAWN } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { HOURS } from '../src/render/sky.ts';
 import { place, stage } from './shoot.ts';
 
 /**
@@ -25,14 +25,14 @@ async function time(name: string, view: (typeof VIEWS)[keyof typeof VIEWS]) {
   let last = 0;
   const shot = await stage(WIDTH, HEIGHT, { aim: false, frameTiming: (began, _recorded, completed) => (last = completed - began) });
   try {
-    const { loam } = shot;
-    loam.freezeHour();
+    const { scene } = shot;
+    scene.freezeHour();
     const [bx, , bz] = SPAWN.position.map(Math.floor) as [number, number, number];
     const [fx, , fz] = facing(SPAWN.yaw, 0);
     await place(shot, { name, hour: GOLDEN, at: [bx - fx * view.away, bz - fz * view.away], lift: view.lift, yaw: SPAWN.yaw, pitch: 0 });
-    const { player } = loam;
+    const { player } = scene;
     const eye = [...player.position];
-    const ground = loam.terrain.landAt(bx, bz) ?? 0;
+    const ground = scene.terrain.landAt(bx, bz) ?? 0;
     const pitch = Math.atan2(ground + view.looks - player.eye[1], view.away);
     const frame = async () => {
       player.velocity.fill(0);
@@ -44,7 +44,7 @@ async function time(name: string, view: (typeof VIEWS)[keyof typeof VIEWS]) {
     for (let n = 0; n < 60; n++) await frame();
     const before: number[] = [];
     for (let n = 0; n < 60; n++) before.push(await frame());
-    loam.setOffBig([bx + 0.5, ground, bz + 0.5]);
+    scene.setOffBig([bx + 0.5, ground, bz + 0.5]);
     const after: number[] = [];
     for (let n = 0; n < 900; n++) after.push(await frame());
     process.stderr.write(

@@ -17,8 +17,8 @@ const FRAMES = 48;
 it('films a stilt wading, folding and fleeing', async () => {
   const tag = process.env.TAG ?? 'now';
   const shot = await landed(W, H, { seeded: true });
-  const { loam } = shot;
-  const { player, stilts } = loam;
+  const { scene } = shot;
+  const { player, stilts } = scene;
   if (!player.flying) player.toggleFlying();
   for (let n = 0; n < 600 && stilts.homes().length === 0; n++) await shot.run(1);
   await shot.run(120);
@@ -29,11 +29,11 @@ it('films a stilt wading, folding and fleeing', async () => {
   const aim = [stilt.x, stilt.bed + 3, stilt.z];
   let from = Math.atan2(sz! - stilt.z, sx! - stilt.x);
   for (const part of PARTS) {
-    loam.day.hour = part.hour;
+    scene.day.hour = part.hour;
     const frames: Uint8Array[] = [];
     const total = Math.round(part.before * 60) + FRAMES;
     for (let f = 0; f < total; f++) {
-      loam.day.hour = part.hour;
+      scene.day.hour = part.hour;
       // The eye eases after the stilt, standing `far` away on the side it came from
       aim[0] += (stilt.x - aim[0]!) * 0.05;
       aim[1] += (stilt.bed + 3 - aim[1]!) * 0.05;

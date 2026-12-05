@@ -1,10 +1,10 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import { LEVEL, SEA, VOLUME } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import { FAR, FOV, nearFor, SPAWN } from '../src/scene.ts';
-import { MARGIN, SPAN, WATERS } from '../src/terrain.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import { LEVEL, SEA, VOLUME } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import { FAR, FOV, nearFor, SPAWN } from '../src/app/scene.ts';
+import { MARGIN, SPAN, WATERS } from '../src/terrain/terrain.ts';
 import { changeOf, depthsOf, marked, outputPath, place, savePng, stage } from './shoot.ts';
 
 /**
@@ -18,7 +18,7 @@ import { changeOf, depthsOf, marked, outputPath, place, savePng, stage } from '.
  * With MOVING the frames are kept as the eye flies, stops and flies back instead.
  */
 type Shot = Awaited<ReturnType<typeof stage>>;
-type Loam = Shot['loam'];
+type Scene = Shot['scene'];
 
 const [WIDTH, HEIGHT] = [Number(process.env.WIDTH ?? 1920), Number(process.env.HEIGHT ?? 1080)];
 const LABEL = process.env.LABEL ?? 'base';
@@ -42,13 +42,13 @@ const note = (line: string) => appendFileSync(NOTES, `${line}\n`);
 const TARN = { at: [-3546, -5506], surface: 42.85, across: 36 } as const;
 
 async function groundAt(shot: Shot, x: number, z: number) {
-  for (let n = 0; n < 300 && shot.loam.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
-  return shot.loam.terrain.landAt(x, z)!;
+  for (let n = 0; n < 300 && shot.scene.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
+  return shot.scene.terrain.landAt(x, z)!;
 }
 
 /** The bank's first column out of the tarn along the way whose ground falls lowest past it, as the water bench finds it. */
-function breachOf(loam: Loam) {
-  const ground = (x: number, z: number) => loam.blocks.ground(Math.floor(x), Math.floor(z));
+function breachOf(scene: Scene) {
+  const ground = (x: number, z: number) => scene.blocks.ground(Math.floor(x), Math.floor(z));
   let best = { at: [0, 0] as [number, number], out: [0, 0] as [number, number], low: Infinity };
   for (let k = 0; k < 64; k++) {
     const angle = (k / 64) * Math.PI * 2;
@@ -72,8 +72,8 @@ function breachOf(loam: Loam) {
 }
 
 /** Stands the eye at `eye` looking at `target`. */
-function stand(loam: Loam, eye: readonly number[], target: readonly number[]) {
-  const { player } = loam;
+function stand(scene: Scene, eye: readonly number[], target: readonly number[]) {
+  const { player } = scene;
   const [dx, dy, dz] = [eye[0]! - target[0]!, eye[1]! - target[1]!, eye[2]! - target[2]!];
   player.velocity.fill(0);
   player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
@@ -84,20 +84,20 @@ function stand(loam: Loam, eye: readonly number[], target: readonly number[]) {
  * Builds a scene and its event, lets the water run `FLOW` seconds and freezes it: the target the
  * views look at, the way the eye flies back from it, and the eye near it.
  */
-async function build(shot: Shot, scene: string) {
-  const { loam } = shot;
-  if (scene === 'crater' || scene === 'pit') {
+async function build(shot: Shot, kind: string) {
+  const { scene } = shot;
+  if (kind === 'crater' || kind === 'pit') {
     const [hx, , hz] = SPAWN.position;
     const ahead = facing(SPAWN.yaw, 0);
     const along = (n: number) => [hx + ahead[0]! * n, hz + ahead[2]! * n] as const;
-    loam.player.toggleFlying();
-    loam.player.position.splice(0, 3, ...along(0), 120);
-    for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
+    scene.player.toggleFlying();
+    scene.player.position.splice(0, 3, ...along(0), 120);
+    for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
     let shore: readonly [number, number] | undefined;
     for (let n = 4; !shore && n < 120; n++) if ((await groundAt(shot, ...along(n))) < SEA) shore = along(n);
     const back = [-ahead[0]!, -ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!)) as [number, number];
     const target = [shore![0], SEA, shore![1]];
-    if (scene === 'pit') {
+    if (kind === 'pit') {
       // A dry pit 40 across and 10 deep dug a block at a time 30 cells back from the shore: edits
       // with no shape landing, which the coarse levels lay one at a time
       const [px, pz] = [Math.floor(shore![0] + back[0] * 30), Math.floor(shore![1] + back[1] * 30)];
@@ -109,11 +109,11 @@ async function build(shot: Shot, scene: string) {
           let [dug, missed] = [0, 0];
           for (let z = pz - 20; z < pz + 20; z++) {
             for (let x = px - 20; x < px + 20; x++) {
-              const top = loam.blocks.holds(x, z) ? loam.blocks.ground(x, z) : 0;
+              const top = scene.blocks.holds(x, z) ? scene.blocks.ground(x, z) : 0;
               if (top <= 0) missed++;
               for (let y = top - 10; y <= top + 12 && top > 0; y++) {
-                if (loam.blocks.get(x, y, z) === 0) continue;
-                loam.put(x, y, z, 0);
+                if (scene.blocks.get(x, y, z) === 0) continue;
+                scene.put(x, y, z, 0);
                 dug++;
               }
             }
@@ -125,16 +125,16 @@ async function build(shot: Shot, scene: string) {
     return {
       target,
       back,
-      act: async () => loam.blocks.stamp(blastsOf.crater([shore![0], await groundAt(shot, shore![0], shore![1]), shore![1]], 48, 1, blastsOf.HEAVY)),
+      act: async () => scene.blocks.stamp(blastsOf.crater([shore![0], await groundAt(shot, shore![0], shore![1]), shore![1]], 48, 1, blastsOf.HEAVY)),
     };
   }
   await place(shot, { name: 'tarn', hour: 12, at: [TARN.at[0], TARN.at[1]], height: TARN.surface + 30, yaw: 0, pitch: -0.3 });
-  const { at, out } = breachOf(loam);
-  const y = loam.terrain.landAt(Math.floor(at[0]), Math.floor(at[1])) ?? TARN.surface;
+  const { at, out } = breachOf(scene);
+  const y = scene.terrain.landAt(Math.floor(at[0]), Math.floor(at[1])) ?? TARN.surface;
   return {
     target: [at[0], TARN.surface, at[1]],
     back: out,
-    act: async () => loam.blast([Math.floor(at[0]) + 0.5, y, Math.floor(at[1]) + 0.5], 8),
+    act: async () => scene.blast([Math.floor(at[0]) + 0.5, y, Math.floor(at[1]) + 0.5], 8),
   };
 }
 
@@ -142,9 +142,9 @@ async function build(shot: Shot, scene: string) {
 const eyeAt = (target: readonly number[], back: readonly number[], distance: number) => [target[0]! + back[0]! * distance, target[1]! + Math.max(12, distance * LIFT), target[2]! + back[1]! * distance];
 
 /** Level 0's map words about the eye as they are: its water kind and surface, and its land's height, by world column. */
-async function referenceOf(loam: Loam) {
-  const maps = await loam.terrain.maps.read();
-  const origin = { x: loam.terrain.origins[0]!.x, z: loam.terrain.origins[0]!.y };
+async function referenceOf(scene: Scene) {
+  const maps = await scene.terrain.maps.read();
+  const origin = { x: scene.terrain.origins[0]!.x, z: scene.terrain.origins[0]!.y };
   const words = maps.slice(WATERS, WATERS + SPAN * SPAN);
   const land = maps.slice(0, SPAN * SPAN);
   return {
@@ -181,9 +181,9 @@ async function linesOf(shot: Shot, texture: GPUTexture) {
 }
 
 /** The eye's frame: its position, the ray through a pixel and the pixel a world point lies at. */
-function viewOf(loam: Loam) {
-  const eye = [...loam.player.eye];
-  const ahead = facing(loam.player.yaw, loam.player.pitch);
+function viewOf(scene: Scene) {
+  const eye = [...scene.player.eye];
+  const ahead = facing(scene.player.yaw, scene.player.pitch);
   const across = Math.hypot(ahead[0], ahead[2]);
   const right = [-ahead[2] / across, 0, ahead[0] / across];
   const up = [-ahead[0] * ahead[1], across * across, -ahead[2] * ahead[1]].map((v) => v / across);
@@ -211,13 +211,13 @@ function viewOf(loam: Loam) {
 const RADIUS = 72;
 const CLOSE = 24;
 async function wetness(shot: Shot, reference: Reference, target: readonly number[], pixels: Uint8Array) {
-  const { loam, root } = shot;
-  const view = viewOf(loam);
-  const depth = root.unwrap(loam.screen.textures.depth)!;
-  const [depths, lines] = await Promise.all([depthsOf(root, depth), linesOf(shot, root.unwrap(loam.screen.textures.waterline)!)]);
+  const { scene, root } = shot;
+  const view = viewOf(scene);
+  const depth = root.unwrap(scene.screen.textures.depth)!;
+  const [depths, lines] = await Promise.all([depthsOf(root, depth), linesOf(shot, root.unwrap(scene.screen.textures.waterline)!)]);
   const { eye } = view;
-  const near = nearFor(eye[1]! - (loam.terrain.heightAt(eye[0]!, eye[2]!) ?? eye[1]!));
-  const window = [loam.terrain.origins[0]!.x + MARGIN, loam.terrain.origins[0]!.y + MARGIN];
+  const near = nearFor(eye[1]! - (scene.terrain.heightAt(eye[0]!, eye[2]!) ?? eye[1]!));
+  const window = [scene.terrain.origins[0]!.x + MARGIN, scene.terrain.origins[0]!.y + MARGIN];
   const found = { falseWet: 0, falseDry: 0, lost: 0, high: 0, wet: 0, judged: 0, nearWet: 0, nearLost: 0 };
   const marks = pixels.map((v, at) => (at % 4 === 3 ? 255 : v >> 2));
   /** The pixels judged: the land within `RADIUS` of the target, outside the window. */
@@ -280,55 +280,55 @@ const MODES = ['normal', 'finer', 'coarser'] as const;
 
 /** The pictures at the eye as it stands, one a mode, each with its wet judgement. */
 async function shootModes(shot: Shot, reference: Reference, target: readonly number[], hold: readonly number[]) {
-  const { loam } = shot;
+  const { scene } = shot;
   const out: Record<string, { pixels: Uint8Array; judged: Awaited<ReturnType<typeof wetness>> }> = {};
   for (const mode of MODES) {
-    loam.showBands(mode === 'normal' ? undefined : mode);
-    stand(loam, hold, target);
-    loam.settle();
+    scene.showBands(mode === 'normal' ? undefined : mode);
+    stand(scene, hold, target);
+    scene.settle();
     for (let n = 0; n < 24; n++) {
-      stand(loam, hold, target);
+      stand(scene, hold, target);
       await shot.run(1);
     }
     const pixels = await shot.pixels();
     out[mode] = { pixels, judged: await wetness(shot, reference, target, pixels) };
   }
-  loam.showBands();
+  scene.showBands();
   return out;
 }
 
-async function one(scene: string, distance: number) {
+async function one(kind: string, distance: number) {
   const shot = await stage(WIDTH, HEIGHT, { seeded: true });
-  const { loam } = shot;
-  const name = `${scene}-${distance}`;
+  const { scene } = shot;
+  const name = `${kind}-${distance}`;
   // INVALIDATE=none lists no faces again over the land the lays laid
-  loam.faces.invalidates.land = process.env.INVALIDATE !== 'none';
-  const built = await build(shot, scene);
+  scene.faces.invalidates.land = process.env.INVALIDATE !== 'none';
+  const built = await build(shot, kind);
   const { target, back, act } = built;
   const close: number = 'close' in built && built.close !== undefined ? built.close : 60;
-  loam.day.hour = 12;
-  if (!loam.frozen.hour) loam.freezeHour();
+  scene.day.hour = 12;
+  if (!scene.frozen.hour) scene.freezeHour();
   // The eye near, the event, the water let run
   const near = eyeAt(target, back, close);
   for (let n = 0; n < 240; n++) {
-    stand(loam, near, target);
+    stand(scene, near, target);
     await shot.run(1);
   }
   await act();
-  for (let n = 0; n < 900 && loam.blocks.working; n++) {
-    stand(loam, near, target);
+  for (let n = 0; n < 900 && scene.blocks.working; n++) {
+    stand(scene, near, target);
     await shot.run(1);
   }
   for (let n = 0; n < FLOW * 60; n++) {
-    stand(loam, near, target);
+    stand(scene, near, target);
     await shot.run(1);
   }
-  if (FREEZE === 'near') loam.freezeWater();
+  if (FREEZE === 'near') scene.freezeWater();
   for (let n = 0; n < 180; n++) {
-    stand(loam, near, target);
+    stand(scene, near, target);
     await shot.run(1);
   }
-  const reference = await referenceOf(loam);
+  const reference = await referenceOf(scene);
   await shot.shoot(`${DIR}/${name}-near`);
   // Level 0 along the way out through the target, every 2 cells from 20 in: ground, and surface where wet
   const transect = Array.from({ length: 31 }, (_, k) => {
@@ -341,15 +341,15 @@ async function one(scene: string, distance: number) {
   // keeping the frames as the eye passes each reach MOVING names
   const keep = async (named: string) => {
     const pixels = await shot.pixels();
-    const [x, y] = viewOf(loam).pixelOf(target);
-    savePng(`${DIR}/${scene}-${named}`, WIDTH, HEIGHT, pixels);
-    savePng(`${DIR}/${scene}-${named}-crop`, CROP[0], CROP[1], crop(pixels, x, y));
+    const [x, y] = viewOf(scene).pixelOf(target);
+    savePng(`${DIR}/${kind}-${named}`, WIDTH, HEIGHT, pixels);
+    savePng(`${DIR}/${kind}-${named}-crop`, CROP[0], CROP[1], crop(pixels, x, y));
   };
   const passing = async (way: string, from: number, to: number) => {
     const step = Math.sign(to - from) * 2;
     const passed = new Set<number>();
     for (let r = from; step > 0 ? r < to : r > to; r += step) {
-      stand(loam, eyeAt(target, back, r), target);
+      stand(scene, eyeAt(target, back, r), target);
       await shot.run(1);
       const mark = MOVING.find((reach) => !passed.has(reach) && (step > 0 ? r >= reach : r <= reach));
       if (mark === undefined) continue;
@@ -361,7 +361,7 @@ async function one(scene: string, distance: number) {
   if (MOVING.length) {
     // Then the eye stops where it got to, the frames kept a second and two seconds on
     for (let n = 1; n <= 120; n++) {
-      stand(loam, eyeAt(target, back, distance), target);
+      stand(scene, eyeAt(target, back, distance), target);
       await shot.run(1);
       if (n % 60 === 0) await keep(`moving-held-${n}`);
     }
@@ -370,17 +370,17 @@ async function one(scene: string, distance: number) {
     return;
   }
   const hold = eyeAt(target, back, distance);
-  if (FREEZE === 'far') loam.freezeWater();
+  if (FREEZE === 'far') scene.freezeWater();
   for (let n = 0; n < (FREEZE === 'far' ? 240 : 120); n++) {
-    stand(loam, hold, target);
+    stand(scene, hold, target);
     await shot.run(1);
   }
-  const [px, py] = viewOf(loam).pixelOf(target);
+  const [px, py] = viewOf(scene).pixelOf(target);
   // Each level's words along the same way, as they stand at the eye held far
-  const maps = await loam.terrain.maps.read();
+  const maps = await scene.terrain.maps.read();
   for (let level = 1; level < 5; level++) {
     const side = 1 << level;
-    const origin = loam.terrain.origins[level]!;
+    const origin = scene.terrain.origins[level]!;
     const words = Array.from({ length: 31 }, (_, k) => {
       const r = (k - 10) * 2;
       const [cx, cz] = [Math.floor((target[0]! + back[0]! * r - origin.x) / side), Math.floor((target[2]! + back[1]! * r - origin.y) / side)];
@@ -394,7 +394,7 @@ async function one(scene: string, distance: number) {
   const before = await shootModes(shot, reference, target, hold);
   // The same again, untouched, for what the frames change alone
   const again = await shootModes(shot, reference, target, hold);
-  const after = RELIST ? (loam.relist(), await shot.run(2), await shootModes(shot, reference, target, hold)) : undefined;
+  const after = RELIST ? (scene.relist(), await shot.run(2), await shootModes(shot, reference, target, hold)) : undefined;
   for (const mode of MODES) {
     const [b, a] = [before[mode]!, after?.[mode]];
     savePng(`${DIR}/${name}-${mode}`, WIDTH, HEIGHT, b.pixels);
@@ -417,12 +417,12 @@ async function one(scene: string, distance: number) {
     }
     note(line);
   }
-  note(`${name}: target ${target.map((v) => v.toFixed(1)).join(',')} at px ${px.toFixed(0)},${py.toFixed(0)}; ${loam.doing().streaming}; lost ${(await loam.sea.runs()).lost}; ${JSON.stringify(loam.stats().faces ?? {})}`);
+  note(`${name}: target ${target.map((v) => v.toFixed(1)).join(',')} at px ${px.toFixed(0)},${py.toFixed(0)}; ${scene.doing().streaming}; lost ${(await scene.sea.runs()).lost}; ${JSON.stringify(scene.stats().faces ?? {})}`);
   shot.destroy();
 }
 
 it('shows how far banks stand after a blast, as listed and listed again', async () => {
   mkdirSync(outputPath(DIR), { recursive: true });
   note(`# ${LABEL} ${new Date().toISOString()} ${WIDTH}x${HEIGHT} flow ${FLOW} s`);
-  for (const scene of SCENES) for (const distance of DISTANCES) await one(scene, distance);
+  for (const kind of SCENES) for (const distance of DISTANCES) await one(kind, distance);
 }, 3_600_000);

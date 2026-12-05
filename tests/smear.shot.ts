@@ -1,10 +1,10 @@
 import { appendFileSync } from 'node:fs';
 import { instrument, type GpuCommand } from '@typegpu/kit/debug/recording';
 import { it, onTestFinished } from 'vitest';
-import { facing } from '../src/player.ts';
-import { UPSCALE } from '../src/scene.ts';
+import { facing } from '../src/sim/player.ts';
+import { UPSCALE } from '../src/app/scene.ts';
 import { outputPath, place, savePng, stage } from './shoot.ts';
-import type { View } from '../src/views.ts';
+import type { View } from '../src/app/views.ts';
 
 /**
  * The smear as the game shows it in daylight: the eye flies over forested hills and turns, TAA
@@ -79,11 +79,11 @@ it('shoots the smear in flight', async () => {
     if (only && !only.includes(move)) continue;
     // A stage of its own, so a move's frames are the same whichever others run
     const shot = await stage(WIDTH, HEIGHT, { smooth: !process.env.NOTAA, ...(reference ? { upscale: 1, world: 1 } : { upscale: UPSCALE }) });
-    const { loam } = shot;
+    const { scene } = shot;
     await place(shot, HILLS);
-    loam.freezeHour();
-    const start = [...loam.player.position];
-    const [yaw, pitch] = [loam.player.yaw, loam.player.pitch];
+    scene.freezeHour();
+    const start = [...scene.player.position];
+    const [yaw, pitch] = [scene.player.yaw, scene.player.pitch];
     const scales: string[] = [];
     timer?.reset();
     // Held at least `LIFT` over the ground a second ahead, eased so it never steps
@@ -94,20 +94,20 @@ it('shoots the smear in flight', async () => {
       const [dx, , dz] = facing(yaw + (turn * t) / 2, 0);
       const [x, z] = [start[0]! + dx * speed * t, start[2]! + dz * speed * t];
       let ground = 0;
-      for (let k = 0; k <= 4; k++) ground = Math.max(ground, loam.terrain.heightAt(x + (dx * speed * k) / 4, z + (dz * speed * k) / 4) ?? 0);
+      for (let k = 0; k <= 4; k++) ground = Math.max(ground, scene.terrain.heightAt(x + (dx * speed * k) / 4, z + (dz * speed * k) / 4) ?? 0);
       height += (Math.max(start[1]!, ground + LIFT) - height) * 0.2;
-      loam.player.position.splice(0, 3, x, height, z);
-      loam.player.velocity.fill(0);
-      loam.player.face(heading, pitch);
-      if (SWING !== undefined && n % SWING_FRAMES === 0) loam.setBudget((n / SWING_FRAMES) % 2 === 0 ? SWING : undefined);
+      scene.player.position.splice(0, 3, x, height, z);
+      scene.player.velocity.fill(0);
+      scene.player.face(heading, pitch);
+      if (SWING !== undefined && n % SWING_FRAMES === 0) scene.setBudget((n / SWING_FRAMES) % 2 === 0 ? SWING : undefined);
       await shot.run(1, 1 / 60);
       timer?.next();
       if (timer) continue;
-      if (SWING !== undefined) scales.push(`${n}:${loam.screen.regions.hdr.width}`);
+      if (SWING !== undefined) scales.push(`${n}:${scene.screen.regions.hdr.width}`);
       if (n % EVERY === EVERY - 1) savePng(`${OUT}/${LABEL}/${move}-${n + 1}`, WIDTH, HEIGHT, await shot.pixels());
     }
     if (scales.length) notes.push(`${LABEL} ${move} widths ${scales.join(' ')}`);
-    if (timer) appendFileSync(outputPath(`${OUT}/cost.txt`), `${LABEL} ${move} ${WIDTH}x${HEIGHT} world ${loam.screen.regions.hdr.width}: taa ${(await timer.medianMs(30)).toFixed(3)} ms\n`);
+    if (timer) appendFileSync(outputPath(`${OUT}/cost.txt`), `${LABEL} ${move} ${WIDTH}x${HEIGHT} world ${scene.screen.regions.hdr.width}: taa ${(await timer.medianMs(30)).toFixed(3)} ms\n`);
     shot.destroy();
   }
   if (notes.length) appendFileSync(outputPath(`${OUT}/swing.txt`), `${notes.join('\n')}\n`);

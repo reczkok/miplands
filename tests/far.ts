@@ -1,13 +1,13 @@
-import { HEIGHT_MASK, VOLUME } from '../src/cells.ts';
-import { LEVEL } from '../src/cells.ts';
-import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain.ts';
+import { HEIGHT_MASK, VOLUME } from '../src/world/cells.ts';
+import { LEVEL } from '../src/world/cells.ts';
+import { LEVELS, MARGIN, SPAN, WATERS } from '../src/terrain/terrain.ts';
 import type { stage } from './shoot.ts';
 
 type Shot = Awaited<ReturnType<typeof stage>>;
 
 /** Each level's water words and where its map stood when they were read. */
 export async function wordsOf(shot: Shot) {
-  const { terrain } = shot.loam;
+  const { terrain } = shot.scene;
   return { waters: (await terrain.maps.read()).slice(WATERS), origins: terrain.origins.map((origin) => [origin.x, origin.y]) };
 }
 
@@ -22,7 +22,7 @@ export async function wordsOf(shot: Shot) {
  * Returns how many there are, and a line on each level with some of them.
  */
 export async function farFaults(shot: Shot, was?: Awaited<ReturnType<typeof wordsOf>>) {
-  const { terrain, fluid } = shot.loam;
+  const { terrain, fluid } = shot.scene;
   const [cells, maps] = await Promise.all([fluid.cells.read().then((all) => all.columns), terrain.maps.read()]);
   const waters = maps.slice(WATERS);
   const window = [terrain.origins[0]!.x + MARGIN, terrain.origins[0]!.y + MARGIN];

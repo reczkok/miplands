@@ -1,8 +1,8 @@
 import { expect, it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { KINDS } from '../src/cubes.ts';
-import * as playerOf from '../src/player.ts';
-import * as wheelOf from '../src/wheel.ts';
+import { Kind } from '../src/world/cells.ts';
+import { KINDS } from '../src/app/cubes.ts';
+import * as playerOf from '../src/sim/player.ts';
+import * as wheelOf from '../src/app/wheel.ts';
 
 /** Feeds `frames` of wheel input, a list of deltaY each, from a mouse with `wheelDeltaY` -1.2 × deltaY, and walks the hotbar from soil as the game does. */
 function turned(frames: readonly (readonly number[])[], mouse = false) {

@@ -1,13 +1,13 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { SEA, VOLUME } from '../src/cells.ts';
-import { SIDE } from '../src/bricks.ts';
-import { MARGIN } from '../src/terrain.ts';
+import { SEA, VOLUME } from '../src/world/cells.ts';
+import { SIDE } from '../src/world/bricks.ts';
+import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
-it('keeps full-depth queries and lava pools at their captured columns through a window scroll', async () => {
+it('keeps full-depth queries at their captured columns through a window scroll', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { blocks, fluid, player, terrain } = shot.loam;
+  const { blocks, fluid, player, terrain } = shot.scene;
   player.toggleFlying();
   player.position.splice(0, 3, 4104, 260, -2040);
   await shot.run(24);
@@ -19,24 +19,19 @@ it('keeps full-depth queries and lava pools at their captured columns through a 
   const z = Array.from({ length: VOLUME - 2 * SIDE }, (_, n) => north + SIDE + n)
     .find((z) => blocks.ground(x, z) > SEA + 6 && (fluid.waterAt(x, z) ?? 1) === 0);
   expect(z, 'a dry column in the departing strip').toBeDefined();
-  fluid.pour(x, z!, { lava: 10, seconds: 1 });
+  fluid.pour(x, z!, { water: 10, seconds: 1 });
   await shot.run(24);
   await shot.run(3, 0);
   const depth = fluid.depthsAt(x, z!)!;
-  expect(depth.lava).toBeGreaterThan(0.1);
+  expect(depth.water).toBeGreaterThan(0.1);
   expect(depth.ground).toBe((await terrain.grounds.read())[(z! - north) * VOLUME + x - west]);
-  const before = fluid.pools(64).find((pool) => Math.floor(pool.x / SIDE) === Math.floor(x / SIDE)
-    && Math.floor(pool.z / SIDE) === Math.floor(z! / SIDE));
-  expect(before, 'a lava pool in the departing strip').toBeDefined();
   expect(fluid.depthsAt(x + VOLUME, z!)).toBeUndefined();
 
-  shot.loam.holdAt([west + VOLUME / 2 + SIDE, 260, north + VOLUME / 2]);
+  shot.scene.holdAt([west + VOLUME / 2 + SIDE, 260, north + VOLUME / 2]);
   await shot.run(1, 0);
   expect(terrain.origins[0]!.x + MARGIN).toBe(west + SIDE);
   expect.soft(fluid.depthsAt(x + VOLUME, z!), 'new strip has no captured depth yet').toBeUndefined();
-  const captured = fluid.pools(64).find((pool) => Math.floor(pool.x / SIDE) === Math.floor(x / SIDE)
-    && Math.floor(pool.z / SIDE) === Math.floor(z! / SIDE));
-  expect(captured, 'lava pool stays at its captured world position and height').toEqual(before);
+  expect(fluid.depthsAt(x, z!), 'the departing column keeps its captured depth until the next read').toEqual(depth);
 
   await shot.run(9);
   expect(fluid.depthsAt(x + VOLUME, z!)).toBeDefined();

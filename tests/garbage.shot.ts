@@ -2,9 +2,9 @@ import { writeFileSync } from 'node:fs';
 import type { HeapProfiler } from 'node:inspector';
 import { Session } from 'node:inspector/promises';
 import { expect, it, onTestFinished } from 'vitest';
-import { QUALITY } from '../src/scene.ts';
-import { towards } from '../src/sky.ts';
-import type { View } from '../src/views.ts';
+import { QUALITY } from '../src/app/scene.ts';
+import { towards } from '../src/render/sky.ts';
+import type { View } from '../src/app/views.ts';
 import { outputPath, place, stage } from './shoot.ts';
 
 const FRAMES = 600;
@@ -37,9 +37,9 @@ for (const view of views) {
     const shot = await stage(2560, 1440, { ...QUALITY.medium, seeded: true });
     onTestFinished(shot.destroy);
     await place(shot, { ...view, wait: 3 });
-    const { loam } = shot;
-    const { player } = loam;
-    loam.freezeHour();
+    const { scene } = shot;
+    const { player } = scene;
+    scene.freezeHour();
     let swam = false;
     if (view.name === 'walk') {
       player.toggleFlying();
@@ -57,7 +57,7 @@ for (const view of views) {
     }
     await shot.run(120);
     const start = [...player.position];
-    const adopted = loam.blocks.adopted;
+    const adopted = scene.blocks.adopted;
     const session = new Session();
     session.connect();
     const sampling = {
@@ -73,8 +73,8 @@ for (const view of views) {
       const sites = allocations(profile.head);
       const bytesPerFrame = sites.reduce((sum, site) => sum + site.bytes, 0) / FRAMES;
       const end = [...player.position];
-      const volumeAdoptions = loam.blocks.adopted - adopted;
-      const { width, height } = loam.screen.regions.depth;
+      const volumeAdoptions = scene.blocks.adopted - adopted;
+      const { width, height } = scene.screen.regions.depth;
       const path = outputPath(`garbage/${view.name}.json`);
       writeFileSync(path, JSON.stringify({ frames: FRAMES, sampling, width, height, start, end, volumeAdoptions, bytesPerFrame, sites }, null, 2));
       console.log(`${view.name}: ${Math.round(bytesPerFrame)} B/frame (${path})`);

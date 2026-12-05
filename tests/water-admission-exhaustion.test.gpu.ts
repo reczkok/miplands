@@ -1,11 +1,11 @@
 import { d, tgpu } from 'typegpu';
 import { expect, it, onTestFinished } from 'vitest';
-import { stampIndex, type Shape } from '../src/blocks.ts';
-import { Mode, SIDE, tileKey } from '../src/bricks.ts';
-import { FACE, faceKind } from '../src/fluid.ts';
-import { Kind, VOLUME } from '../src/cells.ts';
-import { RECORD_PAGES, WINDOW_PAGES, WINDOW_TILES } from '../src/pools.ts';
-import { MARGIN } from '../src/terrain.ts';
+import { stampIndex, type Shape } from '../src/world/blocks.ts';
+import { Mode, SIDE, tileKey } from '../src/world/bricks.ts';
+import { FACE, faceKind } from '../src/water/fluid.ts';
+import { Kind, VOLUME } from '../src/world/cells.ts';
+import { RECORD_PAGES, WINDOW_PAGES, WINDOW_TILES } from '../src/water/pools.ts';
+import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
 function decks(x: number, y: number, z: number, width: number, depth: number, layers: number): Shape {
@@ -20,19 +20,32 @@ function decks(x: number, y: number, z: number, width: number, depth: number, la
   return { min: [x, y, z], size, bits, kind: Kind.stone, mode: Mode.all };
 }
 
-it('keeps deck water and lava while moving after far beds spend their available credit', async () => {
+/** Shapes stamped into `7×5` tiles at `(x, z)` that spend the entire far page credit (`RECORD_PAGES - WINDOW_PAGES`). */
+function farCreditDecks(x: number, z: number): Shape[] {
+  const tallPages = 11; // 21 layers -> ceil(21 * 256 / 512) = 11 pages per tile
+  const farCap = RECORD_PAGES - WINDOW_PAGES;
+  const tall = Math.floor(farCap / tallPages);
+  const single = farCap % tallPages;
+  const cols = 7;
+  const fullRows = Math.floor(tall / cols);
+  const remTall = tall % cols;
+  const shapes: Shape[] = [];
+  if (fullRows > 0) shapes.push(decks(x, 400, z, cols * SIDE, fullRows * SIDE, 21));
+  if (remTall > 0) shapes.push(decks(x, 400, z + fullRows * SIDE, remTall * SIDE, SIDE, 21));
+  if (single > 0) shapes.push(decks(x + remTall * SIDE, 400, z + fullRows * SIDE, single * SIDE, SIDE, 1));
+  return shapes;
+}
+
+it('keeps deck water while moving after far beds spend their available credit', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  const { terrain, blocks, fluid } = loam;
-  loam.holdAt([4104, 246, -2040]);
+  const { scene } = shot;
+  const { terrain, blocks, fluid } = scene;
+  scene.holdAt([4104, 246, -2040]);
   await shot.run(22);
   const x = terrain.origins[0]!.x + MARGIN + VOLUME;
   const z = terrain.origins[0]!.y + MARGIN;
-  blocks.stamp([
-    decks(x, 400, z, 7 * SIDE, 4 * SIDE, 21),
-    decks(x, 400, z + 4 * SIDE, 3 * SIDE, SIDE, 1),
-  ]);
+  blocks.stamp(farCreditDecks(x, z));
   await shot.run(45);
   expect(terrain.water.pageLedger.room('far')).toBe(0);
   expect(terrain.water.bedReceipts.published).toBeGreaterThanOrEqual(31);
@@ -41,8 +54,6 @@ it('keeps deck water and lava while moving after far beds spend their available 
 
   const wetX = 4100;
   const wetZ = -2042;
-  const lavaX = 4114;
-  const lavaZ = -2028;
   const y = Math.max(...Array.from({ length: 64 }, (_, n) =>
     blocks.ground(wetX - 4 + (n % 8), wetZ - 4 + Math.floor(n / 8)))) + 4;
   const revision = blocks.bricks.revision;
@@ -51,9 +62,8 @@ it('keeps deck water and lava while moving after far beds spend their available 
   expect([blocks.bricks.revision - revision, blocks.get(wetX, y, wetZ)], 'the slab goes in at full far credit').toEqual([1, Kind.stone]);
   await shot.run(8);
   fluid.pour(wetX, wetZ, { y: y + 1.5, water: 30, seconds: 0.4 });
-  fluid.pour(lavaX, lavaZ, { lava: 20, seconds: 0.4 });
   await shot.run(10);
-  loam.freezeWater();
+  scene.freezeWater();
 
   const read = async () => {
     const cells = await fluid.cells.read();
@@ -62,20 +72,18 @@ it('keeps deck water and lava while moving after far beds spend their available 
     const first = water.shelves & 0x1ffff;
     const shelf = cells.spaces.slice(first, first + (water.shelves >>> 17)).find((gap) => gap.floor === y + 1);
     expect(shelf).toBeDefined();
-    return [shelf!.water, at(lavaX, lavaZ).lava] as const;
+    return shelf!.water;
   };
   const was = await read();
-  expect(was[0], 'wet deck').toBeGreaterThan(0.01);
-  expect(was[1], 'live lava').toBeGreaterThan(0.01);
+  expect(was, 'wet deck').toBeGreaterThan(0.01);
   for (const dx of [-128, -256, -384, -512, -384, -256, -128, 0]) {
     const previous = terrain.origins[0]!.x;
-    loam.holdAt([4104 + dx, 246, -2040]);
+    scene.holdAt([4104 + dx, 246, -2040]);
     await shot.run(1);
     expect(terrain.origins[0]!.x).not.toBe(previous);
   }
   const back = await read();
-  expect(back[0]).toBeCloseTo(was[0], 5);
-  expect(back[1]).toBeCloseTo(was[1], 5);
+  expect(back).toBeCloseTo(was, 5);
   const heap = (await terrain.pools.read()).heap;
   expect(heap.free).toBeLessThan(RECORD_PAGES);
   expect(heap.refused).toBe(0);
@@ -88,24 +96,24 @@ const keyOf = (x: number, z: number) => tileKey(Math.floor(x / SIDE), Math.floor
 async function atPlain() {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
+  const { scene } = shot;
   const eye = [4104, 246, -2040] as const;
-  const hold = (dx: number) => loam.holdAt([eye[0] + dx, eye[1], eye[2]]);
+  const hold = (dx: number) => scene.holdAt([eye[0] + dx, eye[1], eye[2]]);
   hold(0);
   await shot.run(22);
-  const x = loam.terrain.origins[0]!.x + MARGIN;
-  const z = loam.terrain.origins[0]!.y + MARGIN;
-  return { shot, loam, hold, x, z };
+  const x = scene.terrain.origins[0]!.x + MARGIN;
+  const z = scene.terrain.origins[0]!.y + MARGIN;
+  return { shot, scene, hold, x, z };
 }
 
 async function settleEdit(shot: Awaited<ReturnType<typeof landed>>) {
-  for (let n = 0; n < 180 && shot.loam.blocks.working; n++) await shot.run(1);
-  expect(shot.loam.blocks.working).toBe(false);
+  for (let n = 0; n < 180 && shot.scene.blocks.working; n++) await shot.run(1);
+  expect(shot.scene.blocks.working).toBe(false);
   await shot.run(12);
 }
 
 async function faceFromSouth(shot: Awaited<ReturnType<typeof landed>>, x: number, z: number) {
-  const { root, loam: { fluid, terrain } } = shot;
+  const { root, scene: { fluid, terrain } } = shot;
   const south = (Math.floor(z / SIDE) + 1) * SIDE;
   const bx = Math.floor(x / SIDE);
   const bz = south / SIDE;
@@ -133,8 +141,8 @@ async function faceFromSouth(shot: Awaited<ReturnType<typeof landed>>, x: number
 }
 
 it('seals wet arrivals when a move combines independently admitted deck fields', async () => {
-  const { shot, loam, hold, x, z } = await atPlain();
-  const { blocks, fluid, terrain } = loam;
+  const { shot, scene, hold, x, z } = await atPlain();
+  const { blocks, fluid, terrain } = scene;
   const y = 260;
   hold(VOLUME);
   await shot.run(22);
@@ -152,7 +160,7 @@ it('seals wet arrivals when a move combines independently admitted deck fields',
   };
   fluid.pour(tx, tz, { y: top + 0.5, water: 30, seconds: 0.4 });
   await shot.run(8);
-  loam.freezeWater();
+  scene.freezeWater();
   const was = (await depth())!;
   expect(was).toBeGreaterThan(0.01);
 
@@ -181,14 +189,14 @@ it('seals wet arrivals when a move combines independently admitted deck fields',
 }, 60_000);
 
 it('seals arrivals until slot credit returns from dry game-path departures', async () => {
-  const { shot, loam, hold, x, z } = await atPlain();
-  const { terrain, blocks, fluid } = loam;
+  const { shot, scene, hold, x, z } = await atPlain();
+  const { terrain, blocks, fluid } = scene;
   const { water } = terrain;
   const wx = x + 8;
   const wz = z + 8;
   fluid.pour(wx, wz, { water: 30, seconds: 0.4 });
   await shot.run(8);
-  loam.freezeWater();
+  scene.freezeWater();
   const was = (await fluid.cells.read()).columns[columnOf(wx, wz)]!.water;
   expect(was).toBeGreaterThan(0.01);
 
@@ -241,15 +249,20 @@ it('seals arrivals until slot credit returns from dry game-path departures', asy
 }, 60_000);
 
 it('seals arrivals when wet game-path departures still charge the heap', async () => {
-  const { shot, loam, hold, x, z } = await atPlain();
-  const { terrain, blocks, fluid } = loam;
+  const { shot, scene, hold, x, z } = await atPlain();
+  const { terrain, blocks, fluid } = scene;
   const { water } = terrain;
   const farX = x - 10 * SIDE;
   const y = 260;
-  blocks.stamp([
-    decks(farX, 400, z, 7 * SIDE, 4 * SIDE, 21),
-    decks(farX, 400, z + 4 * SIDE, 3 * SIDE, SIDE, 1),
-  ]);
+  // Dry edited decks at the destination window discard their bed pages on departure, so returning
+  // there later needs fresh heap pages before those tiles can open.
+  hold(VOLUME);
+  await shot.run(22);
+  blocks.stamp([decks(x + VOLUME, y, z + 5 * SIDE, VOLUME, 3 * SIDE, 5)]);
+  await settleEdit(shot);
+  hold(0);
+  await shot.run(18);
+  blocks.stamp(farCreditDecks(farX, z));
   await settleEdit(shot);
   expect(water.pageLedger.room('far')).toBe(0);
   blocks.stamp([
@@ -268,7 +281,7 @@ it('seals arrivals when wet game-path departures still charge the heap', async (
   };
   fluid.pour(wx, wz, { y: top + 0.5, water: 30, seconds: 0.4 });
   await shot.run(8);
-  loam.freezeWater();
+  scene.freezeWater();
   const wet = (await wetDepth())!;
   expect(wet).toBeGreaterThan(0.01);
   expect(water.pageLedger.room('window')).toBeLessThan(WINDOW_TILES);
@@ -280,7 +293,7 @@ it('seals arrivals when wet game-path departures still charge the heap', async (
   expect(fluid.pooled.windowCap).toBe(true);
   expect(water.leases.free).toBeGreaterThan(WINDOW_TILES);
   expect(await face()).toBe(FACE.sealed);
-  const source = fluid.stream(tx, tz, { water: 1, seconds: 1 })!;
+  const source = fluid.stream(tx, tz, { y: top + 0.5, water: 1, seconds: 1 })!;
   expect(source.state).toMatchObject({ kind: 'blocked', reason: 'window capacity' });
   for (let n = 0; n < 60 && fluid.pooled.windowCap; n++) await shot.run(1);
   expect(fluid.pooled.windowCap).toBe(false);

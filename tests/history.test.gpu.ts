@@ -48,21 +48,21 @@ const apart = (a: ArrayLike<number>, b: ArrayLike<number>) => {
 
 it('takes none of the last hour into the first frame after the hour is set: the whole cloud shadow, the air and the horizon', async () => {
   const shot = await landed(320, 180, { clouds: true });
-  const { loam, root } = shot;
-  loam.freezeHour();
-  loam.day.hour = 22;
+  const { scene, root } = shot;
+  scene.freezeHour();
+  scene.day.hour = 22;
   await shot.run(120);
-  const before = loam.generation;
+  const before = scene.generation;
   /** The fields that keep history, the time held so the clouds stand still and only their history moves on. */
   const fields = async () => ({
-    shadow: await halves(shot, root.unwrap(loam.banks!.shadows)),
-    air: await halves(shot, root.unwrap(loam.day.air)),
-    horizon: await words(shot, root.unwrap(loam.shadow.horizonCasters)),
+    shadow: await halves(shot, root.unwrap(scene.banks!.shadows)),
+    air: await halves(shot, root.unwrap(scene.day.air)),
+    horizon: await words(shot, root.unwrap(scene.shadow.horizonCasters)),
   });
-  loam.day.hour = 15;
+  scene.day.hour = 15;
   await shot.run(1, 0);
   const first = await fields();
-  const generation = loam.generation;
+  const generation = scene.generation;
   await shot.run(120, 0);
   const settled = await fields();
   shot.destroy();

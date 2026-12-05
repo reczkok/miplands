@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import * as playerOf from '../src/player.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 /** Ground under y 10, a lake up to `sea`, and cells put in later, as an undo or adopted bricks put them. */
 function world(sea = 0) {

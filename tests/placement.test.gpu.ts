@@ -1,8 +1,8 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
-import { Kind } from '../src/cells.ts';
-import { GROVE, treeAt, treeOf, trunkOf } from '../src/land.ts';
+import { Kind } from '../src/world/cells.ts';
+import { GROVE, treeAt, treeOf, trunkOf } from '../src/world/land.ts';
 
 const SQUARES = 12_000;
 /** Offsets from a trunk's foot each square's tree is asked for, through a fir's or a birch's box. */

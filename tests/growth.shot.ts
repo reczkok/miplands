@@ -1,5 +1,5 @@
 import { it } from 'vitest';
-import { SPAWN } from '../src/scene.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { tallBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -19,9 +19,9 @@ const AFTER = 6;
 it('shoots the tall fall growing and stopping', async () => {
   const shot = await stage(1280, 720, { upscale: 1, smooth: false, seeded: true });
   try {
-    const { loam } = shot;
-    const { player, blocks } = loam;
-    loam.day.hour = 12;
+    const { scene } = shot;
+    const { player, blocks } = scene;
+    scene.day.hour = 12;
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
@@ -47,7 +47,7 @@ it('shoots the tall fall growing and stopping', async () => {
     };
     await watch(0.5);
     for (const [water, seconds] of STEPS) {
-      loam.fluid.pour(bench.pour[0], bench.pour[2], { water, reach: 1.5, seconds, y: bench.pour[1] });
+      scene.fluid.pour(bench.pour[0], bench.pour[2], { water, reach: 1.5, seconds, y: bench.pour[1] });
       await watch(seconds);
     }
     await watch(AFTER);

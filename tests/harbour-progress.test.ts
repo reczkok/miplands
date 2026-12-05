@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { progress } from '../src/harbour-progress.ts';
+import { progress } from '../src/app/harbour-progress.ts';
 
 const GROUPS = 174;
 const EVEN = Array<number>(GROUPS).fill(1);

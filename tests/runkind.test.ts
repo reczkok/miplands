@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
-import { LEVELS } from '../src/terrain.ts';
-import { kindOf, kindWord, RUN_FIELDS } from '../src/water.ts';
+import { LEVELS } from '../src/terrain/terrain.ts';
+import { kindOf, kindWord, RUN_FIELDS } from '../src/water/water.ts';
 
 test("a run's kind word gives back its cells, level and shelf, and its fields never overlap", () => {
   const { cells, levelAt, levels, shelf } = RUN_FIELDS;

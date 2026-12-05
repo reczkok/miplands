@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { CAPTURES, type Capture } from '../src/faces.ts';
-import { FOV } from '../src/scene.ts';
+import { CAPTURES, type Capture } from '../src/render/faces.ts';
+import { FOV } from '../src/app/scene.ts';
 import { depthsOf, halvesOf, outputPath, savePng, stage } from './shoot.ts';
 
 /**
@@ -31,12 +31,12 @@ const [x0, z0] = [3851.5, -2735.5];
 
 /** Lands the coverage flight's start and gives each of its frames: the sequence's name, then where the eye stands and looks. */
 async function* route(shot: Shot, only?: string) {
-  const { loam } = shot;
-  const { player } = loam;
-  const ground = (x: number, z: number) => loam.terrain.surfaceAt(x, z)?.height ?? 40;
+  const { scene } = shot;
+  const { player } = scene;
+  const ground = (x: number, z: number) => scene.terrain.surfaceAt(x, z)?.height ?? 40;
   player.toggleFlying();
   player.position.splice(0, 3, x0, 100, z0);
-  for (let n = 0; n < 150 && !(loam.blocks.ready && loam.blocks.ground(3851, -2736) > 0); n++) await shot.run(1);
+  for (let n = 0; n < 150 && !(scene.blocks.ready && scene.blocks.ground(3851, -2736) > 0); n++) await shot.run(1);
   await shot.run(30, 1 / 30);
   for (const [name, lift, pitch] of [['low', 30, -0.2], ['high', 600, -0.45]] as const) {
     if (only && only !== name) continue;
@@ -67,9 +67,9 @@ async function* route(shot: Shot, only?: string) {
  */
 const [HOLE, NEITHER, TREE_SKY] = [1, 2, 4];
 async function missingIn(shot: Shot) {
-  const { root, loam } = shot;
-  const { player } = loam;
-  const { textures } = loam.screen;
+  const { root, scene } = shot;
+  const { player } = scene;
+  const { textures } = scene.screen;
   const depth = root.unwrap(textures.depth);
   const [w, h] = [depth.width, depth.height];
   const depths = await depthsOf(root, depth);
@@ -101,9 +101,9 @@ async function missingIn(shot: Shot) {
 
 it('keeps land and one level per pixel through a flight, an ascent and a descent', async () => {
   const shot = await stage(960, 540, { coverage: true });
-  const { loam } = shot;
-  const { player } = loam;
-  const { textures } = loam.screen;
+  const { scene } = shot;
+  const { player } = scene;
+  const { textures } = scene.screen;
   const depth = shot.root.unwrap(textures.depth);
   const [w, h] = [depth.width, depth.height];
   const seen: Record<string, { holes: number; neither: number[]; both: number[]; treeSky: number }> = {};
@@ -171,7 +171,7 @@ it('finds the causes of each pixel of missing land on the flight, from four capt
   expect(Object.values(CAPTURES)).toEqual([4, 5, 6]);
   // Without TAA the dither holds one phase, so the four captures of a frame differ only in what they change
   const shot = await stage(960, 540, { coverage: true, smooth: false });
-  const { loam } = shot;
+  const { scene } = shot;
   const found: Record<string, Record<(typeof CAUSES)[number] | 'nearer' | 'two' | 'pixels' | 'frames' | 'lost', number>> = {};
   for await (const { name, n } of route(shot, process.env.ROUTE)) {
     await shot.run(1, 0);
@@ -182,11 +182,11 @@ it('finds the causes of each pixel of missing land on the flight, from four capt
     const empty = [...drawn.missing.keys()].filter((i) => drawn.missing[i] !== 0);
     const captures = [drawn];
     for (const capture of LATER) {
-      loam.capture(capture);
+      scene.capture(capture);
       await shot.run(2, 0);
       captures.push(await missingIn(shot));
     }
-    loam.capture();
+    scene.capture();
     await shot.run(1, 0);
     for (const i of empty) {
       // A capture that finds the pixel the one before missed names a cause; one missing it still, geometry
@@ -197,7 +197,7 @@ it('finds the causes of each pixel of missing land on the flight, from four capt
       if (causes.length > 1) tally.two++;
       tally.pixels++;
     }
-    if (empty.some((i) => captures[3]!.missing[i] !== 0)) tally.lost += loam.stats().capacity.faces.regions.reduce((sum, region) => sum + region.lost, 0);
+    if (empty.some((i) => captures[3]!.missing[i] !== 0)) tally.lost += scene.stats().capacity.faces.regions.reduce((sum, region) => sum + region.lost, 0);
   }
   shot.destroy();
   writeFileSync(outputPath(`coverage/causes${process.env.ROUTE ? `-${process.env.ROUTE}` : ''}.txt`), Object.entries(found).map(([name, tally]) => `${name}: ${JSON.stringify(tally)}`).join('\n') + '\n');

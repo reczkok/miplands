@@ -1,9 +1,9 @@
 import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
-import type { Shape } from '../src/blocks.ts';
-import * as brushesOf from '../src/brushes.ts';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
+import type { Shape } from '../src/world/blocks.ts';
+import * as brushesOf from '../src/tools/brushes.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
 import { faceNear, hashOf, landOf, seeded, worldBlocks } from './brushworld.ts';
 
 /**

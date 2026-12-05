@@ -1,9 +1,9 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import { facing } from '../src/player.ts';
-import { QUALITY, type Preset } from '../src/scene.ts';
-import { HOURS, towards } from '../src/sky.ts';
+import { facing } from '../src/sim/player.ts';
+import { QUALITY, type Preset } from '../src/app/scene.ts';
+import { HOURS, towards } from '../src/render/sky.ts';
 import { outputPath, place, stage } from './shoot.ts';
 
 /**
@@ -77,8 +77,8 @@ it('shows the ground on a terraced slope', { timeout: 900_000 }, async () => {
     ...(process.env.FULL === '1' ? { upscale: 1, share: 1, sharpen: 0, reactive: 0 } : {}),
   };
   const shot = await stage(WIDTH, HEIGHT, { seeded: true, ...chosen });
-  const { loam } = shot;
-  const { blocks, player } = loam;
+  const { scene } = shot;
+  const { blocks, player } = scene;
   const views = process.env.COST ? ['sun'] : process.env.VIEWS?.split(',');
   try {
     for (const slope of SLOPES.filter(({ name }) => !views || views.includes(name))) {
@@ -92,15 +92,15 @@ it('shows the ground on a terraced slope', { timeout: 900_000 }, async () => {
       // The eye stands back from the slope so it looks at it 45 degrees down
       const at = [sx - fx * slope.lift, sz - fz * slope.lift] as const;
       await place(shot, { name: slope.name, hour: slope.hour, at, height: blocks.ground(sx, sz) + slope.lift, yaw, pitch });
-      loam.day.hour = slope.hour;
+      scene.day.hour = slope.hour;
       await shot.run(90);
 
       if (process.env.COST) {
         const turns = { base: [] as number[], fix: [] as number[] };
         for (let round = 0; round < 6; round++) {
           for (const turn of round % 2 ? (['fix', 'base'] as const) : (['base', 'fix'] as const)) {
-            await loam.setQuality(turn === 'base' ? { ...preset, sharpen: sharpen ?? 0.4 } : preset);
-            loam.day.hour = slope.hour;
+            await scene.setQuality(turn === 'base' ? { ...preset, sharpen: sharpen ?? 0.4 } : preset);
+            scene.day.hour = slope.hour;
             await shot.run(30);
             turns[turn].push(await shot.busy(120));
           }

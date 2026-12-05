@@ -2,9 +2,9 @@ import { frames } from '@typegpu/kit';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d } from 'typegpu';
 import { expect, it, onTestFinished } from 'vitest';
-import * as boxesOf from '../src/boxes.ts';
-import { lastsOf, LIFE, MOST, create } from '../src/mushroom.ts';
-import type { Row } from '../src/rows.ts';
+import * as boxesOf from '../src/render/boxes.ts';
+import { lastsOf, LIFE, MOST, create } from '../src/effects/mushroom.ts';
+import type { Row } from '../src/app/rows.ts';
 
 /** A big charge's blast scale, the one a mushroom rises at. */
 const SCALE = 230;

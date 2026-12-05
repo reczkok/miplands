@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
 import { place, stage } from './shoot.ts';
 
 /**
@@ -26,8 +26,8 @@ it('carves a lake shore', async () => {
   mkdirSync(DIR, { recursive: true });
   const lines: string[] = [];
   const shot = await stage(WIDTH, HEIGHT, { seeded: false });
-  const { loam } = shot;
-  const { player, blocks } = loam;
+  const { scene } = shot;
+  const { player, blocks } = scene;
   const [x, y, z] = AT;
   await place(shot, { name: 'carve', hour: 12, at: [x, z], height: 120, yaw: 0, pitch: -1 });
   const eye = [x + 0.5 + EYE[0], y + EYE[1], z + 0.5 + EYE[2]];
@@ -53,7 +53,7 @@ it('carves a lake shore', async () => {
     stand();
     await shot.run(1);
   }
-  for (let n = 0; n < 300 && loam.fluid.pooled.awake > 0; n++) {
+  for (let n = 0; n < 300 && scene.fluid.pooled.awake > 0; n++) {
     stand();
     await shot.run(1);
   }
@@ -62,13 +62,13 @@ it('carves a lake shore', async () => {
     png.data.set(await shot.pixels());
     writeFileSync(new URL(`${name}.png`, DIR), PNG.sync.write(png));
   };
-  if (process.env.OMIT) loam.omitPart(process.env.OMIT);
+  if (process.env.OMIT) scene.omitPart(process.env.OMIT);
   stand();
   await shot.run(60);
   await save('before');
   const tick: Tick = { brush: 'sphere', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
-  loam.brushes.apply(tick);
-  loam.brushes.lift();
+  scene.brushes.apply(tick);
+  scene.brushes.lift();
   pinned = false;
   let seconds = 0;
   for (const time of TIMES) {
@@ -81,14 +81,14 @@ it('carves a lake shore', async () => {
     await shot.run(1, DT);
     seconds += DT;
     await save(`t${String(time).padStart(2, '0')}`);
-    const churns = loam.fluid.churning();
+    const churns = scene.fluid.churning();
     lines.push(`t ${time}: eye ${player.position.map((v) => v.toFixed(1)).join(',')}, ground under ${blocks.ground(Math.floor(player.position[0]!), Math.floor(player.position[2]!))}`);
     lines.push(`t ${time}: churning ${churns.length}, top ${churns.slice(0, 6).map((c) => `${c.x - x - 0.5},${c.z - z - 0.5}:${c.churn.toFixed(1)}`).join(' ')}`);
     const row: string[] = [];
     for (let dz = -48; dz <= 48; dz += 8) {
       const cells: string[] = [];
       for (let dx = -48; dx <= 48; dx += 8) {
-        const w = loam.fluid.depthsAt(x + dx, z + dz)?.water;
+        const w = scene.fluid.depthsAt(x + dx, z + dz)?.water;
         cells.push(w === undefined ? '   ?' : w.toFixed(1).padStart(5));
       }
       row.push(cells.join(''));

@@ -1,9 +1,9 @@
 import { expect, it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import * as blocksOf from '../src/blocks.ts';
-import * as bricksOf from '../src/bricks.ts';
-import { CELLS, CLOSED, type Delta, SIDE } from '../src/bricks.ts';
-import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import * as blocksOf from '../src/world/blocks.ts';
+import * as bricksOf from '../src/world/bricks.ts';
+import { CELLS, CLOSED, type Delta, SIDE } from '../src/world/bricks.ts';
+import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
 import { mound } from './mound.ts';
 
 /** The revision a reader was handed, which each of its deltas carries. */

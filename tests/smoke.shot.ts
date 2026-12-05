@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { it } from 'vitest';
-import { SEA } from '../src/cells.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
+import { SEA } from '../src/world/cells.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
 import { outputPath, pixelsOf, savePng, stage } from './shoot.ts';
 
 /**
@@ -17,7 +17,7 @@ const CLIPS = (process.env.CLIPS ?? 'rim,small,turf,slope').split(',');
 
 it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, async () => {
   const shot = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, aim: false });
-  const { player, blocks, terrain, day } = shot.loam;
+  const { player, blocks, terrain, day } = shot.scene;
   const groundAt = (x: number, z: number) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0));
   const pin = (eye: readonly number[]) => player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]), eye[2]!);
   const lookAt = (target: readonly number[]) => {
@@ -80,8 +80,8 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
   const drop = (x: number, z: number, high: number, big: boolean) => {
     pin([x, groundAt(x, z) + high, z]);
     player.face(player.yaw, -Math.PI / 2 + 0.01);
-    if (big) shot.loam.use('big');
-    else shot.loam.use('throw');
+    if (big) shot.scene.use('big');
+    else shot.scene.use('throw');
   };
   const turf = [Math.floor(sx) + 12, Math.floor(sz) + 6];
   if (CLIPS.includes('rim')) {

@@ -1,6 +1,6 @@
 import { d } from 'typegpu';
 import { describe, expect, it } from 'vitest';
-import { aerationOf, AERATES, Edge, edgeOf, HAND_OVER, riseOf } from '../src/edges.ts';
+import { aerationOf, AERATES, Edge, edgeOf, HAND_OVER, riseOf } from '../src/water/edges.ts';
 
 /** The 0:09 replay's rim: ground 152, water 0.9 deep. */
 const RIM = d.vec2f(152, 152.9);

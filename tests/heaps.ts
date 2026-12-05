@@ -1,4 +1,4 @@
-import { CUBE } from '../src/clouds.ts';
+import { CUBE } from '../src/render/clouds.ts';
 
 /** Whether a column of the field holds cloud, wind ignored. */
 export function full(masks: readonly number[], x: number, z: number) {

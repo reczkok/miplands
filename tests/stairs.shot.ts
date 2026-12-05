@@ -1,8 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import { VOLUME } from '../src/cells.ts';
-import type { Session } from '../src/session.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import type { Session } from '../src/app/session.ts';
 import { replay } from './replay.ts';
 import { stage } from './shoot.ts';
 
@@ -43,15 +43,15 @@ it.skipIf(!SESSION)('replays the terraced slope', async () => {
     png.data.set(await shot.pixels());
     writeFileSync(`${dir}${name}.png`, PNG.sync.write(png));
   };
-  for (let n = 0; n < 300 && !shot.loam.blocks.ready; n++) await shot.run(1);
+  for (let n = 0; n < 300 && !shot.scene.blocks.ready; n++) await shot.run(1);
   const notes: string[] = [];
-  const driver = { loam: shot.loam, run: (dt: number) => shot.run(1, dt) };
+  const driver = { scene: shot.scene, run: (dt: number) => shot.run(1, dt) };
   notes.push(...await replay(driver, session, async (row, seconds, index) => {
-    if (index === 0 && process.env.FREEZE === '1') shot.loam.freezeWater();
+    if (index === 0 && process.env.FREEZE === '1') shot.scene.freezeWater();
     if (index % EVERY === 0) await save(`flight-${String(index).padStart(4, '0')}`);
-    if (index % 30 === 0) notes.push(`${seconds.toFixed(2)} s: falls ${shot.loam.stats().falls.listed}, recorded ${row.falls}, eye ${shot.loam.player.position.map((v) => v.toFixed(1)).join(',')}`);
+    if (index % 30 === 0) notes.push(`${seconds.toFixed(2)} s: falls ${shot.scene.stats().falls.listed}, recorded ${row.falls}, eye ${shot.scene.player.position.map((v) => v.toFixed(1)).join(',')}`);
   }));
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   for (const [k, [x, y, z, yaw, pitch]] of VIEWS.entries()) {
     for (let n = 0; n < SETTLE; n++) {
       player.velocity.fill(0);
@@ -68,14 +68,14 @@ it.skipIf(!SESSION)('replays the terraced slope', async () => {
       await save(`view-${k}-${f}`);
     }
     if (DUMP) {
-      const { columns } = await shot.loam.fluid.cells.read();
+      const { columns } = await shot.scene.fluid.cells.read();
       const lines = ['x z ground water before sent'];
       for (let z = DUMP[1]!; z <= DUMP[3]!; z++) {
         for (let x = DUMP[0]!; x <= DUMP[2]!; x++) {
           const cell = columns[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!;
           if (cell.owner.x !== x || cell.owner.y !== z) continue;
           const sent = Math.max(cell.kept.x, cell.kept.y, cell.kept.z, cell.kept.w);
-          lines.push([x, z, shot.loam.blocks.ground(x, z), cell.water.toFixed(3), cell.before.x.toFixed(3), sent.toFixed(3)].join(' '));
+          lines.push([x, z, shot.scene.blocks.ground(x, z), cell.water.toFixed(3), cell.before.toFixed(3), sent.toFixed(3)].join(' '));
         }
       }
       writeFileSync(`${dir}view-${k}-columns.txt`, lines.join('\n'));

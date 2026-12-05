@@ -1,10 +1,10 @@
 import tgpu, { d, std, type TgpuRoot } from 'typegpu';
-import { tileKey } from '../src/bricks.ts';
-import { VOLUME } from '../src/cells.ts';
-import { columnAt, heightOf, stillOf, UNBLASTED } from '../src/land.ts';
-import { recordIn } from '../src/pools.ts';
-import type { Loam } from '../src/scene.ts';
-import { SETTLE, settledKeyOf } from '../src/terrain.ts';
+import { tileKey } from '../src/world/bricks.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import { columnAt, heightOf, stillOf, UNBLASTED } from '../src/world/land.ts';
+import { recordIn } from '../src/water/pools.ts';
+import type { Scene } from '../src/app/scene.ts';
+import { SETTLE, settledKeyOf } from '../src/terrain/terrain.ts';
 
 /** Tiles `x0..x1, z0..z1`, inclusive. */
 export type Box = readonly [number, number, number, number];
@@ -44,8 +44,8 @@ export async function generatedIn(r: TgpuRoot, box: Box) {
  * other spaces, the slots' columns and records, settled tiles' records, the lake's reservoir, and
  * the generator's water in every tile none of those holds.
  */
-export async function census(loam: Loam, box: Box, generated: Map<number, number>) {
-  const { fluid, terrain } = loam;
+export async function census(scene: Scene, box: Box, generated: Map<number, number>) {
+  const { fluid, terrain } = scene;
   const [held, all] = await Promise.all([terrain.pools.read(), fluid.cells.read()]);
   const f32 = new Float32Array(1);
   const u32 = new Uint32Array(f32.buffer);

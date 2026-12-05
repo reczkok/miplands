@@ -1,9 +1,9 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { facing } from '../src/player.ts';
-import { FOV } from '../src/scene.ts';
+import { facing } from '../src/sim/player.ts';
+import { FOV } from '../src/app/scene.ts';
 import { changeOf, flickerShare, marked, outputPath, savePng } from './shoot.ts';
-import { VIEWS } from '../src/views.ts';
+import { VIEWS } from '../src/app/views.ts';
 import { GAPS, HEIGHT, SETTLE, WIDTH, restOf, settled } from './fixtures/far-land.ts';
 
 /**
@@ -81,9 +81,9 @@ it('measures the far land in motion', async () => {
   const notes: string[] = [];
   for (const view of VIEWS.filter(({ name }) => NAMES.includes(name) && (!only || only.includes(name)))) {
     const { shot, step, home, mask } = await settled(view, 1, MOVING ? 1 / 60 : 0);
-    const { loam } = shot;
-    const { player } = loam;
-    const hour = loam.day.hour;
+    const { scene } = shot;
+    const { player } = scene;
+    const hour = scene.day.hour;
     const far = mask.reduce((sum, v) => sum + v, 0) / mask.length;
     const rest = await restOf(() => shot.pixels(), step, mask);
     const reference = await shot.pixels();
@@ -94,7 +94,7 @@ it('measures the far land in motion', async () => {
       let share = 0;
       let last = await shot.pixels();
       for (let frame = 0; frame < 8; frame++) {
-        loam.day.hour = hour;
+        scene.day.hour = hour;
         await shot.run(1, dt);
         const now = await shot.pixels();
         share += changeOf(last, now, undefined, mask).share / 8;

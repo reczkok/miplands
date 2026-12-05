@@ -1,9 +1,9 @@
-import { crater, HEAVY } from '../../src/blasts.ts';
-import { SEA } from '../../src/cells.ts';
-import { facing } from '../../src/player.ts';
-import { SPAWN, type Options } from '../../src/scene.ts';
-import { towards } from '../../src/sky.ts';
-import { hover, VIEWS, type View } from '../../src/views.ts';
+import { crater, HEAVY } from '../../src/effects/blasts.ts';
+import { SEA } from '../../src/world/cells.ts';
+import { facing } from '../../src/sim/player.ts';
+import { SPAWN, type Options } from '../../src/app/scene.ts';
+import { towards } from '../../src/render/sky.ts';
+import { hover, VIEWS, type View } from '../../src/app/views.ts';
 import type { stage } from '../shoot.ts';
 import { stoneBall } from './edits.ts';
 
@@ -24,7 +24,7 @@ const sun = towards(SHAFT_HOUR);
 const [HOME_X, , HOME_Z] = SPAWN.position;
 
 async function acrossTheView(shot: Shot) {
-  const { player } = shot.loam;
+  const { player } = shot.scene;
   const [dx, dz] = [Math.cos(player.yaw) * 4 / 60, Math.sin(player.yaw) * 4 / 60];
   for (let n = 0; n < 30; n++) {
     player.position[0] -= dx;
@@ -34,7 +34,7 @@ async function acrossTheView(shot: Shot) {
 }
 
 async function closeToStilt(shot: Shot) {
-  const { player, stilts, terrain } = shot.loam;
+  const { player, stilts, terrain } = shot.scene;
   const [x, , z] = player.eye;
   const nearest = stilts.stilts
     .filter((_, i) => stilts.shown(i))
@@ -58,10 +58,10 @@ function craterView(name: string, along: number, distance: number, lift: number,
   return {
     name, hour: heavy ? 16 : 12, at: fromSpawn(along - distance), lift,
     yaw: SPAWN.yaw, pitch: -Math.atan2(lift + 5, distance), wait: heavy ? 30 : 8,
-    before(loam) {
-      const hit = [x, loam.blocks.ground(Math.floor(x), Math.floor(z)), z] as const;
-      if (heavy) loam.blocks.stamp(crater(hit, radius, 1, HEAVY));
-      else loam.blast(hit, radius);
+    before(scene) {
+      const hit = [x, scene.blocks.ground(Math.floor(x), Math.floor(z)), z] as const;
+      if (heavy) scene.blocks.stamp(crater(hit, radius, 1, HEAVY));
+      else scene.blast(hit, radius);
     },
   };
 }
@@ -69,10 +69,10 @@ function craterView(name: string, along: number, distance: number, lift: number,
 const LAKE = [3900, -3300] as const;
 const unfiltered = { smooth: false, upscale: 1 };
 
-function sculptAt(loam: Shot['loam'], x: number, z: number) {
-  const ground = loam.blocks.ground(x, z);
+function sculptAt(scene: Shot['scene'], x: number, z: number) {
+  const ground = scene.blocks.ground(x, z);
   return (across: number, up: number, along: number, radius: number, carve = false) => {
-    loam.brushes.apply(stoneBall(
+    scene.brushes.apply(stoneBall(
       Math.round(x - AHEAD_Z * across + AHEAD_X * along),
       ground + up,
       Math.round(z + AHEAD_X * across + AHEAD_Z * along),
@@ -89,20 +89,20 @@ export const GALLERY: readonly GalleryView[] = [
   {
     name: 'cave', hour: 11, at: fromSpawn(-45), lift: 16, yaw: SPAWN.yaw, pitch: -0.14, wait: 3,
     options: unfiltered,
-    before(loam) {
-      const ball = sculptAt(loam, Math.floor(HOME_X), Math.floor(HOME_Z));
+    before(scene) {
+      const ball = sculptAt(scene, Math.floor(HOME_X), Math.floor(HOME_Z));
       for (const across of [-24, -8, 8, 24]) for (const along of [0, 14]) ball(across, 0, along, 18);
       for (let n = 0; n < 15; n++) ball(0, 5, n * 4 - 24, 4, true);
-      loam.brushes.lift();
+      scene.brushes.lift();
     },
   },
   {
     name: 'lake-overhang', hour: 11, at: [LAKE[0] - AHEAD_X * 45, LAKE[1] - AHEAD_Z * 45],
     lift: 16, yaw: SPAWN.yaw, pitch: -0.14, wait: 3, options: unfiltered,
-    before(loam) {
-      const ball = sculptAt(loam, ...LAKE);
+    before(scene) {
+      const ball = sculptAt(scene, ...LAKE);
       for (let n = 0; n < 11; n++) ball(n * 5 - 25, 9, 0, 5);
-      loam.brushes.lift();
+      scene.brushes.lift();
     },
   },
   {

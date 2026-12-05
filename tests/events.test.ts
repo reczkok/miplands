@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import * as playerOf from '../src/player.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 const ground = { solid: (_x: number, y: number) => y < 10, water: () => null };
 

@@ -1,8 +1,8 @@
 import { it } from 'vitest';
-import { facing } from '../src/player.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
-import type { View } from '../src/views.ts';
+import { facing } from '../src/sim/player.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
+import { HOURS } from '../src/render/sky.ts';
+import type { View } from '../src/app/views.ts';
 import { place, savePng, stage } from './shoot.ts';
 
 /**
@@ -28,7 +28,7 @@ it('shoots the clouds 1:1', async () => {
   const out = process.env.OUT ?? 'clouds-stills';
   const shot = await stage(2560, 1440, { ...QUALITY[preset], aim: false, clouds: true, seeded: true });
   try {
-    shot.loam.freezeHour();
+    shot.scene.freezeHour();
     for (const look of PLACES.filter(({ name }) => !only || only.includes(name))) {
       for (const [hour, label] of [[GOLDEN, 'golden'], [NOON, 'noon']] as const) {
         await place(shot, { ...look, hour });

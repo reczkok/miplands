@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DRAFT } from '../src/cells.ts';
-import * as playerOf from '../src/player.ts';
+import { DRAFT } from '../src/world/cells.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 function run(player: playerOf.Player, seconds: number) {
   for (let n = 0; n < seconds * 60; n++) player.update(1 / 60);

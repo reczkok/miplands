@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { Kind, SEA } from '../src/cells.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
 import { outputPath, place, stage } from './shoot.ts';
 
 /**
@@ -14,8 +14,8 @@ const TAG = process.env.TAG ?? 'now';
 
 it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
   const shot = await stage(WIDTH, HEIGHT, { seeded: true });
-  const { loam } = shot;
-  const { blocks, player, terrain } = loam;
+  const { scene } = shot;
+  const { blocks, player, terrain } = scene;
   const log: string[] = [];
   const eyeAt = (eye: readonly number[], target: readonly number[]) => {
     player.velocity.fill(0);
@@ -28,7 +28,7 @@ it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
     const ground = blocks.ground(x, z);
     let y = ground - 1;
     for (; y >= -2; y--) {
-      for (let dz = 0; dz < side; dz++) for (let dx = 0; dx < side; dx++) loam.put(x + dx, y, z + dz, Kind.air);
+      for (let dz = 0; dz < side; dz++) for (let dx = 0; dx < side; dx++) scene.put(x + dx, y, z + dz, Kind.air);
       eyeAt(eye(y), [x + side / 2, y, z + side / 2]);
       await shot.run(1);
     }
@@ -60,14 +60,14 @@ it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
     // A bowl round the pit, narrowing in steps to its floor
     for (let y = ground - 1; y >= bottom; y--) {
       const r = 7 + (y - bottom) * 0.5;
-      for (let dz = -Math.ceil(r); dz <= r; dz++) for (let dx = -Math.ceil(r); dx <= r; dx++) if (dx * dx + dz * dz < r * r) loam.put(x + 4 + dx, y, z + 4 + dz, Kind.air);
+      for (let dz = -Math.ceil(r); dz <= r; dz++) for (let dx = -Math.ceil(r); dx <= r; dx++) if (dx * dx + dz * dz < r * r) scene.put(x + 4 + dx, y, z + 4 + dz, Kind.air);
       await shot.run(1);
     }
     eyeAt([x + 4, ground + 30, z + 34], [x + 4, bottom, z + 4]);
     await shot.run(60);
     await shot.shoot(`bedrock/${TAG}-crater`);
     // A charge at its floor takes nothing from the bedrock
-    loam.blast([x + 4, bottom, z + 4], 5);
+    scene.blast([x + 4, bottom, z + 4], 5);
     for (let n = 0; n < 90; n++) await shot.run(1);
     log.push(`blasted at the bottom: cell 0 ${blocks.get(x + 4, 0, z + 4)}, ground ${blocks.ground(x + 4, z + 4)}`);
 
@@ -82,7 +82,7 @@ it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
       if (bed > SEA - 8 || bed < 8) continue;
       const deep = await dig(bx, bz, 10, () => [bx + 5, SEA + 4, bz + 12]);
       for (let n = 0; n < 240; n++) await shot.run(1);
-      log.push(`seabed: dug to ${deep}, water ${loam.fluid.waterAt(bx + 5, bz + 5)?.toFixed(1)} deep`);
+      log.push(`seabed: dug to ${deep}, water ${scene.fluid.waterAt(bx + 5, bz + 5)?.toFixed(1)} deep`);
       eyeAt([bx + 1, deep + 5, bz + 9], [bx + 5, deep, bz + 4]);
       await shot.run(60);
       await shot.shoot(`bedrock/${TAG}-seabed`);

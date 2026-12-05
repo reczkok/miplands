@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
-import { padReadsOf } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
-import * as padOf from '../src/level.ts';
+import { padReadsOf } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
+import * as padOf from '../src/tools/level.ts';
 import { landed } from './shoot.ts';
 
 /**
@@ -12,11 +12,11 @@ import { landed } from './shoot.ts';
  */
 it('levels a lakebed from the shore and from under the water, and tells why an open basin will not fill', async () => {
   const shot = await landed(1280, 720);
-  const { loam } = shot;
-  const { player, brushes, blocks } = loam;
+  const { scene } = shot;
+  const { player, brushes, blocks } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.freezeHour();
-  loam.day.hour = 10;
+  scene.freezeHour();
+  scene.day.hour = 10;
   const [sx, sz] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   const waterAt = (x: number, z: number) => brushes.land.waterAt(x, z) ?? 0;
   const bedOf = (x: number, z: number) => blocks.ground(x, z);

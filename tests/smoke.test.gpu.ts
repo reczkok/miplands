@@ -2,7 +2,7 @@ import { cameras, frames, passes, targets } from '@typegpu/kit';
 import { offscreenSurface } from '@typegpu/kit/testing';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { expect, it } from 'vitest';
-import * as smokeOf from '../src/smoke.ts';
+import * as smokeOf from '../src/effects/smoke.ts';
 
 /** A half float's value. */
 const half = (bits: number) => {

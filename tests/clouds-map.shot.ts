@@ -1,6 +1,6 @@
 import { it } from 'vitest';
-import { SPAWN } from '../src/scene.ts';
-import { HOURS } from '../src/sky.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { HOURS } from '../src/render/sky.ts';
 import { place, savePng, stage } from './shoot.ts';
 
 /**
@@ -14,7 +14,7 @@ it('maps the cloud field', async () => {
   const shot = await stage(256, 144, { aim: false, clouds: true });
   try {
     await place(shot, { name: 'map', hour: HOURS[2], at: [SPAWN.position[0], SPAWN.position[2]], height: 700 });
-    const masks = await shot.loam.banks!.columns.read();
+    const masks = await shot.scene.banks!.columns.read();
     const size = Math.sqrt(masks.length);
     const out = new Uint8Array(size * size * 4);
     let filled = 0;
@@ -31,7 +31,7 @@ it('maps the cloud field', async () => {
       out.set([Math.min(255, grey + (floor - 2) * 30), grey, Math.min(255, grey - (floor - 2) * 30), 255], at * 4);
     }
     savePng(`clouds-field/map${TAG}`, size, size, out);
-    process.stderr.write(`\n${((filled / masks.length) * 100).toFixed(1)}% of columns hold cloud, ${shot.loam.banks!.count} cubes face the air\n`);
+    process.stderr.write(`\n${((filled / masks.length) * 100).toFixed(1)}% of columns hold cloud, ${shot.scene.banks!.count} cubes face the air\n`);
   } finally {
     shot.destroy();
   }

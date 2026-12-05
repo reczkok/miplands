@@ -1,19 +1,19 @@
 import { frames } from '@typegpu/kit';
 import { offscreenSurface, recordingRoot } from '@typegpu/kit/testing';
 import { expect, it, onTestFinished } from 'vitest';
-import * as blocksOf from '../src/blocks.ts';
-import { Kind, STOREYS, VOLUME } from '../src/cells.ts';
-import * as editorOf from '../src/editor.ts';
-import { createScene, QUALITY, type Options } from '../src/scene.ts';
-import * as terrainOf from '../src/terrain.ts';
-import { settled } from '../src/rows.ts';
+import * as blocksOf from '../src/world/blocks.ts';
+import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
+import * as editorOf from '../src/terrain/editor.ts';
+import { createScene, QUALITY, type Options } from '../src/app/scene.ts';
+import * as terrainOf from '../src/terrain/terrain.ts';
+import { settled } from '../src/app/rows.ts';
 
 async function recordedScene(options?: Options) {
   const { root, log } = recordingRoot();
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
-  const loam = await createScene(root, surface, options);
-  await settled(loam.rows);
-  const loop = frames.create(root, (frame) => loam.frame(frame));
+  const scene = await createScene(root, surface, options);
+  await settled(scene.rows);
+  const loop = frames.create(root, (frame) => scene.frame(frame));
   let frame = 0;
   /** Runs frames, and returns how many dispatches they recorded. */
   const run = (count: number) => {
@@ -23,38 +23,38 @@ async function recordedScene(options?: Options) {
   };
   onTestFinished(() => {
     loop.destroy();
-    loam.destroy();
+    scene.destroy();
     surface.destroy();
     root.destroy();
   });
-  return { loam, log, run };
+  return { scene, log, run };
 }
 
 // Each readback makes its staging buffers on first use. Three rebuilds warm both rings.
-function warmRings({ loam, run }: Awaited<ReturnType<typeof recordedScene>>, edit?: () => void) {
+function warmRings({ scene, run }: Awaited<ReturnType<typeof recordedScene>>, edit?: () => void) {
   run(4);
   for (let n = 0; n < 3; n++) {
-    loam.player.position[0] += 600;
+    scene.player.position[0] += 600;
     edit?.();
     run(4);
   }
 }
 
 it('creates no GPU objects in a steady frame, nor in one that rebuilds the land', async () => {
-  const scene = await recordedScene();
-  const { loam, log, run } = scene;
+  const stage = await recordedScene();
+  const { scene, log, run } = stage;
   const edit = () => {
-    const [x, , z] = loam.player.position.map(Math.floor) as [number, number, number];
-    loam.put(x, 60, z, Kind.lamp);
+    const [x, , z] = scene.player.position.map(Math.floor) as [number, number, number];
+    scene.put(x, 60, z, Kind.lamp);
   };
 
   // A mesh pool compiles its own kernel as each shape goes in, while loading: the stilts' box and
   // ring, the wisps' core and ring and the box the birds, the clouds and the mushroom share; and
   // noise's 2D gradients fill their cache, the land's and the caustics'
   expect(log.blocking).toBe(7);
-  warmRings(scene, edit);
+  warmRings(stage, edit);
   // The first night makes one bind group more
-  loam.day.hour = 23;
+  scene.day.hour = 23;
   run(30);
   const before = log.counts();
   const submitted = log.submissions;
@@ -62,32 +62,31 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   expect(log.counts()).toEqual(before);
   expect(log.submissions).toBe(submitted + 30);
 
-  loam.player.position[0] += 600;
+  scene.player.position[0] += 600;
   edit();
-  loam.day.skip();
+  scene.day.skip();
   expect(run(30)).toBeGreaterThan(steady);
   expect(log.counts()).toEqual(before);
   expect(log.blocking).toBe(7);
 });
 
 it('creates nothing and waits on nothing while it flies fast over new land', async () => {
-  const scene = await recordedScene();
-  const { loam, log, run } = scene;
-  warmRings(scene);
+  const stage = await recordedScene();
+  const { scene, log, run } = stage;
+  warmRings(stage);
   // The recording root reads nothing back: an empty volume lets the frame run its updates, and
   // the eye is placed over the land by hand
-  const [x, , z] = loam.player.position.map(Math.floor) as [number, number, number];
-  loam.blocks.adopt(new Uint8Array(VOLUME * VOLUME * STOREYS), x - VOLUME / 2, 0, z - VOLUME / 2);
-  const { player } = loam;
+  const [x, , z] = scene.player.position.map(Math.floor) as [number, number, number];
+  scene.blocks.adopt(new Uint8Array(VOLUME * VOLUME * STOREYS), x - VOLUME / 2, 0, z - VOLUME / 2);
+  const { player } = scene;
   player.toggleFlying();
   player.position[1] = 120;
   player.keys.add('KeyW').add('AltLeft');
   // Each particle system makes its spawn's bind group at its first burst, which comes at random
-  // in play: burst all five once
+  // in play: burst all four once
   const at = [player.position[0], 120, player.position[2]];
-  loam.effects.blast(at, 4, [Kind.stone]);
-  loam.effects.steam(at);
-  loam.effects.caught(at, at, [1, 0, 0]);
+  scene.effects.blast(at, 4, [Kind.stone]);
+  scene.effects.caught(at, at, [1, 0, 0]);
   run(30);
   const counts = log.counts();
   const { pipelines, blocking } = log;
@@ -100,10 +99,10 @@ it('creates nothing and waits on nothing while it flies fast over new land', asy
 
 it('changes Medium’s flight viewport without creating GPU objects', async () => {
   // The recording root copies no buffers into textures, as the clouds' field scrolls
-  const scene = await recordedScene({ ...QUALITY.medium, clouds: false });
-  const { loam, log, run } = scene;
-  warmRings(scene);
-  const { player, screen, blocks } = loam;
+  const stage = await recordedScene({ ...QUALITY.medium, clouds: false });
+  const { scene, log, run } = stage;
+  warmRings(stage);
+  const { player, screen, blocks } = scene;
   const [x, , z] = player.position.map(Math.floor) as [number, number, number];
   blocks.adopt(new Uint8Array(VOLUME * VOLUME * STOREYS), x - VOLUME / 2, 0, z - VOLUME / 2);
   // Hold the camera still so this isolates viewport changes from streaming work.
@@ -168,17 +167,17 @@ it("relists the tiles under the lays when an edit patches level 0's, once the la
 });
 
 it('records the brush ghost only while brush mode shows it', async () => {
-  const scene = await recordedScene();
-  const { loam, log, run } = scene;
-  warmRings(scene);
-  const { player, blocks, brushes } = loam;
+  const stage = await recordedScene();
+  const { scene, log, run } = stage;
+  warmRings(stage);
+  const { player, blocks, brushes } = scene;
   // The recording root reads nothing back: a floor of stone under the eye for the aim to land on
   const [x, , z] = player.position.map(Math.floor) as [number, number, number];
   const cells = new Uint8Array(VOLUME * VOLUME * STOREYS).fill(Kind.stone, 0, VOLUME * VOLUME * 20);
   blocks.adopt(cells, x - VOLUME / 2, 0, z - VOLUME / 2);
   player.update = () => {};
   player.position.splice(0, 3, x + 0.5, 40, z + 0.5);
-  loam.freezeHour();
+  scene.freezeHour();
   /** The passes, draws and dispatches every one of twelve frames records, by kind, which leaves out work some frames do. */
   const recorded = () => {
     const tallies = Array.from({ length: 12 }, () => {

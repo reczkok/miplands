@@ -1,8 +1,8 @@
 import { expect, it, onTestFinished } from 'vitest';
-import type { Cell, Unadmitted } from '../src/blocks.ts';
-import { SIDE } from '../src/bricks.ts';
-import { Kind } from '../src/cells.ts';
-import { MARGIN } from '../src/terrain.ts';
+import type { Cell, Unadmitted } from '../src/world/blocks.ts';
+import { SIDE } from '../src/world/bricks.ts';
+import { Kind } from '../src/world/cells.ts';
+import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
 /**
@@ -12,10 +12,10 @@ import { landed } from './shoot.ts';
 async function plain() {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  loam.holdAt([4104, 246, -2040]);
+  const { scene } = shot;
+  scene.holdAt([4104, 246, -2040]);
   await shot.run(25);
-  const { terrain, blocks } = loam;
+  const { terrain, blocks } = scene;
   const { pageLedger } = terrain.water;
   const [bx, bz] = [(terrain.origins[0]!.x + MARGIN) / SIDE, (terrain.origins[0]!.y + MARGIN) / SIDE];
   let held: { release(): void } | undefined;
@@ -25,7 +25,7 @@ async function plain() {
     held = holding ? pageLedger.reserve(pageLedger.room('window'), 'window') : undefined;
   };
   const [x, z] = [(bx + 4) * SIDE + 4, (bz + 4) * SIDE + 4];
-  return { shot, loam, blocks, full, x, z, y: blocks.ground(x, z) };
+  return { shot, scene, blocks, full, x, z, y: blocks.ground(x, z) };
 }
 
 /** A slab of stone four by four, a cell thick, whose least corner is at `x, y, z`. */
@@ -53,8 +53,8 @@ it('drops an edit waiting for room once the player asks for another, which goes 
 });
 
 it('takes back with an undo a stroke whose ticks wait for room, before they go in, and only that stroke', async () => {
-  const { shot, loam, blocks, full, x, y, z } = await plain();
-  const { brushes } = loam;
+  const { shot, scene, blocks, full, x, y, z } = await plain();
+  const { brushes } = scene;
   /** A ball of stone in the air over the plain, which leaves water a space under it. */
   const ball = (at: number) => ({ brush: 'sphere', target: { x: at, y: y + 8, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone });
   const [east, west] = [x + 20, x - 20];
@@ -79,40 +79,16 @@ it('takes back with an undo a stroke whose ticks wait for room, before they go i
 });
 
 it('drops a refused edit whole', async () => {
-  const { shot, loam, blocks, x, y, z } = await plain();
-  const { water } = loam.terrain;
+  const { shot, scene, blocks, x, y, z } = await plain();
+  const { water } = scene.terrain;
   const reserve = water.reserveEdit;
   water.reserveEdit = async () => ({ kind: 'refused', reason: 'window-spaces' });
   const revision = blocks.bricks.revision;
-  loam.put(x, y, z, Kind.stone);
-  loam.blast([x + 0.5, y, z + 12.5], 4);
+  scene.put(x, y, z, Kind.stone);
+  scene.blast([x + 0.5, y, z + 12.5], 4);
   await shot.run(4);
   water.reserveEdit = reserve;
   await shot.run(4);
   expect([blocks.bricks.revision, blocks.get(x, y, z), blocks.working]).toEqual([revision, Kind.air, false]);
 });
 
-it('lets the world change the land only by edits the water admits: the ash and basalt lava leaves', async () => {
-  const shot = await landed(160, 90);
-  onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  const { water } = loam.terrain;
-  const reserve = water.reserveEdit;
-  let committed = 0;
-  water.reserveEdit = async (draft) => {
-    const answer = await reserve(draft);
-    if (answer.kind !== 'granted') return answer;
-    return { ...answer, commit: () => (committed++, answer.commit()) };
-  };
-  const { bricks } = loam.blocks;
-  const reader = bricks.reader();
-  const causes = new Set<string>();
-  const start = bricks.revision;
-  loam.fluid.pour(Math.floor(loam.player.position[0]) + 4, Math.floor(loam.player.position[2]) + 18, { lava: 5, reach: 1, seconds: 1 });
-  for (let n = 0; n < 20 && !causes.has('reaction'); n++) {
-    await shot.run(150, 1 / 30);
-    reader.take((deltas) => void causes.add(deltas[0]!.cause));
-  }
-  expect(causes).toContain('reaction');
-  expect(bricks.revision - start).toBe(committed);
-});

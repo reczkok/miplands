@@ -62,17 +62,17 @@ it('times the idle land brush', async () => {
   paceDawnPolls();
 
   const shot = await landed(2560, 1440);
-  const { loam } = shot;
-  const { player, brushes, blocks } = loam;
+  const { scene } = shot;
+  const { player, brushes, blocks } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.freezeHour();
-  loam.freezeWater();
+  scene.freezeHour();
+  scene.freezeWater();
   const [x, z] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   const ground = blocks.ground(x, z);
   player.position.splice(0, 3, x + 0.5, ground + 25, z + 40.5);
   await shot.run(1);
   player.face(0, Math.atan2(ground - 0.5 - player.eye[1]!, 40));
-  for (let n = 0; n < 600 && !loam.rows.preview.ready; n++) await shot.run(1);
+  for (let n = 0; n < 600 && !scene.rows.preview.ready; n++) await shot.run(1);
   await shot.run(60);
   const rows: string[] = [];
   const phase = async (name: string, frames: number) => {

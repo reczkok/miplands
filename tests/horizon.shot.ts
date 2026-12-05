@@ -1,8 +1,8 @@
 import { appendFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { LEVEL, SEA } from '../src/cells.ts';
-import { SPAWN } from '../src/scene.ts';
-import { sunHeightAt } from '../src/sky.ts';
+import { LEVEL, SEA } from '../src/world/cells.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { sunHeightAt } from '../src/render/sky.ts';
 import { landed, outputPath } from './shoot.ts';
 
 /**
@@ -15,9 +15,9 @@ const TAG = process.env.TAG ?? 'base';
 
 it('shows the far shore across the sea', { timeout: 900_000 }, async () => {
   const shot = await landed(1600, 900);
-  const { loam } = shot;
-  const { player, blocks, terrain, day } = loam;
-  if (!loam.frozen.hour) loam.freezeHour();
+  const { scene } = shot;
+  const { player, blocks, terrain, day } = scene;
+  if (!scene.frozen.hour) scene.freezeHour();
   const land = (x: number, z: number) => terrain.landAt(x, z) ?? SEA;
   const [sx, , sz] = SPAWN.position;
   /** Open water 6 deep, with sea 200 cells on along a way and land standing over it within 600. */

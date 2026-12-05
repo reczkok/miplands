@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { mat4 } from 'wgpu-matrix';
-import { LEVEL, SEA } from '../src/cells.ts';
-import * as stiltsOf from '../src/stilts.ts';
+import { LEVEL, SEA } from '../src/world/cells.ts';
+import * as stiltsOf from '../src/sim/stilts.ts';
 
 /** A round lake about the origin: dry land, a ring of shallows one and two cells deep, then deep water. */
 const lake: stiltsOf.Shore = {

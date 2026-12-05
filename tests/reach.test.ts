@@ -14,15 +14,15 @@ function storage(items: Record<string, string> = {}) {
 async function page(search: string, saved: Record<string, unknown>) {
   vi.resetModules();
   const replace = vi.fn();
-  const local = storage({ 'loam.options': JSON.stringify(saved) });
-  Object.assign(globalThis, { location: { search, href: `https://loam.test/${search}`, replace }, localStorage: local });
-  const reach = await import('../src/reach.ts');
+  const local = storage({ 'miplands.options': JSON.stringify(saved) });
+  Object.assign(globalThis, { location: { search, href: `https://miplands.test/${search}`, replace }, localStorage: local });
+  const reach = await import('../src/app/reach.ts');
   const setItem = vi.spyOn(local, 'setItem');
-  return { reach, replace, setItem, saved: () => JSON.parse(local.getItem('loam.options')!) as Record<string, unknown> };
+  return { reach, replace, setItem, saved: () => JSON.parse(local.getItem('miplands.options')!) as Record<string, unknown> };
 }
 
 /** An adapter's limits: WebGPU's defaults, raised by `raised`. */
-const limitsOf = (raised: Partial<import('../src/reach.ts').Limits> = {}) => ({ maxStorageBufferBindingSize: 134_217_728, maxBufferSize: 268_435_456, maxStorageBuffersPerShaderStage: 8, ...raised });
+const limitsOf = (raised: Partial<import('../src/app/reach.ts').Limits> = {}) => ({ maxStorageBufferBindingSize: 134_217_728, maxBufferSize: 268_435_456, maxStorageBuffersPerShaderStage: 8, ...raised });
 
 it('lowers a saved reach to the farthest step the adapter holds, and saves nothing', async () => {
   const { reach, setItem } = await page('', { quality: 'max', view: 2, water: 4 });
@@ -54,7 +54,7 @@ it('names each step’s needs as the modules sized by it do', async () => {
     for (const water of [1, 2, 4] as const) {
       const { reach } = await page(`?dev&view=${view}&water=${water}`, {});
       reach.decide();
-      const [{ LARGEST_BINDING }, { STORAGE_BUFFERS }] = await Promise.all([import('../src/faces.ts'), import('../src/fluid.ts')]);
+      const [{ LARGEST_BINDING }, { STORAGE_BUFFERS }] = await Promise.all([import('../src/render/faces.ts'), import('../src/water/fluid.ts')]);
       expect([LARGEST_BINDING, STORAGE_BUFFERS], `View ${view}×, Water ${water}×`).toEqual([reach.NEEDS.view[view], reach.NEEDS.water[water]]);
     }
   }
@@ -65,7 +65,7 @@ it('loads with the default graphics, forgetting the saved and the address’s, a
   expect(reach.graphicsChosen()).toBe(true);
   reach.loadDefaultGraphics();
   expect(saved()).toEqual({ look: 1.5 });
-  expect(replace).toHaveBeenCalledExactlyOnceWith(new URL('https://loam.test/?dev=&fly='));
+  expect(replace).toHaveBeenCalledExactlyOnceWith(new URL('https://miplands.test/?dev=&fly='));
   // With none chosen, the stop screen offers no such key
   expect((await page('', { look: 1.5 })).reach.graphicsChosen()).toBe(false);
 });

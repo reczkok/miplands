@@ -1,13 +1,13 @@
 import { expect, it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
 import { landed } from './shoot.ts';
 
 /** A pit dug by a stroke, the body standing in it, the stroke undone: the body comes out onto the ground the undo puts back, on foot. */
 it('lifts a body out of a pit whose dig is undone, onto the ground put back', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const { blocks, brushes, player } = loam;
+  const { scene } = shot;
+  const { blocks, brushes, player } = scene;
   const x = Math.floor(player.position[0]!) + 6;
   const z = Math.floor(player.position[2]!);
   const ground = blocks.ground(x, z);

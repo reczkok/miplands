@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { HEIGHT, RADIUS } from '../src/player.ts';
-import { QUALITY, SPAWN } from '../src/scene.ts';
+import { HEIGHT, RADIUS } from '../src/sim/player.ts';
+import { QUALITY, SPAWN } from '../src/app/scene.ts';
 import { outputPath, pixelsOf, savePng, stage } from './shoot.ts';
 
 /**
@@ -14,8 +14,8 @@ type V3 = [number, number, number];
 
 it('walks from the spawn and times glides, dives and flight', { timeout: 900_000 }, async () => {
   const shot = await stage(WIDTH, HEIGHT_PX, { ...QUALITY.medium, aim: false, seeded: true });
-  const { loam } = shot;
-  const { player, blocks } = loam;
+  const { scene } = shot;
+  const { player, blocks } = scene;
   const log: Record<string, unknown> = {};
   const still = async (name: string) => savePng(`sandbox/${name}`, WIDTH, HEIGHT_PX, await pixelsOf(shot.root, shot.surface.texture));
   const eyeAt = (eye: readonly number[]) => {

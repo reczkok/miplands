@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import * as touchOf from '../src/touch.ts';
+import * as touchOf from '../src/app/touch.ts';
 
 /** Just enough of an element for the thumbs' controls: events, pointer capture, a class list, children and a style. */
 class Element extends EventTarget {

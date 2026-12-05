@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it } from 'vitest';
-import { VOLUME } from '../src/cells.ts';
-import { SPAWN } from '../src/scene.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { canyonBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -26,14 +26,14 @@ it('shoots the canyon stair', async () => {
   const dir = `${OUT}/${LABEL}/`;
   mkdirSync(dir, { recursive: true });
   const shot = await stage(WIDTH, HEIGHT, { upscale: 1, smooth: process.env.SMOOTH === '1', seeded: true });
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  loam.day.hour = 12;
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  scene.day.hour = 12;
   const [sx, , sz] = SPAWN.position;
   player.toggleFlying();
   player.position.splice(0, 3, sx, 120, sz);
   for (let n = 0; n < 300 && !(blocks.ready && blocks.ground(Math.floor(sx), Math.floor(sz)) > 0); n++) await shot.run(1);
-  const canyon = canyonBench(blocks, loam.fluid, Math.floor(sx) - 25, Math.floor(sz) - 20);
+  const canyon = canyonBench(blocks, scene.fluid, Math.floor(sx) - 25, Math.floor(sz) - 20);
   const stand = (view: (typeof VIEWS)[number]) => {
     player.velocity.fill(0);
     player.face(view.yaw, view.pitch);
@@ -56,7 +56,7 @@ it('shoots the canyon stair', async () => {
       writeFileSync(`${dir}${view.name}.png`, PNG.sync.write(png));
     }
     if (process.env.DUMP) {
-      const { columns } = await loam.fluid.cells.read();
+      const { columns } = await scene.fluid.cells.read();
       const lines = ['x z top water'];
       for (let z = -2397; z <= -2386; z++) {
         for (let x = 3940; x <= 3957; x++) {

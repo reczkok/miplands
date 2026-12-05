@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { d } from 'typegpu';
 import { it } from 'vitest';
-import { VOLUME } from '../src/cells.ts';
+import { VOLUME } from '../src/world/cells.ts';
 import { place, stage } from './shoot.ts';
 
 /**
@@ -22,29 +22,29 @@ it('settles a lake after a blast', async () => {
   mkdirSync(DIR, { recursive: true });
   const [width, height] = STILLS.length > 0 ? [960, 540] : [160, 90];
   const shot = await stage(width, height, { seeded: true });
-  const { loam, root } = shot;
+  const { scene, root } = shot;
   const shore = [3840, -2762];
   await place(shot, { name: 'slosh', hour: 17.7, at: [shore[0], shore[1] - 30], lift: 40, yaw: 0, pitch: -1.2 });
   let spot = [shore[0]!, shore[1]! - 30];
   for (let dz = 10; dz < 160; dz += 2) {
-    const g = loam.blocks.ground(shore[0]!, shore[1]! - dz);
+    const g = scene.blocks.ground(shore[0]!, shore[1]! - dz);
     if (g > 0 && g <= 34) {
       spot = [shore[0]!, shore[1]! - dz - 12];
       break;
     }
   }
   const [cx, cz] = spot as [number, number];
-  const floor = loam.blocks.ground(cx, cz);
+  const floor = scene.blocks.ground(cx, cz);
   const eye = [cx + 0.5, floor + 15, cz + 28.5];
   const hold = () => {
     const [dx, dy, dz] = [eye[0]! - cx - 0.5, eye[1]! - floor, eye[2]! - cz - 0.5];
-    loam.player.velocity.fill(0);
-    loam.player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
-    loam.player.position.splice(0, 3, eye[0]!, eye[1]! - (loam.player.eye[1] - loam.player.position[1]!), eye[2]!);
+    scene.player.velocity.fill(0);
+    scene.player.face(Math.atan2(dx, dz), -Math.atan2(dy, Math.hypot(dx, dz)));
+    scene.player.position.splice(0, 3, eye[0]!, eye[1]! - (scene.player.eye[1] - scene.player.position[1]!), eye[2]!);
   };
 
   // The window's columns straight from the sim: each one's water at a fixed offset in its record
-  const columns = loam.fluid.cells.dataType.propTypes.columns;
+  const columns = scene.fluid.cells.dataType.propTypes.columns;
   const stride = d.sizeOf(columns.elementType);
   const start = Math.ceil(4 / d.alignmentOf(columns.elementType)) * d.alignmentOf(columns.elementType);
   const bytes = VOLUME * VOLUME * stride;
@@ -53,7 +53,7 @@ it('settles a lake after a blast', async () => {
   const side = 2 * HALF + 1;
   const read = async () => {
     const encoder = device.createCommandEncoder();
-    encoder.copyBufferToBuffer(root.unwrap(loam.fluid.cells), start, staging, 0, bytes);
+    encoder.copyBufferToBuffer(root.unwrap(scene.fluid.cells), start, staging, 0, bytes);
     device.queue.submit([encoder.finish()]);
     await staging.mapAsync(GPUMapMode.READ);
     const all = new Float32Array(staging.getMappedRange());
@@ -64,7 +64,7 @@ it('settles a lake after a blast', async () => {
         const [wx, wz] = [cx - HALF + x, cz - HALF + z];
         const at = ((((wz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((wx % VOLUME) + VOLUME) % VOLUME)) * (stride / 4);
         if (ints[at] !== wx || ints[at + 1] !== wz) throw new Error(`column ${wx},${wz} not in the window`);
-        surface[z * side + x] = loam.blocks.ground(wx, wz) + all[at + 3]! + all[at + 2]!;
+        surface[z * side + x] = scene.blocks.ground(wx, wz) + all[at + 3]! + all[at + 2]!;
       }
     }
     staging.unmap();
@@ -84,7 +84,7 @@ it('settles a lake after a blast', async () => {
   }
   const before = await read();
   const level = before.reduce((sum, h) => sum + h, 0) / before.length;
-  loam.blast([cx + 0.5, floor + 1, cz + 0.5], RADIUS);
+  scene.blast([cx + 0.5, floor + 1, cz + 0.5], RADIUS);
   const series: Float64Array[] = [];
   for (let n = 0; n < AFTER * 60; n++) {
     hold();
@@ -120,7 +120,7 @@ it('settles a lake after a blast', async () => {
     }
     return points;
   };
-  const report: Record<string, unknown> = { label: LABEL, water: loam.fluid.steps, radius: RADIUS, spot, floor, level: +level.toFixed(3) };
+  const report: Record<string, unknown> = { label: LABEL, water: scene.fluid.steps, radius: RADIUS, spot, floor, level: +level.toFixed(3) };
   for (const [name, at] of Object.entries(rings)) {
     const values = series.map((s) => mean(s, at));
     const points = turns(values);
@@ -183,7 +183,7 @@ it('settles a lake after a blast', async () => {
   const grounds: string[] = [];
   for (let z = HALF - RADIUS - 2; z <= HALF + RADIUS + 2; z++) {
     const row: number[] = [];
-    for (let x = HALF - RADIUS - 2; x <= HALF + RADIUS + 2; x++) row.push(loam.blocks.ground(cx - HALF + x, cz - HALF + z));
+    for (let x = HALF - RADIUS - 2; x <= HALF + RADIUS + 2; x++) row.push(scene.blocks.ground(cx - HALF + x, cz - HALF + z));
     grounds.push(row.join(' '));
   }
   writeFileSync(new URL('ringing.txt', DIR), `${ringing.join('\n')}\n\n${grounds.join('\n')}\n`);

@@ -1,7 +1,7 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
-import { create, wordsFor } from '../src/runs.ts';
+import { create, wordsFor } from '../src/world/runs.ts';
 
 it('refuses a list longer than its largest block holds, and still takes those that fit', async () => {
   const root = await gpuRoot();

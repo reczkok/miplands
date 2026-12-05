@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
-import { brackenFaces, brackenTiles } from '../src/bracken.ts';
-import { cubePixels, KINDS, TALL, WIDE } from '../src/cubes.ts';
+import { brackenFaces, brackenTiles } from '../src/render/bracken.ts';
+import { cubePixels, KINDS, TALL, WIDE } from '../src/app/cubes.ts';
 
 test('the HUD samples the world atlas for every held block', () => {
   const width = 16;

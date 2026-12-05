@@ -1,6 +1,6 @@
 import { it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
 import { landed } from './shoot.ts';
 
 const at = (values: number[], share: number) => [...values].sort((a, b) => a - b)[Math.min(values.length - 1, Math.floor(share * values.length))]!;
@@ -14,13 +14,13 @@ const summary = (values: number[]) => `median ${at(values, 0.5).toFixed(2)}, p95
 it('times the water tools', async () => {
   let last = 0;
   const shot = await landed(2560, 1440, { frameTiming: (began, _recorded, completed) => (last = completed - began) });
-  const { loam } = shot;
-  const { player, brushes } = loam;
-  loam.freezeHour();
+  const { scene } = shot;
+  const { player, brushes } = scene;
+  scene.freezeHour();
   const eye = [...player.position];
   const [yaw, pitch] = [player.yaw, -0.35];
   const [x, z] = [Math.floor(eye[0]!), Math.floor(eye[2]!) - 14];
-  const ground = loam.blocks.ground(x, z);
+  const ground = scene.blocks.ground(x, z);
   const frames = async (count: number, each?: () => void) => {
     const times: number[] = [];
     for (let n = 0; n < count; n++) {
@@ -47,10 +47,10 @@ it('times the water tools', async () => {
   rows.push(`pouring: ${summary(await frames(180, () => n++ % 3 === 0 && brushes.apply(tick)))}`);
   brushes.lift();
   brushes.toggle();
-  for (let k = 0; k < 8; k++) loam.put(x - 12 + k * 3, loam.blocks.ground(x - 12 + k * 3, z + 6), z + 6, k % 2 ? Kind.drain : Kind.spring);
+  for (let k = 0; k < 8; k++) scene.put(x - 12 + k * 3, scene.blocks.ground(x - 12 + k * 3, z + 6), z + 6, k % 2 ? Kind.drain : Kind.spring);
   await frames(120);
-  rows.push(`wells: ${summary(await frames(180))}, ${JSON.stringify(loam.wells)}`);
-  for (let k = 0; k < 8; k++) loam.put(x - 12 + k * 3, loam.blocks.ground(x - 12 + k * 3, z + 6) - 1, z + 6, Kind.air);
+  rows.push(`wells: ${summary(await frames(180))}, ${JSON.stringify(scene.wells)}`);
+  for (let k = 0; k < 8; k++) scene.put(x - 12 + k * 3, scene.blocks.ground(x - 12 + k * 3, z + 6) - 1, z + 6, Kind.air);
   await frames(120);
   rows.push(`off again: ${summary(await frames(180))}`);
   process.stderr.write(`\n${rows.join('\n')}\n`);

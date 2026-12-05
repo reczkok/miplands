@@ -1,12 +1,12 @@
 import { expect, it } from 'vitest';
-import * as blastsOf from '../src/blasts.ts';
-import { Mode } from '../src/bricks.ts';
-import type { Shape } from '../src/blocks.ts';
-import { Kind, LEVEL, VOLUME } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import { SPAWN } from '../src/scene.ts';
-import { recordIn } from '../src/pools.ts';
-import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain.ts';
+import * as blastsOf from '../src/effects/blasts.ts';
+import { Mode } from '../src/world/bricks.ts';
+import type { Shape } from '../src/world/blocks.ts';
+import { Kind, LEVEL, VOLUME } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAWN } from '../src/app/scene.ts';
+import { recordIn } from '../src/water/pools.ts';
+import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain/terrain.ts';
 import { landed, OPEN_SEA } from './shoot.ts';
 
 // The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
@@ -20,22 +20,22 @@ const PLAIN = [4104, -2040] as const;
 
 async function flying() {
   const shot = await landed(160, 90);
-  shot.loam.player.toggleFlying();
+  shot.scene.player.toggleFlying();
   return shot;
 }
 
 async function groundAt(shot: Shot, [x, z]: readonly [number, number]) {
-  for (let n = 0; n < 300 && shot.loam.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
-  return shot.loam.terrain.landAt(x, z)!;
+  for (let n = 0; n < 300 && shot.scene.terrain.landAt(x, z) === undefined; n++) await shot.run(1);
+  return shot.scene.terrain.landAt(x, z)!;
 }
 
 /** Puts the eye `lift` over the ground at a point and waits for the land there. */
 async function standAt(shot: Shot, [x, z]: readonly [number, number], lift: number) {
-  const { loam } = shot;
-  loam.player.position.splice(0, 3, x, 120, z);
-  for (let n = 0; n < 300 && !loam.blocks.ready; n++) await shot.run(1);
+  const { scene } = shot;
+  scene.player.position.splice(0, 3, x, 120, z);
+  for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
   await shot.run(2);
-  loam.player.position[1] = (await groundAt(shot, [x, z])) + lift;
+  scene.player.position[1] = (await groundAt(shot, [x, z])) + lift;
   await shot.run(60);
 }
 
@@ -55,7 +55,7 @@ const clockOf = (shot: Shot) => {
 
 /** Over the slots of the tiles within `reach` of a point: their water less their rest. */
 async function ledger(shot: Shot, [x, z]: readonly [number, number], reach: number) {
-  const { terrain } = shot.loam;
+  const { terrain } = shot.scene;
   const pools = (await terrain.pools.read()).depths;
   let sum = 0;
   for (let tz = Math.floor((z - reach) / 16); tz <= Math.floor((z + reach) / 16); tz++) {
@@ -69,7 +69,7 @@ async function ledger(shot: Shot, [x, z]: readonly [number, number], reach: numb
 
 /** The mean surface of the wet cells of level 2 within 44 cells of a point. */
 async function surfaceNear(shot: Shot, [x, z]: readonly [number, number]) {
-  const { terrain } = shot.loam;
+  const { terrain } = shot.scene;
   const waters = (await terrain.maps.read()).slice(WATERS);
   const origin = terrain.origins[2]!;
   let [wet, sum] = [0, 0];
@@ -87,7 +87,7 @@ async function surfaceNear(shot: Shot, [x, z]: readonly [number, number]) {
 
 /** The tiles `count` nearest the eye's past the window, ring by ring from six tiles out. */
 function tilesAbout(shot: Shot, count: number) {
-  const [cx, cz] = [Math.floor(shot.loam.player.position[0]! / 16), Math.floor(shot.loam.player.position[2]! / 16)];
+  const [cx, cz] = [Math.floor(shot.scene.player.position[0]! / 16), Math.floor(shot.scene.player.position[2]! / 16)];
   const tiles: [number, number][] = [];
   for (let r = 6; tiles.length < count; r++) {
     for (let tz = cz - r; tz <= cz + r; tz++) {
@@ -99,35 +99,35 @@ function tilesAbout(shot: Shot, count: number) {
 
 it('§2 §4: gives back the slots of tiles woken over still water, and wakes nothing in a flight over it', async () => {
   const shot = await flying();
-  const { loam } = shot;
+  const { scene } = shot;
   await standAt(shot, [POND.x - 400, POND.z], 60);
-  const was = loam.fluid.pooled;
+  const was = scene.fluid.pooled;
   const [px, pz] = [Math.floor(POND.x / 16), Math.floor(POND.z / 16)];
-  for (let tz = pz - 5; tz <= pz + 5; tz++) for (let tx = px - 5; tx <= px + 5; tx++) loam.fluid.wake(tx, tz);
+  for (let tz = pz - 5; tz <= pz + 5; tz++) for (let tx = px - 5; tx <= px + 5; tx++) scene.fluid.wake(tx, tz);
   await shot.run(120);
-  const woken = loam.fluid.pooled;
+  const woken = scene.fluid.pooled;
   expect([woken.woken - was.woken, woken.slept - was.slept, woken.released - was.released, woken.awake], 'tiles woken at rest sleep in two seconds and give every slot back').toEqual([121, 121, 121, 0]);
-  const spot = [...loam.player.position];
+  const spot = [...scene.player.position];
   for (const [dx, dz] of [[0, 0], [400, 0], [400, 400], [0, 400], [0, 0]] as const) {
-    loam.player.position.splice(0, 3, spot[0]! + dx, spot[1]!, spot[2]! + dz);
+    scene.player.position.splice(0, 3, spot[0]! + dx, spot[1]!, spot[2]! + dz);
     await shot.run(180);
   }
-  const flown = loam.fluid.pooled;
+  const flown = scene.fluid.pooled;
   expect(flown.claimed).toBeGreaterThan(woken.claimed);
-  expect([loam.terrain.water.leases.size, flown.woken - woken.woken, flown.awake], 'every still-water hand-off returns its slot and wakes nothing').toEqual([0, 0, 0]);
+  expect([scene.terrain.water.leases.size, flown.woken - woken.woken, flown.awake], 'every still-water hand-off returns its slot and wakes nothing').toEqual([0, 0, 0]);
   shot.destroy();
 }, 300_000);
 
 /** The level-2 surface over a crater at the shore 15 and 30 seconds after it is blasted, with the eye `back` cells from it. */
 async function craterFill(back: number) {
   const shot = await flying();
-  const { loam } = shot;
+  const { scene } = shot;
   const crater = OPEN_SEA;
   // The water about it is the sea's here, not a lake's reservoir
-  loam.fluid.findsLakes = false;
+  scene.fluid.findsLakes = false;
   await standAt(shot, [crater[0] - back, crater[1]], 60);
-  loam.blocks.stamp(blastsOf.crater([crater[0], await groundAt(shot, crater), crater[1]], 48, 1, blastsOf.HEAVY));
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  scene.blocks.stamp(blastsOf.crater([crater[0], await groundAt(shot, crater), crater[1]], 48, 1, blastsOf.HEAVY));
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   const clock = clockOf(shot);
   await clock.to(15);
   const fifteen = await surfaceNear(shot, crater);
@@ -164,7 +164,7 @@ function row(origin: readonly [number, number], d: readonly [number, number], fr
  */
 async function trench(wall: boolean) {
   const shot = await flying();
-  const { loam } = shot;
+  const { scene } = shot;
   // Its bank is 44 cells west, and the land past it falls from 78 to 49
   const P = [Math.floor(POND.x), Math.floor(POND.z)] as [number, number];
   const d = [-1, 0] as const;
@@ -172,23 +172,23 @@ async function trench(wall: boolean) {
   const [floor, roof] = [Math.floor(POND.surface) - 3, 82];
   await standAt(shot, [P[0] + 400, P[1]], 60);
   // The jump wakes the tiles the window leaves unsettled: the trench is dug in a quiet world, and only its own tiles count
-  for (let n = 0; n < 1800 && loam.fluid.pooled.awake > 0; n++) await shot.run(1);
-  const quiet = loam.fluid.pooled;
+  for (let n = 0; n < 1800 && scene.fluid.pooled.awake > 0; n++) await shot.run(1);
+  const quiet = scene.fluid.pooled;
   const tileAt = (n: number) => [Math.floor((P[0] + d[0] * n) / 16), Math.floor((P[1] + d[1] * n) / 16)] as const;
-  loam.blocks.stamp([
+  scene.blocks.stamp([
     row(P, d, start, start + 64, floor, roof, Kind.air, Mode.all),
     ...(wall ? [row(P, d, start + 16, start + 19, floor, Math.ceil(POND.surface) + 3, Kind.stone, Mode.fill)] : []),
   ]);
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   await shot.run(360);
-  const dug = loam.fluid.pooled;
-  loam.blocks.stamp([row(P, d, bank - 3, start, floor, roof, Kind.air, Mode.all)]);
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  const dug = scene.fluid.pooled;
+  scene.blocks.stamp([row(P, d, bank - 3, start, floor, roof, Kind.air, Mode.all)]);
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   await shot.run(1800);
-  const pools = (await loam.terrain.pools.read()).depths;
+  const pools = (await scene.terrain.pools.read()).depths;
   const over = [0, 1, 2, 3].map((t) => {
     const [tx, tz] = tileAt(start + 16 * t + 8);
-    const slot = loam.terrain.claimedOf(tx, tz);
+    const slot = scene.terrain.claimedOf(tx, tz);
     let sum = 0;
     for (let n = start + 16 * t; n < start + 16 * t + 16; n++) {
       for (let w = -1; w <= 1; w++) {
@@ -214,26 +214,26 @@ it('§3: carries a breach along a trench through sleeping far tiles, and a wall 
 
 it('§5 §7: serves the waiting tiles nearest first, and a spring left behind while the list is full waits, owing nothing, then delivers its volume even after 30 seconds unserved', async () => {
   const shot = await flying();
-  const { loam } = shot;
+  const { scene } = shot;
   // A crater on the plain holds the spring's water
   await standAt(shot, [PLAIN[0] - 60, PLAIN[1]], 40);
-  loam.blocks.stamp(blastsOf.crater([PLAIN[0], await groundAt(shot, PLAIN), PLAIN[1]], 24, 1, blastsOf.HEAVY));
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  scene.blocks.stamp(blastsOf.crater([PLAIN[0], await groundAt(shot, PLAIN), PLAIN[1]], 24, 1, blastsOf.HEAVY));
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   await shot.run(240);
   // Nine columns at 20 cells a second for 30 seconds
-  expect(loam.fluid.pour(PLAIN[0], PLAIN[1], { water: 20, reach: 1.5, seconds: 30 })).toBe(true);
+  expect(scene.fluid.pour(PLAIN[0], PLAIN[1], { water: 20, reach: 1.5, seconds: 30 })).toBe(true);
   await shot.run(60);
-  loam.player.position.splice(0, 3, PLAIN[0] - AHEAD[0]! * 500, 90, PLAIN[1] - AHEAD[2]! * 500);
+  scene.player.position.splice(0, 3, PLAIN[0] - AHEAD[0]! * 500, 90, PLAIN[1] - AHEAD[2]! * 500);
   const held = tilesAbout(shot, AWAKE);
-  const hold = () => held.forEach(([tx, tz]) => loam.fluid.wake(tx, tz));
-  for (let n = 0; n < 600 && loam.fluid.pooled.stepping < AWAKE; n++) {
+  const hold = () => held.forEach(([tx, tz]) => scene.fluid.wake(tx, tz));
+  for (let n = 0; n < 600 && scene.fluid.pooled.stepping < AWAKE; n++) {
     hold();
     await shot.run(1);
   }
   // Eight more, farther out, wake in no order while the list is full
-  const [cx, cz] = [Math.floor(loam.player.position[0]! / 16), Math.floor(loam.player.position[2]! / 16)];
+  const [cx, cz] = [Math.floor(scene.player.position[0]! / 16), Math.floor(scene.player.position[2]! / 16)];
   const waiting = [5, 2, 7, 0, 3, 6, 1, 4].map((n) => [cx + 40 + n, cz - 40] as const);
-  waiting.forEach(([tx, tz]) => loam.fluid.wake(tx, tz));
+  waiting.forEach(([tx, tz]) => scene.fluid.wake(tx, tz));
   const owed = await ledger(shot, PLAIN, 200);
   for (let n = 0; n < 600; n++) {
     hold();
@@ -245,21 +245,21 @@ it('§5 §7: serves the waiting tiles nearest first, and a spring left behind wh
   let order: string[] = [];
   for (let n = 0; n < 600 && order.length < waiting.length; n++) {
     await shot.run(1);
-    order = loam.fluid.awakeSlots().map(([tx, tz]) => `${tx},${tz}`).filter((key) => keys.has(key));
+    order = scene.fluid.awakeSlots().map(([tx, tz]) => `${tx},${tz}`).filter((key) => keys.has(key));
   }
   expect(order, 'the queue serves nearest first').toEqual(waiting.map(([tx, tz]) => `${tx},${tz}`).sort((a, b) => Number(a.split(',')[0]) - Number(b.split(',')[0])));
   await shot.run(60 * 60);
-  expect(loam.fluid.pooled.awake, 'all sleep once the spring is done').toBe(0);
+  expect(scene.fluid.pooled.awake, 'all sleep once the spring is done').toBe(0);
   const delivered = await ledger(shot, PLAIN, 200);
   expect(delivered, 'the spring delivers its 5,400 cells, less the films that dry').toBeGreaterThan(5400 * 0.99);
   expect(delivered).toBeLessThanOrEqual(5400.01);
   // Keep the second spring queued longer than its former 30-second deadline.
-  for (let n = 0; n < 600 && loam.fluid.pooled.stepping < AWAKE; n++) {
+  for (let n = 0; n < 600 && scene.fluid.pooled.stepping < AWAKE; n++) {
     hold();
     await shot.run(1);
   }
   const queued: [number, number] = [(cx + 60) * 16 + 8, (cz - 40) * 16 + 8];
-  const spring = loam.fluid.stream(...queued, { water: 20, reach: 1.5, seconds: 1 })!;
+  const spring = scene.fluid.stream(...queued, { water: 20, reach: 1.5, seconds: 1 })!;
   for (let n = 0; n < 31 * 60; n++) {
     hold();
     await shot.run(1);
@@ -281,16 +281,16 @@ it('§5 §7: serves the waiting tiles nearest first, and a spring left behind wh
 async function release(from: number) {
   const WAIT = 5;
   const shot = await flying();
-  const { loam } = shot;
-  const { terrain, fluid } = loam;
+  const { scene } = shot;
+  const { terrain, fluid } = scene;
   await standAt(shot, PLAIN, 40);
   const tiles = VOLUME / 16;
   const cornerOf = () => [(terrain.origins[0]!.x + MARGIN) / 16, (terrain.origins[0]!.y + MARGIN) / 16] as const;
   const [cx, cz] = cornerOf();
   const edge = (cx + tiles) * 16;
   const mid = (cz + tiles / 2) * 16 + 8;
-  loam.blocks.stamp(blastsOf.crater([edge, await groundAt(shot, [edge, mid]), mid], 24, 1, blastsOf.HEAVY));
-  for (let n = 0; n < 900 && loam.blocks.working; n++) await shot.run(1);
+  scene.blocks.stamp(blastsOf.crater([edge, await groundAt(shot, [edge, mid]), mid], 24, 1, blastsOf.HEAVY));
+  for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   await shot.run(240);
   expect(fluid.pour(edge + from, mid, { water: 200, reach: 1.5, seconds: 4 })).toBe(true);
   await shot.run(4 * 60 + 10);
@@ -368,7 +368,7 @@ async function release(from: number) {
   const dries = (still.at(-1)!.water - still[0]!.water) / 4;
   let [before, after] = [still.at(-1)!, still.at(-1)!];
   for (let n = 0; n < 64 && after.corner[0] === cx; n++) {
-    loam.player.position[0]! -= 1;
+    scene.player.position[0]! -= 1;
     await shot.run(1);
     [before, after] = [after, await measure()];
   }

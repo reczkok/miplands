@@ -1,5 +1,5 @@
-import type { Cell } from '../src/blocks.ts';
-import { Kind } from '../src/cells.ts';
+import type { Cell } from '../src/world/blocks.ts';
+import { Kind } from '../src/world/cells.ts';
 import canyon from './canyon.json' with { type: 'json' };
 
 type Blocks = { ground(x: number, z: number): number; solid(x: number, y: number, z: number): boolean; place(cells: readonly Cell[], asked?: { then?(): void }): void };

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
 import { landed } from './shoot.ts';
 
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -21,8 +21,8 @@ const spread = (times: number[]) => {
  */
 it('times brush ticks and ghosts', async () => {
   const shot = await landed(640, 360);
-  const { loam } = shot;
-  const { player, brushes, blocks } = loam;
+  const { scene } = shot;
+  const { player, brushes, blocks } = scene;
   const [x, z] = [Math.floor(player.position[0]) + 60, Math.floor(player.position[2])];
   const ground = blocks.ground(x, z);
   if (!player.flying) player.toggleFlying();

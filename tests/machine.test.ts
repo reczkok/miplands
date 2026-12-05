@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { type Event, NEGOTIATING, RECOVERIES, type State, transition } from '../src/machine.ts';
+import { type Event, NEGOTIATING, RECOVERIES, type State, transition } from '../src/app/machine.ts';
 
 const run = (events: readonly Event[], from: State = NEGOTIATING) => events.reduce(transition, from);
 /** A loss in `generation` and its teardown, the device gone for `reason`. */

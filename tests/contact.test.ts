@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import * as playerOf from '../src/player.ts';
+import * as playerOf from '../src/sim/player.ts';
 
 /** Water from the floor at 10 up to 11, dry from 11 to 13, and an upper deck's water from 13 to 16. */
 const top = (y: number) => (y >= 10 && y < 11 ? 11 : y >= 13 && y < 16 ? 16 : null);

@@ -1,9 +1,9 @@
 import { type TgpuBuffer } from 'typegpu';
 import { expect, it } from 'vitest';
-import { Kind, kindInWord, leafy, STOREYS, VOLUME } from '../src/cells.ts';
-import { heightOf, treeOf } from '../src/land.ts';
-import { FOV, nearFor } from '../src/scene.ts';
-import { SPAN } from '../src/terrain.ts';
+import { Kind, kindInWord, leafy, STOREYS, VOLUME } from '../src/world/cells.ts';
+import { heightOf, treeOf } from '../src/world/land.ts';
+import { FOV, nearFor } from '../src/app/scene.ts';
+import { SPAN } from '../src/terrain/terrain.ts';
 import { depthsOf, savePng, stage } from './shoot.ts';
 
 // A recipe oak and a birch standing alone, from eye height 30, 22 and 14 cells off, at noon and at
@@ -35,8 +35,8 @@ const DIM = 48;
 
 it("shows through a lone crown's holes, never past a thick crown, and lights it round without a step", async () => {
   const shot = await stage(W, H);
-  const { root, loam } = shot;
-  const { player, blocks, terrain } = loam;
+  const { root, scene } = shot;
+  const { player, blocks, terrain } = scene;
   player.toggleFlying();
   player.position.splice(0, 3, STAND[0], 100, STAND[1]);
   for (let n = 0; n < 300 && !(blocks.ready && blocks.ground(Math.floor(STAND[0]), Math.floor(STAND[1])) > 0); n++) await shot.run(1);
@@ -93,7 +93,7 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
     // Looked at from the stand's side, the lit side and the shaded both in view
     const yaw = Math.atan2(STAND[0] - mid[0]!, STAND[1] - mid[2]!);
     for (const hour of [12, 18.4] as const) {
-      loam.day.hour = hour;
+      scene.day.hour = hour;
       for (const distance of [30, 22, 14]) {
         const [x, z] = [mid[0]! + Math.sin(yaw) * distance, mid[2]! + Math.cos(yaw) * distance];
         // The volume about the place first, then the eye on its ground
@@ -108,7 +108,7 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
           await shot.run(1, n < 60 ? 1 / 60 : 0);
         }
         const pixels = await shot.pixels();
-        const depths = await depthsOf(root, root.unwrap(loam.screen.textures.depth)!);
+        const depths = await depthsOf(root, root.unwrap(scene.screen.textures.depth)!);
         const eye = [x, ground + height, z];
         const near = nearFor(eye[1]! - (terrain.heightAt(x, z) ?? eye[1]!));
         const name = `${tree.leaf === Kind.birch ? 'birch' : 'oak'}-${hour}-${distance}`;

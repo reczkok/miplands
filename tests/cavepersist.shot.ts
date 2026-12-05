@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
-import { Kind, SEA, VOLUME } from '../src/cells.ts';
-import { facing } from '../src/player.ts';
-import { SPAN, UNDER_BAND, WETS } from '../src/terrain.ts';
+import { Kind, SEA, VOLUME } from '../src/world/cells.ts';
+import { facing } from '../src/sim/player.ts';
+import { SPAN, UNDER_BAND, WETS } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
 
 /**
@@ -14,8 +14,8 @@ import { landed } from './shoot.ts';
 it('keeps a flooded tunnel drawn past the window', async () => {
   const shot = await landed(Number(process.env.W ?? 1280), Number(process.env.H ?? 720));
   try {
-    const { loam } = shot;
-    const { player, blocks, terrain } = loam;
+    const { scene } = shot;
+    const { player, blocks, terrain } = scene;
     const label = process.env.LABEL ?? 'cave';
     const [dx, , dz] = facing(player.yaw, 0);
     const [x0, , z0] = player.position;
@@ -43,15 +43,15 @@ it('keeps a flooded tunnel drawn past the window', async () => {
     for (let t = 0; t < 120; t++) {
       for (let b = -2; b <= 2; b++) {
         const [px, pz] = cellAt(t, b);
-        for (let y = SEA - 2; y < SEA + 2; y++) loam.put(px, y, pz, Kind.air);
+        for (let y = SEA - 2; y < SEA + 2; y++) scene.put(px, y, pz, Kind.air);
       }
-      if (t >= 44 && t % 8 === 4) loam.put(...(([px, pz]) => [px, SEA + 1, pz] as const)(cellAt(t, 3)), Kind.lamp);
+      if (t >= 44 && t % 8 === 4) scene.put(...(([px, pz]) => [px, SEA + 1, pz] as const)(cellAt(t, 3)), Kind.lamp);
     }
     await shot.run(Number(process.env.FILL ?? 2400));
     const look = async (t: number, frames: number) => {
       const [fx, fz] = cellAt(t, 0);
       player.face(Math.atan2(-ux, -uz), -0.04);
-      loam.day.hour = 12;
+      scene.day.hour = 12;
       for (let n = 0; n < frames; n++) {
         player.position.splice(0, 3, fx + 0.5, SEA + 0.3, fz + 0.5);
         player.velocity.fill(0);
@@ -72,7 +72,7 @@ it('keeps a flooded tunnel drawn past the window', async () => {
       return Array.from({ length: count }, (_, i) => maps[block + 1 + i * 2]!).some((floor) => (floor & UNDER_BAND) !== 0);
     });
     expect(caves.every(Boolean)).toBe(true);
-    expect((await loam.sea.runs()).lost).toBe(0);
+    expect((await scene.sea.runs()).lost).toBe(0);
   } finally {
     shot.destroy();
   }

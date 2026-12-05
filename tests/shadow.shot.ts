@@ -1,13 +1,13 @@
 import { writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { SPAWN, type Loam } from '../src/scene.ts';
+import { SPAWN, type Scene } from '../src/app/scene.ts';
 import { outputPath, changeOf, flickerShare, marked, savePng, stage } from './shoot.ts';
 
 const [WIDTH, HEIGHT] = [1280, 720];
 /** Frames each measure steps through. */
 const STEPS = 24;
 
-type Ray = Parameters<Loam['view']['ray']>[2];
+type Ray = Parameters<Scene['view']['ray']>[2];
 
 /**
  * The shadow measure, at golden hour above the start where long shadows lie near and far, with
@@ -18,17 +18,17 @@ type Ray = Parameters<Loam['view']['ray']>[2];
 it('measures shadow pop and shimmer', async () => {
   const notes: string[] = [];
   const shot = await stage(WIDTH, HEIGHT, { smooth: false });
-  const { loam } = shot;
-  const { player, blocks, view } = loam;
+  const { scene } = shot;
+  const { player, blocks, view } = scene;
   const [x, z] = [Math.floor(SPAWN.position[0]), Math.floor(SPAWN.position[2])];
-  loam.day.hour = 17.3;
+  scene.day.hour = 17.3;
   player.toggleFlying();
   player.face(SPAWN.yaw + 0.6, -0.22);
   for (let n = 0; n < 150 && !(blocks.ready && blocks.ground(x, z) > 0); n++) await shot.run(1);
   await shot.run(1);
   player.position[1] = blocks.ground(x, z) + 9;
   await shot.run(30, 1 / 30);
-  loam.day.hour = 17.3;
+  scene.day.hour = 17.3;
   await shot.run(4, 0);
 
   /**
@@ -84,9 +84,9 @@ it('measures shadow pop and shimmer', async () => {
   shift = () => {};
   // A frame of the day at 60 frames a second: 24 hours in 720 seconds
   await measure('sun', (n) => {
-    loam.day.hour = 17.3 + (n * 24) / 720 / 60;
+    scene.day.hour = 17.3 + (n * 24) / 720 / 60;
   });
-  loam.day.hour = 17.3;
+  scene.day.hour = 17.3;
   await shot.run(4, 0);
   // Each level steps past its threshold and back under the eye
   for (let level = 0; level < 6; level++) {

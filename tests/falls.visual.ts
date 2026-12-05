@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
-import * as falls from '../src/falls.ts';
+import * as falls from '../src/water/falls.ts';
 import { fallsBench } from './bench.ts';
-import { SPAWN } from '../src/scene.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { depthsOf, halvesOf, stage } from './shoot.ts';
 
 const VIEWS = [
@@ -13,14 +13,14 @@ const VIEWS = [
 
 async function benched() {
   const shot = await stage(1280, 720, { upscale: 1, smooth: false, seeded: true });
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  loam.day.hour = 12;
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  scene.day.hour = 12;
   const [sx, , sz] = SPAWN.position;
   player.toggleFlying();
   player.position.splice(0, 3, sx, 120, sz);
   for (let n = 0; n < 300 && !(blocks.ready && blocks.ground(Math.floor(sx), Math.floor(sz)) > 0); n++) await shot.run(1);
-  const bench = fallsBench(blocks, loam.fluid, Math.floor(sx) - 16, Math.floor(sz) - 40);
+  const bench = fallsBench(blocks, scene.fluid, Math.floor(sx) - 16, Math.floor(sz) - 40);
   // The water finds its way down the bench
   for (let n = 0; n < 40; n++) await shot.run(30);
   return { shot, bench };
@@ -28,7 +28,7 @@ async function benched() {
 
 async function capture(save: boolean) {
   const { shot, bench } = await benched();
-  const { root, loam: { player, screen } } = shot;
+  const { root, scene: { player, screen } } = shot;
   const depth = root.unwrap(screen.textures.depth);
   const lit = root.unwrap(screen.textures.lit);
   try {

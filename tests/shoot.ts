@@ -1,4 +1,4 @@
-import { brackenPictures, unpackBracken } from '../src/bracken.ts';
+import { brackenPictures, unpackBracken } from '../src/render/bracken.ts';
 import { frames } from '@typegpu/kit';
 import { offscreenSurface } from '@typegpu/kit/testing';
 import { checkpoints } from './checkpoint.ts';
@@ -9,12 +9,12 @@ import { fileURLToPath } from 'node:url';
 import { PNG } from 'pngjs';
 import { onTestFinished } from 'vitest';
 import type { TgpuRoot } from 'typegpu';
-import { VOLUME } from '../src/cells.ts';
-import { STORAGE_BUFFERS } from '../src/fluid.ts';
-import { createScene, SPAWN, type Loam, type Options } from '../src/scene.ts';
-import { SPAN } from '../src/terrain.ts';
-import { hover, type View } from '../src/views.ts';
-import { settled } from '../src/rows.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import { STORAGE_BUFFERS } from '../src/water/fluid.ts';
+import { createScene, SPAWN, type Scene, type Options } from '../src/app/scene.ts';
+import { SPAN } from '../src/terrain/terrain.ts';
+import { hover, type View } from '../src/app/views.ts';
+import { settled } from '../src/app/rows.ts';
 
 const OUTPUT = fileURLToPath(new URL('../shots/generated/', import.meta.url));
 
@@ -257,16 +257,16 @@ export async function stage(width: number, height: number, options?: Options & {
     ...(process.env.WORLD ? { world: Number(process.env.WORLD) / 100 } : {}),
     ...(process.env.BUDGET ? { budget: Number(process.env.BUDGET) } : {}),
   };
-  const loam: Loam = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions, ...sized });
+  const scene: Scene = await createScene(root, surface, { blocks: (patterns ??= readPatterns()), ...sceneOptions, ...sized });
   // What compiles behind the first frames, compiled before them here, so a shot's frames are the game's once it has
-  if (!early) await settled(loam.rows);
-  const loop = frames.create(root, (frame) => loam.frame(frame));
+  if (!early) await settled(scene.rows);
+  const loop = frames.create(root, (frame) => scene.frame(frame));
   let seconds = 0;
 
   return {
     root,
     surface,
-    loam,
+    scene,
     /** Runs frames `dt` seconds apart, letting the GPU finish each. */
     async run(count: number, dt = 1 / 60) {
       kept?.begin();
@@ -312,7 +312,7 @@ export async function stage(width: number, height: number, options?: Options & {
     destroy() {
       const free = () => {
         loop.destroy();
-        loam.destroy();
+        scene.destroy();
         surface.destroy();
         root.destroy();
       };
@@ -325,14 +325,14 @@ export async function stage(width: number, height: number, options?: Options & {
 /** A stage whose land around the player has reached the CPU, with the player on the land where it starts and the water asleep. */
 export async function landed(width: number, height: number, options?: Parameters<typeof stage>[2]) {
   const shot = await stage(width, height, options);
-  const { blocks, terrain } = shot.loam;
+  const { blocks, terrain } = shot.scene;
   // The volume holds the middle of level 0's map, which follows the player
   const held = () => {
     const [x, z] = [terrain.origins[0]!.x + (SPAN - VOLUME) / 2, terrain.origins[0]!.y + (SPAN - VOLUME) / 2];
     return blocks.ready && blocks.holds(x, z) && blocks.holds(x + VOLUME - 1, z + VOLUME - 1);
   };
   for (let n = 0; n < 40 && !held(); n++) await shot.run(1);
-  for (let n = 0; n < 300 && shot.loam.fluid.pooled.awake > 0; n++) await shot.run(1);
+  for (let n = 0; n < 300 && shot.scene.fluid.pooled.awake > 0; n++) await shot.run(1);
   await shot.run(2);
   return shot;
 }
@@ -345,7 +345,7 @@ export const OPEN_SEA = [-2756, -5729] as const;
 
 /** Flies the player `lift` over the ground at `x, z` and waits for the window there to settle. */
 export async function moveTo(shot: Awaited<ReturnType<typeof stage>>, [x, z]: readonly [number, number], lift: number) {
-  const { blocks, fluid, player, terrain } = shot.loam;
+  const { blocks, fluid, player, terrain } = shot.scene;
   if (!player.flying) player.toggleFlying();
   player.velocity.fill(0);
   player.position.splice(0, 3, x + 0.5, 120, z + 0.5);
@@ -357,9 +357,9 @@ export async function moveTo(shot: Awaited<ReturnType<typeof stage>>, [x, z]: re
 
 /** Stands the player where `view` says, runs its `before` and lets the picture settle. */
 export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View) {
-  const { loam } = shot;
-  const { player, blocks } = loam;
-  loam.day.hour = view.hour;
+  const { scene } = shot;
+  const { player, blocks } = scene;
+  scene.day.hour = view.hour;
   const [x, z] = (view.at ?? [SPAWN.position[0], SPAWN.position[2]]).map(Math.floor) as [number, number];
   if (!player.flying) player.toggleFlying();
   // A path that moved the player leaves its velocity, which would carry the eye off the view
@@ -371,9 +371,9 @@ export async function place(shot: Awaited<ReturnType<typeof stage>>, view: View)
   await shot.run(1);
   const ground = blocks.ground(x, z);
   hover(player, ground, view.height === undefined ? (view.lift ?? 0) : Math.max(2, view.height - ground));
-  view.before?.(loam, x, ground - 1, z);
+  view.before?.(scene, x, ground - 1, z);
   await shot.run(Math.round((view.wait ?? 0.2) * 30), 1 / 30);
-  loam.settle();
+  scene.settle();
   await shot.run(40, 1 / 60);
   // Particles near the eye, such as the rush of a wisp caught on arrival, die out before the
   // picture, the eye held where it stands

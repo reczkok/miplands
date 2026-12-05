@@ -2,12 +2,12 @@ import { frames } from '@typegpu/kit';
 import { recordingRoot } from '@typegpu/kit/testing';
 import { d } from 'typegpu';
 import { expect, it } from 'vitest';
-import * as brushesOf from '../src/brushes.ts';
-import { cross, historyOf, planeOf, sunk, type Tick } from '../src/brushes.ts';
-import { BEDROCK, Kind } from '../src/cells.ts';
-import * as padOf from '../src/level.ts';
-import { aimAlong } from '../src/player.ts';
-import { LEAVE, sphere } from '../src/rules.ts';
+import * as brushesOf from '../src/tools/brushes.ts';
+import { cross, historyOf, planeOf, sunk, type Tick } from '../src/tools/brushes.ts';
+import { BEDROCK, Kind } from '../src/world/cells.ts';
+import * as padOf from '../src/tools/level.ts';
+import { aimAlong } from '../src/sim/player.ts';
+import { LEAVE, sphere } from '../src/world/rules.ts';
 import { landOf, PLAYER, worldBlocks } from './brushworld.ts';
 
 it('leaves the bedrock to the rules, as the stamps do', () => {

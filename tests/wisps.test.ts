@@ -1,7 +1,7 @@
 import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
-import { Kind, SEA } from '../src/cells.ts';
-import * as wispsOf from '../src/wisps.ts';
+import { Kind, SEA } from '../src/world/cells.ts';
+import * as wispsOf from '../src/sim/wisps.ts';
 
 it('keeps a caught wisp caught and a spot read near the body where it is, and reads the others again once the maps show a change', () => {
   const { root } = recordingRoot();

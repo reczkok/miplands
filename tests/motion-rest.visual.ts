@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { UPSCALE } from '../src/scene.ts';
-import { VIEWS } from '../src/views.ts';
+import { UPSCALE } from '../src/app/scene.ts';
+import { VIEWS } from '../src/app/views.ts';
 import { restOf, settled } from './fixtures/far-land.ts';
 
 /**

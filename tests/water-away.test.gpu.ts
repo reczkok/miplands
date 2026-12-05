@@ -1,45 +1,17 @@
 import { expect, it, onTestFinished } from 'vitest';
-import { tileKey } from '../src/bricks.ts';
-import { VOLUME } from '../src/cells.ts';
-import { WINDOW_TILES } from '../src/pools.ts';
-import { MARGIN } from '../src/terrain.ts';
+import { tileKey } from '../src/world/bricks.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import { WINDOW_TILES } from '../src/water/pools.ts';
+import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
-
-const wrap = (n: number) => ((n % VOLUME) + VOLUME) % VOLUME;
-
-it('pauses lava in its tile slot, including its flow, across a 512-cell move and return', async () => {
-  const shot = await landed(160, 90);
-  onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  loam.holdAt([4104, 246, -2040]);
-  await shot.run(25);
-  const slot = wrap(-2040) * VOLUME + wrap(4104);
-  const before = await loam.fluid.cells.read();
-  const column = before.columns[slot]!;
-  expect([column.owner.x, column.owner.y]).toEqual([4104, -2040]);
-  column.lava = 1.375;
-  column.melt = 0.75;
-  column.lavaOut.x = 1.25;
-  loam.fluid.cells.write(before);
-  loam.freezeWater();
-
-  loam.holdAt([4616, 246, -2040]);
-  await shot.run(1);
-  expect((await loam.fluid.cells.read()).columns[slot]!.owner.x).toBe(4616);
-  loam.holdAt([4104, 246, -2040]);
-  await shot.run(1);
-  const back = (await loam.fluid.cells.read()).columns[slot]!;
-  expect([back.owner.x, back.owner.y]).toEqual([4104, -2040]);
-  expect([back.lava, back.melt, back.lavaOut.x]).toEqual([column.lava, column.melt, column.lavaOut.x]);
-});
 
 it('keeps a blocked spring after 30 seconds, without spending its requested duration', async () => {
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
-  const { loam } = shot;
-  loam.holdAt([4104, 246, -2040]);
+  const { scene } = shot;
+  scene.holdAt([4104, 246, -2040]);
   await shot.run(25);
-  const { fluid, terrain } = loam;
+  const { fluid, terrain } = scene;
   const origin = terrain.origins[0]!;
   const x = origin.x + MARGIN + VOLUME + 8;
   const z = origin.y + MARGIN + VOLUME / 2 + 8;

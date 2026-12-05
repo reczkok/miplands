@@ -3,8 +3,8 @@ import { landed } from './shoot.ts';
 
 it('reads each copy of the maps at the corners it was copied with, though the levels moved before it came back', async () => {
   const shot = await landed(160, 90);
-  const { loam } = shot;
-  const { player, terrain } = loam;
+  const { scene } = shot;
+  const { player, terrain } = scene;
   player.toggleFlying();
   const [x0, z] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   // The land along a flight east, read standing at stops whose columns level 0 holds wherever the flight puts it
@@ -22,13 +22,13 @@ it('reads each copy of the maps at the corners it was copied with, though the le
 
   // Frames back to back, each a step on: the copies the first frames make come back after the
   // levels have moved on, while later reads wait for room
-  const frame = loam.frame;
-  loam.frame = (each) => {
+  const frame = scene.frame;
+  scene.frame = (each) => {
     player.position[0]! += STEP;
     frame(each);
   };
   await shot.busy(6);
-  loam.frame = frame;
+  scene.frame = frame;
   let checked = 0;
   for (let n = 0; n < 6; n++) {
     await shot.run(1);

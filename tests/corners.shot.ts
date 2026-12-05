@@ -1,6 +1,6 @@
 import { it, vi } from 'vitest';
-import * as falls from '../src/falls.ts';
-import { SPAWN } from '../src/scene.ts';
+import * as falls from '../src/water/falls.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { cornersBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -21,14 +21,14 @@ it('shoots the corners bench', async () => {
   }
   const shot = await stage(1280, 720, { upscale: 1, smooth: false, seeded: true });
   try {
-    const { loam } = shot;
-    const { player, blocks } = loam;
-    loam.day.hour = Number(process.env.HOUR ?? 12);
+    const { scene } = shot;
+    const { player, blocks } = scene;
+    scene.day.hour = Number(process.env.HOUR ?? 12);
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
     for (let n = 0; n < 300 && !(blocks.ready && blocks.ground(Math.floor(sx), Math.floor(sz)) > 0); n++) await shot.run(1);
-    const bench = cornersBench(blocks, loam.fluid, Math.floor(sx) - 22, Math.floor(sz) - 40);
+    const bench = cornersBench(blocks, scene.fluid, Math.floor(sx) - 22, Math.floor(sz) - 40);
     for (let n = 0; n < 40; n++) await shot.run(30);
     const views = Object.entries(bench.views).filter(([name]) => !PICK || PICK.includes(name));
     for (const [name, { at, eye }] of views) {

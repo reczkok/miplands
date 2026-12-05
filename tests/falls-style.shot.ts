@@ -1,9 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { PNG } from 'pngjs';
 import { it, vi } from 'vitest';
-import { VOLUME } from '../src/cells.ts';
-import * as falls from '../src/falls.ts';
-import { SPAWN } from '../src/scene.ts';
+import { VOLUME } from '../src/world/cells.ts';
+import * as falls from '../src/water/falls.ts';
+import { SPAWN } from '../src/app/scene.ts';
 import { fallsStyleBench } from './bench.ts';
 import { stage } from './shoot.ts';
 
@@ -76,10 +76,10 @@ it('shoots the falls style bench', async () => {
       : {}),
   });
   try {
-    const { loam } = shot;
-    const { player, blocks } = loam;
-    loam.freezeHour();
-    loam.day.hour = HOURS.day;
+    const { scene } = shot;
+    const { player, blocks } = scene;
+    scene.freezeHour();
+    scene.day.hour = HOURS.day;
     const [sx, , sz] = SPAWN.position;
     player.toggleFlying();
     player.position.splice(0, 3, sx, 120, sz);
@@ -87,7 +87,7 @@ it('shoots the falls style bench', async () => {
     // The land's trees grow in after the ground arrives; the bench clears them once they stand
     player.position.splice(0, 3, Math.floor(sx) - 40, 120, Math.floor(sz) - 30);
     await shot.run(240);
-    const bench = fallsStyleBench(blocks, loam.fluid, Math.floor(sx) - 70, Math.floor(sz) - 44);
+    const bench = fallsStyleBench(blocks, scene.fluid, Math.floor(sx) - 70, Math.floor(sz) - 44);
     const stand = (pose: keyof typeof POSES) => {
       const eye = bench.at(...(POSES[pose].eye as [number, number, number]));
       const at = bench.at(...(POSES[pose].at as [number, number, number]));
@@ -102,9 +102,9 @@ it('shoots the falls style bench', async () => {
       await shot.run(30);
     }
     const dump = async (name: string, line: (column: (dx: number, dz: number) => void) => void) => {
-      const { columns } = await loam.fluid.cells.read();
-      const spent = await loam.fluid.energies.read();
-      const foam = await loam.fluid.foams.read();
+      const { columns } = await scene.fluid.cells.read();
+      const spent = await scene.fluid.energies.read();
+      const foam = await scene.fluid.foams.read();
       const lines = ['x z ground water sent spent foam'];
       const column = (dx: number, dz: number) => {
         const [cx, , cz] = bench.at(dx, 0, dz + 0.5).map(Math.floor) as [number, number, number];
@@ -134,7 +134,7 @@ it('shoots the falls style bench', async () => {
         rounds.push(await shot.busy(TIME));
       }
       const label = process.env.NOFALLS === '1' ? 'no falls' : 'falls';
-      timings.push(`${label} ${pose} day: ${rounds.map((ms) => ms.toFixed(2)).join(' ')} ms a frame, ${WIDTH}×${HEIGHT}, ${loam.stats().falls.listed} falls listed`);
+      timings.push(`${label} ${pose} day: ${rounds.map((ms) => ms.toFixed(2)).join(' ')} ms a frame, ${WIDTH}×${HEIGHT}, ${scene.stats().falls.listed} falls listed`);
       writeFileSync(`${OUT}timing${process.env.NOFALLS === '1' ? '-nofalls' : ''}.txt`, `${timings.join('\n')}\n`);
     };
     if (TIME > 0) await time('A');
@@ -143,12 +143,12 @@ it('shoots the falls style bench', async () => {
     let left = (ONLY ?? Object.keys(POSES)).filter((pose) => pose in POSES).length * (WHEN ? 1 : Object.keys(HOURS).length);
     const shoot = async (poses: (keyof typeof POSES)[]) => {
       for (const [when, hour] of Object.entries(HOURS)) {
-        loam.day.hour = hour;
+        scene.day.hour = hour;
         for (const pose of poses) {
           const saved = !(WHEN && WHEN !== when) && !(ONLY && !ONLY.includes(pose));
           if (saved) shot.mark();
           stand(pose);
-          loam.settle();
+          scene.settle();
           for (let n = 0; n < 60; n++) {
             stand(pose);
             await shot.run(1);
@@ -169,7 +169,7 @@ it('shoots the falls style bench', async () => {
     for (const [n, poses] of LATE.entries()) {
       if (ONLY && !ONLY.some((pose) => LATE.slice(n).flat().includes(pose as never))) return;
       [bench.diagonal, bench.intense, bench.river, bench.sunken, bench.terraces][n]!();
-      loam.day.hour = HOURS.day;
+      scene.day.hour = HOURS.day;
       for (let k = 0; k < 50; k++) {
         stand(poses[0]);
         await shot.run(30);

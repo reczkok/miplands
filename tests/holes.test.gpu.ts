@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { mat4 } from 'wgpu-matrix';
-import { VIEWS } from '../src/views.ts';
+import { VIEWS } from '../src/app/views.ts';
 import { depthsOf, place, stage } from './shoot.ts';
 
 type Shot = Awaited<ReturnType<typeof stage>>;
@@ -12,8 +12,8 @@ const view = (name: string) => VIEWS.find((v) => v.name === name)!;
  */
 it('loses no face in any ring over the woods or flying fast over them', async () => {
   const shot = await stage(640, 360);
-  const { loam } = shot;
-  const lost = (name: string) => ({ name, lost: loam.stats().lost });
+  const { scene } = shot;
+  const lost = (name: string) => ({ name, lost: scene.stats().lost });
   const found = [];
   for (const name of ['ridges', 'forest']) {
     await place(shot, view(name));
@@ -22,14 +22,14 @@ it('loses no face in any ring over the woods or flying fast over them', async ()
   }
   // The player's own fast flight, as the perf bench flies it: ten times flight's speed
   await place(shot, { name: 'fast', hour: 17.3, at: [3670, -2894], lift: 30, yaw: 0.85, pitch: -0.15 });
-  loam.player.keys.add('KeyW');
-  loam.player.keys.add('AltLeft');
-  loam.player.setPace(1);
+  scene.player.keys.add('KeyW');
+  scene.player.keys.add('AltLeft');
+  scene.player.setPace(1);
   await shot.run(18);
-  const most = loam.stats().lost.map(() => 0);
+  const most = scene.stats().lost.map(() => 0);
   for (let n = 0; n < 360; n++) {
     await shot.run(1);
-    loam.stats().lost.forEach((count, region) => (most[region] = Math.max(most[region]!, count)));
+    scene.stats().lost.forEach((count, region) => (most[region] = Math.max(most[region]!, count)));
   }
   found.push({ name: 'fast flight', lost: most });
   shot.destroy();
@@ -45,9 +45,9 @@ const NEAR = 1500;
  * a row or a column: cracks through the land, from the depth and the matrices that drew it.
  */
 async function cracksIn(shot: Shot, drawn: { view: Float32Array; projection: Float32Array }) {
-  const { loam, root } = shot;
-  const texture = root.unwrap(loam.screen.textures.depth);
-  const { width, height } = loam.screen.regions.depth;
+  const { scene, root } = shot;
+  const texture = root.unwrap(scene.screen.textures.depth);
+  const { width, height } = scene.screen.regions.depth;
   const depths = await depthsOf(root, texture);
   const inverse = mat4.inverse(mat4.multiply(drawn.projection, drawn.view));
   const eye = mat4.inverse(drawn.view);
@@ -85,10 +85,10 @@ async function cracksIn(shot: Shot, drawn: { view: Float32Array; projection: Flo
  */
 it('draws the far forests’ steps whole', async () => {
   const shot = await stage(WIDTH, HEIGHT);
-  const { loam } = shot;
+  const { scene } = shot;
   let drawn = { view: mat4.identity() as Float32Array, projection: mat4.identity() as Float32Array };
-  const write = loam.view.write.bind(loam.view);
-  loam.view.write = (v, p) => {
+  const write = scene.view.write.bind(scene.view);
+  scene.view.write = (v, p) => {
     drawn = { view: mat4.clone(v) as Float32Array, projection: mat4.clone(p) as Float32Array };
     write(v, p);
   };

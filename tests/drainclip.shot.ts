@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
 import { it } from 'vitest';
-import type { Tick } from '../src/brushes.ts';
-import { Kind } from '../src/cells.ts';
+import type { Tick } from '../src/tools/brushes.ts';
+import { Kind } from '../src/world/cells.ts';
 import { lakeNear } from './lake.ts';
 import { outputPath, stage } from './shoot.ts';
 
@@ -43,12 +43,12 @@ it('films a lake draining', async () => {
   rmSync(outputPath(dir), { recursive: true, force: true });
   mkdirSync(outputPath(`${dir}/frames`), { recursive: true });
   const shot = await stage(WIDTH, HEIGHT, { seeded: false, smooth: process.env.SMOOTH !== '0' });
-  const { loam } = shot;
-  const { player, blocks, fluid, terrain } = loam;
+  const { scene } = shot;
+  const { player, blocks, fluid, terrain } = scene;
   if (!player.flying) player.toggleFlying();
-  loam.day.hour = 11;
-  loam.freezeHour();
-  if (TINT) loam.toggleLevels();
+  scene.day.hour = 11;
+  scene.freezeHour();
+  if (TINT) scene.toggleLevels();
   const hold = () => {
     const [dx, dy, dz] = [LOOK[0]! - EYE[0]!, LOOK[1]! - EYE[1]!, LOOK[2]! - EYE[2]!];
     player.velocity.fill(0);
@@ -86,8 +86,8 @@ it('films a lake draining', async () => {
   const tick: Tick = { brush: 'sphere', target: { x: AT[0], y: AT[1], z: AT[2], nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
   if (POUR.length) fluid.pour(AT[0] + 0.5, AT[2] + 0.5, { water: POUR[0]!, seconds: POUR[1]!, reach: POUR[2]! });
   else {
-    loam.brushes.apply(tick);
-    loam.brushes.lift();
+    scene.brushes.apply(tick);
+    scene.brushes.lift();
   }
   const step = Math.max(Math.round(EVERY * 60), 1);
   const stills = new Set(STILLS.map((s) => Math.round((s * 60) / step)));
