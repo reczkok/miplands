@@ -87,7 +87,6 @@ it('spreads a pour the same in the same seconds at every Water setting', async (
     }
   }
 
-  const lines: string[] = [];
   for (const kind of kinds) {
     for (const [s, seconds] of SECONDS.entries()) {
       const base = found.get(`${kind} 1`)![s]!.profile;
@@ -96,7 +95,6 @@ it('spreads a pour the same in the same seconds at every Water setting', async (
         const profile = found.get(`${kind} ${speed}`)![s]!.profile;
         const shape = shapeOf(profile);
         const apart = profile.reduce((sum, amount, i) => sum + Math.abs(amount - base[i]!), 0) / Math.max(one.total, 1e-9);
-        lines.push(`${kind} ${seconds}s ${speed}×: total ${shape.total.toFixed(2)} middle ${shape.middle.toFixed(2)} front ${shape.front} apart ${(apart * 100).toFixed(1)}%`);
         expect.soft(Math.abs(shape.total - one.total), `${kind} ${seconds}s ${speed}× total`).toBeLessThan(0.02 * one.total + 0.01);
         expect.soft(Math.abs(shape.middle - one.middle), `${kind} ${seconds}s ${speed}× middle`).toBeLessThan(0.5);
         expect.soft(Math.abs(shape.front - one.front), `${kind} ${seconds}s ${speed}× front`).toBeLessThanOrEqual(1);
@@ -104,6 +102,5 @@ it('spreads a pour the same in the same seconds at every Water setting', async (
       }
     }
   }
-  console.log(lines.join('\n'));
   shot.destroy();
 }, 300_000);

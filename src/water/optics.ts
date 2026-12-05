@@ -1,6 +1,7 @@
 import { bindings, cameras, environment, materials, shading } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuBuffer, type TgpuUniform, type UniformFlag } from 'typegpu';
+import { PHONE } from '../app/reach.ts';
 import { FADE, FADING, HANDOVER, keptOf, type Shown } from '../render/faces.ts';
 import type { Weather } from '../render/sheet.ts';
 import { levelReach, octaveOf, type Terrain } from '../terrain/terrain.ts';
@@ -30,17 +31,20 @@ const CHURNED = 0.35;
 const CARRIES = 1.2;
 /** Water churned this hard, by water falling into it, is white with foam. */
 const CHURNING = [0.3, 2.5] as const;
-// Wider steps extend the reflection's reach but flicker more as the eye turns.
-const STEPS = 12;
+// Wider steps extend the reflection's reach but flicker more as the eye turns. A phone takes
+// fewer, wider steps to the same reach, about 348 cells, and halves the last one once more
+const STEPS = PHONE ? 8 : 12;
 const FIRST = 1;
-const GROWTH = 1.55;
+const GROWTH = PHONE ? 2.105 : 1.55;
+const HALVES = PHONE ? 5 : 4;
+const REFINED = 2 / (1 << HALVES);
 /** By night, the share of the sea's roughness and of the moon's light its glint off the sea keeps. */
 const MOON_GLINT = { sharper: 0.45, light: 0.05 } as const;
 /**
  * The mirror traces the land only this near, fading over the span: further off a step of the
  * depth buffer spans cells, so whether a ray finds a shore would change with every small move.
  */
-const TRACED = [600, 1200] as const;
+const TRACED = PHONE ? ([400, 800] as const) : ([600, 1200] as const);
 /**
  * From how far to how far from the eye the land the sea mirrors sees the ripples softened, as the
  * clouds do: nearer, a ripple spans many pixels and bends what it mirrors; further, neighbouring
@@ -123,37 +127,58 @@ export function create(
 
   /**
    * The land a reflected ray meets on the screen, and how surely: it steps over the land's depth
-   * and halves its last step four times where it passes behind something drawn.
+   * and halves its last step `HALVES` times where it passes behind something drawn. A point along the
+   * ray lies on the screen, and ahead of the eye, as its start does plus its distance's share of
+   * the direction's.
    */
   const traced = (from: d.v3f, direction: d.v3f) => {
     'use gpu';
     const view = cameras.current.$;
     const forward = cameras.forwardOf(view);
     const size = shown.$.drawn;
+    const clipFrom = view.viewProjection * d.vec4f(from, 1);
+    const clipAlong = view.viewProjection * d.vec4f(direction, 0);
+    const aheadFrom = std.dot(from - view.position, forward);
+    const aheadAlong = std.dot(direction, forward);
+    // A real crossing's overshoot grows with how far this step moved forward, not twice an
+    // arbitrarily wide step, so large phone steps cannot accept foreground objects in front of the
+    // water
+    const stepAhead = std.max(aheadAlong, 0.5);
     let near = d.f32(0);
     let far = d.f32(FIRST);
     let step = d.f32(FIRST);
     for (let n = 0; n < STEPS; n++) {
-      const clip = view.viewProjection * d.vec4f(from + direction * far, 1);
+      const clip = clipFrom + clipAlong * far;
       const screen = clip.xy / clip.w;
       if (clip.w <= 0 || std.max(std.abs(screen.x), std.abs(screen.y)) > 1) return d.vec4f();
       const pixel = d.vec2i((d.vec2f(screen.x, -screen.y) * 0.5 + 0.5) * size);
       const held = std.textureLoad(scenery.$.depth, pixel, 0);
-      const behind = std.dot(from + direction * far - view.position, forward) - cameras.distanceOf(view, held);
-      if (held !== cameras.farDepth() && behind > 0 && behind < step * 2 + 0.5) {
-        for (let half = 0; half < 4; half++) {
-          const middle = (near + far) * 0.5;
-          const at = view.viewProjection * d.vec4f(from + direction * middle, 1);
+      const behind = aheadFrom + aheadAlong * far - cameras.distanceOf(view, held);
+      if (held !== cameras.farDepth() && behind > 0 && behind < step * stepAhead + std.min(step, 4) + 0.5) {
+        let hitNear = d.f32(near);
+        let hitFar = d.f32(far);
+        let hitBehind = d.f32(behind);
+        for (let half = 0; half < HALVES; half++) {
+          const middle = (hitNear + hitFar) * 0.5;
+          const at = clipFrom + clipAlong * middle;
           const there = d.vec2i((d.vec2f(at.x, -at.y) / at.w * 0.5 + 0.5) * size);
-          const past = std.dot(from + direction * middle - view.position, forward) - cameras.distanceOf(view, std.textureLoad(scenery.$.depth, there, 0));
-          if (past > 0) far = middle;
-          else near = middle;
+          const sample = std.textureLoad(scenery.$.depth, there, 0);
+          const past = aheadFrom + aheadAlong * middle - cameras.distanceOf(view, sample);
+          if (sample !== cameras.farDepth() && past > 0) {
+            hitFar = middle;
+            hitBehind = past;
+          } else {
+            hitNear = middle;
+          }
         }
-        const hit = view.viewProjection * d.vec4f(from + direction * far, 1);
-        const found = d.vec2f(hit.x, -hit.y) / hit.w;
-        // Hits fade near the screen's edge, where the ray would soon leave what was drawn
-        const edge = std.saturate((1 - std.max(std.abs(found.x), std.abs(found.y))) * 6);
-        return d.vec4f(std.textureLoad(scenery.$.land, d.vec2i((found * 0.5 + 0.5) * size), 0).xyz, edge);
+        // Reject foreground occluders that stay far in front of the ray even after halving
+        if (hitBehind < step * REFINED + std.min(hitFar * 0.35, 5) + 0.5) {
+          const hit = clipFrom + clipAlong * hitFar;
+          const found = d.vec2f(hit.x, -hit.y) / hit.w;
+          // Hits fade near the screen's edge, where the ray would soon leave what was drawn
+          const edge = std.saturate((1 - std.max(std.abs(found.x), std.abs(found.y))) * 6);
+          return d.vec4f(std.textureLoad(scenery.$.land, d.vec2i((found * 0.5 + 0.5) * size), 0).xyz, edge);
+        }
       }
       near = far;
       step *= GROWTH;
@@ -233,6 +258,8 @@ export function create(
   const above = (ray: ReturnType<typeof cameras.rayOf>, frag: d.v2f, depth: number, landed: d.v4f, reach: number, wave: ReturnType<typeof waveOf>) => {
     'use gpu';
     const land = landed.xyz;
+    // A ray that does not fall meets no far lake, so whether it meets water needs not the levels the land was drawn from
+    if (plane.missesAt(ray, depth, reach, wave)) return Over({ color: land, covered: 0 });
     const down = -ray.direction.y;
     let drew = d.vec2i(-1);
     if (depth > 0) {
@@ -247,8 +274,12 @@ export function create(
     const at = ray.origin + ray.direction * distance;
     // The bed under the water, how far the nearest shore lies, the surface's own tilt and how fast it runs
     let bed = wave.deep;
-    const served = std.select(std.select(servedAt(at), std.select(met.shows.y, met.shows.x, wetOf(waterWordAt(met.shows.x, at.xz))), depth > 0), met.crossed, met.plane);
-    const under = plane.shoreAt(at, met.exact, served, std.select(d.f32(-1e9), met.flat, met.plane && met.reaching));
+    // A far lake's own bed and shore stand in for the shore's, whose land the plane alone reads
+    let under = d.vec2f();
+    if (!met.lake || (met.plane && met.reaching)) {
+      const served = std.select(std.select(servedAt(at), std.select(met.shows.y, met.shows.x, wetOf(waterWordAt(met.shows.x, at.xz))), depth > 0), met.crossed, met.plane);
+      under = plane.shoreAt(at, met.exact, served, std.select(d.f32(-1e9), met.flat, met.plane && met.reaching), met.plane);
+    }
     // Beside the sea, land whose blended heights stand over the surface stands in front of it
     if (met.plane && met.reaching && under.x >= met.flat) return Over({ color: land, covered: 0 });
     let ashore = under.y;
@@ -275,10 +306,16 @@ export function create(
     // Ripples flatten with distance before they turn finer than a pixel
     const calm = 1 / (1 + distance * 0.03);
     const fine = std.saturate((70 - distance) / 25);
-    // Still water ripples where the wind drifts them, running water where it runs
+    // Still water ripples where the wind drifts them, running water where it runs; water running
+    // at full speed carries its ripples alone
     const running = std.smoothstep(0.2, 1, swift);
-    let ripples = slopeAt(at.xz, time.$, fine * (1 - running));
-    let broken = perlin2d.sample(at.xz * 0.9 + time.$ * 0.2) * 0.5 + 0.5;
+    let ripples = d.vec2f();
+    let broken = d.f32(0);
+    if (running < 1) {
+      ripples = slopeAt(at.xz, time.$, fine * (1 - running));
+      // Only foam breaks: the rim, laps and fronts within 1.8 cells of the shore, and churned water
+      if (ashore < 1.8 || churn > CHURNING[0]) broken = perlin2d.sample(at.xz * 0.9 + time.$ * 0.2) * 0.5 + 0.5;
+    }
     if (running > 0) {
       const carried = carriedAt(at.xz, drift, time.$);
       ripples = std.mix(ripples, carried, running);

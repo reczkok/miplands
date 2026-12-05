@@ -193,7 +193,7 @@ export function create(root: TgpuRoot, terrain: Terrain) {
     cornerOf, slotOf, within, mapped, inTile, laneAt, acrossOf, tileOf, poolOf, landGroundAt, ringAt, restAt, writeDepth,
     unbacked, readySlice, threadOf, liveFace, hasBed, groupHasBed, farColumnIn, farColumnOf,
     destroy() {
-      for (const made of [cells, shelfDraws, pours, depths, farFlows, activities, ringSeas]) made.destroy();
+      for (const made of [cells, shelfDraws, pours, depths, farFlows, activities, ringSeas, far.buffer]) made.destroy();
     },
   };
 }

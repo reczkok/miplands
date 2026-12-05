@@ -114,27 +114,29 @@ export const composite = passes.drawing({
   draw: (pass) => pass.draw(3),
 });
 
-/** The farthest puff the sort orders, in cells, keyed in 2^24 steps. */
-const FARTHEST = 16000;
+/** The farthest puff the sort orders, in cells, keyed in 2^16 steps. */
+const FARTHEST = 4096;
 const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1, 1)]);
 /** Off the screen, where a slot with no puff puts its corners. */
 const NOWHERE = d.vec4f(0, 0, 2, 1);
-const Corner = d.struct({ position: d.vec4f, local: d.vec2f, distance: d.f32, reach: d.f32, slot: d.u32 });
+/** A puff's corner: `color` is the whole puff's, worked out once at its corners rather than at every pixel. */
+const Corner = d.struct({ position: d.vec4f, local: d.vec2f, distance: d.f32, reach: d.f32, color: d.vec4f });
 
 /**
  * Draws the puffs of a particle system far to near, soft against what lies behind them. The kit's
  * particles draw in the order their slots fill, so the dust of bursts that overlap would pop in
  * front of one another as the eye moves; `record` sorts every slot by its distance each frame.
- * `shade` colours a puff premultiplied, as the system's own shade does.
+ * `tint` colours a whole puff premultiplied, as at its middle, once at each corner: every pixel
+ * only fades it towards the puff's edge, as `particles.softDisc` does.
  */
-export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: particles.Particles, shade: (particle: particles.Particle, local: d.v2f) => d.v4f) {
+export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: particles.Particles, tint: (particle: particles.Particle) => d.v4f) {
   const capacity = system.capacity;
   const keys = root.createBuffer(d.arrayOf(d.f32, capacity)).$usage('storage');
   const order = root.createBuffer(d.arrayOf(d.u32, capacity)).$usage('storage');
   const keyed = keys.as('mutable');
   const ordering = order.as('mutable');
   const ordered = order.as('readonly');
-  const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 24 });
+  const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 16 });
   /** The slot's puff where the drawing places it this frame. */
   const puffAt = (slot: number) => {
     'use gpu';
@@ -164,7 +166,7 @@ export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: parti
         const slot = ordered.$[instanceIndex];
         const corner = CORNERS.$[vertexIndex];
         if (!system.alive(slot)) {
-          return Corner({ position: NOWHERE, local: corner, distance: 0, reach: 1, slot });
+          return Corner({ position: NOWHERE, local: corner, distance: 0, reach: 1, color: d.vec4f() });
         }
         const puff = puffAt(slot);
         const world = particles.facing(puff, corner);
@@ -174,19 +176,25 @@ export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: parti
           local: corner,
           distance: std.dot(world - camera.position, cameras.forwardOf(camera)),
           reach: reachOf(puff.size),
-          slot,
+          color: tint(puff),
         });
       },
       pixelOf: (corner: d.Infer<typeof Corner>) => {
         'use gpu';
+        // Past its round edge a puff shows nothing, so the corners of its card read no depth
+        const across = std.dot(corner.local, corner.local);
+        if (across >= 1) {
+          std.discard();
+        }
         const soft = softAt(corner.position.xy, corner.distance, corner.reach);
         if (soft <= 0) {
           std.discard();
         }
-        return Seen({ color: shade(puffAt(corner.slot), corner.local) * soft });
+        const edge = 1 - std.sqrt(across);
+        return Seen({ color: corner.color * (edge * edge * soft) });
       },
       color: passes.shaded,
-      flat: ['reach', 'slot'],
+      flat: ['reach', 'color'],
       blend: pipelines.blend.over,
       primitive: { topology: 'triangle-strip' },
       inject: () => system.inject(),

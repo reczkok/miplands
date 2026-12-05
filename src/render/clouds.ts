@@ -1,16 +1,16 @@
-import { exposure, shading, type Frame } from '@typegpu/kit';
-import { d, std, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
+import { exposure, shading, type Frame, type Inject } from '@typegpu/kit';
+import { d, std, tgpu, type TgpuBuffer, type TgpuComputePipeline, type TgpuRoot, type UniformFlag } from 'typegpu';
 import type { Boxes } from './boxes.ts';
 import * as bakesOf from './clouds/bakes.ts';
 import * as farOf from './clouds/far.ts';
-import { CUBE, FAR_N, FAR_SNAP, FAR_STRAY, Field, N, SNAP, STRAY, WIND, windowFor, type Window } from './clouds/field.ts';
-import { EYE_STEPS, highInHeap, lightWith, marchOf, SIGMA } from './clouds/light.ts';
+import { BASE_Y, CUBE, FAR_N, FAR_SNAP, FAR_STRAY, Field, N, SNAP, STRAY, WIND, windowFor, type Window } from './clouds/field.ts';
+import { EYE_STEPS, FAR_EYE_STEPS, heapFloorAt, highOver, lightWith, marchOf, SIGMA } from './clouds/light.ts';
 import * as listedOf from './clouds/listed.ts';
 import * as nearOf from './clouds/near.ts';
 import type { Banks, Weather } from './sheet.ts';
 
 export { BASE_Y, CUBE } from './clouds/field.ts';
-export { lightWith, marchOf } from './clouds/light.ts';
+export { groundUnderCloud, lightWith, marchOf, skyOverCloud } from './clouds/light.ts';
 
 /**
  * Low heaped cloud over the land: a field of 16-cell cubes around the eye, grown on the GPU from
@@ -58,13 +58,50 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   const far = farOf.create(root, field, [rooms.fine, rooms.coarse]);
   const bakes = bakesOf.create(root, field, held, { densityAt: near.densityAt, farDensityAt: far.densityAt, wrapped: near.wrapped, findEye: near.findEye });
 
-  /** The sun's colour on the banks, which see it set after the land. */
+  /** The sun's colour on the banks, which see it set after the land, and the sky's light over and under them, found where the sky is baked. */
   const heapSun = () => {
     'use gpu';
     return d.vec3f(held.$.heapSun);
   };
-  const nearLight = lightWith(near.densityAt, bakes.sunDepthAt, marchOf(EYE_STEPS, near.densityAt), highInHeap, heapSun);
-  const farLight = lightWith(far.densityAt, bakes.farSunDepthAt, marchOf(EYE_STEPS, far.densityAt), highInHeap, heapSun);
+  const skyOf = () => {
+    'use gpu';
+    return d.vec3f(held.$.heapSky);
+  };
+  const groundOf = () => {
+    'use gpu';
+    return d.vec3f(held.$.heapGround);
+  };
+  /** How high in its heap a point of the box being shaded stands, from the floor its list gave. */
+  const highOf = (at: d.v3f) => {
+    'use gpu';
+    return highOver(at, listedOf.heap.$.x);
+  };
+  /** A far column's cloud at a height over its floor, from 0 to 1, its top blended over a few cells as the far levels' density blends it. */
+  const underTop = (layer: number) => {
+    'use gpu';
+    const top = (listedOf.heap.$.y - BASE_Y) / CUBE;
+    return 1 - std.smoothstep(top - 0.375, top + 0.375, layer);
+  };
+  /**
+   * The far levels' cloud round a point, from its columns and its own column's floor and top rather
+   * than six samples: what the cloud is lit from 2 km out and further.
+   */
+  const farAround = (at: d.v3f, _normal: d.v3f) => {
+    'use gpu';
+    const layer = (at.y - BASE_Y) / CUBE;
+    const floor = (listedOf.heap.$.x - BASE_Y) / CUBE;
+    const under = std.smoothstep(floor - 0.375, floor + 0.375, layer - 0.8);
+    return far.fillAt(at) + underTop(layer + 0.8) + under;
+  };
+  /** The far levels' cloud over a point, from its own column's top: half of it on a side face, which lies between the column and the air. */
+  const farOver = (at: d.v3f, normal: d.v3f) => {
+    'use gpu';
+    const layer = (at.y - BASE_Y) / CUBE;
+    const share = std.select(d.f32(0.5), d.f32(1), std.abs(normal.y) > 0.5);
+    return (underTop(layer + 1.2) + underTop(layer + 2.6) + underTop(layer + 4.5)) * share;
+  };
+  const nearLight = lightWith(near.densityAt, bakes.sunDepthAt, marchOf(EYE_STEPS, near.densityAt), highOf, heapSun, { skyOf, groundOf });
+  const farLight = lightWith(far.densityAt, bakes.farSunDepthAt, marchOf(FAR_EYE_STEPS, far.densityAt), highOf, heapSun, { skyOf, groundOf, aroundOf: farAround, overOf: farOver });
   /** A light under the air between it and the eye. */
   const hazed = (lit: d.v3f, point: shading.Point) => {
     'use gpu';
@@ -73,17 +110,18 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   };
   /**
    * The cloud's light inside it at the eye, before exposure: at its faces as they are lit, greying
-   * and darkening as the eye goes deeper.
+   * and darkening as the eye goes deeper. A kernel finds it once a frame, for `veil` and the cubes'
+   * walls to read.
    */
+  const inside = root.createBuffer(d.vec4f).$usage('storage');
+  const insideOut = inside.as('mutable');
+  const insideIn = inside.as('readonly');
   const insideLight = () => {
     'use gpu';
-    // The cubes' own light at the eye, on a side face seen across the sun
-    const sun = shading.towardsSun();
-    const across = std.normalize(d.vec3f(sun.z, 0, -sun.x) + d.vec3f(1e-4, 0, 0));
-    const deeper = std.smoothstep(0, nearOf.VEIL_DEEP, near.deep());
-    const inside = nearLight(field.$.eye, across, across) * std.mix(1, VEIL_DIM, deeper);
-    return std.mix(inside, d.vec3f(std.dot(inside, LUMA)), VEIL_GREY * deeper);
+    return insideIn.$.xyz;
   };
+  /** The kernel that lights the inside, once `light` is given the scene's light. */
+  let lightsInside: TgpuComputePipeline | undefined;
   const shade = (point: shading.Point) => {
     'use gpu';
     const at = point.position - field.$.drift;
@@ -104,9 +142,9 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
     return hazed(farLight(point.position - field.$.drift, point.normal, point.view), point);
   };
   const cubes = listedOf.create(root, boxes, { label: 'cloud cubes', most: rooms.cubes, ...near.drawn, shade });
-  const fine = listedOf.create(root, boxes, { label: 'fine clouds', most: rooms.fine, ...far.fine, shade: farShade });
-  const coarse = listedOf.create(root, boxes, { label: 'coarse clouds', most: rooms.coarse, ...far.coarse, shade: farShade });
-  const lists = [cubes, fine, coarse] as const;
+  // Both far levels in one list, the fine level's entries first, so one pipeline shades them
+  const columns = listedOf.create(root, boxes, { label: 'far clouds', most: rooms.fine + rooms.coarse, ...far.columns, shade: farShade });
+  const lists = [cubes, columns] as const;
 
   /**
    * Veils the exposed picture with the cloud's light inside it while the eye is in a cube,
@@ -124,8 +162,28 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
   let drift: readonly [number, number] = [0, 0];
 
   return {
+    /**
+     * Makes the kernel that lights the cloud round the eye once a frame, filled by `inject`, the
+     * scene's light: made after the clouds, as it reads their shadow. Call it once, before the
+     * clouds compile; until then `veil` and the cubes' walls read no light.
+     */
+    light(inject: Inject) {
+      lightsInside ??= root.pipe(inject).createComputePipeline({
+        compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+          'use gpu';
+          // The cubes' own light at the eye, on a side face seen across the sun, in the heap over its column
+          const eye = field.$.eye;
+          listedOf.heap.$ = d.vec2f(heapFloorAt(std.floor(eye.xz / CUBE)), 0);
+          const sun = shading.towardsSun();
+          const across = std.normalize(d.vec3f(sun.z, 0, -sun.x) + d.vec3f(1e-4, 0, 0));
+          const deeper = std.smoothstep(0, nearOf.VEIL_DEEP, near.deep());
+          const lit = nearLight(eye, across, across) * std.mix(1, VEIL_DIM, deeper);
+          insideOut.$ = d.vec4f(std.mix(lit, d.vec3f(std.dot(lit, LUMA)), VEIL_GREY * deeper), 1);
+        }),
+      });
+    },
     /** The cubes near the eye, then the fine and the coarse level's columns past them. */
-    renderers: [cubes.drawing, fine.drawing, coarse.drawing] as const,
+    renderers: [cubes.drawing, columns.drawing] as const,
     shadowAt: bakes.shadowAt,
     veil,
     /** Each column's layers as bits, for tests to look the field over. */
@@ -221,17 +279,22 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         if (scrolls) near.gathered(frame);
         if (fineScrolls || coarseScrolls) far.gathered(frame);
       }
+      for (const list of lists) list.clear(frame.encoder);
       const pass = frame.encoder.beginComputePass();
       bakes.record(pass, plan.split);
+      // After the search for the eye, which the light inside reads
+      lightsInside?.with(pass).dispatchWorkgroups(1);
+      if (scrolls) cubes.size(pass);
+      if (fineScrolls || coarseScrolls) columns.size(pass);
       for (const list of lists) list.cull(pass);
       pass.end();
       near.found(frame);
     },
 
-    initAsync: () => Promise.all([near.initAsync(), far.initAsync(), bakes.initAsync()]).then(() => undefined),
+    initAsync: () => Promise.all([near.initAsync(), far.initAsync(), bakes.initAsync(), lightsInside?.initAsync(), ...lists.map((list) => list.initAsync())]).then(() => undefined),
 
     destroy() {
-      for (const made of [...lists, near, far, bakes]) made.destroy();
+      for (const made of [...lists, near, far, bakes, inside]) made.destroy();
     },
   };
 }

@@ -9,7 +9,8 @@ import { recordIn } from '../src/water/pools.ts';
 import { AWAKE, MARGIN, RESTS, SPAN, WATERS } from '../src/terrain/terrain.ts';
 import { landed, OPEN_SEA } from './shoot.ts';
 
-// The protocol's checks, each naming the section of awake-tiles-protocol.md it guards
+// The awake tiles' protocol: tiles past the window wake for the water reaching them, wait their
+// turn while the awake list is full, and give their slots back as they sleep
 
 type Shot = Awaited<ReturnType<typeof landed>>;
 const AHEAD = facing(SPAWN.yaw, 0);
@@ -97,7 +98,7 @@ function tilesAbout(shot: Shot, count: number) {
   return tiles;
 }
 
-it('§2 §4: gives back the slots of tiles woken over still water, and wakes nothing in a flight over it', async () => {
+it('gives back the slots of tiles woken over still water, and wakes nothing in a flight over it', async () => {
   const shot = await flying();
   const { scene } = shot;
   await standAt(shot, [POND.x - 400, POND.z], 60);
@@ -137,7 +138,7 @@ async function craterFill(back: number) {
   return [fifteen, thirty];
 }
 
-it('§5: fills a crater past the window as the window fills it', async () => {
+it('fills a crater past the window as the window fills it', async () => {
   const beside = await craterFill(46);
   const away = await craterFill(300);
   // The sea runs back in within seconds, from the window as from the tiles past it: within a cell
@@ -203,7 +204,7 @@ async function trench(wall: boolean) {
   return { asleep, sleep: `awake ${quiet.awake} → ${dug.awake}, woken ${dug.woken - quiet.woken}, slept ${dug.slept - quiet.slept}`, over };
 }
 
-it('§3: carries a breach along a trench through sleeping far tiles, and a wall across it stops it', async () => {
+it('carries a breach along a trench through sleeping far tiles, and a wall across it stops it', async () => {
   const open = await trench(false);
   expect(open.asleep, `the dug trench sleeps: ${open.sleep}`).toBe(true);
   expect(Math.min(...open.over), `each trench tile fills: ${open.over.map((w) => w.toFixed(2))}`).toBeGreaterThan(5);
@@ -212,7 +213,7 @@ it('§3: carries a breach along a trench through sleeping far tiles, and a wall 
   expect(Math.max(...walled.over.slice(1).map(Math.abs)), `nothing crosses the wall: ${walled.over.map((w) => w.toFixed(3))}`).toBeLessThan(0.01);
 }, 600_000);
 
-it('§5 §7: serves the waiting tiles nearest first, and a spring left behind while the list is full waits, owing nothing, then delivers its volume even after 30 seconds unserved', async () => {
+it('serves the waiting tiles nearest first, and a spring left behind while the list is full waits, owing nothing, then delivers its volume even after 30 seconds unserved', async () => {
   const shot = await flying();
   const { scene } = shot;
   // A crater on the plain holds the spring's water

@@ -32,13 +32,11 @@ it('keeps a spring pouring while the player is far, and a drain empties the pit'
   scene.player.position.splice(0, 3, ...home);
   await shot.run(60 * 4);
   const back = await waterIn(scene, x, z, x + 8, z + 8);
-  console.log('spring near', near.toFixed(1), 'after 20 s away', back.toFixed(1));
   expect(back - near).toBeGreaterThan(40);
   // Swapped for a drain, the pit drains
   scene.put(x + 4, floor, z + 4, Kind.drain);
   await shot.run(60 * 40);
   const drained = await waterIn(scene, x, z, x + 8, z + 8);
-  console.log('drained to', drained.toFixed(2));
   expect(drained).toBeLessThan(1);
   // Dug up, it is forgotten
   scene.put(x + 4, floor, z + 4, Kind.air);

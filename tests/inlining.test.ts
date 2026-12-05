@@ -13,7 +13,6 @@ const HEAVY = {
   columnAt: 'cell: vec2i, spacing: i32, blast',
   burntOf: 'blast',
   downhillOf: 'trunk',
-  generated: 'cell: vec2i',
 } as const;
 
 /** The library's 2D lattice gradient, which a Perlin sample hashes its corners with. */
@@ -81,46 +80,39 @@ it('calls the generator once in each kernel', async () => {
       .map(([label, code]) => [label, copiesIn(code, HEAVY)] as const)
       .filter(([, counts]) => Object.values(counts).some(Boolean)),
   );
-  const ground = { groundAt: 1, columnAt: 0, burntOf: 0, downhillOf: 0, generated: 0 };
+  const ground = { groundAt: 1, columnAt: 0, burntOf: 0, downhillOf: 0 };
   const column = { ...ground, columnAt: 1, burntOf: 1 };
-  const trees = { ...ground, downhillOf: 1 };
+  // A palm's lean reads the lowland's height beside its trunk, not the ground
+  const trees = { ...ground, groundAt: 0, downhillOf: 1 };
   expect(copies).toEqual({
-    // A trunk's turn reads the ground beside it, apart from the columns
-    derive: { ...column, groundAt: 2, downhillOf: 1, generated: 1 },
-    bed: column,
-    fillTiles: column,
+    // The editor's kernels, derives, beds, lays and surveys, read the columns of the generator's
+    // passes; a derive grows the recipes' trees
+    gen: column,
+    derive: trees,
+    // One kernel fills a level's maps whole or tile by tile
     fillMaps: column,
     prepare: column,
-    lay: column,
-    layRuns: column,
-    // A lake's survey of the generator's columns
-    survey: column,
+    // Open water's ring of points reads the shaped land alone
+    seaRing: ground,
     listTrees: trees,
     listWoods: trees,
     askTrees: trees,
+    // One kernel fills the volume whole or slides it
     fillVolume: trees,
-    scrollVolume: trees,
-    // Open water's ring of points too, as the bed job reads them for an awake tile's sides
-    seaRing: column,
   });
   // Each Perlin sample writes out one lattice gradient, its hashing and its random generator's
   // steps, where `perlin2d.sample` wrote four: a sample more in the ground adds one to each kernel
   const gradients = Object.fromEntries(Object.keys(copies).map((label) => [label, copiesIn(kernels[label] ?? '', GRADIENT).computeJunctionGradient]));
   expect(gradients).toEqual({
-    derive: 321,
-    bed: 216,
-    fillTiles: 223,
-    fillMaps: 223,
-    prepare: 216,
-    lay: 216,
-    layRuns: 216,
-    survey: 216,
-    listTrees: 101,
-    listWoods: 101,
-    askTrees: 101,
-    fillVolume: 101,
-    scrollVolume: 101,
-    seaRing: 216,
+    gen: 152,
+    derive: 18,
+    fillMaps: 159,
+    prepare: 152,
+    seaRing: 101,
+    listTrees: 14,
+    listWoods: 14,
+    askTrees: 14,
+    fillVolume: 14,
   });
   scene.destroy();
   surface.destroy();

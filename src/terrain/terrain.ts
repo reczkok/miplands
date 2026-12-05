@@ -33,7 +33,10 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const { pools, beds, rims, seas, records: recorded } = water;
   const pool = pools.as('mutable');
   const where = root.createUniform(Where);
-  /** The kernels that fill only the moved tiles and slide the volume, which `later` compiles. */
+  /**
+   * Whether the moves fill only the tiles they uncover and slide the volume, which the fills'
+   * kernels do from the load, once `later` has compiled what generates a burn ahead.
+   */
   const tileRow = row('tiles');
   const levels = levelsOf.create(recipes);
   const { origins, kept, redone } = levels;
@@ -258,12 +261,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     // Compiled a few at a time, so a loading screen keeps its frames
     initAsync: () => pipelines.compile([maps.fillMaps, maps.shape, volume.fillVolume, volume.raise, shelter.shelter, ...(editor ? [editor] : [])]),
     /**
-     * Compiles what the first frames do without: the moves that fill only the tiles and slide the
-     * volume, which fill all of them until then, and the editor's laying, with what frees its lists.
+     * Compiles what the first frames do without: generating a burn ahead, which the moves that
+     * fill only the tiles and slide the volume wait for, filling all of them until then, and the
+     * editor's laying, with what frees its lists.
      */
     later: () =>
       Promise.all([
-        tileRow.start(() => pipelines.compile([maps.fillTiles, maps.shapeTiles, volume.scrollVolume, burns.prepare])),
+        tileRow.start(() => pipelines.compile([burns.prepare])),
         editor?.later([maps.release]),
       ]).then(() => undefined),
 

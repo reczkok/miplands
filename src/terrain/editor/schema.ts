@@ -10,6 +10,12 @@ export const SHUT = 0xffffffff;
 export const COLUMNS = SIDE * SIDE;
 /** A tile's cells at level 1, the most a lay job reduces. */
 export const REDUCED = (SIDE / 2) * (SIDE / 2);
+/**
+ * The most columns a pass of the editor's generator gives its kernel, as `gen.ts` writes them into
+ * the pool: as many as the lays ask for, a cell of level 1 for each of a frame's jobs, the most of
+ * any kernel's.
+ */
+export const GENERATED = (1 << 13) * REDUCED;
 
 /**
  * A derived column is a map word, its top and kind, with a bit set where the edits changed it,

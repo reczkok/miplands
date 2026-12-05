@@ -1,13 +1,35 @@
 import { cameras, readback, type Frame } from '@typegpu/kit';
-import { d, std, tgpu, type TgpuComputePass, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { d, std, tgpu, type Configurable, type TgpuComputePass, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { leafy } from '../../world/cells.ts';
 import { Water } from '../../world/land.ts';
 import { HANDLES, levelReach, LEVELS, SPAN, WATERS, type Terrain } from '../../terrain/terrain.ts';
 import { FADE, FADING, HANDOVER, REGIONS, Shown, SLIDING, TURNS } from '../lod.ts';
 import type { Columns } from './columns.ts';
 import type { Corners } from './corners.ts';
-import { CAPTURES, PUSH } from './fades.ts';
-import { CHUNK, CLEAR, CLUSTERS, clusterRegion, FADES, GROUPS, LEAFY, LEAVES, PAGE, POOL_PAGES, RICH, RICHER, STARTS, TILE, TILES, WIDE } from './layout.ts';
+import { CAPTURES } from './fades.ts';
+import {
+  BY_FACE,
+  CHUNK,
+  CLEAR,
+  CLUSTERS,
+  clusterRegion,
+  DRAWS,
+  FADE_BIT,
+  FADES,
+  GROUPS,
+  LEAVES,
+  NO_LEAVES,
+  PAGE,
+  POOL_PAGES,
+  RICH_BIT,
+  RICHER,
+  RICHER_LEAVES,
+  ROW_MASK,
+  STARTS,
+  TILE,
+  TILES,
+  WIDE,
+} from './layout.ts';
 import { axisOf, directionOf, extentOf, faceKindOf, flagged, HUNG, lowOf, PAST, regionOf, towards } from './pack.ts';
 import type { Rings } from './rings.ts';
 
@@ -17,6 +39,21 @@ const SPREAD = 2;
 const PLACE_BITS = 29;
 const PLACE_MASK = (1 << PLACE_BITS) - 1;
 const NOT_LISTED = 0xffffffff;
+if (POOL_PAGES * PAGE > ROW_MASK + 1) throw new Error(`The rings' pool of ${POOL_PAGES * PAGE} faces outgrows a face in view's row bits`);
+/** Each draw's first and last group of the rings' faces in view, as `DRAWS` starts them, whose runs start where the list's word of its first group says. */
+const DRAW_FIRST = tgpu.const(d.arrayOf(d.u32, DRAWS.length), [...DRAWS]);
+const DRAW_LAST = tgpu.const(
+  d.arrayOf(d.u32, DRAWS.length),
+  DRAWS.map((_, draw) => (DRAWS[draw + 1] ?? GROUPS) - 1),
+);
+/** The group a drawing of the rings' faces in view starts at, as its fill sets it. */
+const RING_GROUP = tgpu.accessor(d.u32);
+/**
+ * What the rings' faces in view were last listed for: the eye's view, whether every face was
+ * listed, as the coverage test's `unculled` capture asks, and the regions drawn. A frame that
+ * finds the same, the same runs opened and no ring listed again, keeps the last list.
+ */
+const Watched = d.struct({ viewProjection: d.mat4x4f, position: d.vec3f, unculled: d.u32, drawn: d.u32 });
 /** A ring's face's box: its low corner, how far it reaches along each axis, and its cell. */
 export const Box = d.struct({ low: d.vec3f, extent: d.vec3f, cell: d.f32 });
 
@@ -133,7 +170,8 @@ export function createCull(
   /**
    * The group a ring's face in view draws in: whether any of it lies where its level fades, out
    * towards the coarser level or in from the finer one or the volume, as those faces dither and
-   * the rest keep early depth tests; and whether its corners read stretches or a lake.
+   * the rest keep early depth tests; and, clear of the fades, whether its corners read stretches
+   * or a lake, and whether it is leaves.
    */
   const groupOf = (index: number) => {
     'use gpu';
@@ -143,6 +181,7 @@ export function createCull(
     const reach = reachesOf(box);
     const fadesOut = region < REGIONS - 1 && reach.y > FADE * box.cell;
     const comesIn = std.select(reach.x * 2 < (FADE + FADING) * box.cell, reach.z < HANDOVER[1], region === 1);
+    if (fadesOut || comesIn) return d.u32(FADES);
     // Near stretches or a lake, at its level or the coarser one it slides and turns to, a face's
     // corners read them; a hung face stands on stretches
     const kind = faceKindOf(face.shade);
@@ -154,9 +193,8 @@ export function createCull(
         if (nearRead.$[(d.u32(l) * TILES + d.u32(tile.y)) * TILES + d.u32(tile.x)] !== 0) rich = true;
       }
     }
-    const group = std.select(d.u32(CLEAR), d.u32(FADES), fadesOut || comesIn);
-    if (rich) return group + RICHER;
-    return group + std.select(d.u32(0), d.u32(LEAVES), leafy(kind));
+    if (leafy(kind)) return std.select(d.u32(LEAVES), d.u32(RICHER_LEAVES), rich);
+    return std.select(d.u32(CLEAR), d.u32(RICHER), rich);
   };
   /**
    * Whether any face of a ring's tile `index` may show to the eye: as `listedInView` asks of a
@@ -193,21 +231,21 @@ export function createCull(
    */
   const viewChunks = root.createBuffer(d.arrayOf(d.vec2u, POOL_PAGES)).$usage('storage');
   const viewCount = root.createBuffer(d.atomic(d.u32)).$usage('storage');
-  const viewPlan = root.createBuffer(d.struct({ dispatch: d.vec3u, chunks: d.u32, most: d.u32, counts: d.arrayOf(d.u32, GROUPS) })).$usage('storage', 'indirect');
+  const viewPlan = root.createBuffer(d.struct({ dispatch: d.vec3u, chunks: d.u32, most: d.u32, fresh: d.u32, counts: d.arrayOf(d.u32, GROUPS) })).$usage('storage', 'indirect');
   const viewCounted = readback.create(root, viewPlan, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
   const chunksOut = viewChunks.as('mutable');
   const chunksRead = viewChunks.as('readonly');
   const chunkCount = viewCount.as('mutable');
   const planOut = viewPlan.as('mutable');
   const planRead = viewPlan.as('readonly');
-  /** Each group's indexed draw of its runs. */
-  const viewDraws = root.createBuffer(d.arrayOf(d.u32, GROUPS * 5), Array.from({ length: GROUPS * 5 }, (_, word) => (word % 5 === 0 ? CHUNK * 6 : 0))).$usage('storage', 'indirect');
+  /** Each draw's indexed draw of its runs, as `DRAWS` lists them. */
+  const viewDraws = root.createBuffer(d.arrayOf(d.u32, DRAWS.length * 5), Array.from({ length: DRAWS.length * 5 }, (_, word) => (word % 5 === 0 ? CHUNK * 6 : 0))).$usage('storage', 'indirect');
   const viewRuns = viewDraws.as('mutable');
   /**
    * One list holds every group's faces in view, as a face lists in one group at most: its first
-   * `GROUPS` words where each group starts, then the groups, each rounded up to whole runs.
+   * `GROUPS` words where each group starts, then the groups, each draw's rounded up to whole runs.
    */
-  const viewList = root.createBuffer(d.arrayOf(d.u32, GROUPS + POOL_PAGES * PAGE + GROUPS * CHUNK)).$usage('storage');
+  const viewList = root.createBuffer(d.arrayOf(d.u32, GROUPS + POOL_PAGES * PAGE + DRAWS.length * CHUNK)).$usage('storage');
   const viewSlots = viewList.as('mutable');
   const viewSlotsRead = viewList.as('readonly');
   /** Each of the pool's faces' group and place in it, or `NOT_LISTED`. */
@@ -215,6 +253,9 @@ export function createCull(
   const placesOut = viewPlaces.as('mutable');
   const placesRead = viewPlaces.as('readonly');
   const viewGroups = root.createBuffer(d.arrayOf(d.atomic(d.u32), GROUPS)).$usage('storage');
+  /** What the list was last made for, zero until the first frame, so it lists. */
+  const viewWatch = root.createBuffer(Watched).$usage('storage');
+  const watchOut = viewWatch.as('mutable');
   const groupCounts = viewGroups.as('mutable');
   /** Each group's faces a workgroup lists, and where they start in the group. */
   const localCounts = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), GROUPS));
@@ -237,14 +278,27 @@ export function createCull(
       }
     }),
   });
-  /** Dispatches a workgroup a run, and starts the next frame's count. */
-  const sealInView = root.createComputePipeline({
+  /**
+   * Dispatches a workgroup a run, and starts the next frame's count. A frame that opens as many
+   * runs as the last, for the same view, regions and captures, with no ring listed again since,
+   * lists the same faces: it dispatches none and keeps the last list, as a still eye does.
+   */
+  const sealInView = root.pipe(eye.inject()).createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
       const chunks = std.atomicLoad(chunkCount.$);
-      planOut.$.dispatch = d.vec3u(std.min(chunks, WIDE), std.intdiv(chunks + WIDE - 1, WIDE), 1);
+      const view = cameras.current.$;
+      const unculled = std.select(d.u32(0), d.u32(1), shown.$.levels >= CAPTURES.unculled);
+      let same = chunks === planOut.$.chunks && watchOut.$.drawn === drawn.$ && watchOut.$.unculled === unculled && std.allEq(watchOut.$.position, view.position);
+      for (let column = 0; column < 4; column++) same = same && std.allEq(watchOut.$.viewProjection.columns[column]!, view.viewProjection.columns[column]!);
+      watchOut.$.viewProjection = d.mat4x4f(view.viewProjection);
+      watchOut.$.position = d.vec3f(view.position);
+      watchOut.$.unculled = unculled;
+      watchOut.$.drawn = drawn.$;
+      planOut.$.dispatch = std.select(d.vec3u(std.min(chunks, WIDE), std.intdiv(chunks + WIDE - 1, WIDE), 1), d.vec3u(0, 1, 1), same);
       planOut.$.chunks = chunks;
       planOut.$.most = std.max(planOut.$.most, chunks);
+      planOut.$.fresh = std.select(d.u32(1), d.u32(0), same);
       std.atomicStore(chunkCount.$, 0);
     }),
   });
@@ -273,19 +327,28 @@ export function createCull(
       placesOut.$[row] = place;
     }),
   });
-  /** Starts each group where the one before it ends, a whole run past its faces, and starts the next frame's counts. */
+  /**
+   * Starts each group where the one before it ends, each draw's first a whole run past the last
+   * draw's, and starts the next frame's counts.
+   */
   const countInView = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
+      if (planOut.$.fresh === 0) return;
       let start = d.u32(GROUPS);
-      for (let group = d.u32(0); group < GROUPS; group++) {
-        const count = std.atomicLoad(groupCounts.$[group]);
-        std.atomicStore(groupCounts.$[group], 0);
-        const runs = std.intdiv(count + CHUNK - 1, CHUNK);
-        planOut.$.counts[group] = count;
-        viewRuns.$[group * 5 + 1] = runs;
-        viewSlots.$[group] = start;
-        start += runs * CHUNK;
+      for (let draw = d.u32(0); draw < DRAWS.length; draw++) {
+        const opened = start;
+        for (let group = DRAW_FIRST.$[draw]!; group <= DRAW_LAST.$[draw]!; group++) {
+          const count = std.atomicLoad(groupCounts.$[group]!);
+          std.atomicStore(groupCounts.$[group]!, 0);
+          planOut.$.counts[group] = count;
+          viewSlots.$[group] = start;
+          start += count;
+        }
+        // Each draw's instance count is its second word
+        const runs = std.intdiv(start - opened + CHUNK - 1, CHUNK);
+        viewRuns.$[draw * 5 + 1] = runs;
+        start = opened + runs * CHUNK;
       }
     }),
   });
@@ -301,29 +364,47 @@ export function createCull(
       const row = chunksRead.$[at].y * PAGE + lane;
       const place = placesRead.$[row];
       if (place === NOT_LISTED) return;
-      viewSlots.$[viewSlots.$[place >>> PLACE_BITS] + (place & d.u32(PLACE_MASK))] = row;
+      // Faces near stretches or lakes read them, and the fades' faces are all drawn as those are
+      const group = place >>> PLACE_BITS;
+      let slot = row;
+      if (group === RICHER || group === RICHER_LEAVES || group === FADES) slot = slot | RICH_BIT;
+      if (group === FADES) slot = slot | FADE_BIT;
+      viewSlots.$[viewSlots.$[group] + (place & d.u32(PLACE_MASK))] = slot;
     }),
   });
-  /** Marks the rows of each group's last run past its faces, which draw nothing. */
+  /** Marks the rows of each draw's last run past its faces, which draw nothing. */
   const padInView = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
-      const group = id.y;
-      const count = planRead.$.counts[group];
+      if (planRead.$.fresh === 0) return;
+      const start = viewSlots.$[DRAW_FIRST.$[id.y]!]!;
+      const last = DRAW_LAST.$[id.y]!;
+      const count = viewSlots.$[last]! + planRead.$.counts[last]! - start;
       const row = count + id.x;
-      if (row < std.intdiv(count + CHUNK - 1, CHUNK) * CHUNK) viewSlots.$[viewSlots.$[group] + row] = PAST;
+      if (row < std.intdiv(count + CHUNK - 1, CHUNK) * CHUNK) viewSlots.$[start + row] = PAST;
     }),
   });
 
-  /** The ring's face in view of `group` a corner belongs to, and the corner's place on it. */
-  const viewCorner = (group: number, vertexIndex: number, instanceIndex: number) => {
-    'use gpu';
-    return corners.ringCorner(viewSlotsRead.$[viewSlotsRead.$[group] + instanceIndex * CHUNK + (vertexIndex >>> 2)], vertexIndex);
+  /**
+   * The fill and the draw of the rings' faces in view of `DRAWS[draw]`, each drawing's fill its
+   * own uniform over one shader: the leaves' and the fades' share theirs, and the plain faces'
+   * compiles out the leaves' shading.
+   */
+  const drawingOf = (draw: number, leaves: boolean) => {
+    const first = root.createUniform(d.u32, DRAWS[draw]).$name('ringGroup');
+    return {
+      first,
+      inject: () => (cfg: Configurable) => cfg.with(BY_FACE, true).with(NO_LEAVES, !leaves).with(RING_GROUP, first),
+      draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(viewDraws, draw * 20),
+    };
   };
-  /** The group of the rings' faces in view a drawing of `group` draws, as `RICH` and `LEAFY` fill it. */
-  const classOf = (group: number) => {
+  const drawings = [drawingOf(0, false), drawingOf(1, true), drawingOf(2, true)] as const;
+  const [plainDrawing, leafyDrawing, fadingDrawing] = drawings;
+
+  /** A corner of the rings' faces in view from the group the drawing's fill starts it at, and the corner's place on its face. */
+  const ringAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    return d.u32(group) + std.select(d.u32(0), d.u32(RICHER), RICH.$) + std.select(d.u32(0), d.u32(LEAVES), LEAFY.$);
+    return corners.viewCorner(viewSlotsRead.$[viewSlotsRead.$[RING_GROUP.$] + instanceIndex * CHUNK + (vertexIndex >>> 2)], vertexIndex);
   };
 
   return {
@@ -335,18 +416,14 @@ export function createCull(
     get most() {
       return viewCounted.latest?.[4] ?? 0;
     },
-    /** A corner of the rings' faces in view clear of where their levels fade. */
-    clearAt: (vertexIndex: number, instanceIndex: number) => {
-      'use gpu';
-      return viewCorner(classOf(CLEAR), vertexIndex, instanceIndex);
-    },
-    /** A corner of the rings' faces in view where their levels fade, each level's set a little further back. */
-    fadingAt: (vertexIndex: number, instanceIndex: number) => {
-      'use gpu';
-      const corner = viewCorner(classOf(FADES), vertexIndex, instanceIndex);
-      corner.position.z *= 1 - d.f32(regionOf(corner.shade)) * PUSH;
-      return corner;
-    },
+    /** A corner of the rings' faces in view, of those its drawing draws as `plain`, `leafy` or `fading` fills it. */
+    ringAt,
+    /** The fill and the draw of the rings' faces in view clear of where their levels fade but their leaves. */
+    plain: { inject: plainDrawing.inject, draw: plainDrawing.draw },
+    /** The fill and the draw of the rings' leaves in view clear of where their levels fade, the same shader as `fading`'s. */
+    leafy: { inject: leafyDrawing.inject, draw: leafyDrawing.draw },
+    /** The fill and the draw of the rings' faces in view where their levels fade, each level's set a little further back. */
+    fading: { inject: fadingDrawing.inject, draw: fadingDrawing.draw },
     /**
      * Leaves out a ring the eye at `x, y, z` stands higher over than where it has faded out, over
      * all its land that could be that near.
@@ -361,9 +438,13 @@ export function createCull(
       }
       if (shown !== drawnNow) drawn.write((drawnNow = shown));
     },
-    /** Lists the rings' faces in view, after marking the tiles near stretches and lakes again where `marking`. */
+    /**
+     * Lists the rings' faces in view, after marking the tiles near stretches and lakes again where
+     * `marking`, as when a ring listed its faces again, which lists them in view whatever the eye did.
+     */
     record(pass: TgpuComputePass, marking: boolean) {
       if (marking) {
+        viewWatch.patch({ drawn: NOT_LISTED });
         markTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
         spreadTiles.with(pass).dispatchWorkgroups(TILES / 8, TILES / 8, LEVELS);
       }
@@ -372,7 +453,7 @@ export function createCull(
       listInView.with(pass).dispatchWorkgroupsIndirect(viewPlan);
       countInView.with(pass).dispatchWorkgroups(1);
       placeInView.with(pass).dispatchWorkgroupsIndirect(viewPlan);
-      padInView.with(pass).dispatchWorkgroups(CHUNK / 64, GROUPS);
+      padInView.with(pass).dispatchWorkgroups(CHUNK / 64, DRAWS.length);
     },
     capture(frame: Frame) {
       viewCounted.request();
@@ -380,7 +461,7 @@ export function createCull(
     },
     pipelines: [markTiles, spreadTiles, planInView, sealInView, listInView, countInView, placeInView, padInView],
     destroy() {
-      for (const made of [marks, spread, viewChunks, viewCount, viewPlan, viewCounted, viewDraws, viewList, viewPlaces, viewGroups]) made.destroy();
+      for (const made of [marks, spread, viewChunks, viewCount, viewPlan, viewCounted, viewDraws, viewList, viewPlaces, viewGroups, viewWatch, ...drawings.map((drawing) => drawing.first.buffer)]) made.destroy();
     },
   };
 }

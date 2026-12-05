@@ -95,12 +95,12 @@ interface Job {
 
 /**
  * Who asks for an edit, and what they hear of it: `source` for the journal; `told` when it first
- * waits for room and when it is refused, which ends it; `then` once it is in.
+ * waits for room and when it is refused, which ends it; `after` once it is in.
  */
 export interface Asked<T = void> {
   readonly source?: Source;
   told?(answer: Unadmitted): void;
-  then?(done: T): void;
+  after?(done: T): void;
 }
 
 /**
@@ -492,15 +492,25 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
       }
       if (step.value) {
         job.asking = true;
-        void step.value.then((given) => {
-          job.asking = false;
-          if (job.dropped) {
-            if (given.kind === 'granted') given.cancel();
+        step.value.then(
+          (given) => {
+            job.asking = false;
+            if (job.dropped) {
+              if (given.kind === 'granted') given.cancel();
+              job.steps.return(undefined);
+              jobs = jobs.filter((queued) => queued !== job);
+            } else job.answer = given;
+            advance();
+          },
+          (error: unknown) => {
+            // A failed ask drops its job, so the edits queued behind it still run
+            console.error('An edit was dropped: its reservation failed.', error);
+            job.asking = false;
             job.steps.return(undefined);
             jobs = jobs.filter((queued) => queued !== job);
-          } else job.answer = given;
-          advance();
-        });
+            advance();
+          },
+        );
         return;
       }
     }
@@ -685,7 +695,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
     /**
      * Puts kinds in cells once admitted, all of them as one edit, a later cell over an earlier one:
      * as the player places or digs, and as the world changes, such as trees felled.
-     * The journal hears each cell as a change of one cell. `asked.then` hears them in.
+     * The journal hears each cell as a change of one cell. `asked.after` hears them in.
      */
     place(cells: readonly Cell[], asked: Asked = {}) {
       const source = asked.source ?? NOBODY;
@@ -705,7 +715,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
           }, asked);
           if (!laid) return;
           for (const [x, y, z, kind] of putting) if (kind !== Kind.air) raised.set(chunkKey(x, z), Math.max(raised.get(chunkKey(x, z)) ?? 0, y + 1));
-          asked.then?.();
+          asked.after?.();
         })(),
         asked,
       );
@@ -713,7 +723,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
 
     /**
      * Sets cells to rules once admitted, as an undo or a redo does: `rewriting` gives them, over the
-     * land as it is when the edit's draft is made, and `asked.then` hears the edit in, whether it
+     * land as it is when the edit's draft is made, and `asked.after` hears the edit in, whether it
      * set any. The GPU lays them at once; the volume here takes the cells from the next volume the
      * GPU copies out.
      */
@@ -736,7 +746,7 @@ export function create(landAt: (x: number, z: number) => number | undefined = ()
             const chunk = chunkKey(bx * SIDE, bz * SIDE);
             raised.set(chunk, Math.max(raised.get(chunk) ?? 0, (by + 1) * SIDE));
           }
-          asked.then?.();
+          asked.after?.();
         })(),
         asked,
       );

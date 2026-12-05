@@ -1,12 +1,12 @@
 import { d, std, tgpu } from 'typegpu';
 import { SIDE } from '../../world/bricks.ts';
 import { STOREYS, VOLUME } from '../../world/cells.ts';
-import { columnAt as generatedColumn, OPEN, openCellOf, UNBLASTED } from '../../world/land.ts';
+import { OPEN, openCellOf, shapeAt } from '../../world/land.ts';
 import { Flows, remapOver } from '../interval-remap.ts';
-import { DEPARTED, openToWater, packFloors, RESTS, seaColumn, SKY, WINDOW_TILES } from '../pools.ts';
+import { DEPARTED, DEPARTED_PAGES_SHIFT, openToWater, packFloors, RESTS, seaColumn, SKY, WINDOW_TILES } from '../pools.ts';
 import {
-  AROUND, ARRIVED, Cell, COLUMNS, countOf, DEPTHS_HEADER, fastestOf, firstOf, FLUX, HAND, MOVED, OWNED, RUSHING, shelvesWord, SHUT, SLICE_SHIFT,
-  Space, SPACES, Stored, STIRRED, TILES, WATERED, WET,
+  AROUND, ARRIVED, Cell, CHANGED, COLUMNS, countOf, DEPTHS_HEADER, fastestOf, firstOf, FLUX, HAND, LAYS_AT, MOVED, OWNED, RUSHING, shelvesWord, SHUT,
+  SLICE_SHIFT, Space, SPACES, Stored, STIRRED, TILES, WATERED, WET,
 } from './schema.ts';
 import type { State } from './state.ts';
 
@@ -21,12 +21,14 @@ export function create(state: State) {
     root, terrain, records, where, cell, held, depth, shelfCount, flowed, activity, tiled, ringSea, pool, cornerOf, slotOf, inTile, laneAt, tileOf,
     poolOf, landGroundAt, restAt, writeDepth, unbacked, readySlice, threadOf,
   } = state;
+  const { leaseAt } = terrain.water;
   const storing = root.createUniform(Stored);
   const handing = root.createUniform(Stored);
   const handGenerations = root.createUniform(d.arrayOf(d.vec4u, WINDOW_TILES / 4));
   const handWet = tgpu.workgroupVar(d.atomic(d.u32));
   const handReady = tgpu.workgroupVar(d.u32);
   const marking = tgpu.workgroupVar(d.atomic(d.u32));
+  const leased = tgpu.workgroupVar(d.i32);
   const tileKernel = tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } });
   const columnKernel = tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } });
 
@@ -136,7 +138,7 @@ export function create(state: State) {
       }
       if ((job.w & HAND.confirms) !== 0) {
         const pages = records.store.count(std.select(block, d.u32(0), discarded));
-        const flags = wet | std.select(d.u32(0), d.u32(DEPARTED.discarded), discarded) | (pages << DEPARTED.pages);
+        const flags = wet | std.select(d.u32(0), d.u32(DEPARTED.discarded), discarded) | (pages << DEPARTED_PAGES_SHIFT);
         pool.$.confirmed[slot] = d.vec2u(handGenerations.$[wid.x >>> 2][wid.x & 3], flags);
       }
     }),
@@ -411,15 +413,51 @@ export function create(state: State) {
     }),
   });
 
-  /** Of `differ`'s marks: water off its rest by more than a film, water at all, and water running fast. */
-  const MARK = { stirred: 1, wet: 2, rushing: 4 };
-  /** Marks each tile of the window whose water is not at rest, each that holds water and each whose water runs fast, a workgroup to a tile. */
+  /**
+   * Whether a column's spaces stray from its slot's records, `block`, as `store` would write them:
+   * a record whose space's water moved more than `LAYS_AT` from it, or that a space holds and was
+   * not copied from, or was copied from and no space holds any more.
+   */
+  const spacesStray = (here: d.Infer<typeof Cell>, block: number, lid: number) => {
+    'use gpu';
+    const entry = records.entryOf(block, lid);
+    const first = records.firstIn(block, entry.x);
+    for (let k = d.u32(0); k < records.countIn(entry.y); k++) {
+      const record = records.atRecord(first, k);
+      const floor = records.floorOf(record);
+      let water = d.f32(-1);
+      for (let j = d.u32(0); j < countOf(here.shelves); j++) {
+        const shelf = held.$.spaces[firstOf(here.shelves) + j];
+        if (floor !== shelf.floor) continue;
+        water = shelf.water;
+        break;
+      }
+      const matched = water >= 0;
+      if (records.windowCopy(record) !== matched || (matched && std.abs(water - records.valueOf(record, 1)) > LAYS_AT)) return true;
+    }
+    return false;
+  };
+
+  /** Of `differ`'s marks: water off its rest by more than a film, water at all, water running fast, and water strayed from its slot's. */
+  const MARK = { stirred: 1, wet: 2, rushing: 4, changed: 8 };
+  /**
+   * Marks each tile of the window whose water is not at rest, each that holds water, each whose
+   * water runs fast and each whose water strayed from what its slot holds, a workgroup to a tile.
+   */
   const differ = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
       const tile = d.vec2i(d.i32(wid.x % TILES), d.i32(std.intdiv(wid.x, TILES))) * SIDE;
       if (unbacked(tile)) return;
-      const here = held.$.columns[slotOf(cornerOf() + tile + laneAt(lid))];
+      const column = cornerOf() + tile + laneAt(lid);
+      if (lid === 0) leased.$ = leaseAt(tileOf(column)).x;
+      const slot = std.workgroupUniformLoad(leased.$);
+      const here = held.$.columns[slotOf(column)];
+      // A tile without a written slot, or whose ground's or spaces' water strayed from what its slot holds, is to be written
+      if (slot < 0 || pool.$.written[slot] === 0) std.atomicOr(marking.$, MARK.changed);
+      else if (std.abs(here.water - pool.$.depths[d.u32(slot) * COLUMNS + lid]) > LAYS_AT || spacesStray(here, records.blockOf(d.u32(slot)), lid)) {
+        std.atomicOr(marking.$, MARK.changed);
+      }
       if (std.abs(here.water - here.rest) > WET) std.atomicOr(marking.$, MARK.stirred);
       if (here.water > WET) std.atomicOr(marking.$, MARK.wet);
       if (fastestOf(here.kept) > FLUX) std.atomicOr(marking.$, MARK.rushing);
@@ -437,6 +475,7 @@ export function create(state: State) {
       if ((marked & MARK.stirred) !== 0) std.atomicOr(activity.$[STIRRED + word], bit);
       if ((marked & MARK.wet) !== 0) std.atomicOr(activity.$[WATERED + word], bit);
       if ((marked & MARK.rushing) !== 0) std.atomicOr(activity.$[RUSHING + word], bit);
+      if ((marked & MARK.changed) !== 0) std.atomicOr(activity.$[CHANGED + word], bit);
     }),
   });
 
@@ -452,8 +491,9 @@ export function create(state: State) {
         if (n === 1 && lid >= OPEN.samples) break;
         const ring = n === 1;
         const place = std.select(cornerOf() + local, openCellOf(tileOf(cornerOf()) + tile, lid), ring);
-        const made = generatedColumn(place, std.select(d.i32(1), d.i32(OPEN.spacing), ring), std.select(d.vec4f(), UNBLASTED, ring));
-        if (!seaColumn(made.column, made.still)) std.atomicOr(marking.$, 1);
+        // Whether it is the sea reads the shaped land alone, as `columnAt` would tell it
+        const made = shapeAt(place, std.select(d.i32(1), d.i32(OPEN.spacing), ring));
+        if (!seaColumn(made.x, made.y)) std.atomicOr(marking.$, 1);
       }
       std.workgroupBarrier();
       if (lid === 0) ringSea.$[wid.x] = std.select(d.u32(1), d.u32(0), std.atomicLoad(marking.$) !== 0);

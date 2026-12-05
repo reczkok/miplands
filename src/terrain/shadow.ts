@@ -3,6 +3,7 @@ import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
 import { CASTS, type Faces } from '../render/faces.ts';
+import { PHONE } from '../app/reach.ts';
 import { off } from '../app/suspects.ts';
 import type { Terrain } from './terrain.ts';
 
@@ -19,7 +20,7 @@ const SPLITS = [0, 1 / 9, 4 / 9, 1] as const;
 const RECEIVE = 240;
 const FADING = 48;
 const REACH = CASTS - RECEIVE;
-const SIZE = off.has('lean') ? 1024 : 2048;
+const SIZE = off.has('lean') || PHONE ? 1024 : 2048;
 /**
  * A cascade's square is this much wider than the part of the view it covers, so it can stand on a
  * coarse grid of whole texels: it moves, and is drawn again, only when the view crosses a line of
@@ -93,8 +94,11 @@ interface LayerState extends Square {
  * cascades, and from casters too far towards the sun for them, the land's horizon shades.
  */
 export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, day: { readonly length: number }, casting: Faces['casting']) {
-  /** Hours between aims: a quarter of a second of the day, over which the shade fades from one to the next. */
-  const step = (24 * 0.25) / day.length;
+  /**
+   * Hours between aims: a second of the day, over which the shade fades from one to the next, the
+   * sun moving half a degree, about its own width, so the fade still glides.
+   */
+  const step = 24 / day.length;
   const horizon = horizonOf.create(root, terrain, REACH);
   const map = targets.create(root, { width: SIZE, height: SIZE }, { depth: { format: 'depth16unorm', sampled: true, layers: MOVING + 1 } });
   const depth = map.textures.depth.createView(d.textureDepth2dArray());
@@ -156,8 +160,17 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     return lit / 4;
   };
   /**
-   * One aim's share of light: from the first cascade that holds the point, fading over its outer
-   * part into the next, and past the last into `beyond`.
+   * The share of light past what a layer holds, from one filtered comparison: enough for the
+   * cascades past the first, whose texels the fade between the two aims already softens.
+   */
+  const litOnce = (layer: number, clip: d.v3f) => {
+    'use gpu';
+    return std.textureSampleCompareLevel(depth.$, comparison.$, clip.xy * d.vec2f(0.5, -0.5) + 0.5, layer, clip.z);
+  };
+  /**
+   * One aim's share of light: from the first cascade that holds the point, four comparisons in the
+   * first near the eye and one past it, fading over its outer part into the next, and past the last
+   * into `beyond`.
    */
   const litFrom = (set: number, point: shading.Point, beyond: number) => {
     'use gpu';
@@ -166,13 +179,15 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       const layer = set * CASCADES + k;
       const clip = clipOf(layer, point);
       if (holds(clip)) {
-        const lit = litIn(layer, clip);
+        let lit = d.f32(0);
+        if (k === 0) lit = litIn(layer, clip);
+        else lit = litOnce(layer, clip);
         const edge = std.saturate((std.max(std.abs(clip.x), std.abs(clip.y)) / INSIDE - 0.8) * 5);
         if (edge <= 0) return lit;
         let next = beyond;
         if (k < CASCADES - 1) {
           const outer = clipOf(layer + 1, point);
-          next = std.select(lit, litIn(layer + 1, outer), holds(outer));
+          next = std.select(lit, litOnce(layer + 1, outer), holds(outer));
         }
         return std.mix(lit, next, edge);
       }

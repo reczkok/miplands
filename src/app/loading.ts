@@ -55,7 +55,12 @@ function mount(words?: string) {
   // The name over the island, which the picture fits under
   const name = document.createElement('h1');
   name.className = 'name';
-  name.textContent = NAME;
+  const mark = document.createElement('img');
+  mark.src = `${import.meta.env.BASE_URL}logo.png`;
+  mark.alt = NAME;
+  mark.width = 137;
+  mark.height = 42;
+  name.append(mark);
   screen.append(name);
   if (words !== undefined) {
     const told = document.createElement('p');

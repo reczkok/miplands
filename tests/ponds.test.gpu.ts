@@ -1,6 +1,6 @@
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import tgpu, { d, std } from 'typegpu';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import { DRAFT } from '../src/world/cells.ts';
 import { columnAt, heightOf } from '../src/world/land.ts';
 
@@ -14,6 +14,7 @@ const BESIDE = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(1, 0), d.vec2i(-1, 0),
  */
 it('lays every column of still water at rest beside its neighbours', async () => {
   const root = await gpuRoot();
+  onTestFinished(() => root.destroy());
   const corner = root.createUniform(d.vec2i);
   const columns = root.createMutable(d.arrayOf(d.vec2u, AROUND * AROUND));
   const counts = root.createMutable(d.arrayOf(d.atomic(d.u32), 2));

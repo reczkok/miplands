@@ -8,21 +8,18 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="manifest" href="%BASE_URL%manifest.webmanifest" />
-    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
-    <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" href="%BASE_URL%favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="icon" href="%BASE_URL%icon-192.png" sizes="192x192" type="image/png" />
+    <link rel="apple-touch-icon" href="%BASE_URL%apple-touch-icon.png" />
     <title></title>
-    <link rel="preload" href="/bracken-cut.woff" as="font" type="font/woff" crossorigin />
+    <link rel="preload" href="%BASE_URL%bracken-cut.woff" as="font" type="font/woff" crossorigin />
+    <link rel="preload" href="%BASE_URL%logo.png" as="image" />
     <style>
-      /* The game's face, which the HUD, the book and the cover's words are set in; Future draws only the cover's name, the wordmark */
+      /* The game's face, which the HUD, the book and the cover's words are set in */
       @font-face {
         font-family: 'Bracken Cut';
-        src: url('/bracken-cut.woff') format('woff');
+        src: url('%BASE_URL%bracken-cut.woff') format('woff');
         font-display: block;
-      }
-      @font-face {
-        font-family: Future;
-        src: url('/future-narrow.ttf');
       }
       :root {
         /* The HUD's cell: 2 px on a 1440-tall screen, never under 1 px */
@@ -1039,8 +1036,10 @@
         right: 0;
         bottom: var(--foot);
         display: flex;
+        flex-wrap: wrap;
         justify-content: center;
         align-items: baseline;
+        row-gap: calc(var(--t) * 2);
         text-shadow: var(--t) var(--t) 0 rgb(0 0 0 / 0.6);
       }
       #book .beside {
@@ -1057,6 +1056,7 @@
       #book .credit {
         font: inherit;
         color: var(--text);
+        column-gap: calc(var(--t) * 5);
         filter: none;
       }
       #book .credit img {
@@ -1138,18 +1138,26 @@
       body.touch #book .press:active {
         padding-top: calc(var(--t) * 7);
       }
-      /* What the game is made with: in a corner of the loading screen, and under the book */
+      /* What the game is made with and by whom: at the foot of the loading screen, and under the book */
       .credit {
-        display: block;
-        white-space: nowrap;
+        display: inline-flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        align-items: baseline;
+        column-gap: calc(var(--u) * 8);
+        row-gap: calc(var(--u) * 2);
         color: #fff;
         font-size: calc(var(--u) * 11);
+      }
+      .credit a {
+        white-space: nowrap;
+        color: inherit;
         text-decoration: none;
         opacity: 0.75;
         transition: opacity 0.2s;
       }
-      .credit:hover,
-      .credit:focus-visible {
+      .credit a:hover,
+      .credit a:focus-visible {
         opacity: 1;
       }
       .credit img {
@@ -1428,6 +1436,7 @@
       }
       #loading {
         --outline: 0 calc(var(--t) * -1) #293129, calc(var(--t) * -1) 0 #293129, var(--t) 0 #293129, calc(var(--t) * -1) var(--t) #293129, 0 var(--t) #293129, var(--t) var(--t) #293129;
+        --mark: max(var(--dp, 1px), round(down, min(calc(var(--t) * 2), 18vh / 42, 86vw / 137), var(--dp, 1px)));
         font: calc(var(--t) * 10) / calc(var(--t) * 10) 'Bracken Cut', monospace;
         -webkit-font-smoothing: none;
         color: #f1ebd6;
@@ -1440,39 +1449,49 @@
         text-shadow: var(--outline);
         filter: none;
       }
-      /* On the cover's axis at its foot, one line as under the book, only as wide as its words and logo */
+      /* On the cover's axis at its foot, one line as under the book, wrapping only on narrow screens */
       #loading > .credit {
         left: 0;
         right: 0;
         width: fit-content;
+        max-width: calc(100% - var(--t) * 16);
         margin-inline: auto;
         bottom: calc(var(--t) * 12 + round(up, var(--bottom), var(--t)));
-        opacity: 0.8;
+        column-gap: calc(var(--t) * 5);
+        row-gap: calc(var(--t) * 2);
         pointer-events: auto;
+      }
+      #loading > .credit a {
+        opacity: 0.8;
+      }
+      #loading > .credit a:hover,
+      #loading > .credit a:focus-visible {
+        opacity: 1;
       }
       /* Inline on the words' line, whatever the cover does with its art's images */
       #loading > .credit img {
         display: inline;
         margin-left: calc(var(--t) * 3);
       }
-      /* The name over the island, the wordmark in Future with the cover's outline */
+      /* The name over the island, the pixel wordmark sized on whole device pixels */
       #loading > .name {
         position: absolute;
-        top: calc(var(--t) * 12 + round(up, var(--top), var(--t)));
+        top: calc(var(--t) * 10 + round(up, var(--top), var(--t)));
         left: 0;
         right: 0;
-        --size: min(calc(var(--t) * 26), 8vh, 9vw);
-        height: var(--size);
+        display: flex;
+        justify-content: center;
+        height: calc(var(--mark) * 42);
         margin: 0;
-        font: var(--size) / var(--size) Future, sans-serif;
-        letter-spacing: 0.12em;
-        text-align: center;
-        text-transform: uppercase;
-        text-shadow: var(--outline), 0 calc(var(--t) * 2) #29312980;
+      }
+      #loading > .name img {
+        position: static;
+        width: calc(var(--mark) * 137);
+        height: calc(var(--mark) * 42);
       }
       /* Why the world loads again, at the top of a cover that comes back after a lost device, under the name */
       #loading > .again {
-        top: calc(var(--t) * 44 + round(up, var(--top), var(--t)));
+        top: calc(var(--t) * 16 + var(--mark) * 42 + round(up, var(--top), var(--t)));
         left: calc(var(--t) * 12 + round(up, var(--left), var(--t)));
         right: calc(var(--t) * 12 + round(up, var(--right), var(--t)));
         text-align: center;

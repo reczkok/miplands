@@ -8,7 +8,7 @@ import { Kind, laidOf } from './world/cells.ts';
 import * as hintsOf from './app/hints.ts';
 import * as gpu from './app/gpu.ts';
 import * as optionsOf from './app/options.ts';
-import { VIEW, VIEWS, WATER, WATER_STEPS } from './app/reach.ts';
+import { PHONE, VIEW, VIEWS, WATER, WATER_STEPS } from './app/reach.ts';
 import * as rowsOf from './app/rows.ts';
 import { KINDS, patterns } from './app/cubes.ts';
 import type { Loading } from './app/loading.ts';
@@ -136,7 +136,10 @@ function addressed() {
   const named = flag('quality');
   const preset = named !== null && Object.hasOwn(QUALITY, named) ? (named as keyof typeof QUALITY) : undefined;
   const [width = 2560, height = 1440] = (flag('profile') || '2560x1440').split('x').map(Number);
-  /** With `?resolve=85`, a world drawn smaller resolves to 85% of the screen per side, which the finish scales up. */
+  /**
+   * With `?resolve=85`, a world drawn smaller resolves to 85% of the screen per side, which the
+   * finish scales up; on a phone, whose small screen hides it, to 80% unless profiling.
+   */
   const resolvedPercent = Number(flag('resolve'));
   /** With `?world=90`, the world is drawn at 90% of the preset's size per side. */
   const worldPercent = Number(flag('world'));
@@ -163,7 +166,7 @@ function addressed() {
     stats: profiling || flagged('stats'),
     /** `?wheel` shows the last wheel event in the readout: whether it read as a mouse or a trackpad, and its deltas. */
     wheel: flagged('wheel'),
-    resolved: resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent / 100 : undefined,
+    resolved: resolvedPercent > 0 && resolvedPercent <= 100 ? resolvedPercent / 100 : PHONE && !profiling ? 0.8 : undefined,
     /** `?photo` starts the visit with the HUD hidden, for a recording, and needs no developer switch, whose chip would show. */
     photo: new URLSearchParams(location.search).has('photo'),
     fixed,
@@ -183,10 +186,18 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
   gpu.observeCompiles(loading);
   /** Resolves once the page's side below is made, which each generation's world is built after. */
   const prepared = Promise.withResolvers<void>();
+  const address = addressed();
+  const { profiling, stats, fixed } = address;
+  // The debug panel adds `timestamp-query` to the devices asked for after it installs, the first among them
+  const debug = profiling ? (await import('@typegpu/kit/debug')).gpuDebug : undefined;
+  const watching = debug?.install();
+  watching?.start();
+  if (debug) Object.assign(window, { miplandsDebug: watching, measureText: debug.measureText });
   // The first device is asked for while the patterns load; a lost one builds the world again under a new cover, and a stop takes the cover away
+  // TAA keeps its history in half the bytes where the device can draw into `rg11b10ufloat`
   gpu.begin(
     adapter,
-    ['indirect-first-instance', 'timestamp-query'],
+    ['indirect-first-instance', 'timestamp-query', 'rg11b10ufloat-renderable'],
     async (root, generation) => {
       await prepared.promise;
       return host(root, generation);
@@ -195,8 +206,6 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
   );
   /** Whether the page runs from the home screen, which fills the screen without asking. */
   const installed = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
-  const address = addressed();
-  const { profiling, stats, fixed } = address;
   /** The player's settings, the View distance and Water step as chosen: the page loads with them as far as the adapter's limits hold, `VIEW` and `WATER`. */
   const settings = optionsOf.load(fixed);
   remember();
@@ -207,10 +216,6 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
   /** When each part of the load ended, in milliseconds since the navigation. */
   const load = stats ? { script: performance.now(), scene: 0, world: 0, mirror: 0 } : undefined;
 
-  const debug = profiling ? (await import('@typegpu/kit/debug')).gpuDebug : undefined;
-  const watching = debug?.install();
-  watching?.start();
-  if (debug) Object.assign(window, { miplandsDebug: watching, measureText: debug.measureText });
   const timing = profiling ? await import('./app/measure.ts') : undefined;
 
   const patterned = await patterns();

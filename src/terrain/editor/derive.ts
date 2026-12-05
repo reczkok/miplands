@@ -1,12 +1,13 @@
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 import { applied, IDENTITY, placeOf, SIDE, SIDE_SHIFT, tellsTrees, type Tile } from '../../world/bricks.ts';
 import { barky, BEDROCK, CEILING, HEIGHT_MASK, Kind, KIND_SHIFT, leafy, SEA, TREE_SHIFT } from '../../world/cells.ts';
-import { columnAt, GROVE, heightOf, kindOf, trunkOf } from '../../world/land.ts';
+import { GROVE, heightOf, kindOf, trunkOf } from '../../world/land.ts';
 import { openToWater } from '../../water/pools.ts';
 import { bottomOf, runOf, topOf } from '../../world/runs.ts';
 import { groundKind, grownFrom, grovesNear, shapedColumn } from '../terrain.ts';
 import { type Cache } from './cache.ts';
-import { baseOf, BASE_SHIFT, COLUMNS, type Context, EDITED, fieldsOf, POND_SHIFT, SHUT } from './schema.ts';
+import { type Asked, ASK, NOT_ASKED } from './gen.ts';
+import { baseOf, BASE_SHIFT, COLUMNS, type Context, EDITED, fieldsOf, GENERATED, POND_SHIFT, SHUT } from './schema.ts';
 
 /** Tiles of derived columns the GPU keeps: 4 MiB. */
 export const POOL = 4096;
@@ -26,6 +27,11 @@ const JOB_WORDS = d.sizeOf(DeriveJob) / 4;
 const AROUND = SIDE + 2;
 /** The steps of `derive`'s loop over its region's columns, a thread's every `COLUMNS`th. */
 const REGION_STEPS = Math.ceil((AROUND * AROUND) / COLUMNS);
+/**
+ * The generated columns a derive job asks for: its region's, then the five of each of the 36
+ * groves' trunks round its tile, as `besideAt` places them, up to the generator's next multiple of 64.
+ */
+const ASKED = 512;
 /** A generated cell and its neighbours: its column and still water, and their columns by x then z. */
 const Around = d.struct({ made: d.vec2u, beside: d.vec4u });
 
@@ -46,26 +52,33 @@ interface Pooled {
  * cell left that is not a tree the land grew. A tile dropped from the pool is derived again when a
  * map needs it. The pool's slots are handed out round the clock, past those read this frame.
  */
-export function create(root: TgpuRoot, { store, recipes, landAt, blastedAt, inBase }: Context, cache: Cache, pooled: number) {
-  const pool = root.createBuffer(d.arrayOf(d.u32, pooled * (COLUMNS * 2 + 1))).$usage('storage');
-  /** From here on the pool holds each derived column's run list, or 0 where it is its ground alone, then each slot's version, `SHUT` while its runs found no room. */
+export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Context, cache: Cache, pooled: number) {
+  const pool = root.createBuffer(d.arrayOf(d.u32, pooled * (COLUMNS * 2 + 1) + GENERATED * 2)).$usage('storage');
+  /**
+   * From here on the pool holds each derived column's run list, or 0 where it is its ground alone,
+   * then each slot's version, `SHUT` while its runs found no room, then the columns the generator's
+   * last pass gave, a packed column and its still water's top each, which every kernel bound to the
+   * pool reads.
+   */
   const LISTS = pooled * COLUMNS;
   const VERSIONS = 2 * LISTS;
+  const GENERATED_AT = VERSIONS + pooled;
   const jobs = root.createBuffer(d.arrayOf(DeriveJob, DERIVES)).$usage('storage');
   const derived = pool.as('mutable');
   const deriving = jobs.as('readonly');
 
-  /** The land's column at a cell as generated, before shaping, and the top of its still water. */
-  const generated = (cell: d.v2i) => {
+  /** The `at`th column of the generator's last pass, as `generating` gave it. */
+  const generated = (at: number) => {
     'use gpu';
-    const made = columnAt(cell, 1, blastedAt(d.vec2f(cell) + 0.5));
-    return d.vec2u(made.column, made.still);
+    return d.vec2u(derived.$[GENERATED_AT + at * 2], derived.$[GENERATED_AT + at * 2 + 1]);
   };
-  /**
-   * The `n`th cell of a cell's neighbourhood: its neighbours by x then z, then the cell itself.
-   * A kernel generates every column it needs, the neighbourhood's among them, from one call of
-   * the generator in a loop: compilers inline each call, and the generator is the most of a kernel.
-   */
+  /** Gives the generator's `at`th column, its packed column and its still water's top. */
+  const generating = (at: number, made: d.v2u) => {
+    'use gpu';
+    derived.$[GENERATED_AT + at * 2] = made.x;
+    derived.$[GENERATED_AT + at * 2 + 1] = made.y;
+  };
+  /** The `n`th cell of a cell's neighbourhood: its neighbours by x then z, then the cell itself. */
   const besideAt = (cell: d.v2i, n: number) => {
     'use gpu';
     const side = d.i32(n & 1) * 2 - 1;
@@ -89,6 +102,40 @@ export function create(root: TgpuRoot, { store, recipes, landAt, blastedAt, inBa
     let drop = d.i32(0);
     for (let n = 0; n < 4; n++) if (!leafy(kindOf(beside[n]))) drop = std.max(drop, std.abs(around[n] - heightOf(column)));
     return shapedColumn(column, around, drop, d.vec2f(cell) + 0.5, 1);
+  };
+
+  /** A derive job's tile's least column, and whether level 0's base holds the land it reads from there. */
+  const cornerOf = (job: number) => {
+    'use gpu';
+    return deriving.$[job].tile * SIDE;
+  };
+  const basedAt = (corner: d.v2i) => {
+    'use gpu';
+    // Inside level 0's map the region and the groves' trunks two squares out read its base, shaped
+    return inBase(corner - 24, SIDE + 48);
+  };
+  /** The trunk of the `g`th of the 36 groves about the tile from `corner`, six by six. */
+  const trunkNear = (corner: d.v2i, g: number) => {
+    'use gpu';
+    const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
+    return trunkOf((groves + d.vec2i(d.i32(g % 6), d.i32(std.intdiv(g, 6)))) * GROVE);
+  };
+  /**
+   * The generated columns a derive job reads, unless level 0's base holds them: its region's, and
+   * where a brick's rule reads the trees, the trunks of its groves and their neighbours.
+   */
+  const asked: Asked = {
+    jobs: DERIVES,
+    per: ASKED,
+    at: (job, i) => {
+      'use gpu';
+      const corner = cornerOf(job);
+      if (basedAt(corner)) return NOT_ASKED;
+      if (i < AROUND * AROUND) return d.vec4i(corner + d.vec2i(d.i32(i % AROUND) - 1, d.i32(std.intdiv(i, AROUND)) - 1), 1, ASK.burnt);
+      const g = std.intdiv(i - AROUND * AROUND, 5);
+      if (g >= 36 || deriving.$[job].top === 0) return NOT_ASKED;
+      return d.vec4i(besideAt(d.vec2i(trunkNear(corner, g)), d.i32((i - AROUND * AROUND) % 5)), 1, ASK.burnt);
+    },
   };
 
   const region = tgpu.workgroupVar(d.arrayOf(d.u32, AROUND * AROUND));
@@ -202,15 +249,15 @@ export function create(root: TgpuRoot, { store, recipes, landAt, blastedAt, inBa
     })(({ wid, lid }) => {
       'use gpu';
       const job = wid.x;
-      const corner = deriving.$[job].tile * SIDE;
-      const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
+      const corner = cornerOf(job);
       // Only a brick's rule reads the trees: a tile of no bricks passes every brick whole
       const grows = lid < 36 && deriving.$[job].top !== 0;
-      // Inside level 0's map the region and the groves' trunks two squares out read its base, shaped
-      const based = inBase(corner - 24, SIDE + 48);
+      const based = basedAt(corner);
+      const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
       const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
       const trunk = trunkOf(square * GROVE);
-      // The region's columns, a thread's every `COLUMNS`th, then a grove's trunk and its neighbours
+      // The region's columns, a thread's every `COLUMNS`th, then a grove's trunk and its neighbours,
+      // as the generator's pass gave them where the base does not hold them
       let around = Around();
       for (let step = d.u32(0); step < REGION_STEPS + 5; step++) {
         const i = lid + step * COLUMNS;
@@ -219,10 +266,9 @@ export function create(root: TgpuRoot, { store, recipes, landAt, blastedAt, inBa
         if (!regional && !grows) break;
         const n = d.i32(step) - REGION_STEPS;
         const at = d.vec2i(d.i32(i % AROUND) - 1, d.i32(std.intdiv(i, AROUND)) - 1);
-        const place = std.select(besideAt(d.vec2i(trunk), n), corner + at, regional);
         let made = d.vec2u();
-        if (based) made = landAt(place);
-        else made = generated(place);
+        if (based) made = landAt(std.select(besideAt(d.vec2i(trunk), n), corner + at, regional));
+        else made = generated(job * ASKED + std.select(AROUND * AROUND + lid * 5 + d.u32(n), i, regional));
         if (regional) {
           region.$[i] = made.x;
           if (std.all(std.ge(at, d.vec2i())) && std.all(std.lt(at, d.vec2i(SIDE)))) stills.$[d.u32(at.y * SIDE + at.x)] = made.y;
@@ -353,6 +399,9 @@ export function create(root: TgpuRoot, { store, recipes, landAt, blastedAt, inBa
     LISTS,
     VERSIONS,
     bedOf,
+    generated,
+    generating,
+    asked,
 
     /** Starts a frame's derives. */
     begin() {

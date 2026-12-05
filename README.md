@@ -1,5 +1,9 @@
 # Miplands
 
+<p align="center">
+  <img src="public/og.jpg" alt="Miplands" width="760" />
+</p>
+
 Miplands is a browser-based WebGPU voxel sandbox built with [TypeGPU](https://docs.swmansion.com/TypeGPU/) and [`@typegpu/kit`](https://docs.swmansion.com/typegpu-kit/). Walk, swim, fly, or glide across procedural mountains, forests, canyons, and lakes, sculpt the land with blocks, brushes, and charges, and watch finite-volume water flow and carve across levels of detail.
 
 Live demo: [miplands.vercel.app](https://miplands.vercel.app)
@@ -14,7 +18,7 @@ Live demo: [miplands.vercel.app](https://miplands.vercel.app)
 
 ## Quick start
 
-Requires Node.js 22+ and a WebGPU-capable browser (Chrome, Edge, or Safari with WebGPU).
+Requires Node.js 22.12+ and a WebGPU-capable browser (Chrome, Edge, or Safari with WebGPU).
 
 ```sh
 npm ci
@@ -28,6 +32,8 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+`typescript` is aliased to `npm:tsover@6.0.2`, a TypeScript build that types the vector operators (`a * b`) in `'use gpu'` functions.
 
 ## Architecture
 
@@ -62,7 +68,7 @@ Click the canvas to lock the pointer; press `Esc` to release it. `H` opens the c
 
 ## Tests, captures & developer flags
 
-- `npm test` runs the CPU unit tests and Dawn headless WebGPU correctness suite.
+- `npm test` runs the CPU unit tests and Dawn headless WebGPU correctness suite. The GPU projects (`gpu`, `visual`, `shots`) run on the [`webgpu`](https://www.npmjs.com/package/webgpu) package's `dawn.node`, which needs a working GPU driver: Metal on macOS, Vulkan on Linux (Mesa's lavapipe works without a GPU). `npx vitest run --project unit` runs the CPU tests alone.
 - `npm run test:visual` runs the opt-in rendered visual regression suite.
 - `npm run shots` captures gallery stills under `shots/generated/gallery/`. Select views with `ONLY=forest-edge,stilts-wide`, set width with `WIDTH=1280`, or frame a custom spot with `SPOTS='x,z,yaw,pitch,lift,hour'`. `SEEDED=1` fixes randomness and terrain budget timing.
 
@@ -75,8 +81,7 @@ In the browser, `?dev` enables developer mode (persisted until `?dev=0`), unlock
 
 ## Assets & credits
 
-- Block face textures in `art/bracken/` bake into `public/blocks.png` via `python3 tools/art.py`. To regenerate the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py`, and `tools/bracken-props.py` (requires Python, Pillow, and NumPy).
-- Font: Kenney Future Narrow (CC0) from [Kenney Fonts](https://kenney.nl/assets/kenney-fonts).
+- Block face textures in `art/bracken/` bake into `public/blocks.png` via `python3 tools/art.py`. To regenerate the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py`, and `tools/bracken-props.py`; `tools/bracken-proofs.py` lays every block's faces out for review, `tools/texels.py` holds the pigments and marks they share, `tools/bracken_font.py` cuts the HUD font's extra marks into `public/bracken-cut.woff`, and `tools/brand.py` generates `public/logo.png`, the app icons, and the favicon. The scripts need Python 3 with Pillow and NumPy (`pip install pillow numpy`) and run from the repository root.
 
 ## License
 

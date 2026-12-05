@@ -263,7 +263,7 @@ async function falls() {
   if (process.env.BENCH === 'falls') fallsBench(blocks, fluid, x, z);
   else {
     blocks.place(cells, {
-      then: () => {
+      after: () => {
         for (const [px, pz, y] of [[x + 10, z + 4.5, f + 7], [x + 15, z + 7.5, f + 9], [x + 3, z + 11, undefined]] as const) {
           const stream = fluid.stream(px, pz, { water: Number(process.env.WATER ?? 2), reach: Number(process.env.REACH ?? 0.5), seconds: 1e6, ...(y === undefined ? {} : { y }) });
           if (stream) poured.push(stream);

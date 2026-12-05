@@ -59,6 +59,9 @@ export interface Reach {
   readonly lowered: { readonly view?: View; readonly water?: Water };
 }
 
+/** Where the page's settings are saved, which the settings write and the reach reads before them. */
+export const SAVED = 'miplands.options';
+
 /**
  * Decides the page's View distance and Water step, before the modules sized by them load: the
  * address's, else the saved, else the quality's on a desk and the first on a phone, lowered to the
@@ -68,7 +71,7 @@ export interface Reach {
 export function decide(limits?: Limits): Reach {
   let saved: Record<string, unknown> = {};
   try {
-    saved = JSON.parse(globalThis.localStorage?.getItem('miplands.options') ?? '{}') as typeof saved;
+    saved = JSON.parse(globalThis.localStorage?.getItem(SAVED) ?? '{}') as typeof saved;
   } catch {
     // Unreadable, the defaults stand
   }
@@ -111,7 +114,7 @@ const GRAPHICS = ['quality', 'view', 'water'] as const;
 
 const savedOptions = (): Record<string, unknown> => {
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem('miplands.options') ?? '{}');
+    const saved: unknown = JSON.parse(localStorage.getItem(SAVED) ?? '{}');
     return typeof saved === 'object' && saved !== null ? (saved as Record<string, unknown>) : {};
   } catch {
     return {};
@@ -129,7 +132,7 @@ export function loadDefaultGraphics() {
   const kept = savedOptions();
   for (const name of GRAPHICS) delete kept[name];
   try {
-    localStorage.setItem('miplands.options', JSON.stringify(kept));
+    localStorage.setItem(SAVED, JSON.stringify(kept));
   } catch {
     // Without storage the address alone chose them
   }

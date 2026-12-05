@@ -1,4 +1,5 @@
 import { d } from 'typegpu';
+import { PHONE } from '../../app/reach.ts';
 
 /** A cube's side in cells. */
 export const CUBE = 16;
@@ -37,8 +38,11 @@ export const FAR_STRAY = 8;
 export const FAR_SNAP = 8;
 /** The wind the field drifts with, in cells a second. */
 export const WIND = [3.2, 1.4] as const;
-/** How many frames the bakes take to go round the field once, a band of rows a frame. */
-export const BANDS = 64;
+/**
+ * How many frames the bakes take to go round the field once, a band of rows a frame: a phone's
+ * bands are a quarter as wide, a row of the sun's depth each. It divides every bake's rows.
+ */
+export const BANDS = PHONE ? 256 : 64;
 
 /** What the field's kernels and drawings read each frame. */
 export const Field = d.struct({

@@ -1,7 +1,7 @@
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 import { SIDE, SIDE_SHIFT } from '../../world/bricks.ts';
 import { CEILING, Kind, KIND_SHIFT } from '../../world/cells.ts';
-import { columnAt, groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor } from '../../world/land.ts';
+import { groundColorOf, heightOf, kindOf, lookOf, packLook, packLookColor } from '../../world/land.ts';
 import { bottomOf, runOf, topKindOf, topOf, underKindOf } from '../../world/runs.ts';
 import { groundKind, HANDLES, SPAN } from '../terrain.ts';
 import { type Pool } from './derive.ts';
@@ -12,7 +12,7 @@ import { COLUMNS, type Context, EDITED, LayJob, mapIndex, onMap, REDUCED, SHUT, 
  * The kernels that lay the derived columns' run lists over the levels' maps for the lay jobs, then
  * the looks of the cells they laid, then clear the marks the lays left.
  */
-export function create(root: TgpuRoot, { where, map, looks, store, blastedAt }: Context, { derived, LISTS }: Pool, { laying, listed, relooks, pooledIn }: Laying) {
+export function create(root: TgpuRoot, { where, map, looks, store }: Context, { derived, LISTS, generated }: Pool, { laying, listed, relooks, pooledIn }: Laying) {
   /**
    * The `j`th column a lay job's cell `side` columns wide sweeps, in its square `n` tiles a side:
    * tile by tile where the cell covers more than one.
@@ -223,7 +223,8 @@ export function create(root: TgpuRoot, { where, map, looks, store, blastedAt }: 
       const cell = std.bitShiftRight(least + d.vec2i(corner) - origin, d.vec2u(level));
       const inside = onMap(cell);
       const coarse = level > 4;
-      if (lid === 0 && coarse) generatedWord.$ = columnAt(least, d.i32(side), blastedAt(d.vec2f(least) + d.f32(side) * 0.5)).column;
+      // The generator's pass before the lays gave the job's one cell's column from its least column
+      if (lid === 0 && coarse) generatedWord.$ = generated(wid.x * REDUCED).x;
       for (let j = m; j < footprint; j += group) {
         const weight = sweptWeight(list, n, j);
         if (weight === 0) continue;

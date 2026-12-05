@@ -29,6 +29,7 @@ it.each(VIEWS)('loads at View %s× on the least device the page takes for it', a
     loop.destroy();
     scene.destroy();
     surface.destroy();
+    root.destroy();
   });
   for (let n = 0; n < 30; n++) {
     loop.run(n / 60);

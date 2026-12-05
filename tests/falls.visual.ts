@@ -50,7 +50,11 @@ it('draws waterfall depth and color in all four bench views', async () => {
   const create = falls.create;
   const listed = vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({
     ...create(...args),
-    record() {},
+    record(frame) {
+      const pass = frame.encoder.beginComputePass();
+      args[1].recordQuads(pass);
+      pass.end();
+    },
   }));
   const before = await capture(false).finally(() => listed.mockRestore());
   const after = await capture(true);

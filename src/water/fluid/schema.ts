@@ -190,16 +190,25 @@ export const Ring = d.struct({
 const RINGED = Math.ceil((AROUND * AROUND) / 32);
 /** Where the window's ring of tiles water came moving up to begins in the activity, after two words for each awake tile. */
 export const RING_WAKES = AWAKE * 2;
-/** Where the window's tiles' bits begin in the activity: those whose water is not at rest, those that hold water and those whose water moves fast. */
+/**
+ * Where the window's tiles' bits begin in the activity: those whose water is not at rest, those
+ * that hold water, those whose water moves fast and those whose water strayed from their slot's.
+ */
 export const STIRRED = RING_WAKES + RINGED;
 export const WATERED = STIRRED + 2;
 export const RUSHING = STIRRED + 4;
+export const CHANGED = STIRRED + 6;
+/**
+ * How far a tile's depths move from those last laid before its levels are laid again: an awake
+ * tile's summed since it last was, a window tile's from what its slot holds.
+ */
+export const LAYS_AT = 0.02;
 /**
  * Where each awake tile's levels begin in the activity, three words a tile in 1024ths of a cell:
  * its highest wet surface, then `LEVELLED_TOP` less its lowest wet surface and its lowest dry
  * bed, each the most the steps saw, 0 where none was.
  */
-export const LEVELLED = STIRRED + 6;
+export const LEVELLED = STIRRED + 8;
 export const LEVELLED_TOP = 4096;
 /**
  * Words of activity, kept by the steps until a packet copies them out: two for each awake tile,

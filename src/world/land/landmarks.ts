@@ -75,7 +75,8 @@ export const tarnAt = (p: d.v2f) => {
   const country = countryOf(q);
   const district = std.max(std.smoothstep(0, 0.3, perlin.sample(centre / DISTRICTS + 8.1)) * 0.3 * (1 - country.y), country.z);
   if (randf.sample() > TARNS * district) return d.vec4f(centre, radius, 0);
-  const off = std.distance(p, centre) / radius;
+  // Off its bank a pond shapes nothing, so neither its land nor its shore is measured
+  if (std.distance(p, centre) / radius >= BANK) return d.vec4f(centre, radius, 0);
   let surface = d.f32(0);
   for (let n = 0; n <= SHORE; n++) {
     // The centre first, then the shore all around
@@ -90,10 +91,10 @@ export const tarnAt = (p: d.v2f) => {
       surface = std.floor(low.x + range.rise) + 1;
       const lowland = range.foot < 0.02 && arid.y < 0.02;
       const high = range.floor > 0.999 && range.rise > 300;
-      const fits = (lowland || high) && surface >= SEA + 3 && volcanoNear(centre - SEED) > 1.3;
-      // Off its bank a pond shapes nothing, so its shore is never measured
-      if (!fits || off >= BANK) return d.vec4f(centre, radius, 0);
+      if (!(lowland || high) || surface < SEA + 3) return d.vec4f(centre, radius, 0);
     } else if (low.x + range.rise < surface - FALLS) return d.vec4f(centre, radius, 0);
   }
+  // Away from volcanoes, asked once past the loop so compilers do not unroll its nine cells into each step
+  if (volcanoNear(centre - SEED) <= 1.3) return d.vec4f(centre, radius, 0);
   return d.vec4f(centre, radius, surface);
 };

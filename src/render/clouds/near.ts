@@ -177,6 +177,13 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
     'use gpu';
     return Placed({ middle: middleOf(listIn.$[cell]) + field.$.drift, size: d.vec3f(CUBE) });
   };
+  /** The height of the floor of a listed cube's heap: its column's lowest layer, which `columnAt` lays on the heap's floor. */
+  const floorOf = (cell: number, _where: d.Infer<typeof Placed>) => {
+    'use gpu';
+    const packed = listIn.$[cell];
+    const mask = columnsIn.$[((packed >>> 13) & (N - 1)) * N + (packed & (N - 1))];
+    return BASE_Y + d.f32(std.countTrailingZeros(mask)) * CUBE;
+  };
   // Nothing about a cube discards its pixels, so each pixel shades once behind the depth test;
   // past `NEAR_LEVEL` the far levels draw its column instead
   const visible = (cell: number) => {
@@ -210,7 +217,21 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
     wrapped,
     findEye,
     /** The listed cubes facing the air, drawn out to `NEAR_LEVEL`. */
-    drawn: { place, visible },
+    drawn: {
+      place,
+      floorOf,
+      visible,
+      held: {
+        count: () => {
+          'use gpu';
+          return std.min(listedIn.$.count, most);
+        },
+        entry: (lane: number) => {
+          'use gpu';
+          return lane;
+        },
+      },
+    },
     /** How far the eye is from the nearest cube, and how deep inside the cloud it is, in cells. */
     closest: () => {
       'use gpu';

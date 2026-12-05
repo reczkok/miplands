@@ -172,7 +172,7 @@ export function* rowsOf(planted: readonly Planted[] = []) {
     const rings = baked.map((wood, ring) => d.vec2u(firsts[ring]!, wood.length));
     // The row packs each count of far boxes in a byte
     const most = Math.max(far.near.length, far.farthest.length);
-    if (most > 0xff) throw new Error(`A template's row counts 255 far boxes, not template ${id}'s ${most}.`);
+    if (most > 0xff) throw new Error(`Template ${id} has ${most} far boxes in one view, past the 255 its row's byte counts.`);
     templateRows.push({
       low: d.vec3i(...low),
       high: d.vec3i(...high),

@@ -7,7 +7,7 @@
 import { Kind } from '../world/cells.ts';
 import { draw, lightOf, TALL, WIDE, type Light } from './cubes.ts';
 import { paint } from './icons.ts';
-import { PHONE, VIEW_DEFAULT, WATER_DEFAULT } from './reach.ts';
+import { PHONE, SAVED, VIEW_DEFAULT, WATER_DEFAULT } from './reach.ts';
 
 /**
  * Each setting's choices, the words for them, what each does, its icon, and whether it is only for
@@ -72,7 +72,6 @@ const DEV = /^(localhost|127\.|\[?::1\]?$|0\.0\.0\.0$|10\.|192\.168\.|172\.(1[6-
  * choices and the address still win.
  */
 const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', view: VIEW_DEFAULT, water: WATER_DEFAULT, fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, bob: true, hints: !DEV, buttons: 1, stick: 'left' };
-const SAVED = 'miplands.options';
 
 /**
  * Reads the saved settings over the defaults, and `fixed`, the settings the address sets, over

@@ -2,15 +2,13 @@ import { cameras, passes } from '@typegpu/kit';
 import { d, std } from 'typegpu';
 import { WATERS } from '../../terrain/terrain.ts';
 import { SIDES } from '../../world/bricks.ts';
-import { VOLUME } from '../../world/cells.ts';
 import { surfaceOf, wetOf } from '../../world/land.ts';
 import { Edge, edgeOf, FILM, riseOf } from '../edges.ts';
-import { beds, CHURNS, deepOf, foamChurn, lineOf, maskOf, QUAD, Wave, waterline, WET } from './schema.ts';
+import { CHURNS, deepOf, lineOf, maskOf, QUAD, Wave, waterline, WET } from './schema.ts';
+import { create as createQuads } from './quads.ts';
 import type { State } from './state.ts';
 import type { Shown } from './shown.ts';
 
-/** The columns at the window's edge over which its water's drift fades to the far water's none. */
-const EDGE_RUNS = 8;
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 /** What the water joins about a corner: the height it meets it at, its depth, churn and drift, and how much of it joins. */
 const Around = d.struct({ top: d.f32, deep: d.f32, churn: d.f32, drift: d.vec2f, wet: d.f32 });
@@ -178,26 +176,16 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     return std.min(open.y, open.w) + std.min(open.x, open.z) > std.min(open.x, open.w) + std.min(open.y, open.z);
   };
 
-  /** The corner of the quad over a column, whether its water covers it, and which of `QUAD`'s corners it is. */
-  const quadOf = (vertexIndex: number) => {
-    'use gpu';
-    const quad = std.intdiv(vertexIndex, 6);
-    const column = d.vec2i(d.i32(quad % VOLUME), d.i32(std.intdiv(quad, VOLUME))) + cornerOf();
-    const there = columnAt(column);
-    const covered = there.y > WET;
-    let corner = d.i32(vertexIndex % 6);
-    if (covered && splitsAcross(column, d.vec2f(there.x, there.x + there.y))) corner += 6;
-    return d.vec4i(column + QUAD.$[corner], d.i32(covered), corner);
-  };
+  const quads = createQuads(state, shown, foamAbout, { aroundCorner, splitsAcross });
 
-  /** A wave's corner as the eye sees it, with the normal across the heights about it. */
-  const cornerWave = (world: d.v3f, heights: d.v4f, deep: number, drift: d.v2f, churn: number) => {
+  /** A wave's corner as the eye sees it, with its normal and what the water does there. */
+  const cornerWave = (world: d.v3f, normal: d.v3f, deep: number, drift: d.v2f, churn: number) => {
     'use gpu';
     const view = cameras.current.$;
     return Wave({
       position: view.viewProjection * d.vec4f(world, 1),
       near: world - view.position,
-      normal: d.vec3f(heights.y - heights.x, 2, heights.w - heights.z),
+      normal: d.vec3f(normal),
       deep,
       drift: d.vec2f(drift),
       churn,
@@ -208,25 +196,11 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0 });
   };
 
-  /** The water's surface: a quad over each column that holds water, a corner's normal across its neighbours. */
-  const waveAt = (vertexIndex: number) => {
+  /** The water's surface: a quad over each column that holds water, as `quads` laid it this frame. */
+  const waveAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
-    const corner = quadOf(vertexIndex);
-    if (corner.z === 0) return dry();
-    const column = columnAt(corner.xy - QUAD.$[corner.w]);
-    const own = d.vec2f(column.x, column.x + column.y);
-    const here = aroundCorner(corner.xy, own);
-    let heights = d.vec4f();
-    for (let side = 0; side < 4; side++) {
-      const there = aroundCorner(corner.xy + SIDES.$[side], own);
-      heights += maskOf(side) * std.mix(here.top, there.top, std.min(there.wet, 1));
-    }
-    // The far water past the window's edge runs nowhere: the drift, with its white water and carried
-    // ripples, fades out over the outermost columns so the two meet without a line
-    const local = corner.xy - cornerOf();
-    const edge = std.min(std.min(local.x, local.y), std.min(VOLUME - local.x, VOLUME - local.y));
-    const world = d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y));
-    return cornerWave(world, heights, here.deep, here.drift * std.saturate(d.f32(edge) / EDGE_RUNS), std.max(here.churn, foamChurn(foamAbout(corner.xy))));
+    const corner = quads.cornerAt(vertexIndex, instanceIndex);
+    return cornerWave(corner.world, corner.normal, corner.deep, corner.drift, corner.churn);
   };
 
   /**
@@ -305,28 +279,26 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
       const there = aroundShelf(corner + SIDES.$[side], space.floor, surface);
       heights += maskOf(side) * std.mix(here.top, there.top, std.min(there.wet, 1));
     }
-    return cornerWave(d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y)), heights, here.deep, here.drift, d.f32(0));
+    const normal = d.vec3f(heights.y - heights.x, 2, heights.w - heights.z);
+    return cornerWave(d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y)), normal, here.deep, here.drift, d.f32(0));
   };
-
-  /** Whether a wave's fragment stands in front of the land drawn under it. */
-  const cutout = (wave: d.Infer<typeof Wave>) => {
-    'use gpu';
-    return wave.position.z <= std.textureLoad(beds.$.depth, d.vec2i(wave.position.xy), 0);
-  };
-  const quads = (pass: { draw(count: number): void }) => pass.draw(6 * VOLUME * VOLUME);
 
   return {
     surfaceAt,
-    /** The water's surface over the window into the waterline the sea reads, behind the land. */
-    water: passes.drawing({ label: 'water', Vertex: Wave, at: waveAt, cutout, pixelOf: lineOf, color: waterline, primitive: { cullMode: 'none' }, draw: quads }),
+    /** Lays the quads `water` and `waterDepth` draw, after the foam, into a compute pass. */
+    quads,
+    /**
+     * The water's surface over the window into the waterline the sea reads. The waterline's depth
+     * starts at the land's, so the land hides what lies behind it before it shades.
+     */
+    water: passes.drawing({ label: 'water', Vertex: Wave, at: waveAt, pixelOf: lineOf, color: waterline, primitive: { cullMode: 'none' }, draw: quads.draw }),
     /** The water's surface in depth alone, for TAA to follow it and for what flies over it. */
-    waterDepth: passes.drawing({ label: 'water depth', Vertex: Wave, at: waveAt, primitive: { cullMode: 'none' }, draw: quads }),
+    waterDepth: passes.drawing({ label: 'water depth', Vertex: Wave, at: waveAt, primitive: { cullMode: 'none' }, draw: quads.draw }),
     /** The water in the spaces over the ground's, into the waterline as `water` draws. */
     shelves: passes.drawing({
       label: 'shelves',
       Vertex: Wave,
       at: shelfWave,
-      cutout,
       pixelOf: lineOf,
       color: waterline,
       primitive: { cullMode: 'none' },

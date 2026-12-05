@@ -25,6 +25,8 @@ export type Capture = keyof typeof CAPTURES;
  */
 export const Nearest = bindings.layout({ nearest: { texture: d.textureDepth2d() } });
 export const APART = 0.25;
+/** A pixel's anchor its fades take, and its own point, along its ray. */
+const Anchored = d.struct({ anchor: d.vec3f, point: d.vec3f });
 /**
  * How much further back each level's fading faces lie than the level before, as a share of their
  * reversed depth, so the step scales as a float's ulp does: 512 ulps of 1.0, a few cells at the
@@ -121,9 +123,7 @@ export function createFades(shown: TgpuUniform<typeof Shown>) {
   };
   /**
    * Where a pixel fades from, at the depth `own` of what it draws and `nearer` of the nearest
-   * fading land: that land's point along its ray, or its own. It reads only the pixel's place and
-   * depth, which every pass draws alike, so the passes that lay a fade's depth and shade it drop
-   * the same pixels.
+   * fading land: that land's point along its ray, or its own.
    */
   const anchorAt = (pixel: d.v2f, own: number, nearer: number) => {
     'use gpu';
@@ -132,17 +132,32 @@ export function createFades(shown: TgpuUniform<typeof Shown>) {
     return alongRay(pixel, std.select(ahead, nearest, std.abs(nearest - ahead) <= ahead * APART));
   };
   /**
-   * How far `level` has faded at a pixel drawing at depth `own`, from its anchor `from`. Past where
-   * the level's faces are culled no face of it draws the pixel, so there it has faded wholly,
-   * whatever the anchor says.
+   * Where a pixel at `pixel` fades from, its anchor, and its own point along the same ray, so
+   * `ringFade` and `levelsAt` cast the pixel's ray once.
    */
-  const fadedAt = (level: number, from: d.v3f, pixel: d.v2f, own: number) => {
+  const pointsOf = (pixel: d.v2f, own: number, nearer: number) => {
     'use gpu';
-    return std.select(fadeOf(level, reachFrom(from)), 1, fadeOf(level, reachFrom(alongRay(pixel, aheadOf(own)))) >= 1);
+    const view = cameras.current.$;
+    const across = (pixel / shown.$.drawn) * 2 - 1;
+    const direction = cameras.rayOf(view, d.vec2f(across.x, -across.y)).direction;
+    const forward = std.dot(direction, cameras.forwardOf(view));
+    const ahead = aheadOf(own);
+    const nearest = aheadOf(nearer);
+    const anchor = std.select(ahead, nearest, std.abs(nearest - ahead) <= ahead * APART);
+    return Anchored({ anchor: view.position + direction * (anchor / forward), point: view.position + direction * (ahead / forward) });
+  };
+  /**
+   * How far `level` has faded at a pixel, from its anchor. Past where the level's faces are culled
+   * no face of it draws the pixel, so there, as its own point says, it has faded wholly, whatever
+   * the anchor says.
+   */
+  const fadedAt = (level: number, at: d.Infer<typeof Anchored>) => {
+    'use gpu';
+    return std.select(fadeOf(level, reachFrom(at.anchor)), 1, fadeOf(level, reachFrom(at.point)) >= 1);
   };
   const fadingFrom = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
-    return anchorAt(corner.position.xy, corner.position.z, std.textureLoad(Nearest.$.nearest, d.vec2i(corner.position.xy), 0));
+    return pointsOf(corner.position.xy, corner.position.z, std.textureLoad(Nearest.$.nearest, d.vec2i(corner.position.xy), 0));
   };
   /**
    * The levels whose rings may keep the land a pixel draws at depth `land`, with `nearer` the
@@ -152,20 +167,21 @@ export function createFades(shown: TgpuUniform<typeof Shown>) {
    */
   const levelsAt = (pixel: d.v2f, land: number, nearer: number) => {
     'use gpu';
-    const from = anchorAt(pixel, land, nearer);
-    let octave = d.i32(std.floor(std.log2(std.max(reachFrom(from), 1) / FADE)));
+    const at = pointsOf(pixel, land, nearer);
+    let octave = d.i32(std.floor(std.log2(std.max(reachFrom(at.anchor), 1) / FADE)));
     // Land a third further than its anchor may lie past where the next level's faces are culled
-    if (fadeOf(octave + 1, reachFrom(alongRay(pixel, aheadOf(land)))) >= 1) octave += 1;
+    if (fadeOf(octave + 1, reachFrom(at.point)) >= 1) octave += 1;
     if (octave < 0) return d.vec2i(0, 0);
     if (octave >= LEVELS - 1) return d.vec2i(LEVELS - 1, LEVELS - 1);
-    const faded = fadedAt(octave, from, pixel, land);
+    const faded = fadedAt(octave, at);
     return d.vec2i(octave + std.select(d.i32(0), 1, shownFade(faded, false) >= 1), octave + std.select(d.i32(0), 1, shownFade(faded, true) > 0));
   };
 
   /** How far the volume's pixel has given way to level 0's ring, as `dropped` takes it: out and into. */
   const volumeFade = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
-    return d.vec2f(handing(handReachFrom(fadingFrom(corner))), 1);
+    const from = anchorAt(corner.position.xy, corner.position.z, std.textureLoad(Nearest.$.nearest, d.vec2i(corner.position.xy), 0));
+    return d.vec2f(handing(handReachFrom(from)), 1);
   };
   /** Whether the volume's pixel has given way to level 0's ring, over the hand-over band. */
   const volumeDropped = (corner: d.Infer<typeof Corner>) => {
@@ -179,9 +195,13 @@ export function createFades(shown: TgpuUniform<typeof Shown>) {
   const ringFade = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
     const region = d.i32(regionOf(corner.shade));
-    const from = fadingFrom(corner);
-    const out = std.select(d.f32(0), fadedAt(region - 1, from, corner.position.xy, corner.position.z), region < REGIONS - 1);
-    const into = std.select(handing(handReachFrom(from)), fadedAt(std.max(region - 2, 0), from, corner.position.xy, corner.position.z), region > 1);
+    const at = fadingFrom(corner);
+    // The last ring never fades out, and level 0's fades in from the volume
+    let out = d.f32(0);
+    if (region < REGIONS - 1) out = fadedAt(region - 1, at);
+    let into = d.f32(0);
+    if (region > 1) into = fadedAt(region - 2, at);
+    else into = handing(handReachFrom(at.anchor));
     return d.vec2f(out, into);
   };
   /** Whether a ring's pixel drops as its level fades; TAA blends the two levels into one picture. */

@@ -50,8 +50,8 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
 
   // A mesh pool compiles its own kernel as each shape goes in, while loading: the stilts' box and
   // ring, the wisps' core and ring and the box the birds, the clouds and the mushroom share; and
-  // noise's 2D gradients fill their cache, the land's and the caustics'
-  expect(log.blocking).toBe(7);
+  // noise's 2D gradients fill the land's cache. The caustics hash theirs as they bake
+  expect(log.blocking).toBe(6);
   warmRings(stage, edit);
   // The first night makes one bind group more
   scene.day.hour = 23;
@@ -67,7 +67,7 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   scene.day.skip();
   expect(run(30)).toBeGreaterThan(steady);
   expect(log.counts()).toEqual(before);
-  expect(log.blocking).toBe(7);
+  expect(log.blocking).toBe(6);
 });
 
 it('creates nothing and waits on nothing while it flies fast over new land', async () => {
@@ -204,9 +204,9 @@ it('records the brush ghost only while brush mode shows it', async () => {
   down();
   run(2);
   const live = recorded();
-  // Off and aimed at the sky, nothing of brush mode; at the land, the ring, and the ghost's pass and draws
+  // Off and aimed at the sky, nothing of brush mode; at the land, the overlay pass with its ring, and the ghost's compute pass and draws
   expect(more(off, aimless)).toEqual({});
-  expect(more(aimless, live)).toEqual({ 'begin-compute': 1, dispatch: 3, 'end-compute': 1, 'draw-indirect': 2, draw: 1 });
+  expect(more(aimless, live)).toEqual({ 'begin-compute': 1, dispatch: 3, 'end-compute': 1, 'begin-render': 1, 'draw-indirect': 2, draw: 1, 'end-render': 1 });
   // A tick still going in keeps the ghost as it was, drawn but not built again, and the stroke's next
   // ticks, a new stroke's too, wait on it; once in, they come folded into one
   brushes.press(false);

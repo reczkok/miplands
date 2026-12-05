@@ -64,7 +64,14 @@ it('shoots the falls style bench', async () => {
   mkdirSync(OUT, { recursive: true });
   if (process.env.NOFALLS === '1') {
     const create = falls.create;
-    vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({ ...create(...args), record() {} }));
+    vi.spyOn(falls, 'create').mockImplementationOnce((...args) => ({
+      ...create(...args),
+      record(frame) {
+        const pass = frame.encoder.beginComputePass();
+        args[1].recordQuads(pass);
+        pass.end();
+      },
+    }));
   }
   const shot = await stage(WIDTH, HEIGHT, {
     upscale: 1,

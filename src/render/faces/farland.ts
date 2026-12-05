@@ -2,7 +2,7 @@ import { shading } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std } from 'typegpu';
 import { Kind, SEA } from '../../world/cells.ts';
-import { ALPINE, alpineToneOf, bareSlopeAt, colorOf, FLOOR, GULLIES, gulliesAt, kept, Look, SNOW, snowLineAt, standColorOf, standsAt, STEEP, STRATA, stratumOf } from '../../world/land.ts';
+import { ALPINE, alpineToneOf, bareSlopeAt, colorOf, FLOOR, GULLIES, kept, Look, SNOW, snowLineAt, standColorOf, standsAt, STEEP, STRATA, stratumOf } from '../../world/land.ts';
 
 /** Loose grey-brown rock under the bare heights. */
 const SCREE = d.vec3f(0.17, 0.15, 0.12);
@@ -33,11 +33,43 @@ const FarLand = d.struct({ color: d.vec3f, relief: d.f32 });
 /** Where a pixel's ray meets the far crowns: its point, over the face, the way it faces, the crown's step and place. */
 const Crown = d.struct({ at: d.vec3f, normal: d.vec3f, step: d.f32, cell: d.vec2f });
 
+/**
+ * A gully kernel's weight falls with its squared distance `d²`, in wavelengths, as
+ * `(1 - KERNEL * d²)³`: close to `gulliesAt`'s `exp(-3 * d²)`, and nothing past 1.27 wavelengths,
+ * so a kernel that far off is never worked out.
+ */
+const KERNEL = 0.62;
+
 /** Noise at a place, weighted by how much of it survives the pixel, and not sampled where none does. */
 const keptNoise = (at: d.v2f, weight: number) => {
   'use gpu';
   if (weight <= 0) return d.f32(0);
   return perlin2d.sample(at) * weight;
+};
+
+/**
+ * The gullies' height at `q`, from -1 to 1, as `gulliesAt(q, wavelength, across).x` gives it with
+ * its kernel compact, for the far land's shading alone: the same jittered kernels, without their
+ * gradient, each worked out only where it reaches.
+ */
+const gullyReliefAt = (q: d.v2f, wavelength: number, across: d.v2f) => {
+  'use gpu';
+  const p = q / wavelength;
+  const home = std.floor(p);
+  let sum = d.f32(0);
+  let weights = d.f32(0);
+  for (let n = 0; n < 9; n++) {
+    const cell = home + d.vec2f(d.f32(n % 3) - 1, d.f32(std.intdiv(n, 3)) - 1);
+    randf.seed3(d.vec3f(cell, wavelength));
+    const to = p - cell - d.vec2f(randf.sample(), randf.sample());
+    const near = std.max(1 - std.dot(to, to) * KERNEL, 0);
+    if (near > 0) {
+      const weight = near * near * near;
+      sum += std.cos(std.dot(to, across) * 2 * Math.PI) * weight;
+      weights += weight;
+    }
+  }
+  return sum / std.max(weights, 1e-6);
 };
 
 /**
@@ -133,7 +165,7 @@ export const farLandOf = (look: d.Infer<typeof Look>, kind: number, dry: number,
     let wavelength = d.f32(GULLIES.longest);
     for (let octave = 0; octave < GULLIES.octaves; octave++) {
       const shown = kept(wavelength, footprint * 8) * (1 - kept(wavelength, cell)) * std.select(hard, d.f32(1), octave < 2);
-      if (shown > 0) gullies += gulliesAt(at.xz, wavelength, d.vec2f(-fall.y, fall.x)).x * wavelength * shown;
+      if (shown > 0) gullies += gullyReliefAt(at.xz, wavelength, d.vec2f(-fall.y, fall.x)) * wavelength * shown;
       wavelength *= 0.5;
     }
     gullies *= std.mix(GULLIES.soft, 1, hard);
@@ -222,14 +254,21 @@ const crownShadowOf = (met: d.Infer<typeof Crown>, size: number, canopy: number)
   const over = crownStepOf(met.cell + toward, size, canopy) * size * CROWNS.rise;
   return std.select(d.f32(0), d.f32(1), over > met.at.y + (sun.y * gap) / std.max(std.abs(along), 1e-3));
 };
-/** A far crown's part lit as `normal` faces, in the sun but for `shadow`, fogged at the face's point `at`. */
+/**
+ * A far crown's part lit as `normal` faces, in the sun but for `shadow`, fogged at the face's point
+ * `at`. A part wholly in shadow, which takes in every part facing away from the sun, has no sun to
+ * reflect, so its shadow map is not read.
+ */
 const crownLit = (color: d.v3f, roughness: number, occlusion: number, at: d.v3f, normal: d.v3f, shadow: number) => {
   'use gpu';
   const material = shading.Material({ color, roughness, emission: d.vec3f(), metallic: 0, occlusion });
   const point = shading.pointAt(at, normal);
-  const air = shading.settings();
-  const radiance = air.sunColor * (air.sunIntensity * shading.sunShare(point) * (1 - shadow));
-  const lit = shading.ambient.$(material, point) + shading.reflect.$(material, point, shading.towardsSun(), radiance);
+  let lit = shading.ambient.$(material, point);
+  if (shadow < 1) {
+    const air = shading.settings();
+    const radiance = air.sunColor * (air.sunIntensity * shading.sunShare(point) * (1 - shadow));
+    lit += shading.reflect.$(material, point, shading.towardsSun(), radiance);
+  }
   const fogged = shading.fog.$(point);
   return std.min(lit * fogged.through + fogged.added, d.vec3f(65504));
 };

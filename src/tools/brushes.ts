@@ -743,7 +743,7 @@ export function create(root: TgpuRoot, land: Land) {
    * what it hears. The stroke counts it queued until it goes in, `then` hearing it, or is refused,
    * and settles once nothing it queued is left.
    */
-  function queue(ask: (asked: { told(answer: Unadmitted): void; then(): void }) => void, then: () => void, ended?: () => void) {
+  function queue(ask: (asked: { told(answer: Unadmitted): void; after(): void }) => void, then: () => void, ended?: () => void) {
     if (stroke.is === 'idle') stroke = { is: 'settling', queued: 0 };
     stroke.queued++;
     const settled = () => {
@@ -757,7 +757,7 @@ export function create(root: TgpuRoot, land: Land) {
         land.told(answer);
         if (answer.kind === 'refused') settled();
       },
-      then() {
+      after() {
         then();
         settled();
       },
@@ -775,14 +775,14 @@ export function create(root: TgpuRoot, land: Land) {
     // it drops, and it takes back what of the stroke went in, if any
     const newest = redo ? undefined : ([...unsettled].at(-1) ?? strokes.last);
     queue(
-      ({ told, then }) =>
+      ({ told, after }) =>
         blocks.rewrite(
           () => {
             sync();
             taking = redo ? strokes.lastUndone : strokes.last === newest ? newest : undefined;
             return taking ? rewritesOf(taking, redo) : [];
           },
-          { source: { cause: redo ? 'redo' : 'undo', edit: 0, stroke: 0 }, told, then },
+          { source: { cause: redo ? 'redo' : 'undo', edit: 0, stroke: 0 }, told, after },
         ),
       () => {
         if (!taking) return;
@@ -1040,12 +1040,12 @@ export function create(root: TgpuRoot, land: Land) {
       kept.queued++;
       unsettled.add(kept);
       queue(
-        ({ told, then }) =>
+        ({ told, after }) =>
           blocks.stamp(
             (function* () {
               return yield* brush.shapes(tick, into);
             })(),
-            then,
+            after,
             { source: { cause: 'tick', edit: 0, stroke: kept.stroke }, told },
           ),
         () => {

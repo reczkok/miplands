@@ -1,6 +1,7 @@
 import { cameras, materials, passes, readback, shading, type Frame } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRenderPass, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { PHONE } from '../app/reach.ts';
 import { SIDE } from '../world/bricks.ts';
 import { VOLUME } from '../world/cells.ts';
 import { aerationOf, Edge, edgeOf } from './edges.ts';
@@ -11,8 +12,15 @@ const PULL = 25;
 const LEAVES = 1.2;
 /** Streaks this many cells across. */
 const STRAND = 0.14;
-/** Running water's streaks turn about pivots this many cells apart, as `runAt` lays them. */
+/**
+ * Running water's streaks turn about pivots this many cells apart, as `runAt` lays them, handing
+ * over between them across bands `1 / HANDOVER` of that wide: narrower on a phone, so fewer of its
+ * pixels lay the strands two or four times.
+ */
 const PIVOTS = 8;
+const HANDOVER = PHONE ? 16 : 8;
+/** Whether running water's strands tilt its surface: on a phone their ridges are narrower than a pixel. */
+const RIDGED = !PHONE;
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 /**
  * A fall with body leaves its lip this fast, in cells a second, thin water to thick. Out of a drop
@@ -53,7 +61,7 @@ const THROWN = 0.1;
 const SLAB = [0.15, 0.5] as const;
 const SLAB_RISES = 0.5;
 const SUNK = 0.1;
-const STEPS = 12;
+const STEPS = PHONE ? 8 : 12;
 const SNAP = 0.125;
 const BLOCK = 6 * 6;
 const BLOCKS = STEPS * BLOCK;
@@ -305,17 +313,21 @@ export const flightOf = (flux: number, lip: number, foot: number, cascade: boole
  * world's origin: turned about a far one, the least turn of the drift from one pixel to the next,
  * as its half floats round it, moves them many strands across, and running water speckles. Four
  * lattices of pivots `PIVOTS` apart, offset half that, each lay the strands over a patch about
- * their pivots, from a phase of their own, and hand over across bands an eighth of it wide.
+ * their pivots, from a phase of their own, and hand over across bands `1 / HANDOVER` of it wide.
+ *
+ * Water with no air shows no white strands and no ridges, so only `broken` lays its strands. Its
+ * `shown` floors at a millionth, whose cut stands over any strand, so the white fades out with the
+ * air rather than stopping where the air does.
  */
 export const runAt = (xz: d.v2f, drift: d.v2f, air: number, time: number) => {
   'use gpu';
   const swift = std.max(std.length(drift), 0.3);
   const way = drift / swift;
-  const shown = std.clamp(air, 1e-3, 1 - 1e-3);
+  const shown = std.clamp(air, 1e-6, 1 - 1e-3);
   const cut = SPREAD * std.log((1 - shown) / shown);
   const cell = xz / PIVOTS;
   // The first lattice's share along x and z: none at its seams, all across the middle of its patches
-  const first = std.saturate((0.5 - std.abs(std.fract(cell) * 2 - 1)) * 4 + 0.5);
+  const first = std.saturate((0.5 - std.abs(std.fract(cell) * 2 - 1)) * (HANDOVER / 2) + 0.5);
   const step = STRAND * 0.25;
   let broken = d.f32(0);
   let white = d.f32(0);
@@ -333,11 +345,13 @@ export const runAt = (xz: d.v2f, drift: d.v2f, air: number, time: number) => {
         const ran = std.dot(from, way) / swift + phase.y;
         const strand = strandAt(across, ran, time);
         broken += share * coverOf(strand, d.f32(0));
-        // White strands break along their length where a second, shorter pattern dips, so sparse
-        // air shows flecks and short tapering streaks; the two summed spread as one does
-        const flecked = (strand + strandAt(across + 7.7, ran * 3, time * 3)) * std.sqrt(0.5);
-        white += share * aboveOf(flecked, cut);
-        slope += (share * (strandAt(across + step, ran, time) - strand)) / step;
+        if (air > 0) {
+          // White strands break along their length where a second, shorter pattern dips, so sparse
+          // air shows flecks and short tapering streaks; the two summed spread as one does
+          const flecked = (strand + strandAt(across + 7.7, ran * 3, time * 3)) * std.sqrt(0.5);
+          white += share * aboveOf(flecked, cut);
+          if (RIDGED) slope += (share * (strandAt(across + step, ran, time) - strand)) / step;
+        }
       }
     }
   }
@@ -419,6 +433,17 @@ const GROUND = tgpu.const(d.f32, -1);
 const Draw = d.struct({ vertexCount: d.u32, instanceCount: d.atomic(d.u32), firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32), open: d.atomic(d.u32) });
 /** What a block's face is at its end along the lip, signed by that end's side: none, a joint the next fall joins on at, or an open edge of the sheet. */
 const END = { none: 0, joined: 1, open: 2 } as const;
+/**
+ * What every corner of a listed face's blocks shares, found once a frame: where its lip's edge
+ * runs and its bits; its own lip, foot and flux; the lip of the run it steps out with and the top
+ * and bottom of its span; how long and how fast it flies and how thick its blocks stand; the speed
+ * it shares with the fall joined at its left end and at its right, and how far each of those turns
+ * across it; how white the water it lands in is, and how much of it shows.
+ */
+const Prepared = d.struct({ edge: d.vec3f, bits: d.u32, fall: d.vec3f, lip: d.f32, top: d.f32, bottom: d.f32, flight: d.f32, speed: d.f32, thick: d.f32, foam: d.f32, shown: d.f32, speeds: d.vec2f, turns: d.vec2f });
+/** `prepare`'s workgroups, a thread to each listed face, and how many faces were listed. */
+const Plan = d.struct({ dispatch: d.vec3u, count: d.u32 });
+const PREPARES = 64;
 
 /**
  * Creates the falls: on each open side between two columns of the window, as `edgeOf` finds it,
@@ -431,6 +456,12 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
   const listing = faces.as('mutable');
   const draws = root.createBuffer(Draw).$usage('storage', 'indirect');
   const counts = draws.as('mutable');
+  const prepped = root.createBuffer(d.arrayOf(Prepared, FACES)).$usage('storage');
+  const preparing = prepped.as('mutable');
+  const prepared = prepped.as('readonly');
+  const plan = root.createBuffer(Plan).$usage('storage', 'indirect');
+  const planning = plan.as('mutable');
+  const planned = plan.as('readonly');
   // How many faces were listed and left out, read back twice a second for the stats
   const counted = readback.create(root, draws, { bytes: true, hz: 2, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
   const kept = root.createBuffer(d.arrayOf(Kept, KEEPS * KEEPS * 4)).$usage('storage');
@@ -439,6 +470,9 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
   const keeping = kept.as('mutable');
   // Whether the last foam recorded found an open lip, so it runs once more after the last one dries
   let foaming = true;
+  // The awake tiles' listing, which `later` compiles: until it is ready their falls go unlisted
+  let farListing = false;
+  let farCompile: Promise<void> | undefined;
 
   const groundFall = groundFallsIn(fluid);
 
@@ -524,13 +558,43 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
   const besideOf = (place: d.v4i, out: number, toward: number, floor: number) => {
     'use gpu';
     const past = fluid.placeBeside(place, toward);
-    const straight = fallFrom(past, out, floor);
-    if (straight.z > 0) return straight;
-    const round = fallFrom(place, toward, floor);
-    if (round.z > 0) return std.select(round, d.vec4f(), fallFrom(fluid.placeBeside(place, out), toward, floor).z > 0);
+    const ahead = fluid.placeBeside(place, out);
     const facing = fluid.placeBeside(past, out);
-    if (fallFrom(past, toward ^ 1, floor).z > 0 || fallFrom(facing, out ^ 1, floor).z > 0) return d.vec4f();
-    return fallFrom(facing, toward ^ 1, floor);
+    // The falls it looks at in turn: past it the same way; round its own column's corner, unless the
+    // column it falls beside falls round there too; then round the facing column's corner, unless a
+    // fall closes that corner first. One call site keeps one copy of the fall's rule in the kernel
+    let round = d.vec4f();
+    for (let n = d.u32(0); n < 6; n++) {
+      let at = d.vec4i(past);
+      let across = out;
+      if (n === 1) {
+        at = d.vec4i(place);
+        across = toward;
+      } else if (n === 2) {
+        at = d.vec4i(ahead);
+        across = toward;
+      } else if (n === 3) across = toward ^ 1;
+      else if (n === 4) {
+        at = d.vec4i(facing);
+        across = out ^ 1;
+      } else if (n === 5) {
+        at = d.vec4i(facing);
+        across = toward ^ 1;
+      }
+      const fall = fallFrom(at, across, floor);
+      const found = fall.z > 0;
+      if (n === 0) {
+        if (found) return fall;
+      } else if (n === 1) {
+        // With no fall round its own corner, the check of the column it falls beside is skipped
+        if (found) round = d.vec4f(fall);
+        else n = d.u32(2);
+      } else if (n === 2) return std.select(round, d.vec4f(), found);
+      else if (n < 5) {
+        if (found) return d.vec4f();
+      } else return fall;
+    }
+    return d.vec4f();
   };
 
   const reachOf = reachesIn(fluid);
@@ -545,7 +609,15 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
     const step = std.select(d.vec2i(0, 1), d.vec2i(1, 0), onX);
     // The side to its right, looking the way it falls
     const right = std.select(3 - side, side + 2, onX);
-    const sides = sidesOf(onX, fall, besideOf(place, side, right ^ 1, floor), besideOf(place, side, right, floor));
+    // Its two ends in turn, through one call site
+    let leftFall = d.vec4f();
+    let rightFall = d.vec4f();
+    for (let end = d.u32(0); end < 2; end++) {
+      const beside = besideOf(place, side, std.select(right ^ 1, right, end === 1), floor);
+      if (end === 0) leftFall = d.vec4f(beside);
+      else rightFall = d.vec4f(beside);
+    }
+    const sides = sidesOf(onX, fall, leftFall, rightFall);
     let cascade = d.u32(0);
     let reach = d.f32(WHOLE);
     if (floor < 0) {
@@ -594,11 +666,11 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
     return a.flow === b.flow && a.began === b.began && a.ended === b.ended && a.lip === b.lip && a.wetting === b.wetting && a.wetted === b.wetted && a.dried === b.dried && std.all(std.eq(a.fall, b.fall));
   };
   /**
-   * Lists a fall `was` kept whose water no longer crosses: whole for `GROWS.grace` after it stopped,
-   * then its tail runs down from the lip until it passes the foot, when none is kept; and gives what
-   * to keep of it.
+   * What to keep of a fall `was` kept whose water no longer crosses: whole for `GROWS.grace` after
+   * it stopped, then its tail runs down from the lip until it passes the foot, when none is kept.
+   * While it is kept, stopped, `drainedSpan` gives the span to list it with.
    */
-  const drained = (place: d.v4i, side: number, was: Kept) => {
+  const drained = (was: Kept) => {
     'use gpu';
     const at = time.$;
     let held = Kept(was);
@@ -606,15 +678,20 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
       held.flow = FLOW.stopped;
       held.ended = at;
     }
-    const tail = droppedIn(at - held.ended - GROWS.grace);
-    if (tail < was.fall.x - was.fall.y + GROWS.soft + GROWS.ragged) {
-      listFall(place, side, GROUND.$, was.fall, d.vec2f(std.select(-WHOLE, tail, at - held.ended > GROWS.grace), droppedIn(at - held.began)));
-    } else {
+    if (droppedIn(at - held.ended - GROWS.grace) >= was.fall.x - was.fall.y + GROWS.soft + GROWS.ragged) {
       held.flow = FLOW.none;
       held.fall = d.vec4f();
     }
     return held;
   };
+  /** The span of a stopped fall `held` drains over. */
+  const drainedSpan = (held: Kept) => {
+    'use gpu';
+    const at = time.$;
+    return d.vec2f(std.select(-WHOLE, droppedIn(at - held.ended - GROWS.grace), at - held.ended > GROWS.grace), droppedIn(at - held.began));
+  };
+  /** A fall to list, with flux 0 for none, and its span. */
+  const Listing = d.struct({ fall: d.vec4f, span: d.vec2f });
   /**
    * A column of the ring past the window's edges: the fall it held as it left drains as a stopped
    * one does, unless its awake tile already lists it.
@@ -625,19 +702,21 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
     const was = Kept(keeping.$[key]);
     if (std.any(std.ne(was.column, place.xy)) || was.flow === FLOW.none) return;
     if (fallOut(place, side, GROUND.$).z > 0) return;
-    const held = drained(place, side, was);
+    const held = drained(was);
     if (!same(held, was)) keeping.$[key] = Kept(held);
+    if (held.flow === FLOW.stopped) listFall(place, side, GROUND.$, held.fall, drainedSpan(held));
   };
   /**
-   * Lists the fall out of a window column's ground space across `side`, as far as its front has
-   * fallen since it began, and a stopped one until its tail lands, keeping what fell there. Only a
-   * fall whose water has just reached its dry lip starts its front there; one over a lip that was
-   * already wet, as when its column comes into the window or its flow comes back, is whole at once.
+   * The fall out of a window column's ground space across `side`, `fall` as `fallOut` gives it, to
+   * list: as far as its front has fallen since it began, and a stopped one until its tail lands,
+   * keeping what fell there. Only a fall whose water has just reached its dry lip starts its front
+   * there; one over a lip that was already wet, as when its column comes into the window or its
+   * flow comes back, is whole at once.
    */
-  const groundFalls = (place: d.v4i, side: number) => {
+  const groundFalls = (place: d.v4i, side: number, fall: d.v4f) => {
     'use gpu';
     const key = keyOf(place.xy, side);
-    const fall = fallOut(place, side, GROUND.$);
+    let listing = Listing({ fall: d.vec4f(), span: d.vec2f() });
     const ground = fluid.groundOf(place);
     const wet = ground.y - ground.x > WET;
     const at = time.$;
@@ -663,14 +742,16 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
       if (was.flow === FLOW.none || (was.flow === FLOW.stopped && at - was.ended >= GROWS.grace)) held.began = std.select(at - AGES, at, fromDry(held, at));
       held.flow = FLOW.running;
       held.fall = d.vec4f(fall);
-      listFall(place, side, GROUND.$, fall, d.vec2f(-WHOLE, droppedIn(at - held.began)));
+      listing = Listing({ fall: d.vec4f(fall), span: d.vec2f(-WHOLE, droppedIn(at - held.began)) });
     } else if (was.flow !== FLOW.none) {
-      const left = drained(place, side, was);
+      const left = drained(was);
       held.flow = left.flow;
       held.ended = left.ended;
       held.fall = d.vec4f(left.fall);
+      if (left.flow === FLOW.stopped) listing = Listing({ fall: d.vec4f(left.fall), span: drainedSpan(left) });
     }
     if (fresh || !same(held, was)) keeping.$[key] = Kept(held);
+    return listing;
   };
 
   /** Drains falls in the ring past the window's edges before `list` reads `keeping` for window-edge neighbours. */
@@ -687,7 +768,7 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
 
   /**
    * Lists the falls out of the window's columns, from the ground's space, 0, and the others, a
-   * thread to a column's side.
+   * thread to a column's side, each through the one call of `fallOut` and `listFall`.
    */
   const list = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8, 1], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
@@ -696,11 +777,17 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
       const column = d.vec2i(id.xy) + fluid.cornerOf();
       const place = d.vec4i(column, -1, 0);
       const shelves = fluid.shelvesOf(column);
-      groundFalls(place, side);
-      for (let k = d.u32(1); k <= shelves.y; k++) {
-        const floor = fluid.shelfAt(shelves.x + k - 1).floor;
-        const fall = fallOut(place, side, floor);
-        if (fall.z > 0) listFall(place, side, floor, fall, SPANNED);
+      for (let k = d.u32(0); k <= shelves.y; k++) {
+        let floor = GROUND.$;
+        if (k > 0) floor = fluid.shelfAt(shelves.x + k - 1).floor;
+        let fall = fallOut(place, side, floor);
+        let span = d.vec2f(SPANNED);
+        if (k === 0) {
+          const ground = groundFalls(place, side, fall);
+          fall = d.vec4f(ground.fall);
+          span = d.vec2f(ground.span);
+        }
+        if (fall.z > 0) listFall(place, side, floor, fall, span);
       }
     }),
   });
@@ -723,6 +810,63 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
     }),
   });
 
+  /** Sizes `prepare` to the faces the listing found, none for none. */
+  const planPrepare = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+      'use gpu';
+      const count = std.atomicLoad(counts.$.instanceCount);
+      planning.$ = Plan({ dispatch: d.vec3u(std.intdiv(count + PREPARES - 1, PREPARES), 1, 1), count });
+    }),
+  });
+
+  /**
+   * What the corners of a listed face's blocks share, a thread to a face. A face flies as fast and
+   * as thick as the falls it joins, on average, from the run's lip, so a run steps alike; its
+   * thickness snaps to `SNAP` past a snap, so falls side by side step out as one slab. Between the
+   * tail and the front its span holds, it runs from its lip to under its foot.
+   */
+  const prepare = root.createComputePipeline({
+    compute: tgpu.computeFn({ workgroupSize: [PREPARES], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
+      'use gpu';
+      if (id.x >= planned.$.count) return;
+      const face = listed.$[id.x];
+      const way = face.bits & 3;
+      const onX = way < 2;
+      const out = outOf(way);
+      const along = d.vec3f(-out.z, 0, out.x);
+      const cell = d.vec2f(face.column);
+      const edge = std.select(d.vec3f(cell.x + 0.5, 0, cell.y + 1), d.vec3f(cell.x + 1, 0, cell.y + 0.5), onX);
+      const cascade = (face.bits & CASCADE) !== 0;
+      const leftShare = std.select(d.f32(0), d.f32(1), (face.bits & 4) === 0);
+      const rightShare = std.select(d.f32(0), d.f32(1), (face.bits & 8) === 0);
+      const own = flightOf(face.flux, face.lip, face.foot, cascade, face.reach);
+      const leftSpeed = flightOf(face.left.z, face.left.x, face.left.y, cascade, face.reach).x;
+      const rightSpeed = flightOf(face.right.z, face.right.x, face.right.y, cascade, face.reach).x;
+      const joined = 1 + leftShare + rightShare;
+      const speed = (own.x + leftSpeed * leftShare + rightSpeed * rightShare) / joined;
+      const flux = (face.flux + face.left.z * leftShare + face.right.z * rightShare) / joined;
+      const lip = (face.lip + face.left.x * leftShare + face.right.x * rightShare) / joined;
+      const flight = flightOf(flux, lip, (face.foot + face.left.y * leftShare + face.right.y * rightShare) / joined, cascade, face.reach).y;
+      const slab = std.mix(SLAB[0], SLAB[1], thickOf(flux)) * std.smoothstep(0, SLAB_RISES, face.lip - face.foot);
+      const landing = edge + out * (speed * own.y + 0.5);
+      preparing.$[id.x] = Prepared({
+        edge,
+        bits: face.bits,
+        fall: d.vec3f(face.lip, face.foot, face.flux),
+        lip,
+        top: face.lip - std.max(face.span.x, 0),
+        bottom: std.max(face.foot - SUNK, face.lip - face.span.y),
+        flight,
+        speed,
+        thick: std.select(slab, snapped(slab), slab > SNAP),
+        foam: fluid.foamAt(d.vec2i(std.floor(landing.xz))),
+        shown: std.smoothstep(0.05, 0.5, face.flux),
+        speeds: d.vec2f(0.5 * (speed + leftSpeed), 0.5 * (speed + rightSpeed)),
+        turns: d.vec2f(std.dot(outOf(d.u32(face.left.w)), along) * leftShare, std.dot(outOf(d.u32(face.right.w)), along) * rightShare),
+      });
+    }),
+  });
+
   /**
    * A corner of a fall's block, with the box its water looks through, which way the fall runs out,
    * the fall's lip, foot and flux, how white the water it lands in is, how much of it shows,
@@ -732,78 +876,55 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
   const Blocked = d.struct({ position: d.vec4f, near: d.vec3f, normal: d.vec3f, out: d.vec3f, low: d.vec3f, high: d.vec3f, fall: d.vec3f, foam: d.f32, shown: d.f32, turning: d.u32, end: d.i32 });
 
   /**
-   * A corner of a block of the water falling over a listed face: its flight in `STEPS` equal
-   * steps of time, each a box from where the water is at the step's start out to where it is at
-   * its end, as thick as its flux, from that height down to the next. The top one starts flush at
-   * the lip; the rest step out along the arc it flies, with air behind them. A face flies as fast
-   * and as thick as the falls it joins, on average, and heights, offsets and thickness snap to
-   * `SNAP`, so a run steps out as one slab. Each end of a block meets the fall joined there: past
-   * an outer corner it runs on as far out as that fall flies, and into an inner corner it runs on
-   * to the corner, behind that fall's front, closing the riser between them, so a ragged rim's
-   * falls step out together, as one stepped outline.
+   * A corner of a block of the water falling over a listed face, from what `prepare` found of it:
+   * its flight in `STEPS` equal steps of time, each a box from where the water is at the step's
+   * start out to where it is at its end, as thick as its flux, from that height down to the next.
+   * The top one starts flush at the lip; the rest step out along the arc it flies, with air behind
+   * them. Heights and offsets snap to `SNAP`, so a run steps out as one slab. Each end of a block
+   * meets the fall joined there: past an outer corner it runs on as far out as that fall flies, and
+   * into an inner corner it runs on to the corner, behind that fall's front, closing the riser
+   * between them, so a ragged rim's falls step out together, as one stepped outline.
    */
   const blockCorner = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const nothing = Blocked({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), out: d.vec3f(), low: d.vec3f(), high: d.vec3f(), fall: d.vec3f(), foam: 0, shown: 0, turning: 0, end: 0 });
-    const face = listed.$[instanceIndex];
-    const way = face.bits & 3;
-    const onX = way < 2;
-    const out = outOf(way);
+    const face = prepared.$[instanceIndex];
+    const top = face.top;
+    const bottom = face.bottom;
+    if (top - bottom < 0.02) return nothing;
+    const out = outOf(face.bits & 3);
     const along = d.vec3f(-out.z, 0, out.x);
-    const cell = d.vec2f(face.column);
-    const edge = std.select(d.vec3f(cell.x + 0.5, 0, cell.y + 1), d.vec3f(cell.x + 1, 0, cell.y + 0.5), onX);
-    const cascade = (face.bits & CASCADE) !== 0;
     const leftJoins = (face.bits & 4) === 0;
     const rightJoins = (face.bits & 8) === 0;
-    // Between the tail and the front its span holds, from its lip to under its foot
-    const top = face.lip - std.max(face.span.x, 0);
-    const bottom = std.max(face.foot - SUNK, face.lip - face.span.y);
-    if (top - bottom < 0.02) return nothing;
-    const own = flightOf(face.flux, face.lip, face.foot, cascade, face.reach);
-    // Its steps break at the heights the run's lips and feet, on average, give it, so a run steps alike
-    const leftSpeed = flightOf(face.left.z, face.left.x, face.left.y, cascade, face.reach).x;
-    const rightSpeed = flightOf(face.right.z, face.right.x, face.right.y, cascade, face.reach).x;
-    const leftShare = std.select(d.f32(0), d.f32(1), leftJoins);
-    const rightShare = std.select(d.f32(0), d.f32(1), rightJoins);
-    const joined = 1 + leftShare + rightShare;
-    const speed = (own.x + leftSpeed * leftShare + rightSpeed * rightShare) / joined;
-    const flux = (face.flux + face.left.z * leftShare + face.right.z * rightShare) / joined;
-    const lip = (face.lip + face.left.x * leftShare + face.right.x * rightShare) / joined;
-    const flight = flightOf(flux, lip, (face.foot + face.left.y * leftShare + face.right.y * rightShare) / joined, cascade, face.reach).y;
-    const slab = std.mix(SLAB[0], SLAB[1], thickOf(flux)) * std.smoothstep(0, SLAB_RISES, face.lip - face.foot);
-    const thick = std.select(slab, snapped(slab), slab > SNAP);
+    const speed = face.speed;
+    const thick = face.thick;
     const step = std.intdiv(vertexIndex, BLOCK);
     const k = d.f32(step);
     // The step's span of the flight: where the water is out from the lip, and how far it has fallen
-    const from = (flight * k) / STEPS;
-    const to = (flight * (k + 1)) / STEPS;
-    const high = std.select(std.min(snapped(lip - 0.5 * PULL * from * from), top), top, step === 0);
-    const low = std.select(std.max(snapped(lip - 0.5 * PULL * to * to), bottom), bottom, step === STEPS - 1);
+    const from = (face.flight * k) / STEPS;
+    const to = (face.flight * (k + 1)) / STEPS;
+    const high = std.select(std.min(snapped(face.lip - 0.5 * PULL * from * from), top), top, step === 0);
+    const low = std.select(std.max(snapped(face.lip - 0.5 * PULL * to * to), bottom), bottom, step === STEPS - 1);
     if (high - low < 0.005) return nothing;
     // Each end runs on past an outer corner, the joined fall running out towards it, as far out as
     // that fall flies at the speed it and this one share; into an inner one it runs to the corner
-    const leftShared = 0.5 * (speed + leftSpeed);
-    const rightShared = 0.5 * (speed + rightSpeed);
-    const leftTurn = std.dot(outOf(d.u32(face.left.w)), along) * leftShare;
-    const rightTurn = std.dot(outOf(d.u32(face.right.w)), along) * rightShare;
-    const leftEnd = -0.5 - std.select(d.f32(0), snapped(outAt(leftShared, face.lip - low)) + thick, leftTurn < -0.5);
-    const rightEnd = 0.5 + std.select(d.f32(0), snapped(outAt(rightShared, face.lip - low)) + thick, rightTurn > 0.5);
+    const leftEnd = -0.5 - std.select(d.f32(0), snapped(outAt(face.speeds.x, face.fall.x - low)) + thick, face.turns.x < -0.5);
+    const rightEnd = 0.5 + std.select(d.f32(0), snapped(outAt(face.speeds.y, face.fall.x - low)) + thick, face.turns.y > 0.5);
     const near = snapped(speed * from);
     const far = snapped(speed * to) + thick;
     const leftJoined = std.select(d.f32(0), d.f32(OVERLAP), leftJoins);
     const rightJoined = std.select(d.f32(0), d.f32(OVERLAP), rightJoins);
     const under = std.select(d.f32(OVERLAP), d.f32(0), step === STEPS - 1);
-    const a = edge + along * (leftEnd - leftJoined) + out * near + d.vec3f(0, low - under, 0);
-    const b = edge + along * (rightEnd + rightJoined) + out * far + d.vec3f(0, high, 0);
+    const a = face.edge + along * (leftEnd - leftJoined) + out * near + d.vec3f(0, low - under, 0);
+    const b = face.edge + along * (rightEnd + rightJoined) + out * far + d.vec3f(0, high, 0);
     const box = boxCornerOf(std.min(a, b), std.max(a, b), vertexIndex % BLOCK);
     // Its water is as deep as the block, before its offsets snap, so a run's steps look alike, and
     // it looks on through the steps over and under it and the blocks it joins straight
-    const leftOn = std.select(d.f32(0), d.f32(RUNS_ON), leftJoins && std.abs(leftTurn) < 0.5);
-    const rightOn = std.select(d.f32(0), d.f32(RUNS_ON), rightJoins && std.abs(rightTurn) < 0.5);
-    const seenA = edge + along * (leftEnd - leftOn) + out * (far - thick - speed * (to - from)) + d.vec3f(0, bottom, 0);
-    const seenB = edge + along * (rightEnd + rightOn) + out * far + d.vec3f(0, top, 0);
+    const leftOn = std.select(d.f32(0), d.f32(RUNS_ON), leftJoins && std.abs(face.turns.x) < 0.5);
+    const rightOn = std.select(d.f32(0), d.f32(RUNS_ON), rightJoins && std.abs(face.turns.y) < 0.5);
+    const seenA = face.edge + along * (leftEnd - leftOn) + out * (far - thick - speed * (to - from)) + d.vec3f(0, bottom, 0);
+    const seenB = face.edge + along * (rightEnd + rightOn) + out * far + d.vec3f(0, top, 0);
     const view = cameras.current.$;
-    const landing = edge + out * (speed * own.y + 0.5);
     // Past the first step a block's top is water turning down as it flies, not a level surface, and
     // its ends are the edges of a falling sheet: both face out as its front does
     const turning = box.normal.y > 0.5 && step > 0;
@@ -816,9 +937,9 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
       out,
       low: std.min(seenA, seenB),
       high: std.max(seenA, seenB),
-      fall: d.vec3f(face.lip, face.foot, face.flux),
-      foam: fluid.foamAt(d.vec2i(std.floor(landing.xz))),
-      shown: std.smoothstep(0.05, 0.5, face.flux),
+      fall: face.fall,
+      foam: face.foam,
+      shown: face.shown,
       turning: std.select(d.u32(0), d.u32(1), turning),
       end: std.select(d.i32(END.none), d.i32(std.sign(side)) * std.select(d.i32(END.joined), d.i32(END.open), std.select(!rightJoins, !leftJoins, side < 0)), end),
     });
@@ -870,26 +991,40 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
     }
     const streaked = std.mix(BETWEEN, 1, std.smoothstep(-0.35, 0.35, streak));
     const curtain = styled * std.sqrt(1 - shortOf(lip - foot));
-    // An end shows the sheet's strands, finer, thinning between them
-    const edge = std.mix(1, std.mix(EDGE.thins, 1, std.smoothstep(-0.3, 0.3, perlin2d.sample(d.vec2f(lane.x * EDGE.fine, lane.y)))), open);
+    // Each pattern below is sampled only where it shows. An end shows the sheet's strands, finer,
+    // thinning between them
+    let edge = d.f32(1);
+    if (open > 0) edge = std.mix(EDGE.thins, 1, std.smoothstep(-0.3, 0.3, perlin2d.sample(d.vec2f(lane.x * EDGE.fine, lane.y))));
     // A curtain pours in soft strands, white along their crests
-    const strands = std.smoothstep(-0.25, 0.6, perlin2d.sample(d.vec2f(lane.x * CURTAIN.wide + 5.3, lane.y * 1.5)));
-    const tall = std.mix(GLASSY, 1, brokenAt(lane, (fallen - 0.3) / (BREAKUP - 0.3)));
+    let strands = d.f32(0);
+    if (curtain > 0) strands = std.smoothstep(-0.25, 0.6, perlin2d.sample(d.vec2f(lane.x * CURTAIN.wide + 5.3, lane.y * 1.5)));
     const stair = std.max(AIRS * aerationOf(flux, fallen) * std.smoothstep(0, BREAKS_UP, fallen) * thickOf(flux), STRANDS * (1 - shortOf(lip - foot)));
+    // A fall in a stair's style whitens as a stair's step does; a taller one breaks up as it falls
+    let whitened = stair;
+    if (styled < 1) whitened = std.mix(std.mix(GLASSY, 1, brokenAt(lane, (fallen - 0.3) / (BREAKUP - 0.3))), stair, styled);
     const hits = std.max(std.max(block.foam, aerationOf(flux, lip - foot) * (1 - styled)), SPLASH * curtain * std.smoothstep(POURS[0], POURS[1], flux));
-    const splashes = LANDING * (0.65 + 0.35 * perlin2d.sample(d.vec2f(lane.x * 1.5, time.$ * 0.8)));
-    const landing = (1 - std.smoothstep(0, splashes, at.y - foot)) * hits;
-    const white = std.saturate(std.max(std.max(std.mix(tall, stair, styled) * streaked, CURTAIN.white * curtain * std.max(strands, CURTAIN.aired)), landing)) * std.mix(1, edge, 0.5);
+    // Its splash reaches at most `LANDING` up from the foot
+    let landing = d.f32(0);
+    if (hits > 0 && at.y - foot < LANDING) {
+      const splashes = LANDING * (0.65 + 0.35 * perlin2d.sample(d.vec2f(lane.x * 1.5, time.$ * 0.8)));
+      landing = (1 - std.smoothstep(0, splashes, at.y - foot)) * hits;
+    }
+    const white = std.saturate(std.max(std.max(whitened * streaked, CURTAIN.white * curtain * std.max(strands, CURTAIN.aired)), landing)) * std.mix(1, edge, 0.5);
     const across = std.dot(block.high - block.low, std.abs(block.out));
     const body = std.mix(std.mix(SHALLOW, DEEP, std.saturate(std.min(through, across) / 5)), FROTH, white);
     const material = materials.glossy(body, std.max(std.mix(std.mix(CHURNED, GLOSSY, curtain), BROKEN, white), d.f32(block.turning) * BROKEN));
     material.occlusion = shelter(hit + normal * 0.5);
-    // A tall fall's foot thins into the water it lands in, raggedly along its streaks
+    // A tall fall's foot thins into the water it lands in, raggedly along its streaks, at most
+    // `frays` × 1.5 up from it
     const frays = FRAYS * (1 - styled);
-    const fading = std.select(d.f32(1), std.smoothstep(0, frays, at.y - foot - frays * 0.5 * perlin2d.sample(d.vec2f(lane.x, time.$ * 1.7))), frays > 0);
+    let fading = d.f32(1);
+    if (frays > 0 && at.y - foot < frays * 1.5) fading = std.smoothstep(0, frays, at.y - foot - frays * 0.5 * perlin2d.sample(d.vec2f(lane.x, time.$ * 1.7)));
     const opacity = std.max(std.max(1 - std.exp(-through * (CLEAR + AIRED * white)), white * 0.9), COVERS * curtain * std.mix(0.55, 1, strands)) * fading * edge;
     return Seen({ color: shading.shadeClear(material, shading.pointAt(hit, normal), opacity) * block.shown });
   };
+  /** Compiles `listFar` once; the awake tiles' falls list from the frame after. */
+  const later = () => (farCompile ??= listFar.initAsync().then(() => void (farListing = true)));
+
   const blocked = { Vertex: Blocked, at: blockCorner, invariant: true, primitive: { cullMode: 'back' }, draw: (pass: TgpuRenderPass) => pass.drawIndirect(draws) } as const;
 
   return {
@@ -923,17 +1058,26 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
     },
     /**
      * Lists the faces water falls over for `blocks`, then how white the water they land in turns,
-     * while the last listing read back found any open lip, and once more after, to clear it.
+     * while the last listing read back found any open lip, and once more after, to clear it; then
+     * the window's water's quads, which read that white.
      */
     record(frame: Frame) {
       draws.write({ vertexCount: BLOCKS, instanceCount: 0, firstVertex: 0, firstInstance: 0, lost: 0, open: 0 });
       const pass = frame.encoder.beginComputePass();
       listLeft.with(pass).dispatchWorkgroups(KEEPS / 8, KEEPS / 8, 4);
       list.with(pass).dispatchWorkgroups(VOLUME / 8, VOLUME / 8, 4);
-      if (fluid.awakeCount > 0) listFar.with(pass).dispatchWorkgroups(fluid.awakeCount);
+      if (fluid.awakeCount > 0) {
+        if (farListing) listFar.with(pass).dispatchWorkgroups(fluid.awakeCount);
+        else later().catch(() => {});
+      }
       const open = (counted.latest?.[5] ?? 1) > 0;
       if (open || foaming) fluid.recordFoam(pass);
       foaming = open;
+      // What each listed face's blocks share, once, after the foam where they land
+      planPrepare.with(pass).dispatchWorkgroups(1);
+      prepare.with(pass).dispatchWorkgroupsIndirect(plan);
+      // The window's water's quads read the foam, and the waterline draws them next
+      fluid.recordQuads(pass);
       pass.end();
       counted.capture(frame);
     },
@@ -945,9 +1089,11 @@ export function create(root: TgpuRoot, fluid: Fluid, time: TgpuUniform<d.F32>, s
       const words = counted.latest;
       return { listed: words?.[1] ?? 0, lost: words?.[4] ?? 0, open: words?.[5] ?? 0 };
     },
-    initAsync: () => Promise.all([listLeft.initAsync(), list.initAsync(), listFar.initAsync()]).then(() => undefined),
+    initAsync: () => Promise.all([listLeft.initAsync(), list.initAsync(), planPrepare.initAsync(), prepare.initAsync()]).then(() => undefined),
+    /** Compiles the awake tiles' falls' listing, which the first frames do without. Resolves once it is ready. */
+    later,
     destroy() {
-      for (const made of [faces, draws, kept, counted]) made.destroy();
+      for (const made of [faces, draws, kept, prepped, plan, counted]) made.destroy();
     },
   };
 }

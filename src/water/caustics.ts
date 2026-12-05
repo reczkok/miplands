@@ -7,6 +7,15 @@ const SIZE = 128;
 const TILE = 8;
 /** Noise cells across the tile, which the noise's gradients wrap at, so the pattern tiles. */
 const PERIOD = 6;
+/**
+ * The noise's gradient at a lattice junction, wrapped at `PERIOD`: the bake reads each one a few
+ * times, once, so it hashes them as it goes, with no cache to fill, and no kernel to compile before
+ * the first frame, as a cache's fill would.
+ */
+const wrappedGradient = tgpu.fn([d.vec2i], d.vec2f)((junction) => {
+  'use gpu';
+  return perlin2d.computeJunctionGradient(((junction % PERIOD) + PERIOD) % PERIOD);
+});
 /** How fast each of the two layers the bed reads drifts, in cells a second, a texel at a time. */
 const DRIFTS = [d.vec2f(0.21, 0.08), d.vec2f(-0.07, 0.17)] as const;
 
@@ -22,8 +31,7 @@ export function create(root: TgpuRoot) {
   const read = texture.createView(d.texture2d(d.f32));
   const nearest = root.createSampler({ magFilter: 'nearest', minFilter: 'nearest', addressModeU: 'repeat', addressModeV: 'repeat' });
   const linear = root.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
-  const gradients = perlin2d.staticCache({ root, size: d.vec2u(PERIOD, PERIOD) });
-  const bake = root.pipe(gradients.inject()).createComputePipeline({
+  const bake = root.with(perlin2d.getJunctionGradientSlot, wrappedGradient).createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       if (id.x >= SIZE || id.y >= SIZE) return;
@@ -71,7 +79,6 @@ export function create(root: TgpuRoot) {
 
     destroy() {
       texture.destroy();
-      gradients.destroy();
     },
   };
 }

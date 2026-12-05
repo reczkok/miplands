@@ -2,7 +2,7 @@ import type { Cell } from '../src/world/blocks.ts';
 import { Kind } from '../src/world/cells.ts';
 import canyon from './canyon.json' with { type: 'json' };
 
-type Blocks = { ground(x: number, z: number): number; solid(x: number, y: number, z: number): boolean; place(cells: readonly Cell[], asked?: { then?(): void }): void };
+type Blocks = { ground(x: number, z: number): number; solid(x: number, y: number, z: number): boolean; place(cells: readonly Cell[], asked?: { after?(): void }): void };
 type Pouring = { pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; top?: number; y?: number }): void };
 
 /**
@@ -15,7 +15,7 @@ function builder(blocks: Blocks, fluid?: Pouring) {
   return {
     set: (x: number, y: number, z: number, kind: number) => void cells.push([x, y, z, kind]),
     pour: (...pour: Parameters<Pouring['pour']>) => void pours.push(pour),
-    done: () => blocks.place(cells, { then: () => pours.forEach((pour) => fluid!.pour(...pour)) }),
+    done: () => blocks.place(cells, { after: () => pours.forEach((pour) => fluid!.pour(...pour)) }),
   };
 }
 

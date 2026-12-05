@@ -34,7 +34,6 @@ it('pours with one held pour, stops at the lift, fills a pit to a level and drai
   const poured = (await waterIn(scene, x, z, x + 8, z + 8)).reduce((a, b) => a + b, 0);
   await shot.run(120);
   const later = (await waterIn(scene, x, z, x + 8, z + 8)).reduce((a, b) => a + b, 0);
-  console.log('poured', poured, 'later', later);
   expect(poured).toBeGreaterThan(20);
   expect(Math.abs(later - poured)).toBeLessThan(1);
   // Fill to the top of the wall cell 3 over the floor
@@ -42,7 +41,6 @@ it('pours with one held pour, stops at the lift, fills a pit to a level and drai
   brushes.apply({ ...tickOf('fill', x - 1, level - 1, z + 4), target: { x: x - 1, y: level - 1, z: z + 4, nx: 1, ny: 0, nz: 0 } });
   await shot.run(60 * 20);
   const filled = await waterIn(scene, x, z, x + 8, z + 8);
-  console.log('filled', Math.min(...filled), Math.max(...filled), 'want', level - floor);
   for (const depth of filled) expect(Math.abs(depth - (level - floor))).toBeLessThan(0.15);
   // It ended its pours once the basin stood at its level
   expect(brushes.filling).toBe(0);
@@ -50,7 +48,6 @@ it('pours with one held pour, stops at the lift, fills a pit to a level and drai
   brushes.apply({ ...tickOf('fill', x - 1, floor, z + 4), target: { x: x - 1, y: floor, z: z + 4, nx: 1, ny: 0, nz: 0 } });
   await shot.run(60 * 20);
   const drained = await waterIn(scene, x, z, x + 8, z + 8);
-  console.log('drained', Math.min(...drained), Math.max(...drained), 'want', 1);
   for (const depth of drained) expect(Math.abs(depth - 1)).toBeLessThan(0.15);
   expect(brushes.filling).toBe(0);
   // Strokes started and ended one after another take the pours' slots back: more than the fluid holds at once

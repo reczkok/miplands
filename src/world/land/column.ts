@@ -88,52 +88,56 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   let height = d.u32(ground.height);
   let kind = ground.kind;
   let tree = d.u32(0);
-  // A pond lies over its bed, where no tree stands, and the sea over land under its surface
-  const still = std.select(std.select(d.u32(0), d.u32(SEA), ground.height < SEA), d.u32(ground.height) + d.u32(ground.pond), ground.pond > 0);
-  if (spacing > GROVE) {
-    const world = worldTreeOf(grove.trunk, grove.roll, ground);
-    const crowns = grove.roll < densityOf(ground.forest, centre) * CROWN * standing * (1 - barren);
-    if (burnt >= BURNT.charred && world >= 0 && (((turfy(kind) || kind === Kind.basalt) && crowns) || world === PALM_TALL || world === GIANT_TALL)) {
-      const tree = zoned(grove, ground.height, ground.forest);
-      height += d.u32(farTopOf(tree, world));
-      kind = std.select(std.select(tree.leaf, d.u32(Kind.frond), world === PALM_TALL), d.u32(Kind.rust), fringe);
+  const still = stillOver(ground);
+  // A coarse cell's crowns rise over it, a grove's cell holds its trunk's tree. A coarse cell holds
+  // no trunk, so `under` is its own ground, and both ask the grove's tree from one call each
+  const coarse = spacing > GROVE;
+  const holds = ground.pond === 0 && std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))));
+  let world = d.i32(-1);
+  if (coarse || holds) world = worldTreeOf(grove.trunk, grove.roll, under);
+  const recipe = world === PALM_TALL || world === GIANT_TALL;
+  // At spacing 1 the admitted offset is zero, so the cell is the trunk's column, and `under` its ground
+  const growing = densityOf(under.forest, std.select(d.vec2f(grove.trunk), centre, coarse)) * standing;
+  let grows = false;
+  // A coarse cell's crowns rise only over land at the sea or above, so `shapeAt` tells the sea as this does
+  if (coarse) grows = burnt >= BURNT.charred && world >= 0 && ground.height >= SEA && (((turfy(kind) || kind === Kind.basalt) && grove.roll < growing * CROWN * (1 - barren)) || recipe);
+  else if (holds) grows = burnt >= BURNT.bare && world >= 0 && (((turfy(under.kind) || under.kind === Kind.basalt) && grove.roll < growing) || recipe);
+  let zone = Grove();
+  if (grows) zone = zoned(grove, under.height, under.forest);
+  if (coarse) {
+    if (grows) {
+      height += d.u32(farTopOf(zone, world));
+      kind = std.select(std.select(zone.leaf, d.u32(Kind.frond), world === PALM_TALL), d.u32(Kind.rust), fringe);
     }
-  } else if (ground.pond === 0 && std.all(std.lt(offset, d.vec2u(d.u32(std.min(spacing, 4)))))) {
-    // At spacing 1 the admitted offset is zero, so the cell is the trunk's column, and `under` its ground
-    const growing = densityOf(under.forest, d.vec2f(grove.trunk)) * standing;
-    const world = worldTreeOf(grove.trunk, grove.roll, under);
-    const grows = (turfy(under.kind) || under.kind === Kind.basalt) && grove.roll < growing;
-    if (burnt >= BURNT.bare && world >= 0 && (grows || world === PALM_TALL || world === GIANT_TALL)) {
-      const zone = zoned(grove, under.height, under.forest);
-      let tall = zone.tall;
-      let crown = zone.leaf;
-      // A recipe tree's kind rides in a broadleaf's height
-      if (world === PALM_TALL || world === GIANT_TALL) {
-        tall = d.u32(world);
-        crown = Kind.leaf;
-      } else if (world === SMALL_GIANT_TALL && crown === Kind.leaf) tall = SMALL_GIANT_TALL;
-      else if (zone.tall === SPIRE_ZONE) tall = SPIRE_TALL;
-      else if (crown === Kind.leaf || crown === Kind.rust) tall = OAK_TALL + std.select(std.select(d.u32(2), d.u32(1), tall <= 7), d.u32(0), tall <= 5);
-      // A tree takes the room the groves before it leave: an oak grows smaller to fit, any other
-      // gives way where it does not
-      let fits = true;
-      if (world !== PALM_TALL && world !== GIANT_TALL) {
-        const oak = world !== SMALL_GIANT_TALL && tall !== SPIRE_TALL && (crown === Kind.leaf || crown === Kind.rust);
-        const room = roomOf(grove, under, standing, std.select(reachOf(zone, under), d.f32(SMALL_GIANT_REACH), oak));
-        if (oak) {
-          while (tall > OAK_TALL && OAK_REACHES.$[tall - OAK_TALL] > room) tall -= 1;
-          // An oak with no room for its smallest crown stands as one of the canopy's small trees
-          if (OAK_REACHES.$[tall - OAK_TALL] > room) tall = SMALL_GIANT_TALL;
-        }
-        fits = room > 0;
+  } else if (grows) {
+    let tall = zone.tall;
+    let crown = zone.leaf;
+    // A recipe tree's kind rides in a broadleaf's height
+    if (world === PALM_TALL || world === GIANT_TALL) {
+      tall = d.u32(world);
+      crown = Kind.leaf;
+    } else if (world === SMALL_GIANT_TALL && crown === Kind.leaf) tall = SMALL_GIANT_TALL;
+    else if (zone.tall === SPIRE_ZONE) tall = SPIRE_TALL;
+    else if (crown === Kind.leaf || crown === Kind.rust) tall = OAK_TALL + std.select(std.select(d.u32(2), d.u32(1), tall <= 7), d.u32(0), tall <= 5);
+    // A tree takes the room the groves before it leave: an oak grows smaller to fit, any other
+    // gives way where it does not
+    let fits = true;
+    if (world !== PALM_TALL && world !== GIANT_TALL) {
+      const oak = world !== SMALL_GIANT_TALL && tall !== SPIRE_TALL && (crown === Kind.leaf || crown === Kind.rust);
+      const room = roomOf(grove, under, standing, std.select(reachOf(zone, under), d.f32(SMALL_GIANT_REACH), oak));
+      if (oak) {
+        while (tall > OAK_TALL && OAK_REACHES.$[tall - OAK_TALL] > room) tall -= 1;
+        // An oak with no room for its smallest crown stands as one of the canopy's small trees
+        if (OAK_REACHES.$[tall - OAK_TALL] > room) tall = SMALL_GIANT_TALL;
       }
-      const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
-      const turned = std.select(crown, d.u32(Kind.rust), fringe);
-      const leaf = leafPlaceOf(turned);
-      if (fits) tree = (tall - 3) | (leaf << 3) | (offset.x << 5) | (offset.y << 7) | (rise << 9);
-      // A tree whose crown burnt off stands bare on the ash at its foot
-      if (fits && grove.roll < growing * barren) kind = Kind.ash;
+      fits = room > 0;
     }
+    const rise = d.u32(std.clamp(d.i32(under.height) - d.i32(height), -8, 7)) & 0xf;
+    const turned = std.select(crown, d.u32(Kind.rust), fringe);
+    const leaf = leafPlaceOf(turned);
+    if (fits) tree = (tall - 3) | (leaf << 3) | (offset.x << 5) | (offset.y << 7) | (rise << 9);
+    // A tree whose crown burnt off stands bare on the ash at its foot
+    if (fits && grove.roll < growing * barren) kind = Kind.ash;
   }
   const crowned = leafy(kind);
   if (ground.pond === 0 && burnt < BURNT.charred) kind = Kind.ash;
@@ -145,24 +149,47 @@ export const columnAt = tgpu.fn([d.vec2i, d.i32, d.vec4f], Cell)((cell, spacing,
   // bare trunks stand over, which darken it from afar as they would; so on the fringe's soil
   let canopy = std.select(densityOf(ground.forest, centre) * CROWN, d.f32(1), crowned) * std.smoothstep(0.7, 1.1, burnt);
   if ((kind === Kind.ash || kind === Kind.soil) && burnt >= BURNT.bare && burnt < 1) canopy = densityOf(ground.forest, centre) * standing;
-  let color = groundColorOf(kind, dry, ground.forest, ground.height, centre, d.f32(spacing));
+  // Turf darkens in a wood's shade less, its litter and moss carrying the dark; a coarse cell takes
+  // each in the share it covers. Each colour from one call of the palette: compilers inline each call
+  const floored = kind === Kind.grass || kind === Kind.podzol || kind === Kind.moss;
+  let color = d.vec3f();
+  let turf = d.vec3f();
+  let litter = d.vec3f();
+  for (let n = std.select(0, 1, floored); n < std.select(1, 4, floored); n++) {
+    const painted = std.select(std.select(std.select(d.u32(Kind.moss), d.u32(Kind.podzol), n === 2), d.u32(Kind.grass), n === 1), kind, n === 0);
+    const paint = groundColorOf(painted, dry, ground.forest, ground.height, centre, d.f32(spacing));
+    if (n === 0) color = d.vec3f(paint);
+    else if (n === 1) turf = std.mix(paint, FLOOR, std.saturate(ground.forest * 1.6) * 0.45);
+    else if (n === 2) litter = d.vec3f(paint);
+    else color = std.mix(turf, std.mix(litter, paint, ground.floor.y), ground.floor.x);
+  }
   // A far wood keeps its stand's colour, toned as its trees are, over a floor dark as their shade
   if (leafy(kind)) color = treeColorOf(kind, d.vec2f(std.bitShiftRight(grove.trunk, d.vec2u(GROVE_SHIFT))));
-  const floored = kind === Kind.grass || kind === Kind.podzol || kind === Kind.moss;
-  if (floored) {
-    // Turf darkens in a wood's shade less, its litter and moss carrying the dark; a coarse cell
-    // takes each in the share it covers
-    const turf = std.mix(groundColorOf(Kind.grass, dry, ground.forest, ground.height, centre, d.f32(spacing)), FLOOR, std.saturate(ground.forest * 1.6) * 0.45);
-    const litter = groundColorOf(Kind.podzol, dry, ground.forest, ground.height, centre, d.f32(spacing));
-    const moss = groundColorOf(Kind.moss, dry, ground.forest, ground.height, centre, d.f32(spacing));
-    color = std.mix(turf, std.mix(litter, moss, ground.floor.y), ground.floor.x);
-  } else if (kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
+  else if (kind === Kind.soil) color = std.mix(color, FLOOR, std.saturate(ground.forest * 1.6) * 0.75);
   if (burnt < 1.1 && !crowned && ground.pond === 0) color = heatOf(burnt, color);
   return Cell({
     column: height | (kind << KIND_SHIFT) | (d.u32(dry * DRY_MASK + 0.5) << DRY_SHIFT) | (tree << TREE_SHIFT),
     look: packLookColor(color, canopy),
     still,
   });
+});
+
+/** The still water's word over the ground `ground`: a pond over its bed, the sea over land under its surface, or 0. */
+const stillOver = (ground: d.Infer<typeof Ground>) => {
+  'use gpu';
+  return std.select(std.select(d.u32(0), d.u32(SEA), ground.height < SEA), d.u32(ground.height) + d.u32(ground.pond), ground.pond > 0);
+};
+
+/**
+ * Of a level's cell as `columnAt` packs it, `spacing` columns wide from `cell`: its column with its
+ * height alone, which a coarse cell's crowns raise only over land at the sea or above, and its
+ * still water. Whether the cell is the generator's sea, as `seaColumn` tells it, reads the same of
+ * both, from one call of the ground and none of the trees, burns or colours.
+ */
+export const shapeAt = tgpu.fn([d.vec2i, d.i32], d.vec2u)((cell, spacing) => {
+  'use gpu';
+  const ground = groundAt(d.vec2f(cell) + d.f32(spacing) * 0.5, d.f32(spacing));
+  return d.vec2u(d.u32(ground.height), stillOver(ground));
 });
 
 /** The height of a packed column's top surface. */

@@ -2,10 +2,12 @@ import { type Frame, readback } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 import { placeOf, SIDE, SIDE_SHIFT, tileKey } from '../../world/bricks.ts';
 import { WET } from '../../water/fluid.ts';
-import { BANKED, type Lake, MOST, outsideOf, SEA_STILL, SURVEYED, SURVEYS } from '../../water/lakes.ts';
-import { columnAt, heightOf, settledTop, stillWord } from '../../world/land.ts';
+import { BANKED, GENERATED, type Lake, MOST, outsideOf, SEA_STILL, SURVEYED, SURVEYS } from '../../water/lakes.ts';
+import { heightOf, settledTop, stillWord } from '../../world/land.ts';
 import { SEA } from '../../world/cells.ts';
 import { LAKE_MASKS, MASKS_AT, MEMBERS_AT, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, settledEntryOf, settledKeyOf, SIDES_SHIFT, TileWater, WATERS } from '../terrain.ts';
+import { type Pool } from './derive.ts';
+import { ASK, type Asked } from './gen.ts';
 import { COLUMNS, type Context, fieldsOf, mapIndex, onMap, seaBand } from './schema.ts';
 
 /**
@@ -41,7 +43,7 @@ interface Settling {
  * the level it draws, kept in the settled tiles' table for the beds, the window, the lays and the
  * far water to read; and the surveys of the generator's columns a lake finds its extent from.
  */
-export function create(root: TgpuRoot, { where, map, pools, stills, water, beds, blastedAt, settled }: Context) {
+export function create(root: TgpuRoot, { where, map, pools, stills, water, beds, settled }: Context, { generated }: Pool) {
   const { leases } = water;
   const settleJobs = root.createBuffer(d.arrayOf(SettleJob, SETTLES)).$usage('storage');
   const settleJob = settleJobs.as('readonly');
@@ -169,15 +171,25 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     }),
   });
 
-  /** Reads the generator's columns over a survey's blocks, a workgroup to 64 columns, for a lake to find its extent. */
+  /**
+   * The generator's columns a survey reads, each of its blocks' unburnt at a column's spacing, where
+   * no burn or tree changes a column's height or still water.
+   */
+  const asked: Asked = {
+    jobs: SURVEYS,
+    per: SURVEYED * SURVEYED,
+    at: (job, i) => {
+      'use gpu';
+      return d.vec4i(surveyBlocks.$[job].xy + d.vec2i(d.i32(i % SURVEYED), d.i32(std.intdiv(i, SURVEYED))), 1, ASK.unburnt);
+    },
+  };
+  /** Reads the generator's columns over a survey's blocks, as its pass gave them, a workgroup to 64 columns, for a lake to find its extent. */
   const survey = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       if (id.x >= SURVEYS * SURVEYED * SURVEYED) return;
-      const n = id.x % (SURVEYED * SURVEYED);
-      const place = surveyBlocks.$[std.intdiv(id.x, SURVEYED * SURVEYED)].xy + d.vec2i(d.i32(n % SURVEYED), d.i32(std.intdiv(n, SURVEYED)));
-      const made = columnAt(place, 1, blastedAt(d.vec2f(place) + 0.5));
-      surveyed.$[id.x] = d.u32(heightOf(made.column)) | std.select(d.u32(0), d.u32(SEA_STILL), made.still === SEA);
+      const made = generated(id.x);
+      surveyed.$[id.x] = d.u32(heightOf(made.x)) | std.select(d.u32(0), d.u32(SEA_STILL), made.y === SEA);
     }),
   });
 
@@ -223,6 +235,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     const levels = new Map<number, number>();
     for (const [key, level] of wanted) {
       const [bx, bz] = placeOf(key);
+      const existed = entries.has(settledKeyOf(bx, bz) >>> 0);
       const entry = entryFor(bx, bz);
       if (entry < 0 || drawing === LAKE_TILES) continue;
       const at = drawing++ * LAKE_WORDS;
@@ -233,7 +246,8 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       lakeWords[at + LAKE_JOB.sides] = lake.sides(key);
       lakeWords[at + LAKE_JOB.lake] = lakeWordOf(key);
       levels.set(key, level);
-      drawn.push(key);
+      // A newly owned tile still at the generator's surface already stands at that word on every level's map
+      if (existed || Math.abs(level - GENERATED) >= 1 / 1024) drawn.push(key);
     }
     lake.redrawn(levels);
     if (drawing) root.device.queue.writeBuffer(root.unwrap(lakeJobs), 0, lakeWords, 0, drawing * LAKE_WORDS);
@@ -261,6 +275,13 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
   }
 
   return {
+    asked,
+
+    /** The blocks of the survey dispatched at the next `record`, which the generator's pass before it generates. */
+    get surveying() {
+      return surveying;
+    },
+
     /** Whether the tile at `bx, bz` has a record of settled water. */
     recorded: (bx: number, bz: number) => entries.has(settledKeyOf(bx, bz) >>> 0),
 

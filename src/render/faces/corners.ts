@@ -7,10 +7,10 @@ import { bottomOf } from '../../world/runs.ts';
 import { levelReach } from '../../terrain/terrain.ts';
 import { HANDOVER, SLIDING } from '../lod.ts';
 import type { Columns } from './columns.ts';
-import { fadedOf, handReachFrom, smoothedIn, turnedIn } from './fades.ts';
-import { CHUNK, Corner, STARTS } from './layout.ts';
+import { fadedOf, handReachFrom, PUSH, smoothedIn, turnedIn } from './fades.ts';
+import { CHUNK, Corner, FADE_BIT, RICH_BIT, richFace, ROW_MASK, STARTS } from './layout.ts';
 import type { Mesher } from './mesher.ts';
-import { AXES, axisOf, baseOf, CUT, depthOf, directionOf, faceKindOf, FLAT, flagged, HUNG, leafTrunk, PAST, regionOf, sidesOf, sizeOf, towards } from './pack.ts';
+import { AXES, axisOf, baseOf, CUT, depthOf, directionOf, extentOf, faceKindOf, FLAT, flagged, HUNG, INNER, leafTrunk, PAST, regionOf, sidesOf, sizeOf, towards } from './pack.ts';
 
 /**
  * A ring's tree is boxes that overlap, its own and its neighbours', so two of its faces can lie in
@@ -138,6 +138,20 @@ export function createCorners(root: TgpuRoot, list: Mesher['list'], eye: cameras
     if (row === PAST) return nowhere();
     return cornerAt(STARTS[1]! + row, runUv(vertexIndex));
   };
+  /**
+   * The corner of a ring's face in view, as the list of faces in view holds it, or `PAST`: it
+   * reads stretches and lakes as its `RICH_BIT` says, for a drawing that leaves that to each face
+   * with `BY_FACE`, and a face where its level fades lies a little further back, each level's a
+   * little more, so no two levels' faces share a depth.
+   */
+  const viewCorner = (slot: number, vertexIndex: number) => {
+    'use gpu';
+    if (slot === PAST) return nowhere();
+    richFace.$ = (slot & RICH_BIT) !== 0;
+    const corner = cornerAt(STARTS[1]! + (slot & ROW_MASK), runUv(vertexIndex));
+    if ((slot & FADE_BIT) !== 0) corner.position.z *= 1 - d.f32(regionOf(corner.shade)) * PUSH;
+    return corner;
+  };
   /** The volume's face a corner belongs to: its index in the list, whose shape is `PAST` past its faces. */
   const volumeFace = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
@@ -151,24 +165,39 @@ export function createCorners(root: TgpuRoot, list: Mesher['list'], eye: cameras
     return cornerAt(index, runUv(vertexIndex));
   };
   /**
-   * The volume's corners, of the faces nearer than the hand-over or of those in and past it, as
-   * `band`. A face the drawing leaves out is dropped before its corners are placed.
+   * The volume's corners, of the faces nearer than the hand-over, of those in and past it, or of
+   * every face, as `band`; of the faces whose leaves' holes may cut pixels out, the rest, or both,
+   * as `cut`. A face the drawing leaves out is dropped before its corners are placed, and so is
+   * one wholly out of the eye's view: a volume face's corners stay on its rectangle, as nothing
+   * of the volume smooths, slides or sinks, so the sphere round it, a cell wider, holds it all.
    */
-  const volumeAt = (band: boolean) => (vertexIndex: number, instanceIndex: number) => {
-    'use gpu';
-    const face = listed.$[volumeFace(vertexIndex, instanceIndex)];
-    const least = d.vec3i(face.x, d.i32(baseOf(face.shade)), face.z);
-    const reach = handReachFrom(d.vec3f(least) + 0.5);
-    // A face behind leaves shows only through their holes, which have closed past `CUT`
-    const behind = depthOf(face.shape, face.shade, faceKindOf(face.shade)) > 0 && reach >= CUT[1] + 1;
-    if (face.shape === PAST || behind || std.select(reach >= HANDOVER[0], reach < HANDOVER[0] - 2, band)) return nowhere();
-    return volumeCorner(vertexIndex, instanceIndex);
+  const volumeAt = (band: 'near' | 'handing' | 'every', cut: 'holed' | 'whole' | 'both' = 'both') => {
+    const [near, far] = [band !== 'handing', band !== 'near'];
+    const [holed, whole] = [cut !== 'whole', cut !== 'holed'];
+    return (vertexIndex: number, instanceIndex: number) => {
+      'use gpu';
+      const face = listed.$[volumeFace(vertexIndex, instanceIndex)];
+      const least = d.vec3i(face.x, d.i32(baseOf(face.shade)), face.z);
+      const reach = handReachFrom(d.vec3f(least) + 0.5);
+      const kind = faceKindOf(face.shade);
+      const depth = depthOf(face.shape, face.shade, kind);
+      // A face behind leaves shows only through their holes, which have closed past `CUT`
+      const behind = depth > 0 && reach >= CUT[1] + 1;
+      if (face.shape === PAST || behind || (!near && reach < HANDOVER[0] - 2) || (!far && reach >= HANDOVER[0])) return nowhere();
+      // Only a crown's outer leaves cut holes, as the material's `holeIn` reads them
+      const holes = leafy(kind) && depth < INNER;
+      if ((holes && !holed) || (!holes && !whole)) return nowhere();
+      const extent = d.vec3f(extentOf(face.shape));
+      if (!cameras.sees(cameras.current.$, d.vec3f(least) + extent * 0.5, std.length(extent) * 0.5 + 1)) return nowhere();
+      return volumeCorner(vertexIndex, instanceIndex);
+    };
   };
 
   return {
     listed,
     chunkIndices,
     ringCorner,
+    viewCorner,
     volumeCorner,
     volumeAt,
     destroy() {

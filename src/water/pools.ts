@@ -10,7 +10,7 @@
  * - `pools/ledger.ts`: the record pages promised to tiles, and edit admission against them.
  * - `pools/residency.ts`: the window, and the beds and departures the GPU confirms.
  */
-import { readback, type Frame } from '@typegpu/kit';
+import { readback } from '@typegpu/kit';
 import { d, type TgpuRoot } from 'typegpu';
 import { SIDE } from '../world/bricks.ts';
 import { createPageLedger } from './pools/ledger.ts';
@@ -20,7 +20,7 @@ import { AWAKE, COLUMNS, FREE, PoolData, RECORD_PAGES } from './pools/schema.ts'
 import { pagesOver, recordsOver, releaserOver } from './pools/store.ts';
 
 export {
-  AWAKE, BED_DEFERRED, BED_PUBLISHED, BED_REPORTS, DEPARTED, LAKE_MASKS, MASKS_AT, MEMBERS_AT, openToWater, packFloors,
+  AWAKE, BED_DEFERRED, BED_PUBLISHED, BED_REPORTS, DEPARTED, DEPARTED_PAGES_SHIFT, LAKE_MASKS, MASKS_AT, MEMBERS_AT, openToWater, packFloors,
   PAGE_RECORDS, POOLS, RECORD, RECORD_PAGES, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf,
   settledKeyOf, SIDES_SHIFT, SKY, TileWater, WINDOW_PAGES, WINDOW_SPACES, WINDOW_TILES,
 } from './pools/schema.ts';
@@ -47,14 +47,6 @@ export function create(root: TgpuRoot) {
     offset: d.memoryLayoutOf(PoolData, (data) => data.status).offset,
     size: d.sizeOf(PoolData.propTypes.status) + d.sizeOf(PoolData.propTypes.reports),
     decode: (bytes) => new Uint32Array(bytes.slice(0)),
-  });
-  // The free count goes below 0 while takes are refused, until the next settle
-  const room = readback.create(root, pools, {
-    bytes: true,
-    offset: d.memoryLayoutOf(PoolData, (data) => data.heap.free).offset,
-    size: 4,
-    hz: 10,
-    decode: (bytes) => Math.max(0, new Int32Array(bytes)[0]!),
   });
   const confirmations = readback.create(root, pools, {
     bytes: true,
@@ -92,16 +84,13 @@ export function create(root: TgpuRoot) {
     takeBeds: residency.takeBeds,
     creditRecycled: residency.creditRecycled,
     bedReceipts: residency.bedReceipts,
-    get freeRecords() { return room.latest ?? RECORD_PAGES; },
     reserveEdit: admissions.reserveEdit,
     departed: residency.departed,
     receiveDepartures: residency.receiveDepartures,
-    captureRoom: (frame: Frame) => room.capture(frame),
     captureConfirmations: residency.captureConfirmations,
     captureBeds: residency.captureBeds,
     destroy() {
       statuses.destroy();
-      room.destroy();
       confirmations.destroy();
       for (const buffer of [pools, beds, rims, seas]) buffer.destroy();
       releaser.destroy();

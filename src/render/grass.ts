@@ -1,6 +1,7 @@
 import { cameras, liveLists, materials, passes, shading, type Frame, type Inject } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
-import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { d, std, tgpu, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { PHONE } from '../app/reach.ts';
 import { Kind, TREE_SHIFT } from '../world/cells.ts';
 import { pigment } from './leaftile.ts';
 import type { Shown } from './lod.ts';
@@ -13,7 +14,8 @@ export const REACH = 40;
 const SIDE = REACH * 2;
 /** A thick lawn grows on the cells this near the eye, and a thinner one beyond. */
 const NEAR_SIDE = LAWN * 2;
-const NEAR_BLADES = 28;
+/** A phone's small screen reads a lawn as lush with fewer blades, each of which costs it pixels it draws over and over. */
+const NEAR_BLADES = PHONE ? 20 : 28;
 export const FAR_BLADES = 7;
 const LAWN_BLADES = NEAR_SIDE * NEAR_SIDE * NEAR_BLADES;
 /**
@@ -69,24 +71,51 @@ const DISK = pigment('earth');
 const POLLEN = pigment('ochre');
 const WIDTH = 1.73;
 const HEIGHT = 0.56;
+/**
+ * What a growing blade holds for all its vertices this frame, written by the kernel that lists it,
+ * so its vertices read it rather than each placing, colouring and swaying the blade again.
+ */
+const Grown = d.struct({
+  foot: d.vec3f,
+  /** How long it stands, along its curve. */
+  height: d.f32,
+  /** How far its tip reaches out for each cell it stands, away from its tuft and with the wind this frame. */
+  arc: d.vec2f,
+  /** The way across it, over the ground. */
+  across: d.vec2f,
+  /** How wide it is, enough to cover a pixel however far it stands. */
+  breadth: d.f32,
+  /** How far up it reaches for each cell it stands, the less the more it bends. */
+  rise: d.f32,
+  /** The shares of sunlight that reach it and of the sky its foot sees, as two 16-bit fractions. */
+  lit: d.u32,
+  /** Its colour and how deep in the lawn its foot stands, then its flower's colour, as `tintOf` packs them. */
+  tint: d.vec4u,
+});
 const Blade = d.struct({
   position: d.vec4f,
   world: d.vec3f,
-  color: d.vec3f,
   /** How far up the blade, from 0 to 1, and across it, from -1 to 1. */
   up: d.f32,
   side: d.f32,
   /** The blade's normal, from its curve and the fold across it, on one of its two sides. */
   normal: d.vec3f,
-  /** The flower's colour, if the blade carries one. */
-  petal: d.vec3f,
-  /** How deep in the lawn the blade's foot stands, from 0 to 1: how dark its roots are. */
-  deep: d.f32,
-  /** The share of sunlight that reaches the blade, read once for all of it. */
-  sunlit: d.f32,
-  /** How much of the sky the blade's foot sees. */
-  sky: d.f32,
+  /** The same at every vertex, carried flat: the blade's `tint` and `lit`. */
+  tint: d.vec4u,
+  lit: d.u32,
 });
+/**
+ * A blade's colour, how deep its foot stands, from 0 to 1, and its flower's colour, black if it
+ * carries none, as half floats: as fine as the picture they are drawn into holds them.
+ */
+const tintOf = (color: d.v3f, deep: number, petal: d.v3f) => {
+  'use gpu';
+  return d.vec4u(std.pack2x16float(color.xy), std.pack2x16float(d.vec2f(color.z, deep)), std.pack2x16float(petal.xy), std.pack2x16float(d.vec2f(petal.z, 0)));
+};
+const petalOf = (tint: d.v4u) => {
+  'use gpu';
+  return d.vec3f(std.unpack2x16float(tint.z), std.unpack2x16float(tint.w).x);
+};
 /** Where a blade stands and what it draws from its seed, before its vertices: it grows if `grown` is above 0. */
 const Placed = d.struct({
   foot: d.vec3f,
@@ -111,12 +140,6 @@ const unplaced = (foot: d.v3f) => {
   return Placed({ foot: d.vec3f(foot), spot: d.vec2f(), away: 0, grown: 0, ring: 0, column: 0, at: 0, turn: 0, tall: 0, bend: 0, shade: 0, blooms: 0, thick: 0 });
 };
 const Seen = d.struct({ color: d.vec4f });
-/** Off the screen, where a blade that does not grow puts its vertices. */
-const NOWHERE = d.vec4f(0, 0, 2, 1);
-const hidden = (world: d.v3f) => {
-  'use gpu';
-  return Blade({ position: NOWHERE, world: d.vec3f(world), color: d.vec3f(), up: 0, side: 0, normal: d.vec3f(), petal: d.vec3f(), deep: 0, sunlit: 0, sky: 0 });
-};
 
 /** The blade's share of sunlight while its pixel shades, for the lighting's sun shadow to read. */
 const bladeSunlit = tgpu.privateVar(d.f32);
@@ -133,7 +156,9 @@ const shadeBlade = tgpu
 /**
  * Creates the grass: thin blades on every cell of turf near the eye, placed from level 0's
  * columns, so turf dug away or built over loses its blades with its column. A kernel lists the
- * blades that grow in view each frame, and only those draw.
+ * blades that grow in view each frame, and what each holds for its vertices, and only those draw:
+ * first in depth alone, their shapes cut from the lawn's ink, then in colour where that depth
+ * stands, so no pixel of grass hidden behind another is shaded.
  */
 export function create(
   root: TgpuRoot,
@@ -150,12 +175,12 @@ export function create(
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
   const { where, shelterAt } = terrain;
-  // Each blade's share of sunlight and of the sky, read once for all its vertices
-  const lights = root.createBuffer(d.arrayOf(d.u32, ALL)).$usage('storage').$name('grass lights');
-  const lightsRead = lights.as('readonly');
-  const lightsWritten = lights.as('mutable');
+  // What each growing blade holds for its vertices, written as the kernel lists it
+  const grown = root.createBuffer(d.arrayOf(Grown, ALL)).$usage('storage').$name('grass blades');
+  const grownRead = grown.as('readonly');
+  const grownWritten = grown.as('mutable');
 
-  /** Where blade `instanceIndex` stands and whether it grows, in the kernel and its vertices alike. */
+  /** Where blade `instanceIndex` stands and whether it grows. */
   const placeAt = (instanceIndex: number) => {
     'use gpu';
     const view = cameras.current.$;
@@ -231,75 +256,65 @@ export function create(
     return HEIGHT * placed.tall * placed.grown * std.select(d.f32(1), d.f32(1.3), flower) * (0.6 + 0.4 * placed.thick);
   };
 
-  const at = (vertexIndex: number, instanceIndex: number) => {
+  /** Blade `index`'s vertex `vertexIndex`, its shape a triangle if `thin`, as a ring's blade is. */
+  const at = (vertexIndex: number, index: number, thin: boolean) => {
     'use gpu';
-    const view = cameras.current.$;
-    const placed = placeAt(instanceIndex);
-    const foot = placed.foot;
-    const spot = placed.spot;
-    const away = placed.away;
-    const grown = placed.grown;
-    const ring = placed.ring;
-    const column = placed.column;
-    const turn = placed.turn;
-    const bend = placed.bend;
-    const shade = placed.shade;
-    const thick = placed.thick;
-    if (grown <= 0) return hidden(foot);
-    const near = ring === 0;
-    const lit = std.unpack2x16unorm(lightsRead.$[instanceIndex]);
-
-    const look = unpackLook(looked.$[placed.at]);
-    const dry = dryOf(column);
-    const bloom = bloomAt(placed, look.canopy, dry);
-    const flower = bloom.w > 0;
-    const shape = SHAPE.$[std.select(vertexIndex, d.u32(6), ring > 1 && vertexIndex === 2)];
-    const gust = foliage.gustAt(foot.xz, time.$);
-    const flutter = perlin2d.sample(foot.xz * 0.8 + time.$ * 1.9) * 0.07;
-    // Wide enough to cover a pixel however far it stands; a flower's stalk opens into its head
-    const breadth = WIDTH * (0.055 + away * 0.0016) * std.select(d.f32(1), 0.4 + shape.y * 1.2, flower);
-    const height = lengthOf(placed, flower);
-    // The blade arcs over its face away from the middle of its tuft, and the wind leans it on:
-    // its tip reaches out `arc` for each cell it stands, along a curve that keeps its length
-    const across = d.vec3f(std.cos(turn), 0, std.sin(turn));
-    const facing = d.vec2f(-across.z, across.x);
-    const outward = facing * std.select(d.f32(-1), d.f32(1), std.dot(facing, spot - 0.5) >= 0);
-    const arc = outward * bend + foliage.WIND * (gust * 0.4 + flutter);
-    const rise = 1 - 0.5 * bend * bend;
+    const blade = grownRead.$[index];
+    const flower = petalOf(blade.tint).x > 0;
+    const shape = SHAPE.$[std.select(vertexIndex, d.u32(6), thin && vertexIndex === 2)];
+    // A flower's stalk opens into its head; the blade's tip reaches out `arc` for each cell it
+    // stands, along a curve that keeps its length
+    const breadth = blade.breadth * std.select(d.f32(1), 0.4 + shape.y * 1.2, flower);
+    const across = d.vec3f(blade.across.x, 0, blade.across.y);
+    const arc = blade.arc;
     const up = shape.y;
-    const world = foot + across * (shape.x * breadth) + d.vec3f(arc.x * up * up, rise * up, arc.y * up * up) * height;
-    const along = d.vec3f(arc.x * 2 * up, rise, arc.y * 2 * up);
+    const world = blade.foot + across * (shape.x * breadth) + d.vec3f(arc.x * up * up, blade.rise * up, arc.y * up * up) * blade.height;
+    const along = d.vec3f(arc.x * 2 * up, blade.rise, arc.y * 2 * up);
     return Blade({
-      position: view.viewProjection * d.vec4f(world, 1),
+      position: cameras.current.$.viewProjection * d.vec4f(world, 1),
       world,
-      color: bladeOf(look.color, dry, shade),
       // A ring's blade is too few pixels tall to show its dark foot: it shades as its upper half
-      up: std.select(up, std.max(up, 0.5), ring > 1),
+      up: std.select(up, std.max(up, 0.5), thin),
       side: shape.x,
       normal: std.normalize(std.normalize(std.cross(along, across)) + across * (shape.x * FOLD)),
-      petal: bloom.xyz,
-      deep: std.saturate(thick - 0.35) * std.select(0.5, 1, near),
-      sunlit: lit.x,
-      sky: lit.y,
+      tint: d.vec4u(blade.tint),
+      lit: blade.lit,
     });
+  };
+
+  /** The lawn's ink over the blade, its flower's if it carries one, and whether it cuts the pixel away. */
+  const inkOf = (blade: d.Infer<typeof Blade>) => {
+    'use gpu';
+    const flower = petalOf(blade.tint).x > 0;
+    return lawnInk(d.vec2f(blade.side * 0.5 + 0.5, 1 - blade.up), flower);
+  };
+  const cutout = (blade: d.Infer<typeof Blade>) => {
+    'use gpu';
+    return inkOf(blade) < std.select(d.f32(0.12), d.f32(0.22), petalOf(blade.tint).x > 0);
   };
 
   const pixelOf = (blade: d.Infer<typeof Blade>) => {
     'use gpu';
+    const low = std.unpack2x16float(blade.tint.y);
+    const tint = d.vec3f(std.unpack2x16float(blade.tint.x), low.x);
+    const deep = low.y;
+    const petal = petalOf(blade.tint);
+    const lit = std.unpack2x16unorm(blade.lit);
+    const sunlit = lit.x;
     // A blade is dark where the others hide its foot, the more so in a thick clump, and glows
     // when the sun shines through it
     const open = std.pow(std.saturate(blade.up), 0.7);
-    const darkened = std.mix(std.mix(0.4, 0.16, blade.deep), 1.05, open);
-    const flower = blade.petal.x > 0;
-    const ink = lawnInk(d.vec2f(blade.side * 0.5 + 0.5, 1 - blade.up), flower);
-    if (ink < std.select(d.f32(0.12), d.f32(0.22), flower)) std.discard();
-    let color = std.mix(blade.color * (0.58 + ink * 0.8), SUN, std.saturate((ink - 0.55) * 1.1));
+    const darkened = std.mix(std.mix(0.4, 0.16, deep), 1.05, open);
+    const flower = petal.x > 0;
+    // The depth drawn before kept only the pixels the ink does not cut away
+    const ink = inkOf(blade);
+    let color = std.mix(tint * (0.58 + ink * 0.8), SUN, std.saturate((ink - 0.55) * 1.1));
     color *= 0.75 + 0.25 * open;
     if (flower && blade.up > 1 - 14 / 32) {
       // The eye uses the highest ink codes, so filtering the edge of a petal never plants a dark eye there.
-      const petal = blade.petal * (0.5 + std.saturate((ink - 0.38) * 2.8) * 0.62);
+      const head = petal * (0.5 + std.saturate((ink - 0.38) * 2.8) * 0.62);
       const eye = std.mix(DISK, POLLEN, std.smoothstep(0.89, 0.99, ink));
-      color = std.mix(petal, eye, std.smoothstep(0.77, 0.86, ink)) * darkened;
+      color = std.mix(head, eye, std.smoothstep(0.77, 0.86, ink)) * darkened;
     }
     const sun = shading.towardsSun();
     // A blade is thin enough that the sun lights both its sides: it shades as its side towards the
@@ -308,13 +323,13 @@ export function create(
     if (std.dot(side, sun) < 0) side = std.neg(side);
     const point = shading.pointAt(blade.world, std.normalize(side + d.vec3f(0, 0.6, 0)));
     const air = shading.settings();
-    const through = std.pow(std.saturate(-std.dot(point.view, sun)), 4) * blade.up * blade.sunlit;
+    const through = std.pow(std.saturate(-std.dot(point.view, sun)), 4) * blade.up * sunlit;
     const material = materials.matte(color);
-    material.occlusion = (0.25 + 0.75 * open) * blade.sky;
-    bladeSunlit.$ = blade.sunlit;
-    let lit = shadeBlade(material, point) + color * air.sunColor * (air.sunIntensity * through * 0.22);
-    if (shown.$.levels === 1) lit = d.vec3f(0.9 * (0.3 + 0.7 * blade.up));
-    return Seen({ color: d.vec4f(lit, 1) });
+    material.occlusion = (0.25 + 0.75 * open) * lit.y;
+    bladeSunlit.$ = sunlit;
+    let shaded = shadeBlade(material, point) + color * air.sunColor * (air.sunIntensity * through * 0.22);
+    if (shown.$.levels === 1) shaded = d.vec3f(0.9 * (0.3 + 0.7 * blade.up));
+    return Seen({ color: d.vec4f(shaded, 1) });
   };
 
   // The lawn's and the band's blades draw as strips, the rings' as triangles
@@ -333,32 +348,70 @@ export function create(
         const placed = placeAt(id.x);
         if (placed.grown > 0) {
           group = std.select(d.u32(1), d.u32(0), strip);
-          const height = lengthOf(placed, bloomAt(placed, unpackLook(looked.$[placed.at]).canopy, dryOf(placed.column)).w > 0);
+          const foot = placed.foot;
+          const look = unpackLook(looked.$[placed.at]);
+          const dry = dryOf(placed.column);
+          const bloom = bloomAt(placed, look.canopy, dry);
+          const height = lengthOf(placed, bloom.w > 0);
           // Half way up the blade, where a shadow's edge crosses it
-          const sunlit = shading.sunShare(shading.pointAt(placed.foot + d.vec3f(0, height * 0.5, 0), d.vec3f(0, 1, 0)));
-          lightsWritten.$[id.x] = std.pack2x16unorm(d.vec2f(sunlit, shelterAt(placed.foot + d.vec3f(0, 0.5, 0), d.f32(1))));
+          const sunlit = foliage.pointSun.$(foot + d.vec3f(0, height * 0.5, 0));
+          const sky = shelterAt(foot + d.vec3f(0, 0.5, 0), d.f32(1));
+          // The blade arcs over its face away from the middle of its tuft, and the wind leans it on
+          const across = d.vec2f(std.cos(placed.turn), std.sin(placed.turn));
+          const facing = d.vec2f(-across.y, across.x);
+          const outward = facing * std.select(d.f32(-1), d.f32(1), std.dot(facing, placed.spot - 0.5) >= 0);
+          const gust = foliage.gustAt(foot.xz, time.$);
+          const flutter = perlin2d.sample(foot.xz * 0.8 + time.$ * 1.9) * 0.07;
+          const deep = std.saturate(placed.thick - 0.35) * std.select(0.5, 1, placed.ring === 0);
+          grownWritten.$[id.x] = Grown({
+            foot: d.vec3f(foot),
+            height,
+            arc: outward * placed.bend + foliage.WIND * (gust * 0.4 + flutter),
+            across,
+            breadth: WIDTH * (0.055 + placed.away * 0.0016),
+            rise: 1 - 0.5 * placed.bend * placed.bend,
+            lit: std.pack2x16unorm(d.vec2f(sunlit, sky)),
+            tint: tintOf(bladeOf(look.color, dry, placed.shade), deep, bloom.xyz),
+          });
         }
       }
       live.list(group, std.select(id.x - BLADES, id.x, strip));
     }),
   });
-  const drawing = (label: string, group: number, first: number) =>
-    passes.drawing({
-      label,
+  /** Group `group`'s blades, from blade `first` on, in the depth and colour passes alike. */
+  const geometry = (group: number, first: number) => {
+    const thin = group === 1;
+    return {
       Vertex: Blade,
       at: (vertexIndex: number, instanceIndex: number) => {
         'use gpu';
-        return at(vertexIndex, live.slot(group, instanceIndex) + first);
+        return at(vertexIndex, live.slot(group, instanceIndex) + first, thin);
       },
+      invariant: true,
+      flat: ['tint', 'lit'] as const,
+      primitive: { topology: 'triangle-strip', cullMode: 'none' } as const,
+      draw: (pass: TgpuRenderCommands) => live.draw(pass, group),
+    };
+  };
+  const depth = (label: string, group: number, first: number) => passes.drawing({ label, ...geometry(group, first), cutout });
+  const drawing = (label: string, group: number, first: number) =>
+    passes.drawing({
+      label,
+      ...geometry(group, first),
       pixelOf,
       color: passes.shaded,
-      primitive: { topology: 'triangle-strip', cullMode: 'none' },
-      draw: (pass) => live.draw(pass, group),
+      depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     });
 
   return {
+    /**
+     * The blades in depth alone, their shapes cut from the lawn's ink, for a depth pass before
+     * `drawings`: the land's faces beneath them are then not shaded either.
+     */
+    depths: [depth('grass depth', 0, 0), depth('grass rings depth', 1, BLADES)],
+    /** The blades shaded where `depths` laid their depth, cutting nothing themselves. */
     drawings: [drawing('grass', 0, 0), drawing('grass rings', 1, BLADES)],
-    /** Lists the blades that grow in view, for the drawings to draw, after the sun's shadow is recorded. */
+    /** Lists the blades that grow in view and what each holds, for `depths` and `drawings` to draw, after the sun's shadow is recorded. */
     record(frame: Frame) {
       const pass = frame.encoder.beginComputePass({ label: 'grass' });
       list.with(pass).dispatchWorkgroups(ALL / LANES);
@@ -367,9 +420,9 @@ export function create(
     },
     initAsync: () => Promise.all([list.initAsync(), live.initAsync()]),
 
-    /** Frees the blades' lights and lists. */
+    /** Frees the blades and their lists. */
     destroy() {
-      lights.destroy();
+      grown.destroy();
       live.destroy();
     },
   };

@@ -1,10 +1,11 @@
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 import { SIDE, SIDE_SHIFT, tileKey } from '../../world/bricks.ts';
 import { HEIGHT_MASK, LEVEL } from '../../world/cells.ts';
-import { columnAt, heightOf, seaOf, stillOf, stillWord, surfaceOf, Water, waterWord } from '../../world/land.ts';
+import { heightOf, seaOf, stillOf, stillWord, surfaceOf, Water, waterWord } from '../../world/land.ts';
 import { WET } from '../../water/fluid.ts';
 import { LEVELS, RESTS, SETTLE, SHELVES, SKY, SPAN, UNDER_BAND, WATERS, WETS } from '../terrain.ts';
 import { type Pool } from './derive.ts';
+import { ASK, type Asked, NOT_ASKED } from './gen.ts';
 import { baseOf, COLUMNS, type Context, EDITED, fieldsOf, type Lay, LayJob, LOWERED, mapIndex, onMap, REDUCED, seaAt, seaBand, SHUT, stillTop, WATER_ONLY } from './schema.ts';
 
 /** Places laid over the maps in a frame at most, and the slots of the tiles they read. */
@@ -38,7 +39,7 @@ const KEEPS = 0xffffffff;
  * than a tile, with the slots of their tiles' columns and water, and the kernel that lays their
  * ground and water. `runs.ts` lays their run lists and looks after it.
  */
-export function create(root: TgpuRoot, { where, map, pools, records, store, settled, blastedAt }: Context, { derived, bedOf }: Pool) {
+export function create(root: TgpuRoot, { where, map, pools, records, store, settled }: Context, { derived, bedOf, generated }: Pool) {
   const jobs = root.createBuffer(d.arrayOf(LayJob, LAYS)).$usage('storage');
   const lists = root.createBuffer(d.arrayOf(d.u32, LISTED)).$usage('storage');
   /** Beside each tile's slot in `lists`, the slot of the water it holds, or `SHUT` where it holds the generator's. */
@@ -184,6 +185,24 @@ export function create(root: TgpuRoot, { where, map, pools, records, store, sett
     }
     store.give(map.$[WETS + at]);
     map.$[WETS + at] = block;
+  };
+
+  /**
+   * The generated column each cell of a lay job's level stands for, from its least column at its
+   * spacing, which its water and a coarse cell's sweep read: `REDUCED` at level 1, fewer above, and
+   * none at level 0, whose columns are all derived.
+   */
+  const asked: Asked = {
+    jobs: LAYS,
+    per: REDUCED,
+    at: (job, i) => {
+      'use gpu';
+      const level = laying.$[job].level & (WATER_ONLY - 1);
+      const across = (d.u32(1) << std.max(d.u32(SIDE_SHIFT), level)) >>> level;
+      if (level === 0 || i >= across * across) return NOT_ASKED;
+      const side = d.u32(1) << level;
+      return d.vec4i(laying.$[job].least + d.vec2i(d.vec2u(i % across, std.intdiv(i, across)) * side), d.i32(side), ASK.burnt);
+    },
   };
 
   const counted = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), REDUCED));
@@ -358,11 +377,11 @@ export function create(root: TgpuRoot, { where, map, pools, records, store, sett
       const at = mapIndex(level, cell);
       // The cell's water is its ground column's; its columns in untouched tiles hold the generator's, whose column stands for them
       const place = least + d.vec2i(corner);
-      const generated = columnAt(place, d.i32(side), blastedAt(d.vec2f(place) + d.f32(side) * 0.5));
-      let word = stillWord(settled.still(place + d.i32(side >>> 1), generated.still), d.f32(heightOf(generated.column)));
+      const made = generated(wid.x * REDUCED + lid);
+      let word = stillWord(settled.still(place + d.i32(side >>> 1), made.y), d.f32(heightOf(made.x)));
       const key = std.atomicLoad(groundColumns.$[lid]);
       const left = side * side - std.atomicLoad(seen.$[lid]);
-      if (key !== 0xffffffff && (left === 0 || d.f32(key >>> 16) <= std.abs(d.f32(heightOf(generated.column)) - groundsOf.$[lid]))) {
+      if (key !== 0xffffffff && (left === 0 || d.f32(key >>> 16) <= std.abs(d.f32(heightOf(made.x)) - groundsOf.$[lid]))) {
         const order = key & 0xffff;
         const x = corner.x + (order % side);
         const z = corner.y + std.intdiv(order, side);
@@ -392,6 +411,7 @@ export function create(root: TgpuRoot, { where, map, pools, records, store, sett
   return {
     laying,
     listed,
+    asked,
     relooks,
     pooledIn,
 

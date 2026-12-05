@@ -113,6 +113,8 @@ const OPEN = [0.35, 0.7] as const;
 type CrownSunHook = (cell: d.v3f, top: number) => number;
 /** The sun on a crown, for the light through it: the scene fills it with its read at `overOf`, one for the crown. */
 export const crownSun = tgpu.slot<CrownSunHook>();
+/** Cheap single-tap sun share at a world point (cascades + horizon + clouds), for fine grass blades and backlit leaf glow. */
+export const pointSun = tgpu.slot<(position: d.v3f) => number>();
 
 /** One place over the crown the cell centred at `cell` belongs to, `top` cells under its top: over its trunk. */
 export const overOf = (cell: d.v3f, top: number) => {

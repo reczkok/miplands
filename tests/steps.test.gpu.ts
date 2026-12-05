@@ -154,6 +154,10 @@ it('lands each fall of a full-strength cascade on the next tread', async () => {
     // thin under the deep water pouring off those above
     fluid.pour(step[0] + 4, step[1] + 4, { water: -200, reach: 5, top: floor + 1, seconds: 1e6 });
     for (let n = 0; n < 50; n++) await shot.run(30);
+    // Every fall found over an open edge is listed or counted lost
+    const { open, listed, lost } = scene.stats().capacity.falls;
+    expect(open).toBeGreaterThan(0);
+    expect(listed + lost).toBe(open);
     const box = d.vec2i(14, 28);
     const origin = root.createUniform(d.vec2i, d.vec2i(x - 2, z - 25));
     const groundFall = groundFallsIn(fluid);

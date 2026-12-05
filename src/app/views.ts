@@ -120,7 +120,6 @@ export const VIEWS: View[] = [
   { ...vent, name: 'vent', hour: GOLDEN },
   { ...vent, name: 'vent-night', hour: NIGHT },
   { ...flank, name: 'flank', wait: 8 },
-  { ...flank, name: 'flank-cooled', wait: 35 },
   {
     // Down in a big crater blasted into the flank twenty cells uphill, looking up its far wall:
     // the rock it undercuts and the slope past the hand-over stand whole, no sky through them

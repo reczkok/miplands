@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import type { Plugin } from 'vite';
 import { NAME } from './src/app/name.ts';
 
@@ -7,7 +8,7 @@ const SITE = 'https://miplands.vercel.app';
 const DESCRIPTION = 'Dig, build, glide and flood a world of blocks, right in your browser.';
 /** The link preview's picture, in `public/`, and its size. */
 const PREVIEW = { path: 'og.jpg', width: 1200, height: 630, alt: `A lone tree by a lake at golden hour in ${NAME}, a world of blocks` };
-const KIT = (JSON.parse(readFileSync(new URL('node_modules/@typegpu/kit/package.json', import.meta.url), 'utf8')) as { version: string }).version;
+const KIT = (JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@typegpu/kit/package.json'), 'utf8')) as { version: string }).version;
 
 const MANIFEST = {
   name: NAME,
@@ -52,7 +53,7 @@ export function site(): Plugin {
           'og:image:height': PREVIEW.height,
           'og:image:alt': PREVIEW.alt,
         }),
-        ...meta('name', { 'twitter:card': 'summary_large_image', 'twitter:title': NAME, 'twitter:description': DESCRIPTION, 'twitter:image': `${SITE}/${PREVIEW.path}`, 'twitter:image:alt': PREVIEW.alt }),
+        ...meta('name', { 'twitter:card': 'summary_large_image', 'twitter:creator': '@reczko_konrad', 'twitter:title': NAME, 'twitter:description': DESCRIPTION, 'twitter:image': `${SITE}/${PREVIEW.path}`, 'twitter:image:alt': PREVIEW.alt }),
       ],
     }),
     configureServer(server) {

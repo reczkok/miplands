@@ -82,6 +82,8 @@ export interface Rows {
   readonly edits: Row;
   /** The terrain's moves that fill only the moved tiles and slide the volume, which fill every tile until then. */
   readonly tiles: Row;
+  /** Water flowing past the window and its falls, compiled behind the first frames. */
+  readonly far: Row;
   /** Big charges' bodies, mushrooms and plumes, and blasts' sorted dust: a charge still carves without them. */
   readonly heavy: Row;
   /** The brushes' ring and ghost: a brush still works without them. */
@@ -93,7 +95,7 @@ export interface Rows {
 }
 
 /** The rows that start together as the session becomes playable; the rest start when a setting asks. */
-export const AT_PLAY = ['edits', 'tiles', 'heavy', 'preview'] as const satisfies readonly (keyof Rows)[];
+export const AT_PLAY = ['edits', 'tiles', 'far', 'heavy', 'preview'] as const satisfies readonly (keyof Rows)[];
 
 /** Resolves once every row that starts at play has settled; rejects with a lost GPU process. */
 export const settled = (rows: Rows) => Promise.all(AT_PLAY.map((name) => rows[name].settled)).then(() => undefined);

@@ -103,16 +103,29 @@ export function create(
   };
 
   /**
+   * The water over the eye, the same for every pixel, so the sea's vertices find it once: the
+   * surface over the eye's column, from the space other than its ground's it stands in where that
+   * holds water, and that space's surface, -1e9 where it stands in none.
+   */
+  const eyeOver = () => {
+    'use gpu';
+    const eye = cameras.current.$.position;
+    const shelf = shelfOver(eye);
+    return d.vec2f(std.select(surfaceOver(eye), shelf, shelf > -1e8), shelf);
+  };
+
+  /**
    * Under the water or not, a pixel at a time: where its point on the near plane lies, against the
    * surface the water's quads draw there, so the line follows the waves as the eye passes through,
    * and the ripples' fine layer, where the sea draws it. The ray meets land `reach` along it at
-   * depth `depth`, and the window's water or a box `waved` along it.
+   * depth `depth`, and the window's water or a box `waved` along it; `eye` is the water over the
+   * eye, as `eyeOver` finds it.
    */
-  const lensAt = (ray: ReturnType<typeof cameras.rayOf>, depth: number, reach: number, waved: number) => {
+  const lensAt = (ray: ReturnType<typeof cameras.rayOf>, depth: number, reach: number, waved: number, eye: d.v2f) => {
     'use gpu';
     const view = cameras.current.$;
-    const shelf = shelfOver(view.position);
-    const over = std.select(surfaceOver(view.position), shelf, shelf > -1e8);
+    const over = eye.x;
+    const shelf = eye.y;
     const nearest = cameras.distanceOf(view, d.f32(1 - cameras.farDepth())) / std.dot(ray.direction, cameras.forwardOf(view));
     let line = view.position.y - over;
     let surface = over;
@@ -202,5 +215,5 @@ export function create(
     return color * (1 - CORNERS * std.dot(ndc, ndc) * 0.5);
   };
 
-  return { lensAt, beneath };
+  return { eyeOver, lensAt, beneath };
 }

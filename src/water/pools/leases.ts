@@ -40,7 +40,7 @@ const awake = (lease: Lease | undefined): lease is AwakeLease => lease?.state ==
 /** Each tile's slot among the `POOLS`, and its awake index while it steps, as a state machine over `LeaseEvent`s. */
 function leasesOver(retire: (slot: number, key: number) => void, changed: () => void) {
   const rows = new Map<number, Lease>();
-  const indices = new Array<AwakeLease | undefined>(AWAKE).fill(undefined);
+  const indices = Array.from({ length: AWAKE }, (): AwakeLease | undefined => undefined);
   const freeSlots: number[] = [];
   let nextSlot = 0;
   let heldSlots = 0;

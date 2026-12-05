@@ -2,7 +2,7 @@ import type { Frame, Readback } from '@typegpu/kit';
 import { d, type TgpuComputePass } from 'typegpu';
 import { admissionsOver, type LayoutCredit, type PageCredit, type PageLedger, type PageOwner } from './ledger.ts';
 import type { Leases } from './leases.ts';
-import { BED_PUBLISHED, BED_REPORTS, DEPARTED, pagesFor, PoolData, WINDOW_SPACES } from './schema.ts';
+import { BED_PUBLISHED, BED_REPORTS, DEPARTED, DEPARTED_PAGES_SHIFT, pagesFor, PoolData, WINDOW_SPACES } from './schema.ts';
 import type { Releaser } from './store.ts';
 
 /** A tile's paid layout at its tiles' `version`, `retired` once its records were discarded. */
@@ -83,7 +83,7 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
           departure.image.retired = true;
           departure.image.credit.release();
           images.delete(key);
-        } else departure.image.credit.shrink(wet >>> DEPARTED.pages);
+        } else departure.image.credit.shrink(wet >>> DEPARTED_PAGES_SHIFT);
       }
       done(key, wet & DEPARTED.wet);
     }

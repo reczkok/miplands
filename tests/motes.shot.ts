@@ -110,7 +110,7 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
         if (dz < 0) for (let y = floor; y < floor + 20; y++) cells.push([x + dx, y, z + dz, Kind.stone]);
       }
     }
-    blocks.place(cells, { then: () => fluid.pour(x + 0.5, z - 3.5, { water: 8, reach: 1.5, seconds: 1e6 }) });
+    blocks.place(cells, { after: () => fluid.pour(x + 0.5, z - 3.5, { water: 8, reach: 1.5, seconds: 1e6 }) });
     await frames(240);
     return [x + 0.5, floor + 1, z + 1.5];
   };

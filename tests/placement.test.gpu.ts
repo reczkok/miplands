@@ -41,16 +41,13 @@ it('grows the groves’ trees on the CPU as the GPU does', async () => {
   const [found, grown] = await Promise.all([trunks.read(), kinds.read()]);
 
   const mismatches: string[] = [];
-  const families = new Map<string, number>();
   for (let n = 0; n < SQUARES; n++) {
     const tree = treeOf(columns[n]!);
     if (tree.tall === 0 || tree.leaf === Kind.leaf || tree.leaf === Kind.rust) continue;
     const family = tree.leaf === Kind.fir ? 'fir' : 'birch';
-    families.set(family, (families.get(family) ?? 0) + 1);
     const cpu = tgpu['~unstable'].simulate(() => offsets.map((offset) => treeAt(offset, tree, found[n]!))).value;
     for (let k = 0; k < OFFSETS; k++) if (grown[n * OFFSETS + k] !== cpu[k]) mismatches.push(`square ${squares[n]} column ${columns[n]} offset ${offsets[k]}: gpu ${grown[n * OFFSETS + k]} cpu ${cpu[k]} (${family})`);
   }
-  process.stdout.write(`families ${JSON.stringify(Object.fromEntries(families))}, mismatches ${mismatches.length}\n${mismatches.slice(0, 20).join('\n')}\n`);
   expect(mismatches).toEqual([]);
   root.destroy();
 }, 300_000);

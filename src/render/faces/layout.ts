@@ -150,24 +150,50 @@ export const TILE = 4;
 export const TILES = SPAN / TILE;
 
 /**
- * The groups of the rings' faces in view: those clear of the fades, and those in them, each
- * again `RICHER` on for the faces near stretches or a lake, and `LEAVES` on for the leaves away
- * from them.
+ * The groups of the rings' faces in view: those clear of the fades, `RICHER` past them for the
+ * faces near stretches or a lake, `LEAVES` for the leaves away from them and `RICHER_LEAVES` for
+ * the leaves near them, and those in the fades. They draw in three, as `DRAWS` starts them: the
+ * groups of plain faces together, then the leaves', then the fades, each draw in runs of its own
+ * faces, so a draw's corners take one branch together where it reads stretches.
  */
-export const [CLEAR, FADES, RICHER, LEAVES] = [0, 1, 2, 4];
-export const GROUPS = 6;
+export const [CLEAR, RICHER, LEAVES, RICHER_LEAVES, FADES] = [0, 1, 2, 3, 4];
+export const GROUPS = 5;
+/**
+ * The group each draw of the rings' faces in view starts at: the plain faces, whose shader holds
+ * no leaves' shading, then the leaves and the fades, which share one shader.
+ */
+export const DRAWS = [CLEAR, LEAVES, FADES] as const;
+/**
+ * A ring's face in view as the list of faces in view holds it: its row of the pool's faces, under
+ * `ROW_MASK`, with `RICH_BIT` where its corners read the columns' stretches and the lakes around
+ * them, and `FADE_BIT` where its level fades, which sets it a little further back.
+ */
+export const RICH_BIT = 0x40000000;
+export const FADE_BIT = 0x20000000;
+export const ROW_MASK = FADE_BIT - 1;
 /**
  * Whether a drawing of faces reads the columns' stretches and the lakes around its corners. A
  * vertex shader that holds those lookups runs slower everywhere, even where they find nothing, so
- * the faces away from stretches and lakes draw from the same definition with this false, which
- * compiles the lookups to what they find there.
+ * the faces away from stretches and lakes draw with this false, which compiles the lookups to what
+ * they find there.
  */
 export const RICH = tgpu.slot(true);
 /**
- * Whether a drawing of the rings' faces away from stretches and lakes draws only leaves, or none,
- * as `LEAVES` groups them, so neither pipeline carries the other's shading.
+ * Whether a drawing of the rings' faces in view leaves `RICH` to each face, as `richFace` holds
+ * it from the face's `RICH_BIT`: the faces a draw takes together all read alike, so the lookups
+ * cost a branch rather than a pipeline.
  */
-export const SPLIT = tgpu.slot(false);
-export const LEAFY = tgpu.slot(false);
+export const BY_FACE = tgpu.slot(false);
+export const richFace = tgpu.privateVar(d.bool, true);
+/**
+ * Whether a drawing of the rings' faces in view holds no leaves, as the plain faces' draw does, so
+ * its shading compiles out the crowns', the leaves' and their glow: a pixel of bare land runs
+ * leaner and more of them run at once.
+ */
+export const NO_LEAVES = tgpu.slot(false);
+/** Whether a drawing draws only the volume's faces, region 0, so its shading compiles out the rings'. */
+export const ONLY_VOLUME = tgpu.slot(false);
 /** Fills a drawing of faces that never stands near stretches or lakes. */
 export const plainly = () => (cfg: Configurable) => cfg.with(RICH, false);
+/** Fills a drawing of the volume's faces alone. */
+export const volumeAlone = () => (cfg: Configurable) => cfg.with(RICH, false).with(ONLY_VOLUME, true);

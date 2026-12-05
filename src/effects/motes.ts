@@ -2,7 +2,9 @@ import { cameras, clock, environment, particles, shading, type Frame } from '@ty
 import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { WIND } from '../sim/air.ts';
+import { PHONE } from '../app/reach.ts';
 import * as billowsOf from './billows.ts';
+import { outlived } from './effects.ts';
 import { Kind } from '../world/cells.ts';
 import { COLORS } from '../world/land.ts';
 
@@ -148,7 +150,9 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       settings: { gravity: [0, 0.3, 0], drag },
     });
   const puffs = puffsOf('mote puffs', 2048, 1.3, false);
-  const spray = puffsOf('fall mist', 1024, 2.2, true);
+  // A phone lights the falls' mist as `litBy` does big puffs, unshadowed: its many layers over the
+  // falls would each read the shadow's cascades at every pixel
+  const spray = puffsOf('fall mist', 1024, 2.2, !PHONE);
   const bits = particles.create(root, view, {
     label: 'mote bits',
     capacity: 3072,
@@ -227,6 +231,18 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     settings: { gravity: [0, 0, 0], drag: 0.9 },
   });
   const systems = [puffs, spray, bits, foam];
+  /**
+   * Until when, in the steps' simulated time, each system may hold a particle, so an idle frame
+   * steps none and records no pass; each steps once at first, which lists it empty and bakes the billows.
+   */
+  const until = new Map<particles.System, number>(systems.map((system) => [system, -1]));
+  let listed = false;
+  const stepped: (typeof systems)[number][] = [];
+  /** Throws a burst from a system, which then steps until it has aged out. */
+  const burst = <S extends particles.Schema>(system: particles.Particles<S>, thrown: particles.Burst<S>) => {
+    until.set(system, Math.max(until.get(system)!, outlived(sim, thrown.life ?? 1, thrown.variance)));
+    system.burst(thrown);
+  };
   /** What all the falls asked to throw since the last frame, and the share of it they may. */
   const asked = { mist: 0, foam: 0, drops: 0 };
   const share = { mist: 1, foam: 1, drops: 1 };
@@ -247,7 +263,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     for (let n = 0; n < puffed; n++) {
       const angle = turn + (n / puffed) * Math.PI * 2;
       const [cos, sin] = [Math.cos(angle), Math.sin(angle)];
-      puffs.burst({ count: 1, position: [at[0]! + cos * wide, at[1]! + 0.12, at[2]! + sin * wide], area: [0.08, 0.04, 0.08], velocity: [cos * out, 0.15, sin * out], scatter: 0.3, color: [...color, 0.5], size: 0.18 + speed * 0.012, life: 0.6 + speed * 0.02, fields: { swell: 2.4, sheen: 0 } });
+      burst(puffs, { count: 1, position: [at[0]! + cos * wide, at[1]! + 0.12, at[2]! + sin * wide], area: [0.08, 0.04, 0.08], velocity: [cos * out, 0.15, sin * out], scatter: 0.3, color: [...color, 0.5], size: 0.18 + speed * 0.012, life: 0.6 + speed * 0.02, fields: { swell: 2.4, sheen: 0 } });
     }
     const flung = Math.round(count * LANDING.bits);
     const position: [number, number, number] = [at[0]!, at[1]! + 0.1, at[2]!];
@@ -256,11 +272,11 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       const blade = COLORS[Kind.grass]!;
       // Sunlit blade tips, paler than the sward they fly over, and seeds paler still
       const lifted = { ...thrown, velocity: [0, 4 + speed * 0.15, 0] as [number, number, number] };
-      bits.burst({ count: flung, position, ...lifted, color: [blade.x * 1.5 + 0.08, blade.y * 1.35 + 0.06, blade.z * 1.2, 1], size: 0.16, life: 0.9, variance: 0.3, fields: { sheen: 0, shape: Shape.blade } });
-      bits.burst({ count: flung, position, ...lifted, color: [0.95, 0.88, 0.6, 1], size: 0.03, life: 1, variance: 0.3, fields: { sheen: 0, shape: Shape.drop } });
+      burst(bits, { count: flung, position, ...lifted, color: [blade.x * 1.5 + 0.08, blade.y * 1.35 + 0.06, blade.z * 1.2, 1], size: 0.16, life: 0.9, variance: 0.3, fields: { sheen: 0, shape: Shape.blade } });
+      burst(bits, { count: flung, position, ...lifted, color: [0.95, 0.88, 0.6, 1], size: 0.03, life: 1, variance: 0.3, fields: { sheen: 0, shape: Shape.drop } });
     } else {
       const own = COLORS[kind] ?? COLORS[Kind.soil]!;
-      bits.burst({ count: flung, position, ...thrown, color: [own.x, own.y, own.z, 1], size: 0.04, life: 0.6, variance: 0.3, fields: { sheen: 0, shape: Shape.chip } });
+      burst(bits, { count: flung, position, ...thrown, color: [own.x, own.y, own.z, 1], size: 0.04, life: 0.6, variance: 0.3, fields: { sheen: 0, shape: Shape.chip } });
     }
   };
 
@@ -289,7 +305,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
     /** The cell at `x, y, z`, of a kind, breaking up: `count` square chips of it thrown out, falling. */
     broke(x: number, y: number, z: number, kind: number, count: number) {
       const own = COLORS[kind] ?? COLORS[Kind.wood]!;
-      bits.burst({ count, position: [x + 0.5, y + 0.5, z + 0.5], area: [0.4, 0.4, 0.4], velocity: [0, 2.5, 0], scatter: 2.5, color: [own.x * 1.3, own.y * 1.3, own.z * 1.3, 1], size: 0.12, life: 0.9, variance: 0.4, fields: { sheen: 0, shape: Shape.chip } });
+      burst(bits, { count, position: [x + 0.5, y + 0.5, z + 0.5], area: [0.4, 0.4, 0.4], velocity: [0, 2.5, 0], scatter: 2.5, color: [own.x * 1.3, own.y * 1.3, own.z * 1.3, 1], size: 0.12, life: 0.9, variance: 0.4, fields: { sheen: 0, shape: Shape.chip } });
     },
 
     /** A body meeting water at `at`, on its surface, `speed` cells a second down. */
@@ -301,12 +317,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       for (let n = 0; n < count; n++) {
         const angle = turn + (n / count) * Math.PI * 2;
         const [cos, sin, out] = [Math.cos(angle), Math.sin(angle), 1.6 + speed * 0.08 + Math.random()];
-        bits.burst({ count: 1, position: [x + cos * 0.8, y + 0.1, z + sin * 0.8], area: [0.1, 0, 0.1], velocity: [cos * out, 4.5 + speed * 0.15 + Math.random() * 2, sin * out], scatter: 0.4, color: [0.92, 0.96, 1, 1], size: 0.022, life: 1.1, fields: { sheen: 1, shape: Shape.drop } });
+        burst(bits, { count: 1, position: [x + cos * 0.8, y + 0.1, z + sin * 0.8], area: [0.1, 0, 0.1], velocity: [cos * out, 4.5 + speed * 0.15 + Math.random() * 2, sin * out], scatter: 0.4, color: [0.92, 0.96, 1, 1], size: 0.022, life: 1.1, fields: { sheen: 1, shape: Shape.drop } });
       }
       // A thin ring of foam on the water, spreading, and a faint patch where the body went in
-      foam.burst({ count: 1, position: [x, y + 0.04, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.9], size: 0.7, life: SPLASH.foam, fields: { spread: SPLASH.spreads, ring: 1 } });
-      foam.burst({ count: 1, position: [x, y + 0.03, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.3], size: 0.5, life: 0.8, fields: { spread: 1.4, ring: 0 } });
-      puffs.burst({ count: 4, position: [x, y + 0.4, z], area: [0.8, 0.1, 0.8], velocity: [0, 1.5, 0], scatter: 0.8, color: [0.92, 0.95, 0.98, 0.3], size: 0.35, life: 0.5, fields: { swell: 2, sheen: 1 } });
+      burst(foam, { count: 1, position: [x, y + 0.04, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.9], size: 0.7, life: SPLASH.foam, fields: { spread: SPLASH.spreads, ring: 1 } });
+      burst(foam, { count: 1, position: [x, y + 0.03, z], area: [0, 0, 0], velocity: [0, 0, 0], scatter: 0, color: [0.88, 0.94, 0.96, 0.3], size: 0.5, life: 0.8, fields: { spread: 1.4, ring: 0 } });
+      burst(puffs, { count: 4, position: [x, y + 0.4, z], area: [0.8, 0.1, 0.8], velocity: [0, 1.5, 0], scatter: 0.8, color: [0.92, 0.95, 0.98, 0.3], size: 0.35, life: 0.5, fields: { swell: 2, sheen: 1 } });
     },
 
     /**
@@ -325,14 +341,14 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
       // Each fall's share of the budget, as all the falls asked for it last frame
       if (Math.random() < mist * share.mist) {
         const size = (FALL.size[0] + (FALL.size[1] - FALL.size[0]) * strength) * grows;
-        spray.burst({ count: 1, position: [x + ax * 0.4, y + 0.08 + 0.2 * plunge, z + az * 0.4], area: [0.45, 0.03 + 0.15 * plunge, 0.45], velocity: [ax * FALL.out + WIND[0] * 0.3, 0.12 + FALL.rises * plunge, az * FALL.out + WIND[1] * 0.3], scatter: 0.35, color: [0.95, 0.97, 1, 0.2 + 0.15 * strength + 0.1 * plunge], size, life: FALL.life[0] + (FALL.life[1] - FALL.life[0]) * Math.random(), fields: { swell: FALL.swell, sheen: 1 } });
+        burst(spray, { count: 1, position: [x + ax * 0.4, y + 0.08 + 0.2 * plunge, z + az * 0.4], area: [0.45, 0.03 + 0.15 * plunge, 0.45], velocity: [ax * FALL.out + WIND[0] * 0.3, 0.12 + FALL.rises * plunge, az * FALL.out + WIND[1] * 0.3], scatter: 0.35, color: [0.95, 0.97, 1, 0.2 + 0.15 * strength + 0.1 * plunge], size, life: FALL.life[0] + (FALL.life[1] - FALL.life[0]) * Math.random(), fields: { swell: FALL.swell, sheen: 1 } });
       }
       if (Math.random() < patches * share.foam) {
-        foam.burst({ count: 1, position: [x + ax * 0.5, y + 0.04, z + az * 0.5], area: [0.4, 0, 0.4], velocity: [ax * 1.4, 0, az * 1.4], scatter: 0.4, color: [0.95, 0.97, 1, 0.6], size: 0.5 + 0.4 * strength, life: 2.4, fields: { spread: 2.4, ring: 0 } });
+        burst(foam, { count: 1, position: [x + ax * 0.5, y + 0.04, z + az * 0.5], area: [0.4, 0, 0.4], velocity: [ax * 1.4, 0, az * 1.4], scatter: 0.4, color: [0.95, 0.97, 1, 0.6], size: 0.5 + 0.4 * strength, life: 2.4, fields: { spread: 2.4, ring: 0 } });
       }
       const thrown = drops * share.drops;
       const count = Math.floor(thrown) + (Math.random() < thrown % 1 ? 1 : 0);
-      if (count) bits.burst({ count, position: [x + ax * 0.4, y + 0.2, z + az * 0.4], area: [0.5, 0.1, 0.5], velocity: [ax * 1.5, 4.5, az * 1.5], scatter: 2 + 1.5 * strength, color: [0.92, 0.96, 1, 1], size: 0.06, life: 0.8, fields: { sheen: 1, shape: Shape.drop } });
+      if (count) burst(bits, { count, position: [x + ax * 0.4, y + 0.2, z + az * 0.4], area: [0.5, 0.1, 0.5], velocity: [ax * 1.5, 4.5, az * 1.5], scatter: 2 + 1.5 * strength, color: [0.92, 0.96, 1, 1], size: 0.06, life: 0.8, fields: { sheen: 1, shape: Shape.drop } });
     },
 
     /** Steps the motes by the frame's time. */
@@ -341,11 +357,18 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
         share[key] = Math.min(1, (FALLS[key] * frame.dt) / Math.max(asked[key], 1e-6));
         asked[key] = 0;
       }
+      const since = sim.time;
+      const steps = sim.update(frame.dt);
+      // Refilled in place, so a frame makes no list
+      stepped.length = 0;
+      for (const system of systems) if (!listed || since < until.get(system)!) stepped.push(system);
+      listed = true;
+      if (stepped.length === 0) return;
       const pass = frame.encoder.beginComputePass();
       billows.bake(pass);
-      for (const system of systems) system.spawn(pass);
-      for (let steps = sim.update(frame.dt); steps > 0; steps--) for (const system of systems) system.step(pass);
-      for (const system of systems) system.compact(pass, sim.ahead);
+      for (const system of stepped) system.spawn(pass);
+      for (let step = steps; step > 0; step--) for (const system of stepped) system.step(pass);
+      for (const system of stepped) system.compact(pass, sim.ahead);
       pass.end();
     },
 

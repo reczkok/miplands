@@ -15,7 +15,7 @@
  *   packs a level's cell.
  */
 export { BURNT_REACH, UNBLASTED } from './land/burns.ts';
-export { Cell, columnAt, dryOf, heightOf, kindOf } from './land/column.ts';
+export { Cell, columnAt, dryOf, heightOf, kindOf, shapeAt } from './land/column.ts';
 export { volcanoNear } from './land/landmarks.ts';
 export {
   bladeOf,

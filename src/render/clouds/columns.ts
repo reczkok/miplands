@@ -45,45 +45,52 @@ const ellipse = (column: d.v2f, middle: d.v2f, radius: number, stretch: number, 
   return std.length(d.vec2f(off.x * c + off.y * s, (off.y * c - off.x * s) / stretch)) / radius;
 };
 
+/**
+ * The seed cell `i` of the nine round a column's, row by row: one loop rather than two nested, as
+ * a driver compiler that unrolls every loop of constant bounds writes out the nest's every copy.
+ */
+const aroundOf = (i: number) => {
+  'use gpu';
+  return d.vec2f(d.f32((i % 3) - 1), d.f32(std.intdiv(i, 3) - 1));
+};
+
 /** How many layers of heaped cloud stand on a column, in cubes, from the heaps whose seeds lie round it. */
 const heapsAt = (column: d.v2f) => {
   'use gpu';
   const cell = std.floor(column / HEAP);
   const at = column + 0.5;
   let height = d.f32(0);
-  for (let dz = -1; dz <= 1; dz++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      const seed = cell + d.vec2f(d.f32(dx), d.f32(dz));
-      const middleOf = (seed + 0.5) * HEAP;
-      // Heaps gather into banks and leave gaps between them, even where the sky is densest
-      const clump = std.smoothstep(-0.25, 0.2, perlin2d.sample(middleOf / CLUMP + d.vec2f(3.3, 12.7)));
-      const cover = coverAt(middleOf) * std.mix(0.25, 1.15, clump);
-      randf.seed2(seed * 0.7311 + d.vec2f(0.17, 0.53));
-      // Up to two heaps a seed's cell, more of them the denser the region
-      for (let k = 0; k < 2; k++) {
-        const born = randf.sample();
-        const middle = (seed + 0.1 + d.vec2f(randf.sample(), randf.sample()) * 0.8) * HEAP;
-        let radius = std.mix(0.25, 0.6, randf.sample()) * HEAP * std.mix(0.45, 1.1, cover);
-        const stretch = std.mix(0.62, 1, randf.sample());
-        const turn = randf.sample() * Math.PI;
-        let top = std.min(radius * std.mix(0.65, 1.1, randf.sample()), 11);
-        // A few heaps tower, narrow and tall
-        if (randf.sample() < 0.1 * cover) {
-          radius *= 0.55;
-          top *= 1.8;
-        }
-        // Two lumps grow off each heap's flank, lower, so no heap is a plain ellipse
-        const side = randf.sample() * Math.PI * 2;
-        const spread = std.mix(1.6, 2.6, randf.sample());
-        if (born < cover * (0.95 - 0.4 * d.f32(k))) {
-          const far = ellipse(at, middle, radius, stretch, turn);
-          if (far < 1) height = std.max(height, top * std.pow(1 - far * far, BULGE));
-          for (let lump = 0; lump < 2; lump++) {
-            const angle = side + d.f32(lump) * spread;
-            const off = d.vec2f(std.cos(angle), std.sin(angle)) * (radius * 0.75);
-            const near = std.length(at - middle - off) / (radius * 0.5);
-            if (near < 1) height = std.max(height, top * 0.7 * std.pow(1 - near * near, BULGE));
-          }
+  for (let i = 0; i < 9; i++) {
+    const seed = cell + aroundOf(i);
+    const middleOf = (seed + 0.5) * HEAP;
+    // Heaps gather into banks and leave gaps between them, even where the sky is densest
+    const clump = std.smoothstep(-0.25, 0.2, perlin2d.sample(middleOf / CLUMP + d.vec2f(3.3, 12.7)));
+    const cover = coverAt(middleOf) * std.mix(0.25, 1.15, clump);
+    randf.seed2(seed * 0.7311 + d.vec2f(0.17, 0.53));
+    // Up to two heaps a seed's cell, more of them the denser the region
+    for (let k = 0; k < 2; k++) {
+      const born = randf.sample();
+      const middle = (seed + 0.1 + d.vec2f(randf.sample(), randf.sample()) * 0.8) * HEAP;
+      let radius = std.mix(0.25, 0.6, randf.sample()) * HEAP * std.mix(0.45, 1.1, cover);
+      const stretch = std.mix(0.62, 1, randf.sample());
+      const turn = randf.sample() * Math.PI;
+      let top = std.min(radius * std.mix(0.65, 1.1, randf.sample()), 11);
+      // A few heaps tower, narrow and tall
+      if (randf.sample() < 0.1 * cover) {
+        radius *= 0.55;
+        top *= 1.8;
+      }
+      // Two lumps grow off each heap's flank, lower, so no heap is a plain ellipse
+      const side = randf.sample() * Math.PI * 2;
+      const spread = std.mix(1.6, 2.6, randf.sample());
+      if (born < cover * (0.95 - 0.4 * d.f32(k))) {
+        const far = ellipse(at, middle, radius, stretch, turn);
+        if (far < 1) height = std.max(height, top * std.pow(1 - far * far, BULGE));
+        for (let lump = 0; lump < 2; lump++) {
+          const angle = side + d.f32(lump) * spread;
+          const off = d.vec2f(std.cos(angle), std.sin(angle)) * (radius * 0.75);
+          const near = std.length(at - middle - off) / (radius * 0.5);
+          if (near < 1) height = std.max(height, top * 0.7 * std.pow(1 - near * near, BULGE));
         }
       }
     }
@@ -96,21 +103,19 @@ const puffsAt = (column: d.v2f) => {
   'use gpu';
   const cell = std.floor(column / PUFF);
   let height = d.f32(0);
-  for (let dz = -1; dz <= 1; dz++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      const seed = cell + d.vec2f(d.f32(dx), d.f32(dz));
-      const cover = coverAt((seed + 0.5) * PUFF);
-      // Puffs come in loose flocks where the sky is fair, never evenly sown
-      const flock = std.smoothstep(0.05, 0.35, perlin2d.sample(seed / 9 + d.vec2f(41.2, 7.9)));
-      const fair = 0.3 * flock * std.smoothstep(0.02, 0.2, cover) * (1 - std.smoothstep(0.45, 0.8, cover));
-      randf.seed2(seed * 1.913 + d.vec2f(3.71, 0.29));
-      const born = randf.sample();
-      const middle = (seed + 0.2 + d.vec2f(randf.sample(), randf.sample()) * 0.6) * PUFF;
-      const radius = std.mix(0.6, 1.7, randf.sample());
-      const top = std.mix(0.8, 2.2, randf.sample());
-      const far = std.length(column + 0.5 - middle) / radius;
-      if (born < fair && far < 1) height = std.max(height, top * (1 - far * far));
-    }
+  for (let i = 0; i < 9; i++) {
+    const seed = cell + aroundOf(i);
+    const cover = coverAt((seed + 0.5) * PUFF);
+    // Puffs come in loose flocks where the sky is fair, never evenly sown
+    const flock = std.smoothstep(0.05, 0.35, perlin2d.sample(seed / 9 + d.vec2f(41.2, 7.9)));
+    const fair = 0.3 * flock * std.smoothstep(0.02, 0.2, cover) * (1 - std.smoothstep(0.45, 0.8, cover));
+    randf.seed2(seed * 1.913 + d.vec2f(3.71, 0.29));
+    const born = randf.sample();
+    const middle = (seed + 0.2 + d.vec2f(randf.sample(), randf.sample()) * 0.6) * PUFF;
+    const radius = std.mix(0.6, 1.7, randf.sample());
+    const top = std.mix(0.8, 2.2, randf.sample());
+    const far = std.length(column + 0.5 - middle) / radius;
+    if (born < fair && far < 1) height = std.max(height, top * (1 - far * far));
   }
   return height;
 };

@@ -1,4 +1,3 @@
-import { writeFileSync } from 'node:fs';
 import { frames } from '@typegpu/kit';
 import { gpuRoot } from '@typegpu/kit/testing/dawn';
 import { d } from 'typegpu';
@@ -93,17 +92,11 @@ it('finds a sealed basin past 16,384, records all its sheets in frame one, and f
     expect(next.instanceCount).toBe(0);
     expect(answerOf(basin.read()!).state & State.open).toBeTruthy();
     fixture.write(2);
-    const times: number[] = [];
-    for (let n = 0; n < 21; n++) {
-      ticket++;
-      const began = performance.now();
-      loop.run((n + 5) / 60);
-      await root.device.queue.onSubmittedWorkDone();
-      if (n > 0) times.push(performance.now() - began);
-    }
+    ticket = 5;
+    loop.run(5 / 60);
+    await basin.draws.read();
     const path = answerOf(basin.read()!);
     expect(path).toMatchObject({ state: State.closed, count: 127 * 254 + 126 });
-    if (process.env.BASIN_TIMING) writeFileSync(process.env.BASIN_TIMING, JSON.stringify(times));
   } finally {
     loop.destroy();
     basin.destroy();

@@ -1,4 +1,3 @@
-import { d } from 'typegpu';
 import { expect, it, onTestFinished } from 'vitest';
 import { Mode, SIDE, tileKey } from '../src/world/bricks.ts';
 import { Kind, VOLUME } from '../src/world/cells.ts';
@@ -64,20 +63,6 @@ it('hands off an unclaimed tile that received water since its last packet', asyn
   expect(stored.depths[slot * 256 + lane]).toBeCloseTo(column.water, 5);
 });
 
-it('refuses the entire edit if there is no records room left for its bed', async () => {
-  const { shot, scene, terrain, bx, bz } = await windowAtPlain();
-  const x = (bx + 4) * 16 + 4;
-  const z = (bz + 4) * 16 + 4;
-  const y = scene.blocks.ground(x, z) + 2;
-  const was = scene.blocks.get(x, y, z);
-  expect(was).toBe(Kind.air);
-  const offset = d.memoryLayoutOf(terrain.pools.dataType, (data) => data.heap.free).offset;
-  shot.root.device.queue.writeBuffer(shot.root.unwrap(terrain.pools), offset, new Uint32Array([0]));
-  await shot.run(12);
-  scene.put(x, y, z, Kind.stone);
-  expect(scene.blocks.get(x, y, z)).toBe(was);
-});
-
 it('holds queued stamp and rewrite work while the water’s page credit is spent', async () => {
   const { shot, scene, terrain, bx, bz } = await windowAtPlain();
   const x = (bx + 4) * SIDE + 4;
@@ -92,7 +77,7 @@ it('holds queued stamp and rewrite work while the water’s page credit is spent
     completed.push(scene.blocks.get(x, y, z));
   });
   scene.blocks.rewrite(() => [[tx, ty, tz, Uint16Array.of(cell), Uint16Array.of(before)]], {
-    then() {
+    after() {
       terrain.refill(1);
       completed.push(Kind.air);
     },

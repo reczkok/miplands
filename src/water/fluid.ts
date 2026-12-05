@@ -35,10 +35,22 @@ export function create(root: TgpuRoot, terrain: Terrain) {
   const residency = createResidency(state);
   const shown = createShown(state, pace);
   const foam = createFoam(state, shown);
-  const draw = createDraw(state, shown, foam.foamAbout);
+  const { quads, ...drawings } = createDraw(state, shown, foam.foamAbout);
   const queries = createQueries(state, shown, spaces, far.farBesideOf);
   const probes = createProbes(state, spaces);
-  const tiles = createTiles(state, residency, pace);
+  /**
+   * The awake tiles' kernels, which step nothing until a tile past the window wakes: `later`
+   * compiles them, and no tile wakes until they are ready. A wake asked for first starts it.
+   */
+  const farKernels = [far.prime, far.flow, far.accept, far.move];
+  let farReady = false;
+  let farCompile: Promise<void> | undefined;
+  const later = () => (farCompile ??= Promise.all(farKernels.map((kernel) => kernel.initAsync())).then(() => void (farReady = true)));
+  const awakens = () => {
+    if (!farReady) later().catch(() => {});
+    return farReady;
+  };
+  const tiles = createTiles(state, residency, pace, awakens);
   const pours = createPours(state, tiles);
   const { hand, admit, want, remap, store, differ, seaRing } = residency;
   const { records } = state;
@@ -49,7 +61,7 @@ export function create(root: TgpuRoot, terrain: Terrain) {
     cornerOf: state.cornerOf,
     farFlows: state.farFlows,
     ...shown,
-    ...draw,
+    ...drawings,
     ...queries,
     farTileOf: far.farTileOf,
     farSpaceAt: far.farSpaceAt,
@@ -63,6 +75,12 @@ export function create(root: TgpuRoot, terrain: Terrain) {
     foams: foam.foams,
     /** Records how white falling water makes each window column it lands in, for `foamAt`, into a compute pass. */
     recordFoam: (pass: TgpuComputePass) => foam.record(pass),
+    /**
+     * Lays the quads the window's water draws, each wet column's corners as its vertices meet them,
+     * into a compute pass after `recordFoam`, whose white their churn reads. Every frame records it
+     * before its first drawing of `water` or `waterDepth`.
+     */
+    recordQuads: (pass: TgpuComputePass) => quads.record(pass),
     /** How many steps the water takes in each 60th of a second, from the next frame: more move it in smaller strides, at the same pace. */
     get steps() {
       return pace.steps;
@@ -157,20 +175,29 @@ export function create(root: TgpuRoot, terrain: Terrain) {
       pass.end();
       tiles.finish(frame, plan);
       probes.capture(frame);
-      terrain.water.captureRoom(frame);
       terrain.water.captureConfirmations(frame);
     },
 
     initAsync: () =>
       Promise.all(
-        [hand, admit, want, remap, store, differ, seaRing, solver.flow, solver.accept, solver.move, far.prime, far.flow, far.accept, far.move, probes.probe, ...foam.pipelines].map(
+        [hand, admit, want, remap, store, differ, seaRing, solver.flow, solver.accept, solver.move, probes.probe, ...foam.pipelines, quads].map(
           (kernel) => kernel.initAsync(),
         ),
       ),
+    /**
+     * Compiles the awake tiles' kernels, which the first frames do without: until they are ready,
+     * tiles past the window wait to wake, their faces closed. Resolves once they are.
+     */
+    later,
+    /** Whether the awake tiles' kernels are compiled, so tiles past the window wake. */
+    get awakens() {
+      return farReady;
+    },
 
     destroy() {
       state.destroy();
       foam.destroy();
+      quads.destroy();
       probes.destroy();
       tiles.destroy();
     },

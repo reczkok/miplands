@@ -4,10 +4,11 @@ import { VOLUME } from '../../world/cells.ts';
 import { remapOver } from '../../water/interval-remap.ts';
 import type { Lake } from '../../water/lakes.ts';
 import { BED_DEFERRED, BED_PUBLISHED, packFloors, PAGE_RECORDS, seaColumn, WINDOW_TILES } from '../../water/pools.ts';
-import { columnAt, heightOf, OPEN, openCellOf, stillOf, UNBLASTED } from '../../world/land.ts';
+import { heightOf, OPEN, openCellOf, stillOf } from '../../world/land.ts';
 import { bottomOf, topOf } from '../../world/runs.ts';
 import { AWAKE, RESTS, SKY } from '../terrain.ts';
 import { type Pool } from './derive.ts';
+import { ASK, type Asked, NOT_ASKED, SKIP, SKIPPED } from './gen.ts';
 import { baseOf, COLUMNS, type Context, fieldsOf, SHUT } from './schema.ts';
 
 /** Awake tiles bedded in a frame at most. */
@@ -22,6 +23,15 @@ const BEDS = 128;
 const BedJob = d.struct({ tile: d.vec2i, index: d.i32, fill: d.u32, slots: d.vec2u, known: d.u32, generation: d.u32, attempt: d.u32, version: d.u32, neighbours: d.vec4u, grant: d.vec4u });
 const JOB = fieldsOf(BedJob);
 const JOB_WORDS = d.sizeOf(BedJob) / 4;
+/**
+ * The generated columns a bed job reads, in the order of its rounds: its tile's own, then the four
+ * tiles beside it a quarter of each a round, then the cells just past its sides, then the ring of
+ * `OPEN` points about each side, up to the generator's next multiple of 64.
+ */
+const SIDES_AT = SIDE * SIDE;
+const RIM_AT = SIDES_AT + 4 * SIDE * SIDE;
+const RING_AT = RIM_AT + 4 * SIDE;
+const ASKED = Math.ceil((RING_AT + 4 * OPEN.samples) / 64) * 64;
 
 /** A bed job as the CPU queues it. */
 interface Bedding {
@@ -39,8 +49,8 @@ interface Bedding {
  * rims and lists its records, or for a tile asleep, lays the generator's water into its slot, and
  * the queues of tiles waiting for it.
  */
-export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSIONS, bedOf, slotOf }: Pool, { tileOf, indexTile, lakeOf }: { tileOf: (key: number) => Tile | undefined; indexTile: (key: number) => void; lakeOf: () => Lake | undefined }) {
-  const { store, records, pools, water, beds, rims, seas, blastedAt, landAt, settled, inBase } = context;
+export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSIONS, bedOf, slotOf, generated }: Pool, { tileOf, indexTile, lakeOf }: { tileOf: (key: number) => Tile | undefined; indexTile: (key: number) => void; lakeOf: () => Lake | undefined }) {
+  const { store, records, pools, water, beds, rims, seas, landAt, settled, inBase } = context;
   const { leases } = water;
   const jobs = root.createBuffer(d.arrayOf(BedJob, BEDS)).$usage('uniform');
   const bedding = jobs.as('uniform');
@@ -51,11 +61,106 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
    */
   const madeRims = root.createMutable(d.arrayOf(d.vec2f, AWAKE * 4 * SIDE));
 
+  /** Whether a bed job's tile and its rim read level 0's base, which holds them, rather than the generator. */
+  const basedAt = (tile: d.v2i) => {
+    'use gpu';
+    return inBase(tile * SIDE - SIDE, 3 * SIDE);
+  };
+  /** Whether a bed job takes the generator's water into its slot, its tile's columns' still water. */
+  const filling = (job: number) => {
+    'use gpu';
+    return bedding.$[job].fill !== 0 || pools.$.written[bedding.$[job].slots.y] === 0;
+  };
+  /** Whether a bed job's tile is newly awake, so it reads the tiles beside it and its rims. */
+  const freshly = (job: number) => {
+    'use gpu';
+    return bedding.$[job].index >= 0 && bedding.$[job].known === 0;
+  };
+  /**
+   * A cell of a tile beside a bed job's tile `tile`, which thread `lid` reads in round `round`:
+   * each 32 threads take a side's 32 cells, a side a round, a quarter of each side's tile a round.
+   */
+  const besideOf = (tile: d.v2i, round: number, lid: number) => {
+    'use gpu';
+    const way = ((lid >>> 5) + round) & 3;
+    const at = (lid & 31) + 32 * ((lid >>> 7) + 2 * round);
+    return (tile + SIDES.$[way]) * SIDE + d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
+  };
+  /** Where the cell of rim thread `lid` lies from a tile's corner, just past the side `lid >>> SIDE_SHIFT` names. */
+  const pastOf = (lid: number) => {
+    'use gpu';
+    const side = lid >>> SIDE_SHIFT;
+    const k = d.i32(lid & (SIDE - 1));
+    let past = d.vec2i(SIDE, k);
+    if (side === 1) past = d.vec2i(-1, k);
+    if (side === 2) past = d.vec2i(k, SIDE);
+    if (side === 3) past = d.vec2i(k, -1);
+    return past;
+  };
+  /** Whether a generated column, as `generated` gives it, is not the generator's sea over `place`, as its tile's record draws it. */
+  const landOf = (made: d.v2u, place: d.v2i) => {
+    'use gpu';
+    return !seaColumn(made.x, settled.still(place, made.y));
+  };
+  /** Whether the first round found land on the side `way` of bed job `job`'s tile: the generator need not ask past it. */
+  const landedFirst = (job: number, way: number) => {
+    'use gpu';
+    const tile = bedding.$[job].tile;
+    for (let k = d.u32(0); k < 64; k++) {
+      const lid = (k & 31) + 32 * way + 128 * (k >>> 5);
+      if (landOf(generated(job * ASKED + SIDES_AT + lid), besideOf(tile, d.u32(0), lid))) return true;
+    }
+    return false;
+  };
+  /**
+   * The generated columns a bed job's first pass reads: its tile's own where it fills and the base
+   * does not hold them; and newly awake, the first round of the tiles beside it, and its rim's
+   * where the base does not hold them.
+   */
+  const asked: Asked = {
+    jobs: BEDS,
+    per: ASKED,
+    at: (job, i) => {
+      'use gpu';
+      const tile = bedding.$[job].tile;
+      const based = basedAt(tile);
+      if (i < SIDES_AT) {
+        if (based || !filling(job)) return NOT_ASKED;
+        return d.vec4i(tile * SIDE + d.vec2i(d.i32(i & (SIDE - 1)), d.i32(i >>> SIDE_SHIFT)), 1, ASK.burnt);
+      }
+      if (!freshly(job)) return NOT_ASKED;
+      if (i < SIDES_AT + SIDE * SIDE) return d.vec4i(besideOf(tile, d.u32(0), i - SIDES_AT), 1, ASK.burnt);
+      if (i >= RIM_AT && i < RING_AT && !based) return d.vec4i(tile * SIDE + pastOf(i - RIM_AT), 1, ASK.burnt);
+      return NOT_ASKED;
+    },
+  };
+  /**
+   * The generated columns its second pass reads, once the first's are in: the rest of the tiles
+   * beside a newly awake tile, and the ring of `OPEN` points about each side, only on a side where
+   * the first round found no land, as the bed passes over a side found to hold land.
+   */
+  const askedSides: Asked = {
+    jobs: BEDS,
+    per: ASKED,
+    at: (job, i) => {
+      'use gpu';
+      if (!freshly(job) || i < SIDES_AT + SIDE * SIDE || (i >= RIM_AT && i < RING_AT) || i >= RING_AT + 4 * OPEN.samples) return NOT_ASKED;
+      const tile = bedding.$[job].tile;
+      const ring = i >= RING_AT;
+      const lid = std.select((i - SIDES_AT) & (SIDE * SIDE - 1), i - RING_AT, ring);
+      const round = (i - SIDES_AT) >>> (2 * SIDE_SHIFT);
+      const way = std.select(((lid >>> 5) + round) & 3, std.intdiv(lid, OPEN.samples), ring);
+      if (landedFirst(job, way)) return SKIP;
+      if (ring) return d.vec4i(openCellOf(tile + SIDES.$[way], lid % OPEN.samples), OPEN.spacing, ASK.unburnt);
+      return d.vec4i(besideOf(tile, round, lid), 1, ASK.burnt);
+    },
+  };
+
   /** Of a bed job's tile's four sides, those whose tile has a column that is not the generator's sea, a bit each. */
   const landSides = tgpu.workgroupVar(d.atomic(d.u32));
   const bedFloors = tgpu.workgroupVar(d.arrayOf(d.f32, COLUMNS));
   /** How many spaces each of a bed job's columns has besides its ground's, and the block they go into and the one they leave. */
-  const spaced = tgpu.workgroupVar(d.arrayOf(d.vec2u, COLUMNS));
+  const spaced = tgpu.workgroupVar(d.arrayOf(d.u32, COLUMNS));
   const blocked = tgpu.workgroupVar(d.vec2u);
 
   /**
@@ -91,7 +196,9 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
    * records its slot keeps, a column's from the lowest up, in place of the slot's old block. Each
    * old record's water goes into the space its floor lies in now, or the lowest over it, or with
    * none, into the ground's; where `fill`, the slot is new to the tile and takes none. Where the
-   * store has no room, the slot keeps its old block.
+   * store has no room, the slot keeps its old block. A roof over a ground's space is a run past it,
+   * which lists a space of its own, so a tile needs a block, and `pagesFor` its records' pages,
+   * exactly where it lists some space, as the CPU's interval bound counts them.
    */
   const listRecords = (slots: d.v2u, column: number, lid: number, fill: boolean, granted: number, version: number) => {
     'use gpu';
@@ -101,22 +208,16 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
     let floored = d.vec2f(-1, SKY);
     if (list !== 0) floored = groundRunOf(list, ground);
     const own = runs - std.select(d.u32(0), d.u32(1), floored.x >= 0);
-    spaced.$[lid] = d.vec2u(own, d.u32(floored.y < SKY));
+    spaced.$[lid] = own;
     std.workgroupBarrier();
     if (lid === 0) {
       let total = d.u32(0);
-      let roof = d.u32(0);
-      for (let n = d.u32(0); n < COLUMNS; n++) {
-        total += spaced.$[n].x;
-        roof |= spaced.$[n].y;
-      }
+      for (let n = d.u32(0); n < COLUMNS; n++) total += spaced.$[n];
       const old = records.blockOf(slots.y);
       let block = d.u32(0);
-      const needs = total > 0 || roof !== 0;
+      const needs = total > 0;
       const ready = derived.$[VERSIONS + slots.x] === version;
-      if (ready && needs && std.max(d.u32(1), std.intdiv(total + PAGE_RECORDS - 1, PAGE_RECORDS)) <= granted) {
-        block = records.store.take(std.max(total, d.u32(1)));
-      }
+      if (ready && needs && std.intdiv(total + PAGE_RECORDS - 1, PAGE_RECORDS) <= granted) block = records.store.take(total);
       blocked.$ = d.vec2u(std.select(block, d.u32(SHUT), !ready || (needs && block === 0)), old);
     }
     const blocks = std.workgroupUniformLoad(blocked.$);
@@ -124,7 +225,7 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
     const old = blocks.y;
     if (block === SHUT) return false;
     let first = d.u32(0);
-    for (let n = d.u32(0); n < lid; n++) first += spaced.$[n].x;
+    for (let n = d.u32(0); n < lid; n++) first += spaced.$[n];
     if (block !== 0) {
       records.setEntry(block, lid, first, own, floored.y);
       let k = d.u32(0);
@@ -190,44 +291,40 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
       }
       const local = d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
       const side = lid >>> SIDE_SHIFT;
-      const k = d.i32(lid & (SIDE - 1));
-      let past = d.vec2i(SIDE, k);
-      if (side === 1) past = d.vec2i(-1, k);
-      if (side === 2) past = d.vec2i(k, SIDE);
-      if (side === 3) past = d.vec2i(k, -1);
-      const cell = job.tile * SIDE + past;
-      // The generated columns it reads, from one call of the generator or from level 0's base: its
-      // cell's still water, the cells of the four tiles beside it, and a rim cell's, whose height
-      // shaping keeps. Each 32 threads take a side's 32 cells a round, a side a round, and pass over
-      // a side found to hold land. Last, a side wholly under the sea is open water, which gives as
-      // much as is drawn, only where its ring of `OPEN` points lies under the sea too
-      const based = inBase(job.tile * SIDE - SIDE, 3 * SIDE);
+      const past = pastOf(lid);
+      // The generated columns it reads, as the generator's passes gave them or from level 0's base:
+      // its cell's still water, the cells of the four tiles beside it, and a rim cell's, whose height
+      // shaping keeps. Last, a side wholly under the sea is open water, which gives as much as is
+      // drawn, only where its ring of `OPEN` points lies under the sea too. The tiles beside it and
+      // the rings mark the sides that hold land; the second pass asked for none past a side whose
+      // first round found it. The tile's own still and its rim cell read level 0's base where it
+      // holds them; either way a settled tile's record stands in for the generator's water
+      const based = basedAt(job.tile);
+      const asks = wid.x * ASKED;
       let still = d.u32(0);
       let rimmed = d.vec2u();
-      for (let n = 0; n < 7; n++) {
-        if (n === 0 && !fill) continue;
-        if (n > 0 && (job.index < 0 || job.known !== 0)) break;
-        if (n === 5 && lid >= 4 * SIDE) break;
-        if (n === 6 && lid >= 4 * OPEN.samples) break;
-        const round = d.u32(std.clamp(n - 1, 0, 3));
-        const way = std.select(((lid >>> 5) + round) & 3, std.intdiv(lid, OPEN.samples), n === 6);
-        if (n > 1 && n !== 5 && ((std.atomicLoad(landSides.$) >>> way) & 1) !== 0) continue;
-        const at = (lid & 31) + 32 * ((lid >>> 7) + 2 * round);
-        const beside = (job.tile + SIDES.$[way]) * SIDE + d.vec2i(d.i32(at & (SIDE - 1)), d.i32(at >>> SIDE_SHIFT));
-        const ring = n === 6;
-        const place = std.select(std.select(std.select(cell, beside, n < 5), job.tile * SIDE + local, n === 0), openCellOf(job.tile + SIDES.$[way], lid % OPEN.samples), ring);
-        let made = d.vec2u();
-        // The tile's own still and its rim cell read level 0's base where it holds them, the sides
-        // the generator; either way a settled tile's record stands in for the generator's water
-        if (based && (n === 0 || n === 5)) made = landAt(place);
-        else {
-          const found = columnAt(place, std.select(d.i32(1), d.i32(OPEN.spacing), ring), std.select(blastedAt(d.vec2f(place) + 0.5), UNBLASTED, ring));
-          made = d.vec2u(found.column, std.select(settled.still(place, found.still), found.still, ring));
+      if (fill) {
+        const place = job.tile * SIDE + local;
+        if (based) still = landAt(place).y;
+        else still = settled.still(place, generated(asks + lid).y);
+      }
+      if (job.index >= 0 && job.known === 0) {
+        for (let round = d.u32(0); round < 4; round++) {
+          const made = generated(asks + SIDES_AT + round * SIDE * SIDE + lid);
+          if (made.y !== SKIPPED && landOf(made, besideOf(job.tile, round, lid))) std.atomicOr(landSides.$, d.u32(1) << (((lid >>> 5) + round) & 3));
         }
-        if (n === 0) still = made.y;
-        else if (n !== 5) {
-          if (!seaColumn(made.x, made.y)) std.atomicOr(landSides.$, d.u32(1) << way);
-        } else rimmed = d.vec2u(made);
+        if (lid < 4 * SIDE) {
+          const cell = job.tile * SIDE + past;
+          if (based) rimmed = landAt(cell);
+          else {
+            const made = generated(asks + RIM_AT + lid);
+            rimmed = d.vec2u(made.x, settled.still(cell, made.y));
+          }
+        }
+        if (lid < 4 * OPEN.samples) {
+          const made = generated(asks + RING_AT + lid);
+          if (made.y !== SKIPPED && !seaColumn(made.x, made.y)) std.atomicOr(landSides.$, d.u32(1) << std.intdiv(lid, OPEN.samples));
+        }
       }
       if (fill) {
         // The window's rest: the generator's still surface over the shaped land as it was. While the
@@ -296,6 +393,9 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
   };
 
   return {
+    asked,
+    askedSides,
+
     /** Queues the tile at `key` for bedding as awake index `index`. */
     queue(index: number, key: number, generation: number, attempt: number) {
       queue.set(index, { key, generation, attempt });
@@ -391,7 +491,11 @@ export function create(root: TgpuRoot, context: Context, { derived, LISTS, VERSI
         const version = tileOf(key)?.edits ?? 0;
         const grant = water.prepareBed(key, leaseSlot, version, inWindow(key, corner));
         if (!grant) {
-          if (index < 0 && fill) leases.at(key)!.filled = false;
+          // A refused fill gives its water back: no job writes the slot, so it stays out of `fills`
+          if (index < 0 && fill) {
+            leases.at(key)!.filled = false;
+            fills.splice(fills.indexOf(key), 1);
+          }
           continue;
         }
         const at = count++ * JOB_WORDS;

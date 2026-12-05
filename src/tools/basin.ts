@@ -365,6 +365,7 @@ export function create(root: TgpuRoot, ground: Ground, faces: TgpuMutable<d.Wgsl
     destroy() {
       result.destroy();
       for (const buffer of [f, o, parents, ...labels, summary, masks, reply, dispatch, draws, farIndex]) buffer.destroy();
+      for (const uniform of [plan, running, sampleTicket, keeping]) uniform.buffer.destroy();
     },
   };
 }

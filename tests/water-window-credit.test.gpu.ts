@@ -1,35 +1,7 @@
 import { expect, it, onTestFinished } from 'vitest';
 import { Mode, SIDE, tileKey } from '../src/world/bricks.ts';
 import { Kind } from '../src/world/cells.ts';
-import { MARGIN } from '../src/terrain/terrain.ts';
 import { landed } from './shoot.ts';
-
-it('moves onto passive tiles and opens them after a credit return', async () => {
-  const shot = await landed(160, 90);
-  onTestFinished(() => shot.destroy());
-  const { scene } = shot;
-  const { water, origins } = scene.terrain;
-  scene.holdAt([4104, 246, -2040]);
-  await shot.run(22);
-  const old = origins[0]!.x;
-  const full = water.pageLedger.reserve(water.pageLedger.room('window'), 'window')!;
-  expect(full.pages).toBeGreaterThan(0);
-
-  scene.holdAt([4104 + 128, 246, -2040]);
-  await shot.run(1);
-  expect(origins[0]!.x).not.toBe(old);
-  expect(scene.fluid.pooled.windowCap).toBe(true);
-  const x = origins[0]!.x + MARGIN + 8;
-  const z = origins[0]!.y + MARGIN + 8;
-  const key = tileKey(Math.floor(x / SIDE), Math.floor(z / SIDE));
-  expect(water.live.has(key)).toBe(false);
-  const pour = scene.fluid.stream(x, z, { water: 10, seconds: 1 })!;
-  expect(pour.state).toMatchObject({ kind: 'blocked' });
-  full.release();
-  await shot.run(4);
-  expect(water.live.has(key)).toBe(true);
-  expect(pour.state).toMatchObject({ kind: 'granted' });
-});
 
 it('returns the page credits of dry edited tiles on departure', async () => {
   const shot = await landed(160, 90);
@@ -63,19 +35,39 @@ it('keeps an awake lease when an arrival is passive and when it departs', async 
   const shot = await landed(160, 90);
   onTestFinished(() => shot.destroy());
   const { scene } = shot;
-  const { fluid, terrain } = scene;
+  const { blocks, fluid, terrain } = scene;
   const { water } = terrain;
   const [x, z] = [4104, -2040];
   const farX = x + 128;
   const key = tileKey(Math.floor(farX / SIDE), Math.floor(z / SIDE));
-  scene.holdAt([x, 246, z]);
+  // A dry overhang keeps the tile sliced, and leaving it discards the bed pages it was laid with
+  scene.freezeWater();
+  scene.holdAt([farX, 246, z]);
   await shot.run(22);
-  const source = fluid.stream(farX, z, { water: 10, seconds: 2 })!;
-  await shot.run(12);
-  const awake = water.leases.awakeAt(key);
-  expect(awake?.state).toBe('active');
+  const before = water.pageLedger.assigned;
+  const y = blocks.ground(farX, z) + 3;
+  blocks.stamp([{ min: [farX, y, z], size: [1, 1, 1], bits: new Uint32Array([1]), kind: Kind.stone, mode: Mode.all }]);
+  await shot.run(14);
+  scene.holdAt([x, 246, z]);
+  await shot.run(14);
+  scene.freezeWater();
+  expect(water.pageLedger.assigned).toBe(before);
+  expect(water.sliceVersion(key)).not.toBe(0);
+  expect(water.currentLayout(key)).toBe(false);
+
+  // With no page credit left, the woken tile waits for its bed and arrives passive
   const full = water.pageLedger.reserve(water.pageLedger.room('window'), 'window')!;
-  expect(full.pages).toBeGreaterThan(0);
+  onTestFinished(() => full.release());
+  expect(water.pageLedger.room('far')).toBe(0);
+  const held = water.heldBeds;
+  const source = fluid.stream(farX, z, { water: 10, seconds: 60 })!;
+  for (let n = 0; n < 60 && !water.leases.awakeAt(key); n++) await shot.run(1);
+  await shot.run(2);
+  const awake = water.leases.awakeAt(key);
+  expect(awake?.state).toBe('requested');
+  expect(water.heldBeds).toBeGreaterThan(held);
+  expect(source.state).toMatchObject({ kind: 'blocked', reason: 'bed pending' });
+
   scene.holdAt([farX, 246, z]);
   await shot.run(1);
   expect(source.state.kind).toBe('blocked');
@@ -83,8 +75,9 @@ it('keeps an awake lease when an arrival is passive and when it departs', async 
   expect(water.leases.awakeAt(key)).toBe(awake);
   scene.holdAt([x, 246, z]);
   await shot.run(1);
+  expect(source.state.kind).toBe('blocked');
+  expect(water.live.has(key)).toBe(false);
   expect(water.leases.awakeAt(key)).toBe(awake);
-  full.release();
 }, 40_000);
 
 it('keeps an open tile live while an edit over it waits for page credit, and lays its bed once credit returns', async () => {

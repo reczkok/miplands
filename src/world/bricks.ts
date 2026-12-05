@@ -531,7 +531,7 @@ export function create() {
         tile.version++;
         changedAt.set(brickKey(bx, -1, bz), at);
       }
-      journal.publish(deltas.map(({ revision: _, ...delta }) => delta));
+      journal.publish(deltas);
     },
 
     /** Opens a tile's columns to exactly the heights `to` gives, as a replay of an opening does. */

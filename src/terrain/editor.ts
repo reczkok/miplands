@@ -8,6 +8,7 @@ import { row } from '../app/rows.ts';
 import * as bedsOf from './editor/beds.ts';
 import * as cacheOf from './editor/cache.ts';
 import * as deriveOf from './editor/derive.ts';
+import * as genOf from './editor/gen.ts';
 import * as layOf from './editor/lay.ts';
 import * as mirrorOf from './editor/mirror.ts';
 import * as placesOf from './editor/places.ts';
@@ -47,8 +48,9 @@ export function create(
   const places = placesOf.create();
   const laying = layOf.create(root, context, pool);
   const runs = runsOf.create(root, context, pool, laying);
-  const settling = settleOf.create(root, context);
+  const settling = settleOf.create(root, context, pool);
   const bedding = bedsOf.create(root, context, pool, { tileOf, indexTile: places.index, lakeOf: () => settling.lake });
+  const gen = genOf.create(root, context, pool, { survey: settling.asked, derive: pool.asked, bed: bedding.asked, sides: bedding.askedSides, lay: laying.asked });
   const mirror = mirrorOf.create(root, blocks, context);
   /** The run lists the store had no room for, which kept their last, as last read. */
   const FAILED = d.memoryLayoutOf(store.heap.dataType, (heap) => heap.failed).offset;
@@ -198,11 +200,14 @@ export function create(
     copy: (frame) => mirror.copy(frame),
 
     apply(pass, counts) {
+      // The generator's columns go in ahead of each kernel that reads them
+      gen.record(pass, 'survey', settling.surveying);
       // Before any bed or lay reads the records, and before their slots are claimed again
       settling.record(pass);
       cache.record(pass, counts);
       listing ||= pool.count > 0 || laying.count > 0;
       if (listing) store.recycle.with(pass).dispatchWorkgroups(1);
+      gen.record(pass, 'derive', pool.count);
       pool.record(pass);
       const released = water.recordReleased(pass);
       if (released || bedding.count) {
@@ -210,10 +215,14 @@ export function create(
         water.creditRecycled();
       }
       if (bedding.count) {
+        // The beds' sides past the first round, once it is in, only where it found no land
+        gen.record(pass, 'bed', bedding.count);
+        gen.record(pass, 'sides', bedding.count);
         bedding.record(pass);
         // Settle any refused bed take before fluid's hand/admit runs in the same frame
         records.store.recycle.with(pass).dispatchWorkgroups(1);
       }
+      gen.record(pass, 'lay', laying.count);
       laying.record(pass);
       runs.record(pass, laying.count);
     },
@@ -314,11 +323,11 @@ export function create(
 
     initAsync: () => pipelines.compile(cache.pipelines),
 
-    later: (also) => editRow.start(() => pipelines.compile([store.recycle, records.store.recycle, water.release, ...pool.pipelines, ...bedding.pipelines, ...settling.pipelines, ...laying.pipelines, ...runs.pipelines, ...also])),
+    later: (also) => editRow.start(() => pipelines.compile([store.recycle, records.store.recycle, water.release, ...gen.pipelines, ...pool.pipelines, ...bedding.pipelines, ...settling.pipelines, ...laying.pipelines, ...runs.pipelines, ...also])),
 
     destroy() {
       journal.close();
-      for (const made of [cache, pool, laying, bedding, settling, mirror, refusals]) made.destroy();
+      for (const made of [cache, pool, laying, bedding, settling, gen, mirror, refusals]) made.destroy();
     },
   };
 }

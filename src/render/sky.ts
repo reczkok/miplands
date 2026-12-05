@@ -1,8 +1,9 @@
 import { cameras, clock, environment, history, lighting, shading, tone, type Frame, type Injectable } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu, type StorageFlag, type TgpuBuffer, type TgpuRoot, type UniformFlag } from 'typegpu';
+import { PHONE } from '../app/reach.ts';
 import { Kind, SEA } from '../world/cells.ts';
-import { BASE_Y } from './clouds.ts';
+import { BASE_Y, groundUnderCloud, skyOverCloud } from './clouds.ts';
 import { COLORS, SNOW } from '../world/land.ts';
 import { blastLight, frontAt, HIGH, type Atmosphere, type Weather } from './sheet.ts';
 
@@ -62,6 +63,11 @@ const MIST_LIGHT = 1.3;
 /** The least share of a pixel's light the low mist adds before it is drawn. */
 const MIST_SEEN = 0.004;
 /**
+ * Over this height above the sea the mist along any ray the air shades, out past the land's edge
+ * at 30,000 cells, thins under a quarter of `MIST_SEEN`, so a ray that stays over it skips the mist.
+ */
+const MIST_TOP = 170;
+/**
  * The ground the sky's bake lights below the horizon, a snowfield's, and how much of the sun on
  * the land comes back up off the ground onto what faces down or aside.
  */
@@ -85,11 +91,14 @@ const EDGE = [11800, 14800] as const;
  * fall through slices of their own. Past the last slice the same haze goes on analytically.
  * Nearer than the first slice the air takes that slice's light by its share of the distance.
  * Each frame a slice is lit at a place of its own along it, and each pixel reads the volume a
- * little nearer or farther, so the steps between slices turn to grain.
+ * little nearer or farther, so the steps between slices turn to grain. A phone's volume is coarser,
+ * its columns a multiple of a workgroup's 8 each way and its slices fewer, each farther past the last.
  */
-const FROXELS = [160, 90, 152] as const;
+const FROXELS = PHONE ? ([112, 64, 80] as const) : ([160, 90, 152] as const);
 const SLICES = [2, 16000] as const;
 const RATIO = Math.log(SLICES[1] / SLICES[0]);
+/** How much farther each slice's far end lies than the one before. */
+const SLICE_STEP = Math.exp(RATIO / (FROXELS[2] - 1));
 /**
  * The share of a froxel's light each frame finds anew, the rest the last frame's at the same
  * place, so the places it is lit at average out in the volume itself: a froxel spans tens of
@@ -116,6 +125,12 @@ const GLOW = 0.12;
 const NARROW = 8;
 /** How much of the air's glow the open sky shows, where the air the volume holds lies before it. */
 const SKY_GLOW = 0.6;
+
+/** The air's volume a frame fills, and the last frame's it keeps a share of. */
+const fillLayout = tgpu.bindGroupLayout({
+  gathering: { storageTexture: d.textureStorage3d('rgba16float', 'write-only') },
+  last: { texture: d.texture3d(d.f32) },
+});
 
 /** The hours `skip` goes through: dawn, noon, golden hour and night, and their names. */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
@@ -183,10 +198,18 @@ export function create(
     return settings.sunColor * (settings.sunIntensity * scattered);
   };
 
+  /**
+   * The sun's share `clouded` found for the surface this invocation shades, so the mist in front
+   * of it reuses it; negative where nothing lit a surface, as on water, clouds and the sky.
+   */
+  const surfaceSun = tgpu.privateVar(d.f32, -1);
+
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
   const clouded = (point: shading.Point) => {
     'use gpu';
-    return sunlit(point) * cloudAt(point.position);
+    const share = sunlit(point) * cloudAt(point.position);
+    surfaceSun.$ = share;
+    return share;
   };
 
   /**
@@ -228,14 +251,22 @@ export function create(
   };
 
   // The air's volume: for each slice of a column, the light the air the eye has looked through so
-  // far adds under the land's and the clouds' shadows, and the sun's glow from it
-  const volumeTexture = root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
-  const gathered = volumeTexture.createView(d.texture3d(d.f32));
-  const gathering = volumeTexture.createView(d.textureStorage3d('rgba16float', 'write-only'));
-  /** The volume as the last frame left it, copied after each fill. */
-  const lastTexture = root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('sampled');
-  const last = lastTexture.createView(d.texture3d(d.f32));
+  // far adds under the land's and the clouds' shadows, and the sun's glow from it. Two take turns
+  // by the frame's number, each frame's filled from the other's, the last frame's
+  const volumeOf = () => root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
+  const volumes = [volumeOf(), volumeOf()] as const;
+  const even = volumes[0].createView(d.texture3d(d.f32));
+  const odd = volumes[1].createView(d.texture3d(d.f32));
+  const fills = [root.createBindGroup(fillLayout, { gathering: volumes[0], last: volumes[1] }), root.createBindGroup(fillLayout, { gathering: volumes[1], last: volumes[0] })] as const;
+  /** The volume this frame's number fills. */
+  let filled: 0 | 1 = 0;
   const clamped = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  /** The volume at a place, from 0 to 1 each way, as this frame filled it. */
+  const airAt = (at: d.v3f) => {
+    'use gpu';
+    if ((held.$.frame & 1) === 0) return std.textureSampleLevel(even.$, clamped.$, at, 0);
+    return std.textureSampleLevel(odd.$, clamped.$, at, 0);
+  };
 
   /** How thick the air is at a height, per cell: the haze by colour, and the mist. */
   const thickness = (height: number) => {
@@ -284,22 +315,26 @@ export function create(
   };
 
   /**
-   * The air between the eye and a distance along the ray through a place on the screen: the light
-   * it adds from the volume, and past its last slice from the same haze analytically, and the
-   * light it lets through integrated exactly over the haze's and the mist's heights.
+   * The air between the eye and a distance along the ray in `direction` through a place on the
+   * screen: the light it adds from the volume, and past its last slice from the same haze
+   * analytically, and the light it lets through integrated exactly over the haze's and the mist's
+   * heights.
    */
-  const airAlong = (uv: d.v2f, length: number) => {
+  const airAlong = (uv: d.v2f, length: number, direction: d.v3f) => {
     'use gpu';
     const distance = std.max(length, 0);
     const view = cameras.current.$;
-    const direction = cameras.rayOf(view, d.vec2f(uv.x * 2 - 1, 1 - uv.y * 2)).direction;
-    const depth = depthAlong(view.position.y, direction.y, distance);
+    const height = view.position.y;
+    const to = height + direction.y * distance;
+    let depth = d.vec4f(HAZE * (distance * thicknessBetween(height, to, d.f32(THINS))), 0);
+    // The mist pools low: a ray that stays high over it meets too little to show
+    if (std.min(height, to) < SEA + MIST_TOP) depth.w = MIST * held.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS));
     const through = std.exp(std.neg(opticalDepth(depth)));
     // Read between the slices, up to half a slice nearer or farther a pixel and a frame; the last
     // slice holds the glow, so the woods' air stops at the one before it
     randf.seed3(d.vec3f(uv, d.f32(held.$.frame % 4096)));
     const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1) + randf.sample() - 0.5;
-    const sampled = std.textureSampleLevel(gathered.$, clamped.$, d.vec3f(uv, (std.clamp(index, 0, FROXELS[2] - 1) + 0.5) / FROXELS[2]), 0);
+    const sampled = airAt(d.vec3f(uv, (std.clamp(index, 0, FROXELS[2] - 1) + 0.5) / FROXELS[2]));
     const near = std.min(distance / SLICES[0], 1);
     let added = sampled.xyz * near;
     const passed = through * std.mix(1, std.select(sampled.w, 1, index > FROXELS[2] - 2), near);
@@ -308,8 +343,12 @@ export function create(
     // a ray through less than a pixel can show of it skips it, and a little more fades it in
     const misted = 1 - std.exp(-depth.w);
     if (misted > MIST_SEEN) {
-      const end = view.position + direction * distance;
-      const lit = reaches(end) * cloudAt(end) * held.$.beams;
+      let lit = surfaceSun.$;
+      if (lit < 0) {
+        const end = view.position + direction * distance;
+        lit = reaches(end) * cloudAt(end);
+      }
+      lit *= held.$.beams;
       added +=
         std.exp(std.neg(depth.xyz)) *
         (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(scatterOf(direction)) * lit) *
@@ -323,7 +362,7 @@ export function create(
   const glowAlong = (direction: d.v3f) => {
     'use gpu';
     const uv = screenOf(cameras.current.$.position + direction * 1000);
-    return std.textureSampleLevel(gathered.$, clamped.$, d.vec3f(uv, (FROXELS[2] - 0.5) / FROXELS[2]), 0).w;
+    return airAt(d.vec3f(uv, (FROXELS[2] - 0.5) / FROXELS[2])).w;
   };
 
   // The air in front of a point, and near the farthest level's edge the air under the horizon
@@ -334,7 +373,9 @@ export function create(
     const edge = std.smoothstep(EDGE[0], EDGE[1], std.max(std.abs(point.position.x - eye.x), std.abs(point.position.z - eye.z)));
     // Each side of the edge's band needs only one of the two airs
     if (edge >= 1) return shading.Air({ added: airUnder(std.neg(point.view)), through: d.vec3f() });
-    const along = airAlong(screenOf(point.position), std.distance(point.position, eye));
+    const off = point.position - eye;
+    const distance = std.length(off);
+    const along = airAlong(screenOf(point.position), distance, off / std.max(distance, 1e-6));
     if (edge <= 0) return shading.Air(along);
     return shading.Air({ added: std.mix(along.added, airUnder(std.neg(point.view)), edge), through: along.through * (1 - edge) });
   };
@@ -368,20 +409,27 @@ export function create(
     points: { table: lamps },
   });
   const daylight = sky.add(tgpu.fn(environment.daylight).pipe(light.inject()));
-  // The sky's light on the high sheet is the same along every ray, so it is worked out once
-  // each time the sky is baked rather than at every pixel that shows the sheet
+  // The sky's light on the high sheet and on the low banks is the same along every ray, so it is
+  // worked out once each time the sky is baked rather than at every pixel that shows them
   const written = weather.as('mutable');
   const lightSheet = root.pipe(sky.inject()).createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
-      written.$.skyLight = environment.irradiance(d.vec3f(0, -1, 0)) * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
+      const ground = groundUnderCloud();
+      written.$.skyLight = ground * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
+      written.$.heapSky = skyOverCloud();
+      written.$.heapGround = d.vec3f(ground);
     }),
   });
 
-  /** Where a point lay on the last frame's screen, and the eye then. */
+  /** Where a point lay on the last frame's screen, and how far a step along a direction moved it there, and the eye then. */
   const clipBefore = history.previously((point: d.v3f) => {
     'use gpu';
     return cameras.current.$.viewProjection * d.vec4f(point, 1);
+  });
+  const clipAlongBefore = history.previously((direction: d.v3f) => {
+    'use gpu';
+    return cameras.current.$.viewProjection * d.vec4f(direction, 0);
   });
   const eyeBefore = history.previously(() => {
     'use gpu';
@@ -393,7 +441,7 @@ export function create(
    * outwards: each slice's haze, lit by the haze's light where the sun is hidden from it
    * by the land or the clouds and more where it reaches, glowing towards the sun, from a place
    * along the slice that moves each frame, blended into the last frame's volume where it held
-   * the same place.
+   * the same place, unless the eye moved so far that it keeps none of it.
    */
   const fillAir = root
     .pipe(eye.inject())
@@ -415,11 +463,17 @@ export function create(
         let from = d.f32(0);
         let wooded = d.f32(1);
         const before = eyeBefore();
-        const fresh = std.max(std.mix(1 - KEPT, 1, std.saturate(std.distance(ray.origin, before) / FRESH)), whole.$);
+        const moved = std.distance(ray.origin, before);
+        const fresh = std.max(std.mix(1 - KEPT, 1, std.saturate(moved / FRESH)), whole.$);
+        // From an eye that stayed put, turned or not, a slice's far end lies as far as it did
+        const stayed = moved <= 1e-4;
         const step = std.fract(d.f32(held.$.frame % 4096) * GOLDEN_STEP);
         randf.seed2(d.vec2f(id.xy));
+        // The ray on the last frame's screen, along which each slice's end lies
+        const clipFrom = clipBefore(ray.origin);
+        const clipAlong = clipAlongBefore(ray.direction);
+        let to = d.f32(SLICES[0]);
         for (let slice = 0; slice < FROXELS[2]; slice++) {
-          const to = SLICES[0] * std.exp((RATIO * d.f32(slice)) / (FROXELS[2] - 1));
           const point = ray.origin + ray.direction * std.mix(from, to, std.fract(randf.sample() + step));
           const thick = thickness(point.y);
           const seen = reaches(point) * airCloudAt(point) * held.$.beams;
@@ -437,19 +491,25 @@ export function create(
           wooded *= veiled;
           glow += tone.luminance(through * (1 - kept)) * seen * forward;
           through *= kept;
-          // The far end of the slice where the last frame's volume held it, the glow's slice
-          // apart from the woods' air before it
-          const end = ray.origin + ray.direction * to;
-          const clip = clipBefore(end);
-          const screen = d.vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
-          const index = (std.log(std.max(std.distance(end, before), SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
           const final = slice === FROXELS[2] - 1;
-          const inside = clip.w > 0 && std.max(std.abs(screen.x - 0.5), std.abs(screen.y - 0.5)) <= 0.5 && index <= FROXELS[2] - 1;
-          const layer = std.select(std.min(index, FROXELS[2] - 2), d.f32(FROXELS[2] - 1), final);
-          const then = std.textureSampleLevel(last.$, clamped.$, d.vec3f(screen, (layer + 0.5) / FROXELS[2]), 0);
           const now = d.vec4f(added, std.select(wooded, glow, final));
-          std.textureStore(gathering.$, d.vec3u(id.xy, d.u32(slice)), std.mix(then, now, std.select(d.f32(1), fresh, inside)));
+          let stored = d.vec4f(now);
+          if (fresh < 1) {
+            // The far end of the slice where the last frame's volume held it, the glow's slice
+            // apart from the woods' air before it
+            const clip = clipFrom + clipAlong * to;
+            const screen = d.vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+            let index = d.f32(slice);
+            if (!stayed) index = (std.log(std.max(std.distance(ray.origin + ray.direction * to, before), SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
+            if (clip.w > 0 && std.max(std.abs(screen.x - 0.5), std.abs(screen.y - 0.5)) <= 0.5 && index <= FROXELS[2] - 1) {
+              const layer = std.select(std.min(index, FROXELS[2] - 2), d.f32(FROXELS[2] - 1), final);
+              const then = std.textureSampleLevel(fillLayout.$.last, clamped.$, d.vec3f(screen, (layer + 0.5) / FROXELS[2]), 0);
+              stored = std.mix(then, now, fresh);
+            }
+          }
+          std.textureStore(fillLayout.$.gathering, d.vec3u(id.xy, d.u32(slice)), stored);
           from = to;
+          to *= SLICE_STEP;
         }
       }),
     });
@@ -611,22 +671,24 @@ export function create(
       const fresh = warmAt < generation ? 1 : 0;
       warmAt = generation;
       if (fresh !== wholeNow) whole.write((wholeNow = fresh));
+      // The volume the frame's number fills, as the passes that read it pick it
+      filled = (weathered.frame & 1) as 0 | 1;
       const pass = frame.encoder.beginComputePass();
-      fillAir.with(pass).dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
+      fillAir.with(fills[filled]).with(pass).dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
       pass.end();
-      root.unwrap(frame.encoder).copyTextureToTexture({ texture: root.unwrap(volumeTexture) }, { texture: root.unwrap(lastTexture) }, [...FROXELS]);
     },
 
     initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync(), lightSheet.initAsync()]),
 
     /** The air's volume as the last frame filled it, for tests. */
-    air: volumeTexture,
+    get air() {
+      return volumes[filled];
+    },
 
     destroy() {
       light.destroy();
       sky.destroy();
-      volumeTexture.destroy();
-      lastTexture.destroy();
+      for (const volume of volumes) volume.destroy();
     },
   };
 }

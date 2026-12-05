@@ -47,5 +47,9 @@ export function create(root: TgpuRoot) {
       primitive: { cullMode: 'back' },
       draw: (pass) => pass.draw(36),
     }),
+
+    destroy() {
+      cell.buffer.destroy();
+    },
   };
 }

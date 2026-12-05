@@ -58,6 +58,7 @@ import * as sourcesOf from '../world/sources.ts';
 import * as treesOf from '../world/trees.ts';
 import * as actionsOf from './actions.ts';
 import * as groundOf from './ground.ts';
+import { PHONE } from './reach.ts';
 import { row, type Rows } from './rows.ts';
 
 export type { Aim, Command, Verb } from './actions.ts';
@@ -85,6 +86,12 @@ const THERMAL = { radius: 6, height: 110, rise: 16 } as const;
  */
 const NEAR_PER_HEIGHT = 0.02;
 const NEAR_MOST = 3;
+/**
+ * How far over the highest land within the lawn's reach, trees on it, the eye flies before the
+ * lawn and the pebbles are left out: their nearest lies that far off, a blade a third of a pixel
+ * across.
+ */
+const LAWN_CLEAR = 320;
 /** The view's near plane for an eye `clearance` cells over the land. */
 export const nearFor = (clearance: number) => Math.min(NEAR_MOST, Math.max(NEAR, clearance * NEAR_PER_HEIGHT));
 /**
@@ -244,7 +251,7 @@ export interface Options {
   /** How much TAA sharpens what it resolves, from 0 to 1. Default 0. */
   readonly sharpen?: number;
   /**
-   * Keeps the picture's GPU time, from the first depth pass to the overlay, under this many
+   * Keeps the picture's GPU time, from the frame's first pass to its last, under this many
    * milliseconds by drawing the world smaller, down to half per side, where the device times
    * passes. Default none.
    */
@@ -369,12 +376,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let budget = options.budget;
   let timing: ReturnType<typeof profiler.create> | undefined;
   let pictureBegins: ReturnType<NonNullable<typeof timing>['timer']> | undefined;
+  let worldBegins: typeof pictureBegins;
   let pictureEnds: typeof pictureBegins;
   let budgeted: ReturnType<typeof dynamicResolution.create> | undefined;
   const timeBudget = () => {
     if (timing || !budget) return;
-    timing = own(profiler.create(root, { capacity: 2 }));
+    // The picture starts at an empty pass before the frame's first work, and at the world's first
+    // pass where a device stamps an empty pass's start and end alike, which the profiler skips
+    timing = own(profiler.create(root, { capacity: 3 }));
     pictureBegins = timing.timer('picture begins');
+    worldBegins = timing.timer('world begins');
     pictureEnds = timing.timer('picture ends');
     budgeted = dynamicResolution.create(timing.frame, { budget: () => budget ?? Infinity });
   };
@@ -445,7 +456,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const stands = own(standsOf.create(root, gradients));
   const faces = own(facesOf.create(root, terrain, shown, view, pick(sampled.nearest).nearest, stands, options.blocks));
   const fadesRead = bindings.share(root, { nearest: faces.nearest });
-  const aimed = options.aim === false ? undefined : highlightOf.create(root);
+  const aimed = own(options.aim === false ? undefined : highlightOf.create(root));
   const lamps = own(table.create(root, lighting.PointLight, {
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
@@ -467,6 +478,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const over = foliage.overOf(cell, top);
     return shadow.sunAt(over) * cloudAt(over);
   };
+  /** The share of the sun a point takes, in the sun's shadow and the clouds'. */
+  const pointSun = (position: d.v3f) => {
+    'use gpu';
+    return shadow.sunAt(position) * cloudAt(position);
+  };
   /** How much of the sky a point of the air near the eye sees. */
   const airSky = (position: d.v3f) => {
     'use gpu';
@@ -480,9 +496,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { sunlit: shadow.sunlit, sunAt: shadow.sunAt, cloudAt, airCloudAt: sheet.shadowAt, skyAt: airSky },
   ));
   const { light } = day;
+  // The cloud round the eye is lit by the scene's light, made after the clouds as it reads their shadow
+  banks?.light(light.inject());
   const air = airOf.create(terrain, () => 1 - day.night);
   // What the main pass fills, for the grass's kernel to read alike
-  const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).pipe(gradients.inject());
+  const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).with(foliage.pointSun, pointSun).pipe(gradients.inject());
   const grass = own(grassOf.create(root, terrain, drawnBy, time, shown, faces.lawnInk));
   const pebbles = pebblesOf.create(terrain, faces.propInk);
   const effects = own(effectsOf.create(root, view, boxes));
@@ -504,9 +522,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const surface = std.max(still, flowing);
     return d.vec2f(std.max(held.x, surface), std.select(d.f32(0), d.f32(1), surface > held.x));
   };
-  /** Falling leaves, made when a preset first asks for them and kept, drawn while `leafy` once their row is ready. */
+  /**
+   * Falling leaves, made once the load has compiled or when a preset first asks for them, and
+   * kept; drawn while `leafy` once their row is ready.
+   */
   let leafy = !options.without?.includes('leaves');
-  let leaves = own(leafy ? leavesOf.create(root, view, faces, terrain, time, restAt, gradients) : undefined);
+  let leaves: ReturnType<typeof leavesOf.create> | undefined;
+  let fallen: passes.Drawn | undefined;
   const stilts = stiltsOf.create(
     { landAt: (x, z) => terrain.landAt(x, z), waterAt: fluid.waterAt, revision: () => terrain.mapsRevision, readings: fluid.readings },
     (x, y, z, size) => bodies.ripple(x, y, z, size),
@@ -570,11 +592,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const scene = own(passes
     .create(root, screen, { hdr: passes.color, depth: passes.depth }, { ...depthed, label: 'main', shared: fadesRead })
     .pipe(view.inject())
-    .pipe((cfg) => cfg.with(foliage.crownSun, crownSun))
+    .pipe((cfg) => cfg.with(foliage.crownSun, crownSun).with(foliage.pointSun, pointSun))
     .pipe(gradients.inject())
     .beneath(light.inject()));
   // The window's water and the far water's boxes, in front of the land, for the sea to read: the
-  // nearest first by a depth of their own
+  // nearest first by a depth of their own, which starts as the land's so the land hides what lies
+  // behind it before it shades
   const boxed = own(passes
     .create(root, screen, { waterline: fluidOf.waterline, boxes: passes.depth }, { ...depthed, shared: { beds: sea.beds } })
     .pipe(view.inject()));
@@ -622,29 +645,40 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .pipe(day.sky.inject())
     .beneath(light.inject()));
   const plumeOver = own(passes.create(root, screen, { lit: passes.color }, { shared: { behind: overBehind, reduced: plumed } }).pipe(view.inject()));
-  const plumeReduced = plumeDepth.add(smokeOf.reduction);
-  const plumeLaid = plumeOver.add(smokeOf.composite);
   // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
-  // outline and Level's preview under the water too
+  // outline and, once the preview's row is ready, Level's preview under the water too
   const blades = grass.drawings.map((drawing) => scene.add(drawing));
-  const parts = [
-    { name: 'terrain', drawn: [scene.add(faces.drawing), scene.add(faces.handover)] },
+  const pebbled = scene.add(pebbles.drawing);
+  /** What an eye high over the land leaves out of the main pass. */
+  const lawn: readonly passes.Drawn[] = [...blades, pebbled];
+  const parts: { readonly name: string; readonly drawn: passes.Drawn[] }[] = [
+    { name: 'terrain', drawn: [scene.add(faces.drawing)] },
     { name: 'far land', drawn: [scene.add(faces.rings), scene.add(faces.fading)] },
     // The recipes' own thin wood stands only on their bench
-    { name: 'detail', drawn: [...blades, scene.add(pebbles.drawing), ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
+    { name: 'detail', drawn: [...blades, pebbled, ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
       drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)],
     },
     {
       name: 'sky',
-      drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : []), scene.add(brushes.shelf.under)],
+      drawn: [scene.add(day.background), ...(aimed ? [scene.add(aimed.drawing)] : [])],
     },
   ];
-  const main = parts.flatMap((part) => part.drawn);
-  let mainDrawn = main;
+  /** The main pass's part a measure leaves out, if any. */
+  let omitted: string | undefined;
+  const mainOf = () => parts.flatMap((part) => (part.name === omitted ? [] : part.drawn));
+  let mainDrawn = mainOf();
+  /** The main pass's drawings without the lawn, for an eye high over the land; and whether the lawn shows this frame. */
+  let mainHigh = mainDrawn.filter((drawn) => !lawn.includes(drawn));
+  let lawnShown = true;
+  const regroupMain = () => {
+    mainDrawn = mainOf();
+    mainHigh = mainDrawn.filter((drawn) => !lawn.includes(drawn));
+  };
   const nearestOf = [nearest.add(faces.nearestDepth[0]), nearest.add(faces.nearestDepth[1])];
   const fading = [fades.add(faces.depth), fades.add(faces.handoverDepth), fades.add(faces.fadingDepth)];
+  const fadingWithBlades = [...fading, ...grass.depths.map((drawing) => fades.add(drawing))];
   const waves = [boxed.add(fluid.water), boxed.add(fluid.shelves), boxed.add(sea.tops)];
   /** With `coverage`, two passes that count, per pixel, the levels whose fades keep its land: the least and how many. */
   function createFadeProbe() {
@@ -657,26 +691,18 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const floating = [aloft.add(brushes.shelf.over), ...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
-  /** A big charge's body and its mushroom, added once the first frames' pipelines have compiled. */
-  let shells: passes.Drawn | undefined;
-  let mushroom: passes.Drawn | undefined;
-  let fallen = leaves && aloft.add(leaves.drawing);
+  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
   /** What the first frames do without, each compiled behind them once the rows may start. */
   const rows: Rows = {
     edits: terrain.rows.edits!,
     tiles: terrain.rows.tiles,
+    far: row('far water'),
     heavy: effects.rows.heavy,
     preview: row('brush preview'),
-    // The leaves the load compiled are ready with it; those a later preset asks for compile then
-    leaves: row('leaves', { ready: leaves !== undefined }),
+    // The leaves compile behind the first frames, as the load's preset or a later one asks for them
+    leaves: row('leaves'),
     look: row('plume look'),
   };
-  const sort = () => {
-    const shown = leafy && fallen && rows.leaves.ready ? [...floating, fallen] : floating;
-    return [shown, shells && mushroom ? [...shown, shells, mushroom] : shown] as const;
-  };
-  let [airborne, heavyAirborne] = sort();
   /** The plumes' drawing, lit at every pixel or each puff once, the other made when first asked for. */
   let flatPuffs = options.flatPuffs === true;
   const plumes: [passes.Drawn | undefined, passes.Drawn | undefined] = [undefined, undefined];
@@ -684,7 +710,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // the brush's ring, which reads the scene's depth to fade where the world hides it
   const ringBehind = brushesOf.behind.bind(pick(sampled.behind));
   const overlay = own(passes.create(root, surface, { shared: { behind: ringBehind } }).pipe(view.inject()));
-  const rushing = [overlay.add(effects.overlay)];
   const kept = { clear: false } as const;
   const still = [...faces.casters, ...(benched ? [faces.twigCaster] : []), faces.woodTwigCaster].map((caster) => shadow.add(caster));
   const moving = [shadow.add(bodies.renderer)];
@@ -694,7 +719,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     get width() { return aa.region.width; },
     get height() { return aa.region.height; },
   };
-  const glow = own(bloom.create(root, { source: aa, region: postRegion, bright: glowing }));
+  // A phone's small screen spreads the glow as far over one level fewer
+  const glow = own(bloom.create(root, { source: aa, region: postRegion, bright: glowing, levels: PHONE ? 5 : 6 }));
   const adapted = own(exposure.create(root, { source: aa, region: postRegion, settings: DAY_EXPOSURE }));
   /** The adapted exposure's range at a share of the night and of its lift: the day's, lifted, closing to the night's fixed exposure. */
   const exposureRange = (night: number, lift: number) => {
@@ -767,26 +793,76 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const compiled = options.stats ? performance.now() - compiling : 0;
 
   // What the first frames never draw or dispatch compiles behind them, the editor's laying first:
-  // until each has, edits and moves wait for it, and blasts and the brushes' ring go without
+  // until each has, edits and moves wait for it, and blasts, falling leaves and the brushes' ring
+  // and Level's preview go without
   plumes[Number(flatPuffs)] = plumePass.add(effects.plumes[Number(flatPuffs)]);
   const smoked = [smoke.add(effects.dust)];
   let plume = plumes[Number(flatPuffs)]!;
   /** The plume's look the load compiled; the other is the look row's. */
   const loadedLook = Number(flatPuffs);
-  shells = aloft.add(effects.shells);
-  mushroom = aloft.add(effects.mushroom.renderer);
-  [airborne, heavyAirborne] = sort();
+  const plumeReduced = plumeDepth.add(smokeOf.reduction);
+  const plumeLaid = plumeOver.add(smokeOf.composite);
+  /** A big charge's body and its mushroom. */
+  const shells = aloft.add(effects.shells);
+  const mushroom = aloft.add(effects.mushroom.renderer);
+  const wind = overlay.add(effects.overlay);
   const ring = overlay.add(brushes.drawing);
   const ghost = overlay.add(brushes.ghost);
-  // Brush mode draws the ring, and the ghost under it while it shows
-  const ringed = [...rushing, ring];
-  const ghosted = [...rushing, ghost, ring];
+  /** Level's preview: under the water in the main pass, and over it in the air's. */
+  const shelfUnder = scene.add(brushes.shelf.under);
+  const shelfOver = aloft.add(brushes.shelf.over);
+  /** Makes the falling leaves and their drawing, which the scene owns from then on. */
+  const plant = () => {
+    if (leaves) return;
+    leaves = own(leavesOf.create(root, view, faces, terrain, time, restAt, gradients));
+    fallen = aloft.add(leaves.drawing);
+  };
+  if (leafy) plant();
+  /**
+   * The air's drawings, and with a big charge about; the overlay's: the ring, and the ghost under
+   * it, each with the air rushing past the eye while it does, and none at all while nothing shows,
+   * so no pass loads and stores the whole surface.
+   */
+  let airborne: readonly passes.Drawn[] = floating;
+  let heavyAirborne: readonly passes.Drawn[] = floating;
+  const unseen: readonly passes.Drawn[] = [];
+  let rushing: readonly passes.Drawn[] = [];
+  const ringed: readonly passes.Drawn[] = [ring];
+  const ghosted: readonly passes.Drawn[] = [ghost, ring];
+  let ringedInWind: readonly passes.Drawn[] = ringed;
+  let ghostedInWind: readonly passes.Drawn[] = ghosted;
+  /** Draws what each row adds once it is ready: run as a row settles or a preset changes, never in a frame. */
+  const regroup = () => {
+    const previewing = rows.preview.ready;
+    const sky = parts[parts.length - 1]!.drawn;
+    if (previewing && !sky.includes(shelfUnder)) {
+      sky.push(shelfUnder);
+      regroupMain();
+    }
+    const shown = [...(previewing ? [shelfOver] : []), ...floating, ...(leafy && fallen && rows.leaves.ready ? [fallen] : [])];
+    airborne = shown;
+    heavyAirborne = [...shown, shells, mushroom];
+    rushing = rows.heavy.ready ? [wind] : [];
+    // Brush mode draws the ring, and the ghost under it while it shows
+    ringedInWind = [...rushing, ...ringed];
+    ghostedInWind = [...rushing, ...ghosted];
+  };
+  for (const each of [rows.preview, rows.heavy, rows.leaves]) each.settled.then(regroup, () => {});
   /** Resolves once the rows may compile, as the session says. */
   const gate = Promise.resolve(options.after);
+  /** Compiles the falling leaves once the rows may start, the first time anything asks. */
+  const fall = () => {
+    const [made, drawn] = [leaves, fallen];
+    return made && drawn ? rows.leaves.start(() => gate.then(() => pipelines.compile([made, drawn]))) : Promise.resolve();
+  };
   void gate.then(() => {
     void terrain.later();
-    void effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid]);
-    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), brushes.initFill()]));
+    void rows.far.start(() => Promise.all([fluid.later(), falls.later()]));
+    // The heavy row settles after the leaves the load's preset asks for, so every row at play is in
+    // once it is; their failure fails only their own row
+    const falling = leafy ? fall() : Promise.resolve();
+    void effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid, wind, { initAsync: () => falling }]);
+    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), shelfUnder.initAsync(), shelfOver.initAsync(), brushes.initFill()]));
   });
 
   player.position.splice(0, 3, ...spawn.position);
@@ -837,7 +913,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     twigs: options.without?.includes('twigs') ? 0 : 1,
     world: 1,
   };
-  const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline', 'boxes'] } } as const;
+  const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline'] } } as const;
+  /**
+   * The land's depth into the waterline's, which keeps it: the water and boxes behind the land then
+   * fail the depth test before they shade, as their cutouts would drop them. A depth copy takes the
+   * whole texture, and the two are one set's, so of one size.
+   */
+  const underWaves = (frame: Frame) => {
+    const { depth, boxes } = screen.textures;
+    root.unwrap(frame.encoder).copyTextureToTexture({ texture: root.unwrap(depth) }, { texture: root.unwrap(boxes) }, depth.props.size);
+  };
   /** A part a pass samples the screen through, and the targets it binds. */
   const read = <F extends Readonly<Record<string, ScreenTarget>>>(part: { readonly resources: object; replace(resources: ReturnType<typeof pick<F>>): void }, from: F) => ({
     part: part as { readonly resources: Readonly<Record<string, unknown>> },
@@ -855,6 +940,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       readonly when?: () => boolean;
       readonly draws: () => passes.Drawn | readonly passes.Drawn[];
       readonly begin?: () => passes.BeginOptions<W> | undefined;
+      /** Records into the frame's encoder before the pass begins. */
+      readonly before?: (frame: Frame) => void;
       readonly writes: readonly (keyof W & ScreenTarget)[];
       readonly reads?: readonly ReturnType<typeof read>[];
       /** Draws into reduced targets, which the kit's viewport bounds and the screen's region would overrun. */
@@ -866,6 +953,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     writes: row.writes as readonly ScreenTarget[],
     reads: row.reads ?? [],
     record(frame: Frame) {
+      row.before?.(frame);
       if (row.reduced) pass.record(frame, row.draws(), row.begin?.());
       else recordScreen(frame, pass, row.draws(), row.begin?.());
     },
@@ -876,11 +964,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const screenPasses = [
     screenPass('nearest', nearest, {
       draws: () => nearestOf,
-      begin: () => (budget && pictureBegins ? { timestampWrites: pictureBegins.writes() } : undefined),
+      begin: () => (budget && worldBegins ? { timestampWrites: worldBegins.writes() } : undefined),
       writes: ['nearest'],
     }),
-    screenPass('fades', fades, { draws: () => fading, writes: ['depth'], reads: [nearestRead] }),
-    screenPass('main', scene, { draws: () => mainDrawn, begin: () => cleared.hdr, writes: ['hdr', 'depth'], reads: [nearestRead] }),
+    screenPass('fades', fades, { draws: () => (omitted === 'detail' || !lawnShown ? fading : fadingWithBlades), writes: ['depth'], reads: [nearestRead] }),
+    screenPass('main', scene, { draws: () => (lawnShown ? mainDrawn : mainHigh), begin: () => cleared.hdr, writes: ['hdr', 'depth'], reads: [nearestRead] }),
     ...(fadeProbe
       ? [
           screenPass('least level', fadeProbe.min, { draws: () => fadeProbe.least, begin: () => ({ clear: ['probeMin'] }), writes: ['probeMin', 'depth'], reads: [nearestRead] }),
@@ -889,7 +977,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       : []),
     // The falls list from the fluid alone, while the land draws, before the waterline draws them
     { name: 'falls', when: undefined, writes: [], reads: [], record: (frame: Frame) => falls.record(frame) },
-    screenPass('waterline', boxed, { draws: () => waves, begin: () => cleared.waves, writes: ['waterline', 'boxes'], reads: [read(sea.beds, sampled.beds)] }),
+    screenPass('waterline', boxed, { draws: () => waves, before: underWaves, begin: () => cleared.waves, writes: ['waterline', 'boxes'], reads: [read(sea.beds, sampled.beds)] }),
     screenPass('sea', over, { draws: () => water, writes: ['lit'], reads: [read(sea.part, sampled.land)] }),
     screenPass('sea depth', level, { draws: () => surfaced, begin: () => kept, writes: ['depth'] }),
     screenPass('aloft', aloft, { draws: () => (effects.heavy ? heavyAirborne : airborne), begin: () => kept, writes: ['lit', 'depth'] }),
@@ -1038,6 +1126,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
     effects.trail(eye, gliding ? velocity : calm, player.surge);
     birds.update(dt, eye[0], eye[2]);
+    // The picture's time starts before the frame's first work
+    const begins = budget ? pictureBegins?.writes() : undefined;
+    if (begins) frame.encoder.beginComputePass({ timestampWrites: begins }).end();
     effects.record(play, player.position, eye, dark);
     motes.record(play);
     if (leafy && rows.leaves.ready) leaves?.record(play);
@@ -1089,14 +1180,25 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     banks?.record(frame, day.towards, eye, generation);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0 || patched || (burnt & 0b111) !== 0, edited, generation);
     day.record(frame, generation);
-    if (mainDrawn.includes(blades[0]!)) grass.record(frame);
+    // High over the land the lawn's nearest blade is too far to see: it is neither listed nor drawn
+    const highest = terrain.highestWithin(0, eye[0], eye[2], grassOf.OUTER);
+    lawnShown = highest === undefined || eye[1] - highest <= LAWN_CLEAR;
+    if (lawnShown && mainDrawn.includes(blades[0]!)) grass.record(frame);
     for (const row of screenPasses) if (row.when?.() ?? true) row.record(frame);
     aa.record(frame);
     glow.record(frame);
     adapted.record(frame);
-    final.record(frame, surface.view(frame));
+    // The picture's time ends with the overlay, or with the finish when the overlay draws nothing
+    // and records no pass to load and store the whole surface for
+    const brushing = brushes.on && previewed && rows.preview.ready;
+    const windy = effects.windy;
+    let overlaid = windy ? rushing : unseen;
+    if (brushing && brushes.ghostShows) overlaid = windy ? ghostedInWind : ghosted;
+    else if (brushing && brushes.target.found) overlaid = windy ? ringedInWind : ringed;
+    const ends = budget && pictureEnds ? pictureEnds.writes() : undefined;
+    final.record(frame, surface.view(frame), ends && overlaid.length === 0 ? { timestampWrites: ends } : undefined);
     if ((brushes.on || brushes.needsFillFrame) && rows.preview.ready) brushes.record(frame);
-    overlay.record(frame, brushes.on && previewed && rows.preview.ready ? (brushes.ghostShows ? ghosted : ringed) : rushing, budget && pictureEnds ? { ...kept, timestampWrites: pictureEnds.writes() } : kept);
+    if (overlaid.length > 0) overlay.record(frame, overlaid, ends ? { ...kept, timestampWrites: ends } : kept);
     if (budget) timing?.capture(frame);
   }
 
@@ -1227,14 +1329,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       choose();
       showing.twigs = preset.without?.includes('twigs') ? 0 : 1;
       leafy = !preset.without?.includes('leaves');
-      // The frames record and draw the leaves only once their row is ready; the scene owns them from now
-      if (leafy && !leaves) {
-        leaves = own(leavesOf.create(root, view, faces, terrain, time, restAt, gradients));
-        fallen = aloft.add(leaves.drawing);
+      // The frames record and draw the leaves only once their row is ready
+      if (leafy) {
+        plant();
+        await fall();
       }
-      const made = leaves;
-      if (leafy && made) await rows.leaves.start(() => gate.then(() => pipelines.compile([made, aloft])));
-      [airborne, heavyAirborne] = sort();
+      regroup();
     },
 
     /** Sets the share of each side of what the preset draws that the world is drawn at. */
@@ -1300,13 +1400,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
 
     /** Leaves the main pass's part of this name out of every frame, for a measure to time the frame without it, or none. */
     omitPart(name?: string) {
-      if (name === undefined) {
-        mainDrawn = main;
-        return;
-      }
-      const omitted = parts.find((part) => part.name === name);
-      if (!omitted) throw new Error(`No part of the main pass is called ${name}`);
-      mainDrawn = parts.flatMap((part) => (part === omitted ? [] : part.drawn));
+      if (name !== undefined && !parts.some((part) => part.name === name)) throw new Error(`No part of the main pass is called ${name}`);
+      omitted = name;
+      regroupMain();
     },
 
     /** Holds the exposure at a value, as matched shots do; `undefined` lets it adapt again. */

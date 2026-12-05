@@ -78,6 +78,5 @@ it('admits a radius-48 stone Fill using known plain and forest voxel kinds', asy
     expect(derived, label).toBeGreaterThan(0);
     expect(bound, label).toBeGreaterThanOrEqual(derived);
     expect(bound / derived, label).toBeLessThan(3);
-    process.stderr.write(`${label}: bounds ${bound}, GPU derived ${derived}, factor ${(bound / derived).toFixed(3)}\n`);
   }
 }, 90_000);

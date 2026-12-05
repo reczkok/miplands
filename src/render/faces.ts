@@ -1,5 +1,5 @@
 import { passes, type cameras, type Frame, type images } from '@typegpu/kit';
-import type { Configurable, d, TgpuRenderCommands, TgpuRoot, TgpuUniform } from 'typegpu';
+import type { d, TgpuRenderCommands, TgpuRoot, TgpuUniform } from 'typegpu';
 import type { Terrain } from '../terrain/terrain.ts';
 import { CROWNS_REACH, FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, REGIONS, Shown, TURNS } from './lod.ts';
 import type { Stands } from './stands.ts';
@@ -8,7 +8,7 @@ import { createColumns } from './faces/columns.ts';
 import { createCorners } from './faces/corners.ts';
 import { createCull } from './faces/cull.ts';
 import { createFades, Nearest } from './faces/fades.ts';
-import { CLEAR, Corner, FADES, LEAFY, LEAVES, plainly, POOL_PAGES, RICH, RICHER, SPLIT } from './faces/layout.ts';
+import { Corner, plainly, POOL_PAGES, volumeAlone } from './faces/layout.ts';
 import { createMaterial } from './faces/material.ts';
 import { createMesher } from './faces/mesher.ts';
 import { createRings } from './faces/rings.ts';
@@ -22,6 +22,23 @@ export { AXES, cornerOf, DIRECTION_SHIFT, faceKindOf, FLAT, GROUND, HEIGHT_AT, H
 export { WOODS_NEAR } from './faces/woods.ts';
 
 const primitive = { cullMode: 'back' } as const;
+/** Draws `drawings` one after another as one drawing, each its own pipeline. */
+const together = <P>(...drawings: readonly passes.Drawing<typeof Corner, P>[]): passes.Compound<P, d.Infer<typeof Corner>> => ({
+  build(into) {
+    const drawn = drawings.map((drawing) => into.add(drawing));
+    return {
+      draw(pass) {
+        for (const one of drawn) one.draw(pass);
+      },
+      initAsync: async () => {
+        await Promise.all(drawn.map((one) => one.initAsync()));
+      },
+      destroy() {
+        for (const one of drawn) one.destroy();
+      },
+    };
+  },
+});
 /** Blends a coverage probe's marks, the largest of each channel. */
 const MAX_BLEND = { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } } as const;
 
@@ -66,46 +83,21 @@ export function create(
   const woods = createWoods(root, terrain, columns, shown);
   const fades = createFades(shown);
   const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks);
-  const { pixelOf } = material;
+  const { pixelOf, twigPixelOf } = material;
   const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
 
-  /**
-   * A drawing of the rings' faces in view of `group`, as three pipelines from its one definition:
-   * two draw the faces away from stretches and lakes with `RICH` false, their leaves apart from
-   * the rest, and the third the faces near them.
-   */
-  const classed = <P>(drawing: Omit<passes.Drawing<typeof Corner, P>, 'draw' | 'inject'>, group: number): passes.Compound<P, d.Infer<typeof Corner>> => ({
-    build(into) {
-      const drawn = (
-        [
-          [false, true, false],
-          [false, true, true],
-          [true, false, false],
-        ] as const
-      ).map(([full, split, leaves]) =>
-        into.add({
-          ...drawing,
-          inject: () => (cfg: Configurable) => cfg.with(RICH, full).with(SPLIT, split).with(LEAFY, leaves),
-          indices: corners.chunkIndices,
-          draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(cull.viewDraws, (group + (full ? RICHER : 0) + (leaves ? LEAVES : 0)) * 20),
-        } as passes.Drawing<typeof Corner, P>),
-      );
-      return {
-        draw(pass) {
-          for (const one of drawn) one.draw(pass);
-        },
-        initAsync: async () => {
-          await Promise.all(drawn.map((one) => one.initAsync()));
-        },
-        destroy() {
-          for (const one of drawn) one.destroy();
-        },
-      };
-    },
-  });
   const volumeGeometry = { Vertex: Corner, primitive, indices: corners.chunkIndices, draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(mesher.volumeRuns, 0) };
-  const handoverGeometry = { ...volumeGeometry, at: corners.volumeAt(true), invariant: true, inject: plainly };
-  const fadingGeometry = { Vertex: Corner, at: cull.fadingAt, invariant: true, primitive };
+  const handoverGeometry = { ...volumeGeometry, at: corners.volumeAt('handing'), invariant: true, inject: plainly };
+  /**
+   * The rings' faces in view clear of where their levels fade, in two draws: the plain faces, the
+   * ones near stretches and lakes after the rest, in a shader that holds no leaves' shading, then
+   * the leaves, in the shader `fadingGeometry`'s colour shares.
+   */
+  const ringGeometry = { Vertex: Corner, at: cull.ringAt, invariant: true, primitive, indices: corners.chunkIndices };
+  const plainGeometry = { ...ringGeometry, ...cull.plain };
+  const leafyGeometry = { ...ringGeometry, ...cull.leafy };
+  /** The rings' faces in view where their levels fade, all in one group, drawn as faces near stretches and lakes. */
+  const fadingGeometry = { ...ringGeometry, ...cull.fading };
   const pipelines = [...mesher.pipelines, ...rings.pipelines, ...cull.pipelines, ...casters.pipelines, ...woods.pipelines];
 
   return {
@@ -150,23 +142,32 @@ export function create(
     waterAt: columns.waterAt,
     /**
      * The volume's faces near the eye in depth alone, their leaves' holes cut, for `drawing` to
-     * shade only the face each pixel keeps.
+     * shade only the face each pixel keeps: first every face no hole cuts, with no fragment stage,
+     * so their depth tests stay early, then the crowns' outer leaves behind them, which cut theirs.
      */
-    depth: passes.drawing({ label: 'faces depth', ...volumeGeometry, at: corners.volumeAt(false), cutout: material.holeIn, invariant: true, inject: plainly }),
+    depth: together(
+      passes.drawing({ label: 'opaque faces depth', ...volumeGeometry, at: corners.volumeAt('near', 'whole'), invariant: true, inject: plainly }),
+      passes.drawing({ label: 'leafy faces depth', ...volumeGeometry, at: corners.volumeAt('near', 'holed'), cutout: material.holeIn, invariant: true, inject: plainly }),
+    ),
+    /**
+     * Every face of the volume, near and out where it hands over, shaded where `depth` and
+     * `handoverDepth` kept it: no ring's face fading in lies at a volume face's depth, as `PUSH`
+     * sets each back, so `equal` passes only the volume's own pixels kept.
+     */
     drawing: passes.drawing({
       label: 'faces',
       ...volumeGeometry,
-      at: corners.volumeAt(false),
+      at: corners.volumeAt('every'),
       pixelOf,
       color: passes.shaded,
       invariant: true,
-      inject: plainly,
+      inject: volumeAlone,
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     }),
     /** The recipes' thin wood near the eye, as the volume's wood. */
-    twigs: passes.drawing({ label: 'twigs', ...woods.bench, pixelOf, color: passes.shaded, inject: plainly }),
+    twigs: passes.drawing({ label: 'twigs', ...woods.bench, pixelOf: twigPixelOf, color: passes.shaded, inject: plainly }),
     /** The world's recipe trees' thin wood where the volume reaches them. */
-    woodTwigs: passes.drawing({ label: 'wood twigs', ...woods.world, pixelOf, color: passes.shaded, inject: plainly }),
+    woodTwigs: passes.drawing({ label: 'wood twigs', ...woods.world, pixelOf: twigPixelOf, color: passes.shaded, inject: plainly }),
     /** The world's recipe trees the volume reaches. */
     woods: { read: woods.read },
     /** The nearest depth of the land where levels fade, which the passes that fade read. */
@@ -175,23 +176,18 @@ export function create(
     /** The faces where levels fade, as depth alone and whole, laying that nearest depth. */
     nearestDepth: [
       passes.drawing({ label: 'nearest handover depth', ...handoverGeometry }),
-      classed({ label: 'nearest fading depth', ...fadingGeometry }, FADES),
+      passes.drawing({ label: 'nearest fading depth', ...fadingGeometry }),
     ] as const,
     /**
-     * The volume's faces out where it gives way to level 0's ring, as the rings' fading faces
-     * draw: their depth, then their colour where it stands.
+     * The depth of the volume's faces out where it gives way to level 0's ring, as the rings'
+     * fading faces lay theirs, which `drawing` shades.
      */
     handoverDepth: passes.drawing({ label: 'handover depth', ...handoverGeometry, cutout: fades.volumeDropped }),
-    handover: passes.drawing({
-      label: 'handover',
-      ...handoverGeometry,
-      cutout: fades.volumeDropped,
-      pixelOf,
-      color: passes.shaded,
-      depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
-    }),
-    /** The rings' faces in view that stand clear of where their levels fade. */
-    rings: classed({ label: 'rings', Vertex: Corner, at: cull.clearAt, pixelOf, color: passes.shaded, invariant: true, primitive }, CLEAR),
+    /** The rings' faces in view that stand clear of where their levels fade: the plain faces, then the leaves. */
+    rings: together(
+      passes.drawing({ label: 'plain rings', ...plainGeometry, pixelOf, color: passes.shaded }),
+      passes.drawing({ label: 'leafy rings', ...leafyGeometry, pixelOf, color: passes.shaded }),
+    ),
     /**
      * The rings' faces in view where their levels fade from each into the next, in two drawings:
      * first the depth of the pixels each keeps, then their colour where that depth stands, so no
@@ -199,11 +195,8 @@ export function create(
      * pass drops nothing itself: `equal` passes only the kept depth, and `PUSH` keeps two levels'
      * level land from sharing it.
      */
-    fadingDepth: classed({ label: 'fading ring depth', ...fadingGeometry, cutout: fades.ringDropped }, FADES),
-    fading: classed(
-      { label: 'fading rings', ...fadingGeometry, pixelOf, color: passes.shaded, depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' } },
-      FADES,
-    ),
+    fadingDepth: passes.drawing({ label: 'fading ring depth', ...fadingGeometry, cutout: fades.ringDropped }),
+    fading: passes.drawing({ label: 'fading rings', ...fadingGeometry, pixelOf, color: passes.shaded, depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' } }),
     /**
      * For the coverage test, drawn after the scene over its depth. `nearest` keeps, as the largest
      * `1 / distance`, the fading land at or behind each pixel's depth in red and the part of it a
@@ -214,17 +207,14 @@ export function create(
      */
     coverage: {
       nearest: [
-        classed(
-          {
-            label: 'coverage, nearest fading rings',
-            ...fadingGeometry,
-            pixelOf: fades.probes.nearestRing,
-            color: passes.shaded,
-            blend: MAX_BLEND,
-            depthStencil: { depthWriteEnabled: false, depthCompare: 'less-equal' },
-          },
-          FADES,
-        ),
+        passes.drawing({
+          label: 'coverage, nearest fading rings',
+          ...fadingGeometry,
+          pixelOf: fades.probes.nearestRing,
+          color: passes.shaded,
+          blend: MAX_BLEND,
+          depthStencil: { depthWriteEnabled: false, depthCompare: 'less-equal' },
+        }),
         passes.drawing({
           label: 'coverage, nearest hand-over',
           ...handoverGeometry,
@@ -235,17 +225,14 @@ export function create(
         }),
       ] as const,
       counted: [
-        classed(
-          {
-            label: 'coverage, fading rings drawn',
-            ...fadingGeometry,
-            pixelOf: fades.probes.ringMark,
-            color: passes.shaded,
-            blend: MAX_BLEND,
-            depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
-          },
-          FADES,
-        ),
+        passes.drawing({
+          label: 'coverage, fading rings drawn',
+          ...fadingGeometry,
+          pixelOf: fades.probes.ringMark,
+          color: passes.shaded,
+          blend: MAX_BLEND,
+          depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
+        }),
         passes.drawing({
           label: 'coverage, hand-over drawn',
           ...handoverGeometry,

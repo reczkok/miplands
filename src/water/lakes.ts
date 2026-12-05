@@ -22,9 +22,11 @@ export type Survey = (blocks: readonly (readonly [number, number])[]) => Promise
 const AREA = SURVEYED * SURVEYED;
 /**
  * How far a lake's level moves from the level its tiles were last drawn at before they are drawn
- * again, and the packets in a row it stands still, within `STILL`, before they are drawn at it.
+ * again, the least move a settled lake still redraws for, and the packets in a row it stands
+ * still, within `STILL`, before it does.
  */
 const RELAY = 1 / 64;
+const REST_RELAY = RELAY / 2;
 const STILLS = 10;
 const STILL = 1e-4;
 /** Steps a settled level takes, as `land.settledTop` packs it. */
@@ -49,7 +51,7 @@ export function outsideOf(heights: Iterable<number>): Uint32Array | undefined {
   return mask.some((word) => word !== 0) ? mask : undefined;
 }
 /** The generator's still surface over lowland water, as the GPU reads it. */
-const GENERATED = Math.fround(SEA - Math.fround(DRAFT));
+export const GENERATED = Math.fround(SEA - Math.fround(DRAFT));
 
 /**
  * One lake's calm water past the fine water, held as a reservoir: the tiles it owns, which hold no
@@ -189,6 +191,7 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
   const last = { faces: 0, joins: 0 };
   let head = GENERATED;
   let drawn = GENERATED;
+  let stillHead = GENERATED;
   let changed = true;
   let still = 0;
   /** The head at each packet, seconds then level, back to the oldest time a tile is drawn at. */
@@ -239,6 +242,7 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
     water += waterOf(key, level);
   }
   solve();
+  stillHead = head;
 
   const quantized = (level: number) => Math.round(level * STEPS) / STEPS;
   /** The head as it stood at the time `at`. */
@@ -276,7 +280,7 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       const level = quantized(headAt(at));
       const record = recordAt.get(key)!;
       const rested = still >= STILLS && at > moved;
-      if (changed || Math.abs(level - record) >= RELAY || (rested && level !== record)) due.set(key, level);
+      if (changed || Math.abs(level - record) >= RELAY || (rested && Math.abs(level - record) >= REST_RELAY)) due.set(key, level);
     }
     // Only as far back as the oldest time a tile is drawn at
     while (history.length > 4 && history[2]! < oldest - 1) history.splice(0, 2);
@@ -351,7 +355,7 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       owned.add(key);
       recordAt.set(key, level);
       add(key, 1);
-      changed = true;
+      joined.add(key);
       repath = true;
       solve();
     },
@@ -390,10 +394,13 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
         pending.delete(key);
         add(key, 1);
       }
-      const was = head;
       solve();
-      still = Math.abs(head - was) < STILL ? still + 1 : 0;
-      if (still === 0) moved = this.seconds;
+      if (Math.abs(head - stillHead) < STILL) still++;
+      else {
+        still = 0;
+        stillHead = head;
+        moved = this.seconds;
+      }
       history.push(this.seconds, head);
       plan(this.seconds);
     },

@@ -1,13 +1,18 @@
 import { d, std, tgpu, type TgpuComputePass, type TgpuFixedSampler, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import type { Weather } from '../sheet.ts';
 import { BANDS, BASE_Y, CEILING, CUBE, FAR_N, Field, INSIDE, LAYERS, N } from './field.ts';
-import { MARCH_REACH, NEAR_REACH, nearSunOf, SIGMA } from './light.ts';
+import { MARCH_REACH, NEAR_REACH, nearSunOf, roughNearSunOf, SIGMA } from './light.ts';
 
 /**
  * Within `BAKED_REACH` the far levels' sun depth past the near steps is baked as the cubes' is;
  * past it, out where the fine level's window ends, it is marched in `FAR_STEPS`.
  */
 const FAR_STEPS = 6;
+/**
+ * The far levels' near steps towards the sun, which the cubes take in `NEAR_STEPS` growing ones:
+ * past `NEAR_LEVEL` a step's shadow spans a few pixels, so two even steps stand in for them.
+ */
+const FAR_NEAR_STEPS = 2;
 const BAKED_REACH = [7000, 7800] as const;
 /** The rest of the march towards the sun past its near steps, baked in even steps. */
 const SUN_STEPS = 24;
@@ -197,7 +202,7 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, weather
     }
     return depth;
   };
-  const farNearSun = nearSunOf(farDensityAt);
+  const farNearSun = roughNearSunOf(farDensityAt, FAR_NEAR_STEPS);
   /** The sun's optical depth from a point through the far levels: the near steps as the cubes take them, the rest baked, or marched past the bake's reach. */
   const farSunDepthAt = (from: d.v3f, sun: d.v3f) => {
     'use gpu';

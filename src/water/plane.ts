@@ -116,25 +116,33 @@ export function create(fluid: Fluid, maps: Levels) {
    * water, so the window's water and the sea's find their shores alike. The blend takes the land
    * of cells that hold no sea at `least`, so a dry cell under the sea's surface, a pit or a basin,
    * draws no shore toward it. Every read keeps to the level's map, its edge cells standing for
-   * what lies past it.
+   * what lies past it. Unless `grounded` asks for the land, only how far the shore lies is found.
    */
-  const shoreAt = (at: d.v3f, smooth: number, served: number, least: number) => {
+  const shoreAt = (at: d.v3f, smooth: number, served: number, least: number, grounded: boolean) => {
     'use gpu';
     const xz = at.xz;
-    const windowed = fluid.inside(d.vec2i(std.floor(xz)));
+    const column = d.vec2i(std.floor(xz));
+    const windowed = fluid.inside(column);
     const level = std.select(served, 0, windowed);
     const spacing = spacingOf(level);
     const blend = std.max(smooth, smoothedIn(level + 1, levelReach(std.abs(at - cameras.current.$.position))));
     const local = (xz - d.vec2f(where.$.levels[level].xy)) / spacing;
     const cell = d.vec2i(std.floor(local));
     const own = indexOf(level, cell);
-    const shelf = shelfIn(own, at.y);
-    const here = withShelf(own, shelf);
-    // On water in a space over the ground's, water standing lower beside is no more than land
-    const shelved = shelf.y > -1e8;
+    // Over the window its own columns find the shore: the map's cell matters there only for the land
+    // or where the columns about the point reach past the window's edge
+    let here = Held({ wet: false, sea: false, surface: 0, ground: 0 });
+    let shelved = false;
+    if (!windowed || grounded || !(fluid.inside(column - 1) && fluid.inside(column + 1))) {
+      const shelf = shelfIn(own, at.y);
+      here = withShelf(own, shelf);
+      // On water in a space over the ground's, water standing lower beside is no more than land
+      shelved = shelf.y > -1e8;
+    }
     const inside = local - d.vec2f(cell);
     // The floor the window's water at `at` stands on
-    const floor = fluid.spaceAt(d.vec2i(std.floor(xz)), at.y).x;
+    let floor = d.f32(0);
+    if (windowed) floor = fluid.spaceAt(column, at.y).x;
     let nearest = d.f32(2);
     for (let n = 0; n < 9; n++) {
       const offset = d.vec2i(n % 3 - 1, std.intdiv(n, 3) - 1);
@@ -156,12 +164,55 @@ export function create(fluid: Fluid, maps: Levels) {
         nearest = std.min(nearest, std.length(apart));
       }
     }
+    // Unblended, the land is the cell's own ground; unasked, nothing reads it
+    if (!grounded || blend <= 0) return d.vec2f(here.ground, nearest * spacing);
     const corner = d.vec2i(std.floor(local - 0.5));
     const t = local - 0.5 - d.vec2f(corner);
     const near = std.mix(groundOver(indexOf(level, corner), least, at.y), groundOver(indexOf(level, corner + d.vec2i(1, 0)), least, at.y), t.x);
     const far = std.mix(groundOver(indexOf(level, corner + d.vec2i(0, 1)), least, at.y), groundOver(indexOf(level, corner + d.vec2i(1, 1)), least, at.y), t.x);
     const blended = std.mix(near, far, t.y);
     return d.vec2f(std.mix(here.ground, blended, blend), nearest * spacing);
+  };
+
+  /** How far along a ray it meets the sea's plane. */
+  const planeAlong = (ray: ReturnType<typeof cameras.rayOf>) => {
+    'use gpu';
+    const down = -ray.direction.y;
+    return (cameras.current.$.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
+  };
+  /**
+   * How far the land's depth `depth`, `reach` along a ray, may be off along it, and how much the
+   * levels' exact heights take over from it.
+   */
+  const blurOf = (depth: number, reach: number) => {
+    'use gpu';
+    const view = cameras.current.$;
+    // From one step of the depth buffer there, and as far as it may be at the nearest near plane,
+    // which no move of the eye changes
+    const step = std.abs(cameras.distanceOf(view, depth * (1 - 1.2e-7)) - cameras.distanceOf(view, depth));
+    const coarsest = (reach * reach * 1.2e-7) / NEAR;
+    // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
+    // it lies from the levels' exact heights, or its depth and rims would turn with every move or
+    // with the near plane; the depth then only finds land standing well in front of it
+    const exact = std.smoothstep(0.5, 2, coarsest);
+    return d.vec2f(std.mix(0.03 + step * 1.5, coarsest * 5.5, exact), exact);
+  };
+  /**
+   * Whether no water lies in front of the land `reach` along a ray, give or take `blur`: neither
+   * the window's nor a box's, `waved` along it, nor the sea's plane, `meets` along it, nor a far
+   * lake's, `lakeT` along it.
+   */
+  const dryTo = (reach: number, blur: number, waved: number, meets: number, lakeT: number) => {
+    'use gpu';
+    return waved >= reach + blur && (meets <= 0 || meets >= reach + blur) && lakeT >= reach;
+  };
+  /**
+   * Whether a ray that does not fall, which meets no far lake, meets no water before the land as
+   * `meetAt` finds it, without the levels the land was drawn from.
+   */
+  const missesAt = (ray: ReturnType<typeof cameras.rayOf>, depth: number, reach: number, wave: ReturnType<typeof waveOf>) => {
+    'use gpu';
+    return -ray.direction.y <= 1e-4 && dryTo(reach, blurOf(depth, reach).x, wave.distance, planeAlong(ray), d.f32(1e9));
   };
 
   /**
@@ -174,16 +225,10 @@ export function create(fluid: Fluid, maps: Levels) {
     'use gpu';
     const view = cameras.current.$;
     const down = -ray.direction.y;
-    let meets = (view.position.y - LEVEL) / std.select(down, d.f32(1e-5), std.abs(down) < 1e-5);
-    // How far the land's depth may be off along the ray, from one step of the depth buffer there,
-    // and as far as it may be at the nearest near plane, which no move of the eye changes
-    const step = std.abs(cameras.distanceOf(view, depth * (1 - 1.2e-7)) - cameras.distanceOf(view, depth));
-    const coarsest = (reach * reach * 1.2e-7) / NEAR;
-    // Far off, where a step of the depth buffer may span cells, the plane's water takes how deep
-    // it lies from the levels' exact heights, or its depth and rims would turn with every move or
-    // with the near plane; the depth then only finds land standing well in front of it
-    const exact = std.smoothstep(0.5, 2, coarsest);
-    const blur = std.mix(0.03 + step * 1.5, coarsest * 5.5, exact);
+    let meets = planeAlong(ray);
+    const blurred = blurOf(depth, reach);
+    const blur = blurred.x;
+    const exact = blurred.y;
     // A far lake's surface, which reaches into the dry cells beside it over the land its shore draws under it
     let lake = d.f32(-1);
     let lakeT = d.f32(1e9);
@@ -194,7 +239,7 @@ export function create(fluid: Fluid, maps: Levels) {
       if (lake >= 0) lakeT = std.select(d.f32(1e9), (view.position.y - lake) / down, view.position.y > lake);
     }
     // No water lies in front of the land: neither the window's nor a box's, nor the sea's plane or a lake's
-    if (wave.distance >= reach + blur && (meets <= 0 || meets >= reach + blur) && lakeT >= reach) {
+    if (dryTo(reach, blur, wave.distance, meets, lakeT)) {
       return Met({ found: false, distance: 0, blur, exact, flat: LEVEL, shows: d.vec2i(), crossed: 0, plane: false, lake: false, reaching: false });
     }
     // Where the ray meets the sea's plane, which holds beyond the window where either level whose
@@ -309,5 +354,5 @@ export function create(fluid: Fluid, maps: Levels) {
     return Met({ found: distance < reach + blur, distance, blur, exact, flat, shows, crossed, plane: onPlane, lake: onLake, reaching });
   };
 
-  return { shoreAt, meetAt };
+  return { shoreAt, missesAt, meetAt };
 }

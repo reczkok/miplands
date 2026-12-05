@@ -6,6 +6,7 @@ import { within, type FloatTexture, type Rendered, type Source } from '@typegpu/
 import { type CameraBase } from '@typegpu/kit/cameras';
 import { type Depth, type SizeSource } from '@typegpu/kit/targets';
 import { common, d, std, tgpu, type TgpuBindGroup, type TgpuCommandEncoder, type TgpuRoot, type TgpuUniform } from 'typegpu';
+import { PHONE } from '../app/reach.ts';
 
 type Timed = { timestampWrites?: GPURenderPassTimestampWrites };
 
@@ -36,7 +37,7 @@ export const Settings = d.struct({
    */
   spread: d.f32,
   /**
-   * Takes history away by the source's own alpha, the most over the nine source pixels around,
+   * Takes history away by the source's own alpha, the most over the source pixels read around,
    * times this: for a source whose translucent drawings blend their coverage into its alpha over
    * a surface that writes its own, such as moving water. Values above 0.9 count as 0.9.
    */
@@ -125,7 +126,8 @@ export interface Taa extends Rendered, Disposable {
   /** Holds the current clip-space offset used by `jitter`, for custom jitter shaders. */
   readonly offset: TgpuUniform<d.Vec2f>;
   /**
-   * Provides the antialiased image in `rgba16float` for the final pass `source`. It is the
+   * Provides the antialiased image for the final pass `source`, in `rg11b10ufloat` where the
+   * device has `rg11b10ufloat-renderable` and in `rgba16float` elsewhere. It is the
    * history texture written by the last `record`, alternating between two textures, or the source
    * while disabled. Its size is `size`, else the source's, and changes to it replace both
    * textures. Consumer `memo` instances keep a bind group per texture.
@@ -265,6 +267,9 @@ const Gathered = d.struct({
   here: d.vec2f,
   /** How far this frame's jitter moved the picture, in source pixels. */
   shift: d.vec2f,
+  /** Lanczos-2 weights of the three source columns and rows around it, left to right and top to bottom. */
+  across: d.vec3f,
+  down: d.vec3f,
   /** The sum of colours weighted by Lanczos-2, and of the weights. */
   color: d.vec3f,
   weight: d.f32,
@@ -290,12 +295,19 @@ const fromYCoCg = (color: d.v3f) => {
 };
 
 const NEAR = [-1, 0, 1];
+/**
+ * Whether the neighbour `x, y` is read, for colour, its spread and the nearest depth: a phone's
+ * reads a cross, the middle and its four sides, and the rest all nine.
+ */
+const readsAt = tgpu.comptime((x: number, y: number) => !PHONE || x === 0 || y === 0);
+/** How many source pixels `readsAt` reads around each. */
+const READ = PHONE ? 5 : 9;
 
-/** Lanczos-2 at `x` output pixels, from -2 to 2, as a polynomial. */
-const lanczos = (x: number) => {
+/** Lanczos-2 at `x` output pixels, from -2 to 2, as a polynomial, for each of three. */
+const lanczos = (x: d.v3f) => {
   'use gpu';
   const v = x * x;
-  return (-((v - 4) * (v - 4)) * (v - 1) * (1 - 0.354377 * v)) / 16;
+  return (-((v - 4) * (v - 4)) * (v - 1) * (1 - v * 0.354377)) / 16;
 };
 
 /**
@@ -355,11 +367,13 @@ export function create(root: TgpuRoot, options: Options): Taa {
   };
 
   let sharpening = options.sharpen ?? 0;
+  // History holds no alpha and nothing negative, so it takes half the bytes where the device can draw into them
+  const format = root.device.features.has('rg11b10ufloat-renderable') ? 'rg11b10ufloat' : 'rgba16float';
   const screen = targets.create(root, options.size ?? taken, {
-    even: { format: 'rgba16float', sampled: true },
-    odd: { format: 'rgba16float', sampled: true },
+    even: { format, sampled: true },
+    odd: { format, sampled: true },
   });
-  const sharpenedOf = () => targets.create(root, options.size ?? taken, { sharp: { format: 'rgba16float', sampled: true } });
+  const sharpenedOf = () => targets.create(root, options.size ?? taken, { sharp: { format, sampled: true } });
   let sharpened = sharpening > 0 ? sharpenedOf() : undefined;
   const sharpness = root.createUniform(d.f32, sharpening);
   const offsets = offsetsOf(upscaled ? MOST : COUNT);
@@ -425,38 +439,50 @@ export function create(root: TgpuRoot, options: Options): Taa {
     return ray.origin + ray.direction * t;
   };
 
-  const cameraMotion = (pixel: d.v2f, z: number) => {
+  /** How far the camera's move carried `surface`, seen at a source pixel, in UV. */
+  const cameraMotion = (pixel: d.v2f, surface: d.v3f) => {
     'use gpu';
-    return uvOf(clipBefore(surfaceAt(pixel, z))) - ndcOf(pixel) * d.vec2f(0.5, -0.5);
+    return uvOf(clipBefore(surface)) - ndcOf(pixel) * d.vec2f(0.5, -0.5);
   };
 
   // Private, so a resolve without `size` declares none of it
   const gathered = tgpu.privateVar(Gathered);
 
-  /** Starts gathering for the output pixel at `position` and returns the source pixel under it. */
+  /**
+   * Starts gathering for the output pixel at `position` and returns the source pixel under it.
+   * Each source pixel's weight is its column's times its row's, so the nine take six evaluations.
+   */
   const gatherAt = (position: d.v2f) => {
     'use gpu';
     const part = state.$.region;
+    const last = d.vec2i(part) - 1;
     const ratio = d.vec2f(std.textureDimensions(pictures.$.history)) / part;
     const here = position / ratio;
+    const pixel = d.vec2i(here);
+    const shift = offset.$ * d.vec2f(0.5, -0.5) * part;
+    // The source pixels read, clamped at the region's edges as the reads are
+    const columns = d.vec3f(std.clamp(d.vec3i(pixel.x - 1, pixel.x, pixel.x + 1), d.vec3i(), d.vec3i(last.x)));
+    const rows = d.vec3f(std.clamp(d.vec3i(pixel.y - 1, pixel.y, pixel.y + 1), d.vec3i(), d.vec3i(last.y)));
+    // How far each jittered sample lies, in output pixels
+    const across = std.clamp((columns + 0.5 - shift.x - here.x) * ratio.x, d.vec3f(-2), d.vec3f(2));
+    const down = std.clamp((rows + 0.5 - shift.y - here.y) * ratio.y, d.vec3f(-2), d.vec3f(2));
     gathered.$ = Gathered({
       ratio,
       here,
-      shift: offset.$ * d.vec2f(0.5, -0.5) * part,
+      shift,
+      across: lanczos(across),
+      down: lanczos(down),
       color: d.vec3f(),
       weight: 0,
       low: d.vec3f(LARGEST),
       high: d.vec3f(-LARGEST),
     });
-    return d.vec2i(here);
+    return pixel;
   };
 
-  /** Adds a source pixel, weighted by how far its jittered sample lies, in output pixels. */
-  const gather = (at: d.v2i, color: d.v3f) => {
+  /** Adds a source pixel with its weight, its column's times its row's. */
+  const gather = (color: d.v3f, w: number) => {
     'use gpu';
-    const sample = d.vec2f(at) + 0.5 - gathered.$.shift;
-    const apart = std.clamp((sample - gathered.$.here) * gathered.$.ratio, d.vec2f(-2), d.vec2f(2));
-    const w = lanczos(apart.x) * lanczos(apart.y);
     gathered.$.color += color * w;
     gathered.$.weight += w;
     gathered.$.low = std.min(gathered.$.low, color);
@@ -481,19 +507,21 @@ export function create(root: TgpuRoot, options: Options): Taa {
     let quick = d.f32(0);
     for (const y of tgpu.unroll(NEAR)) {
       for (const x of tgpu.unroll(NEAR)) {
-        const at = std.clamp(pixel + d.vec2i(x, y), d.vec2i(), last);
-        const loaded = std.textureLoad(pictures.$.source, at, 0);
-        const color = toYCoCg(loaded.xyz);
-        quick = std.max(quick, loaded.w);
-        if (x === 0 && y === 0) current = d.vec3f(color);
-        sum += color;
-        squares += color * color;
-        if (upscaled) gather(at, color);
-        if (dilated) {
-          const z = std.textureLoad(depthLayout.$.depth, at, 0);
-          if (cameras.reversed.$ ? z > nearest : z < nearest) {
-            nearest = z;
-            nearestAt = d.vec2i(at);
+        if (readsAt(x, y)) {
+          const at = std.clamp(pixel + d.vec2i(x, y), d.vec2i(), last);
+          const loaded = std.textureLoad(pictures.$.source, at, 0);
+          const color = toYCoCg(loaded.xyz);
+          quick = std.max(quick, loaded.w);
+          if (x === 0 && y === 0) current = d.vec3f(color);
+          sum += color;
+          squares += color * color;
+          if (upscaled) gather(color, gathered.$.across[x + 1] * gathered.$.down[y + 1]);
+          if (dilated) {
+            const z = std.textureLoad(depthLayout.$.depth, at, 0);
+            if (cameras.reversed.$ ? z > nearest : z < nearest) {
+              nearest = z;
+              nearestAt = d.vec2i(at);
+            }
           }
         }
       }
@@ -505,15 +533,26 @@ export function create(root: TgpuRoot, options: Options): Taa {
     }
     if (state.$.valid === 0) return d.vec4f(fromYCoCg(current), 1);
 
+    // The nearest surface around, placed once from depth for the camera's motion and the eye's
+    // parallax below, whichever asks first
+    const nearestPixel = d.vec2f(nearestAt) + 0.5;
+    let surface = d.vec3f();
+    let placed = false;
     let travelled = d.vec2f();
     if (moving) {
       travelled = std.textureLoad(movingLayout.$.motion, nearestAt, 0).xy;
       if (!written(travelled)) {
         travelled = d.vec2f();
-        if (reprojected) travelled = cameraMotion(d.vec2f(nearestAt) + 0.5, nearest);
+        if (reprojected) {
+          surface = surfaceAt(nearestPixel, nearest);
+          placed = true;
+          travelled = cameraMotion(nearestPixel, surface);
+        }
       }
     } else if (reprojected) {
-      travelled = cameraMotion(d.vec2f(nearestAt) + 0.5, nearest);
+      surface = surfaceAt(nearestPixel, nearest);
+      placed = true;
+      travelled = cameraMotion(nearestPixel, surface);
     }
     let before = position.xy + travelled * part;
     let outside = before.x < 0 || before.y < 0 || before.x > part.x || before.y > part.y;
@@ -524,9 +563,9 @@ export function create(root: TgpuRoot, options: Options): Taa {
     }
     if (outside) return d.vec4f(fromYCoCg(current), 1);
 
-    const mean = sum / 9;
+    const mean = sum / READ;
     let extent = std.max(
-      std.sqrt(std.max(squares / 9 - mean * mean, d.vec3f())) * settings.$.spread,
+      std.sqrt(std.max(squares / READ - mean * mean, d.vec3f())) * settings.$.spread,
       d.vec3f(0.0001),
     );
     // History between source pixels holds detail that no one frame shows, gathered over many
@@ -541,12 +580,15 @@ export function create(root: TgpuRoot, options: Options): Taa {
         // Under an orthographic camera the eye's move shifts everything alike
         const m = cameras.current.$.viewProjection;
         const w = d.vec3f(m.columns[0].w, m.columns[1].w, m.columns[2].w);
-        if (std.dot(w, w) > 0) {
-          const eye = cameras.current.$.position;
-          const distance = std.length(surfaceAt(d.vec2f(nearestAt) + 0.5, nearest) - eye);
+        const eye = cameras.current.$.position;
+        const moved = std.length(eye - eyeBefore());
+        // A still eye shifts nothing against anything
+        if (std.dot(w, w) > 0 && moved > 0) {
+          if (!placed) surface = surfaceAt(nearestPixel, nearest);
+          const distance = std.length(surface - eye);
           // The eye's move as seen from the nearest surface around, in source pixels
           const focal = cameras.lensOf(cameras.current.$).y * part.y * 0.5;
-          held = 1 - std.saturate((std.length(eye - eyeBefore()) / distance) * focal);
+          held = 1 - std.saturate((moved / distance) * focal);
         }
       }
       extent *= std.mix(1, ratio, held);
@@ -575,7 +617,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
     .createRenderPipeline({
       vertex: common.fullScreenTriangle,
       fragment,
-      targets: { format: 'rgba16float' },
+      targets: { format },
     })
     .$name('taa');
 
@@ -606,7 +648,7 @@ export function create(root: TgpuRoot, options: Options): Taa {
         const lifted = c + (c * 4 - n - s - w - e) * (sharpness.$ * 0.25);
         return d.vec4f(untoned(std.clamp(lifted, low, high)), 1);
       }),
-      targets: { format: 'rgba16float' },
+      targets: { format },
     })
     .$name('taa sharpen');
   const sharpGroup = memo((resolved: FloatTexture) => {

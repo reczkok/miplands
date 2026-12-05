@@ -10,8 +10,6 @@ import { BASE, HANDLES, KEPT_UNDER_CROWN, LEVEL_CELLS, LEVELS, MAP_CELLS, MAP_TI
 import type { Levels } from './levels.ts';
 import { shapedColumn } from './shaping.ts';
 
-const TILED_REFILL = tgpu.slot(false);
-
 /** What the levels' maps read: the terrain's uniform, where the levels lie, the burns, the recipes' trees and the water's pools. */
 export interface MapsInputs {
   readonly where: TgpuUniform<typeof Where>;
@@ -73,10 +71,14 @@ export function create(root: TgpuRoot, { where, levels, burns, recipes, pool }: 
   const tiles = root.createBuffer(d.arrayOf(d.vec4u, tileWords.length / 4)).$usage('uniform');
   const tileBuffer = root.unwrap(tiles);
   const tileList = tiles.as('uniform');
-  /** The sparse dispatch packs its workgroups along X. Each entry names a tile in the maps. */
-  const refillAt = (thread: d.v3u) => {
+  /**
+   * The column a fill's or shape's thread takes. A whole dispatch covers every level's map, its
+   * workgroups `MAP_TILES` down; the sparse one packs its workgroups along x, one row of them, each
+   * the tile the tile list names. One kernel takes both, so neither compiles twice.
+   */
+  const refillAt = (thread: d.v3u, workgroups: d.v3u) => {
     'use gpu';
-    if (!TILED_REFILL.$) return d.vec3u(thread);
+    if (workgroups.y !== 1) return d.vec3u(thread);
     const group = std.intdiv(thread.x, MAP_TILE);
     const tile = tileList.$[std.intdiv(group, 4)][group % 4];
     const x = (tile % MAP_TILES) * MAP_TILE + thread.x % MAP_TILE;
@@ -104,13 +106,13 @@ export function create(root: TgpuRoot, { where, levels, burns, recipes, pool }: 
     return std.clamp(d.vec2i(column) + side, d.vec2i(), d.vec2i(SPAN - 1));
   };
 
-  const fillMap = {
+  const fillMaps = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [MAP_TILE, MAP_TILE],
-      in: { thread: d.builtin.globalInvocationId },
-    })(({ thread }) => {
+      in: { thread: d.builtin.globalInvocationId, workgroups: d.builtin.numWorkgroups },
+    })(({ thread, workgroups }) => {
       'use gpu';
-      const id = refillAt(thread);
+      const id = refillAt(thread, workgroups);
       if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
       // A kept column beside one that fills lies in the scratch too, as generated, so shaping
       // reads every neighbour without the edits, as a whole fill does
@@ -152,22 +154,20 @@ export function create(root: TgpuRoot, { where, levels, burns, recipes, pool }: 
       map.$[WATERS + (id.z * SPAN + id.y) * SPAN + id.x] = stillWord(top, d.f32(heightOf(filled.column)));
       if (id.z === 0) still.$[id.y * SPAN + id.x] = top;
     }),
-  };
-  const fillMaps = root.createComputePipeline(fillMap);
-  const fillTiles = root.with(TILED_REFILL, true).createComputePipeline(fillMap);
+  });
 
   /**
    * Lays snow over the heights and bares grass and snow to rock on a column that drops steeply to
    * a neighbour, so cliffs show stone, and high slopes lie in scree; then finishes each cell's look
    * from its neighbours.
    */
-  const shapeMap = {
+  const shape = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [MAP_TILE, MAP_TILE],
-      in: { thread: d.builtin.globalInvocationId },
-    })(({ thread }) => {
+      in: { thread: d.builtin.globalInvocationId, workgroups: d.builtin.numWorkgroups },
+    })(({ thread, workgroups }) => {
       'use gpu';
-      const id = refillAt(thread);
+      const id = refillAt(thread, workgroups);
       if (id.x >= SPAN || id.y >= SPAN || id.z >= LEVELS) return;
       if (!fills(id.z, id.xy)) return;
       const at = (id.z * SPAN + id.y) * SPAN + id.x;
@@ -198,9 +198,7 @@ export function create(root: TgpuRoot, { where, levels, burns, recipes, pool }: 
       look.$[at] = packLook(lookOf(first, kind, top, around, d.f32(spacing)));
       if (id.z === 0) still.$[BASE + at] = shaped;
     }),
-  };
-  const shape = root.createComputePipeline(shapeMap);
-  const shapeTiles = root.with(TILED_REFILL, true).createComputePipeline(shapeMap);
+  });
 
   /**
    * For each level, how far its cells move along x and y as it scrolls, and in z whether it does,
@@ -283,9 +281,7 @@ export function create(root: TgpuRoot, { where, levels, burns, recipes, pool }: 
     uneditedAt,
     landAt,
     fillMaps,
-    fillTiles,
     shape,
-    shapeTiles,
     release,
 
     /**
@@ -330,8 +326,8 @@ export function create(root: TgpuRoot, { where, levels, burns, recipes, pool }: 
     fill(pass: TgpuComputePass, moved: number, sparse: boolean) {
       const count = sparse ? uploadTiles(moved) : 0;
       if (count) {
-        fillTiles.with(pass).dispatchWorkgroups(count);
-        shapeTiles.with(pass).dispatchWorkgroups(count);
+        fillMaps.with(pass).dispatchWorkgroups(count);
+        shape.with(pass).dispatchWorkgroups(count);
       } else {
         fillMaps.with(pass).dispatchWorkgroups(MAP_TILES, MAP_TILES, LEVELS);
         shape.with(pass).dispatchWorkgroups(MAP_TILES, MAP_TILES, LEVELS);

@@ -265,7 +265,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
 
   let now = 0;
   let burst: { origin: readonly number[]; scale: number; at: number } | undefined;
-  /** Whether the drawing has culled every cube since the last mushroom went. */
+  /** Whether every description's list has been emptied since the last mushroom went. */
   let empty = false;
 
   return {
@@ -290,10 +290,9 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const alive = heavy.ready && burst !== undefined && t >= 0 && t <= lastsOf(burst.scale);
       if (!alive) {
         if (empty) return;
+        // Every description's list, shown this frame or not, so the latch never keeps old cubes
         root.unwrap(frame.encoder).clearBuffer(root.unwrap(listed));
-        const pass = frame.encoder.beginComputePass();
-        cubes.cull(pass);
-        pass.end();
+        cubes.clear(frame.encoder);
         empty = true;
         return;
       }
@@ -326,6 +325,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
         whiten: smoothstep(WHITENS[0], WHITENS[1], slow),
       });
       root.unwrap(frame.encoder).clearBuffer(root.unwrap(counted));
+      cubes.clear(frame.encoder);
       const heaping = frame.encoder.beginComputePass();
       fill.with(heaping).dispatchWorkgroups(N / 4, LAYERS / 4, N / 4);
       gather.with(heaping).dispatchWorkgroups(N / 4, LAYERS / 4, N / 4);

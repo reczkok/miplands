@@ -15,9 +15,11 @@ export const BED_DEFERRED = 1;
 export const BED_PUBLISHED = 2;
 /**
  * What a departing tile's slot confirms to the CPU, as the hand kernel packs it: whether it held
- * water, whether its records were discarded, and from `pages` up, the pages its records kept.
+ * water and whether its records were discarded, a bit each, and from `DEPARTED_PAGES_SHIFT` up,
+ * the pages its records kept.
  */
-export const DEPARTED = { wet: 1, discarded: 2, pages: 2 } as const;
+export const DEPARTED = { wet: 1, discarded: 2 } as const;
+export const DEPARTED_PAGES_SHIFT = 2;
 
 export const COLUMNS = SIDE * SIDE;
 export const PAGE_SHIFT = 9;

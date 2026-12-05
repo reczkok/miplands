@@ -2,8 +2,8 @@ import { randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';
 import { Kind, SEA, turfy } from '../cells.ts';
 import * as perlin from '../perlin.ts';
-import { countryOf } from './countries.ts';
-import { Ground, groundAt } from './geography.ts';
+import { countryOf, lowlandOf } from './countries.ts';
+import { Ground } from './geography.ts';
 import { birchCrown, firRadius, GROVE, GROVE_SHIFT } from './groves.ts';
 import { ALPINE, SEED, warped } from './relief.ts';
 import { standsAt } from './stands.ts';
@@ -222,16 +222,22 @@ const laneOf = (square: d.v2i) => {
   const angle = randf.sample() * Math.PI * 2;
   return std.select(d.vec2f(), d.vec2f(std.cos(angle), std.sin(angle)), opens);
 };
-/** Which of the four ways along the axes, as `WAYS` in the recipes order them, the land falls fastest from the column `trunk`: the way a palm leans. */
+/**
+ * Which of the four ways along the axes, as `WAYS` in the recipes order them, the lowland falls
+ * fastest from the column `trunk`: the way a palm leans. Palms grow only on warm shores a few cells
+ * over the sea, where the land is the lowland's shore, so its height alone serves, without the
+ * ranges, relief and landmarks the whole ground puts over it.
+ */
 export const downhillOf = (trunk: d.v2i) => {
   'use gpu';
-  const at = d.vec2f(trunk) + 0.5;
-  // Four samples from one call of the ground: compilers inline each call
+  const at = d.vec2f(trunk) + 0.5 + SEED;
+  // Four samples from one call of the lowland: compilers inline each call
   let way = d.u32(0);
   let lowest = d.f32(0);
   for (let k = d.u32(0); k < 4; k++) {
     const along = std.select(d.f32(3), d.f32(-3), k >= 2);
-    const height = groundAt(at + std.select(d.vec2f(along, 0), d.vec2f(0, along), (k & 1) === 1), 1).height;
+    const q = warped(at + std.select(d.vec2f(along, 0), d.vec2f(0, along), (k & 1) === 1));
+    const height = lowlandOf(q, countryOf(q)).x;
     if (k === 0 || height < lowest) {
       way = k;
       lowest = height;

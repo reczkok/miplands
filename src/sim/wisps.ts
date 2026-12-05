@@ -59,7 +59,7 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
   const { position, scale, rotation, glow } = set.fields;
   const coreSpin = quat.create();
   const ringSpin = quat.create();
-  const keys = new Array<string>(SHOWN);
+  const keys = Array.from({ length: SHOWN }, () => '');
   let lastX = NaN;
   let lastZ = NaN;
   /**

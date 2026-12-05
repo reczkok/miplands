@@ -12,7 +12,7 @@ import { faceNear, generated, height, landOf, POOL, spaceOf, worldBlocks } from 
 import { laidFaces, sheetFaces } from './ghostref.ts';
 
 /**
- * The ghost the GPU builds from a plan against the one rc 937a1d6 laid on the CPU, as sets of
+ * The ghost the GPU builds from a plan against the CPU's, frozen in `ghostref.ts`, as sets of
  * faces, for every ghosted brush both ways at fixed spots of the brushes' test world: in the
  * volume, by walls, a grown tree and the player, under a deck, over a pool and past the volume on
  * the maps; and for a frame's sequence of ticks on the land a stroke already changed.

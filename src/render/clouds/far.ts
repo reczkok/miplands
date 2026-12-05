@@ -93,18 +93,20 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: r
       const z = farHeldAt(d.i32(id.y), at.coarse.y);
       if (at.all === 0 && x === farHeldAt(d.i32(id.x), at.coarseWas.x) && z === farHeldAt(d.i32(id.y), at.coarseWas.y)) return;
       const low = d.vec2f(d.f32(x), d.f32(z)) * 2;
-      const a = runOf(columnAt(low));
-      const b = runOf(columnAt(low + d.vec2f(1, 0)));
-      const c = runOf(columnAt(low + d.vec2f(0, 1)));
-      const e = runOf(columnAt(low + d.vec2f(1, 1)));
-      const held = d.vec4f(d.f32(a !== 0), d.f32(b !== 0), d.f32(c !== 0), d.f32(e !== 0));
-      const count = std.dot(held, d.vec4f(1));
-      let run = d.u32(0);
-      if (count >= 2) {
-        const floor = std.dot(held, d.vec4f(floorOf(a), floorOf(b), floorOf(c), floorOf(e))) / count;
-        const top = std.dot(held, d.vec4f(topOf(a), topOf(b), topOf(c), topOf(e))) / count;
-        run = d.u32(std.round(floor * 8)) | (d.u32(std.round(top * 8)) << 8);
+      // A loop rather than four calls, so the column's shape is inlined once
+      let count = d.f32(0);
+      let floors = d.f32(0);
+      let tops = d.f32(0);
+      for (let n = 0; n < 4; n++) {
+        const under = runOf(columnAt(low + d.vec2f(d.f32(n & 1), d.f32(n >> 1))));
+        if (under !== 0) {
+          count += 1;
+          floors += floorOf(under);
+          tops += topOf(under);
+        }
       }
+      let run = d.u32(0);
+      if (count >= 2) run = d.u32(std.round((floors / count) * 8)) | (d.u32(std.round((tops / count) * 8)) << 8);
       std.textureStore(coarseRunsOut.$, id.xy, d.vec4u(run, 0, 0, 0));
     }),
   });
@@ -159,16 +161,34 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: r
     const e = heldIn(around.y, layer);
     return std.mix(std.mix(a, b, blend.x), std.mix(c, e, blend.x), blend.y);
   };
-  const fineAt = runsDensityOf(fineRunsAround, CUBE);
-  const coarseAt = runsDensityOf(coarseRunsAround, 2 * CUBE);
-  /** The far levels' density at a point: the fine level's, giving way to the coarse one's as the fine columns grow into it. */
-  const densityAt = (at: d.v3f) => {
+  /**
+   * A far level's cloud at a point's height in the four columns round it, unblended, from 0 to 4:
+   * about what four samples of the density beside the point find, from one gather.
+   */
+  const runsFillOf = (runsAround: (corner: d.v2f) => d.v4u, wide: number) => (at: d.v3f) => {
     'use gpu';
-    const coarse = std.smoothstep(MORPH[0], MORPH[1] - 4 * CUBE, std.distance(at.xz, field.$.eye.xz));
-    if (coarse <= 0) return fineAt(at);
-    if (coarse >= 1) return coarseAt(at);
-    return std.mix(fineAt(at), coarseAt(at), coarse);
+    const layer = (at.y - BASE_Y) / CUBE;
+    if (layer < 0 || layer > LAYERS) return d.f32(0);
+    const around = runsAround((std.floor(at.xz / wide - 0.5) + 1) / FAR_N);
+    return heldIn(around.x, layer) + heldIn(around.y, layer) + heldIn(around.z, layer) + heldIn(around.w, layer);
   };
+  /** How far a point lies into the band where the fine level's columns grow into the coarse level's, from 0 to 1. */
+  const coarseShare = (at: d.v3f) => {
+    'use gpu';
+    return std.smoothstep(MORPH[0], MORPH[1] - 4 * CUBE, std.distance(at.xz, field.$.eye.xz));
+  };
+  /** A sample of the fine level's and of the coarse level's, blended as the fine columns grow into the coarse ones. */
+  const levelsOf = (fine: (at: d.v3f) => number, coarse: (at: d.v3f) => number) => (at: d.v3f) => {
+    'use gpu';
+    const share = coarseShare(at);
+    if (share <= 0) return fine(at);
+    if (share >= 1) return coarse(at);
+    return std.mix(fine(at), coarse(at), share);
+  };
+  /** The far levels' density at a point: the fine level's, giving way to the coarse one's as the fine columns grow into it. */
+  const densityAt = levelsOf(runsDensityOf(fineRunsAround, CUBE), runsDensityOf(coarseRunsAround, 2 * CUBE));
+  /** The far levels' cloud at a point's height in the columns round it, as `runsFillOf` finds it, blended as `densityAt` is. */
+  const fillAt = levelsOf(runsFillOf(fineRunsAround, CUBE), runsFillOf(coarseRunsAround, 2 * CUBE));
 
   /** A listed column from its texel in a level's window. */
   const columnOf = (packed: number, low: d.v2i) => {
@@ -209,41 +229,67 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: r
     });
   };
 
+  /** The fine level's listed columns, drawn past `NEAR_LEVEL` until the coarse column each grows into takes over. */
+  const finePlace = (cell: number) => {
+    'use gpu';
+    const column = fineColumnOf(cell);
+    return columnBox(column, morphedRun(column), d.f32(CUBE));
+  };
+  const fineVisible = (cell: number) => {
+    'use gpu';
+    if (cell >= listIn.$[0]) return false;
+    const column = fineColumnOf(cell);
+    const eye = field.$.eye.xz;
+    if (std.distance((d.vec2f(column) + 0.5) * CUBE, eye) < NEAR_LEVEL) return false;
+    const middle = (d.vec2f(d.f32(column.x >> 1), d.f32(column.y >> 1)) + 0.5) * (2 * CUBE);
+    if (std.distance(middle, eye) >= MORPH[1]) return false;
+    const run = morphedRun(column);
+    return run.y - run.x > 1e-3;
+  };
+  /** The coarse level's listed columns, out to its edge. */
+  const coarsePlace = (cell: number) => {
+    'use gpu';
+    const column = coarseColumnOf(cell);
+    const run = coarseRunAt(column.x, column.y);
+    return columnBox(column, d.vec2f(floorOf(run), topOf(run)), d.f32(2 * CUBE));
+  };
+  const coarseVisible = (cell: number) => {
+    'use gpu';
+    if (cell >= listIn.$[1]) return false;
+    const column = coarseColumnOf(cell);
+    const off = (d.vec2f(column) + 0.5) * (2 * CUBE) - field.$.eye.xz;
+    return std.length(off) >= MORPH[1] && std.max(std.abs(off.x), std.abs(off.y)) <= FAR_EDGE;
+  };
+
   return {
     densityAt,
-    /** The fine level's listed columns, drawn past `NEAR_LEVEL` until the coarse column each grows into takes over. */
-    fine: {
+    fillAt,
+    /**
+     * Both levels' listed columns as one list, for one drawing: the fine level's `most[0]` entries,
+     * then the coarse level's.
+     */
+    columns: {
       place: (cell: number) => {
         'use gpu';
-        const column = fineColumnOf(cell);
-        return columnBox(column, morphedRun(column), d.f32(CUBE));
+        if (cell < most[0]) return finePlace(cell);
+        return coarsePlace(cell - most[0]);
       },
       visible: (cell: number) => {
         'use gpu';
-        if (cell >= listIn.$[0]) return false;
-        const column = fineColumnOf(cell);
-        const eye = field.$.eye.xz;
-        if (std.distance((d.vec2f(column) + 0.5) * CUBE, eye) < NEAR_LEVEL) return false;
-        const middle = (d.vec2f(d.f32(column.x >> 1), d.f32(column.y >> 1)) + 0.5) * (2 * CUBE);
-        if (std.distance(middle, eye) >= MORPH[1]) return false;
-        const run = morphedRun(column);
-        return run.y - run.x > 1e-3;
+        if (cell < most[0]) return fineVisible(cell);
+        return coarseVisible(cell - most[0]);
       },
-    },
-    /** The coarse level's listed columns, out to its edge. */
-    coarse: {
-      place: (cell: number) => {
-        'use gpu';
-        const column = coarseColumnOf(cell);
-        const run = coarseRunAt(column.x, column.y);
-        return columnBox(column, d.vec2f(floorOf(run), topOf(run)), d.f32(2 * CUBE));
-      },
-      visible: (cell: number) => {
-        'use gpu';
-        if (cell >= listIn.$[1]) return false;
-        const column = coarseColumnOf(cell);
-        const off = (d.vec2f(column) + 0.5) * (2 * CUBE) - field.$.eye.xz;
-        return std.length(off) >= MORPH[1] && std.max(std.abs(off.x), std.abs(off.y)) <= FAR_EDGE;
+      /** The fine level's columns held, then the coarse level's. */
+      held: {
+        count: () => {
+          'use gpu';
+          return std.min(listIn.$[0], most[0]) + std.min(listIn.$[1], most[1]);
+        },
+        entry: (lane: number) => {
+          'use gpu';
+          const fine = std.min(listIn.$[0], most[0]);
+          return std.select(lane + most[0] - fine, lane, lane < fine);
+        },
       },
     },
     /** How many columns the fine and the coarse level list, as last read back. */

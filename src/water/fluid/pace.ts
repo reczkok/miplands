@@ -1,6 +1,6 @@
 import { clock } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
-import { WATER } from '../../app/reach.ts';
+import { PHONE, WATER } from '../../app/reach.ts';
 import { LEVEL } from '../../world/cells.ts';
 import { BANKED } from '../lakes.ts';
 import { keepsOf, PULL, STEP } from './schema.ts';
@@ -13,13 +13,19 @@ import { keepsOf, PULL, STEP } from './schema.ts';
 const Pace = d.struct({ step: d.f32, share: d.f32, alpha: d.f32, lake: d.f32 });
 
 /**
+ * The most steps a frame catches up on, in 60ths of a second: a phone gives up sooner, so a slow
+ * frame's steps cannot make the next slower still.
+ */
+const CATCHES_UP = PHONE ? 2 : 3;
+
+/**
  * How many steps the water takes in each 60th of a second, and the clock that runs them, which
- * gives a slow frame as many seconds of steps as 60 a second would; with what the kernels read of
- * it to keep a second of water the same at every setting.
+ * gives a slow frame as many seconds of steps as 60 a second would, up to `CATCHES_UP`; with what
+ * the kernels read of it to keep a second of water the same at every setting.
  */
 export function create(root: TgpuRoot) {
   let steps: number = WATER;
-  let sim = clock.fixedStep({ step: STEP / steps, maxSteps: 3 * steps });
+  let sim = clock.fixedStep({ step: STEP / steps, maxSteps: CATCHES_UP * steps });
   const pace = { step: sim.step, share: 1 / steps, alpha: 0, lake: LEVEL };
   const paced = root.createUniform(Pace, pace);
   /** The water's time in seconds, which a lake's fronts are timed by. */
@@ -69,7 +75,7 @@ export function create(root: TgpuRoot) {
     set steps(value: number) {
       if (value === steps) return;
       steps = value;
-      sim = clock.fixedStep({ step: STEP / steps, maxSteps: 3 * steps });
+      sim = clock.fixedStep({ step: STEP / steps, maxSteps: CATCHES_UP * steps });
       pace.step = sim.step;
       pace.share = 1 / steps;
     },

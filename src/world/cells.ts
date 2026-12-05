@@ -35,7 +35,7 @@ export const Kind = {
   ash: 13,
   /** The banded red rock of mesas and canyon walls. */
   clay: 14,
-  /** The black glass lava sets to where water quenches it. */
+  /** A black volcanic glass: a reserved palette slot that no generator or tool places. */
   glass: 15,
   /** The rough dark rock lava cools into. */
   basalt: 16,

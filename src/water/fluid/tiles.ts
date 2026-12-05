@@ -5,8 +5,8 @@ import { MARGIN } from '../../terrain/terrain.ts';
 import { create as createLake, find as findLake, type Lake } from '../lakes.ts';
 import { AWAKE, WINDOW_TILES } from '../pools.ts';
 import {
-  ACTIVITY, AROUND, Awake, DIFFERS, EDITED, FACE, FACE_SHIFT, faceKind, FLOWING, HAND, LEVELLED, LEVELLED_TOP, LISTING, MILLIONTHS, Ring,
-  RING_WAKES, RUSHING, SHUT, SPACED, STIRRED, tileFace, Tiles, TILES, WATERED, WET,
+  ACTIVITY, AROUND, Awake, CHANGED, DIFFERS, EDITED, FACE, FACE_SHIFT, faceKind, FLOWING, HAND, LAYS_AT, LEVELLED, LEVELLED_TOP, LISTING,
+  MILLIONTHS, Ring, RING_WAKES, RUSHING, SHUT, SPACED, STIRRED, tileFace, Tiles, TILES, WATERED, WET,
 } from './schema.ts';
 import type { Pace } from './pace.ts';
 import { spanOf, sourcedTiles, type Running } from './pours.ts';
@@ -15,10 +15,9 @@ import type { State } from './state.ts';
 
 /** How far apart a tile's wet surfaces may stand for its water to settle at one level. */
 const FLAT = 0.05;
-/** An awake tile's words are laid again once its depths moved this much since they last were; one that moved less keeps quiet. */
-const LAYS_AT = 0.02;
-/** Quiet packets in a row that put an awake tile to sleep, and the seconds between packets. */
+/** Quiet packets in a row that put an awake tile to sleep, packets between laying a moving window tile, and the seconds between packets. */
 const SLEEPS = 10;
+const WINDOW_LAYS = 10;
 const PACKET = 0.1;
 
 type Packet = { generations: ReturnType<State['terrain']['water']['leases']['packetGenerations']>; moves: number; frame: number };
@@ -40,7 +39,11 @@ export interface Plan {
  * The tiles' residency on the CPU: which tiles the window holds and writes to their slots, which
  * past it wake and sleep, the lakes whose reservoirs own tiles, and the tables the GPU's tiles read.
  */
-export function create(state: State, residency: Residency, pace: Pace) {
+/**
+ * `awakens` tells whether tiles past the window may wake: until it does, as while the awake
+ * entries are all taken, a wake waits with its faces closed, and the waiting tiles wake once it does.
+ */
+export function create(state: State, residency: Residency, pace: Pace, awakens: () => boolean) {
   const { root, terrain, tiled, far, ringed, activities, shelfDraws } = state;
   const { storing, handing, handGenerations } = residency;
   const { leases, live, pageLedger } = terrain.water;
@@ -85,7 +88,11 @@ export function create(state: State, residency: Residency, pace: Pace) {
   const handedGenerations = Array.from({ length: WINDOW_TILES / 4 }, () => d.vec4u());
   const footprint = new Set<number>();
   const preceding = new Set<number>();
-  const moving = new Set<number>();
+  /** The window's tiles whose water ran fast at the last packet and at the one before, and those kept stirring. */
+  let moving = new Set<number>();
+  let rushed = new Set<number>();
+  const stirring = new Set<number>();
+  let windowPackets = 0;
   let windowCap = false;
   let capacityDirty = true;
   let previousFree = -1;
@@ -155,7 +162,7 @@ export function create(state: State, residency: Residency, pace: Pace) {
   };
   /** Wakes the waiting tiles into the free entries, nearest the eye first. */
   const serve = () => {
-    if (!corner || !queue.size) return;
+    if (!corner || !queue.size || !awakens()) return;
     const [cx, cz] = [corner[0] + TILES / 2, corner[1] + TILES / 2];
     while (leases.freeIndex() >= 0) {
       let [nearest, near] = [-1, Infinity];
@@ -183,6 +190,10 @@ export function create(state: State, residency: Residency, pace: Pace) {
     if (had) {
       had.quiet = 0;
       return had.index;
+    }
+    if (!awakens()) {
+      queue.add(key);
+      return -1;
     }
     if (!leases.at(key) && leases.free <= WINDOW_TILES) {
       if (!queue.has(key)) stats.refused++;
@@ -213,8 +224,12 @@ export function create(state: State, residency: Residency, pace: Pace) {
     leases.transition(row.key, { kind: window ? 'window' : 'sleep' });
     farChanged = true;
   };
-  /** Gives the tile at `bx, bz` in the window a slot of its own water, written at this frame's store. */
-  const claimFor = (bx: number, bz: number) => {
+  /**
+   * Gives the tile at `bx, bz` in the window a slot of its own water, written at this frame's store
+   * when it is new to the tile, not yet filled, or `write` asks: a kept slot whose water stands as
+   * written is left alone, so still water lays no levels.
+   */
+  const claimFor = (bx: number, bz: number, write = true) => {
     if (!inWindow(bx, bz)) return;
     const key = tileKey(bx, bz);
     const had = terrain.claimedOf(bx, bz);
@@ -228,7 +243,7 @@ export function create(state: State, residency: Residency, pace: Pace) {
       capacityDirty = true;
     }
     if (leases.at(key)?.state !== 'window') leases.transition(key, { kind: 'window' });
-    writes.add(key);
+    if (write || had < 0 || !leases.at(key)?.filled) writes.add(key);
   };
   /** What lies past a tile's side, as `Awake.sides` gives it, and the slot of its water where it is not awake and has one. */
   const readPast = (bx: number, bz: number) => {
@@ -378,23 +393,33 @@ export function create(state: State, residency: Residency, pace: Pace) {
       }
     }
     if (!corner || packet.moves !== moves) return;
+    const ran = rushed;
+    rushed = moving;
+    moving = ran;
     moving.clear();
+    stirring.clear();
     // The window's tiles off their rest take slots, and those beside them that hold water; a
     // tile with a slot at rest, with none beside it off its rest, for `SLEEPS` packets gives it back
     const windowed = (from: number, n: number) => (act[from + (n >>> 5)]! >>> (n & 31)) & 1;
-    const stirring = new Set<number>();
+    // The window draws its own water, so moving window tiles only lay over the far maps every
+    // `WINDOW_LAYS` packets, and once more as they stop running or fall calm
+    const flushWindow = ++windowPackets >= WINDOW_LAYS;
+    if (flushWindow) windowPackets = 0;
+    const strays = (key: number, n: number) => (flushWindow && windowed(CHANGED, n) !== 0) || (rushed.has(key) && windowed(RUSHING, n) === 0);
     for (let n = 0; n < TILES * TILES; n++) {
       const [tx, tz] = [corner[0] + (n % TILES), corner[1] + Math.floor(n / TILES)];
       const key = tileKey(tx, tz);
       if (windowed(RUSHING, n)) moving.add(key);
       if (!windowed(STIRRED, n)) continue;
       stirring.add(key);
-      claimFor(tx, tz);
+      claimFor(tx, tz, strays(key, n));
       for (const [dx, dz] of SIDE_OFFSETS) {
         const [mx, mz] = [(n % TILES) + dx, Math.floor(n / TILES) + dz];
         if (mx < 0 || mz < 0 || mx >= TILES || mz >= TILES) continue;
-        stirring.add(tileKey(tx + dx, tz + dz));
-        if (windowed(WATERED, mz * TILES + mx)) claimFor(tx + dx, tz + dz);
+        const m = mz * TILES + mx;
+        const beside = tileKey(tx + dx, tz + dz);
+        stirring.add(beside);
+        if (windowed(WATERED, m)) claimFor(tx + dx, tz + dz, strays(beside, m));
       }
     }
     for (let n = 0; n < TILES * TILES; n++) {
@@ -722,6 +747,8 @@ export function create(state: State, residency: Residency, pace: Pace) {
       }
       for (const key of terrain.edited) {
         const [bx, bz] = placeOf(key);
+        // An edited tile of the window with a slot writes its water there again
+        if (live.has(key) && terrain.claimedOf(bx, bz) >= 0) writes.add(key);
         for (let n = 0; n < 9; n++) {
           const [tx, tz] = [bx + (n % 3) - 1, bz + Math.floor(n / 3) - 1];
           const row = leases.awakeAt(tileKey(tx, tz));

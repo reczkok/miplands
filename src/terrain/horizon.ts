@@ -1,5 +1,6 @@
 import { type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
+import { PHONE } from '../app/reach.ts';
 import { CEILING } from '../world/cells.ts';
 import { heightOf, surfaceOf, wetOf } from '../world/land.ts';
 import { bottomOf, topOf } from '../world/runs.ts';
@@ -19,10 +20,11 @@ const STEPS = 450;
 /**
  * The next level in turn traces again after this many frames, or for each time the sun moves
  * this far as a unit direction, as far as it moves over those frames at the day's own pace and
- * 60 frames a second: however fast the day runs, a level's shadows lag the sun by no more.
+ * 60 frames a second: however fast the day runs, a level's shadows lag the sun by no more. A phone
+ * traces half as often.
  */
-const EVERY = 4;
-const TRAVEL = 5.6e-4;
+const EVERY = PHONE ? 8 : 4;
+const TRAVEL = PHONE ? 1.1e-3 : 5.6e-4;
 /** The sun's disc is this wide, in radians: a shadow's edge softens with its caster's distance. */
 const DISC = 0.0093;
 /**
@@ -265,42 +267,48 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
   };
 
   /**
-   * The share of sunlight past the land in one level, read between its four nearest columns: from
-   * every caster, then from those past the cascades' reach alone. The land shades what lies under
-   * its shade, a floating stretch's band what lies within it when `banded`, and a column's own
-   * floating stretches what lies under them where the sun's ray climbs into them.
+   * The share of sunlight past the land that the column at `at` of a level `spacing` cells wide
+   * lets reach a point, from every caster, then from those past the cascades' reach alone. The land
+   * shades what lies under its shade, a floating stretch's band what lies within it when `banded`,
+   * and a column's own floating stretches what lies under them where the sun's ray climbs into them.
    */
+  const litBy = (at: number, position: d.v3f, spacing: number, banded: boolean) => {
+    'use gpu';
+    const climb = std.max(aim.$.climb, 0.004);
+    const height = position.y + spacing * 0.5;
+    const tops = read.$[at].tops;
+    const distance = d.vec2f(read.$[at].all, read.$[at].far);
+    // A level's own step and the sun's disc soften the edge of a far caster's shadow
+    const soft = distance * DISC + spacing * 0.5;
+    const above = height - (d.vec2f(d.f32(tops & (HELD - 1)), d.f32(tops >>> 16)) / PARTS - distance * climb);
+    let share = std.smoothstep(std.neg(soft), soft, above);
+    if ((tops & HELD) !== 0) {
+      // Casters that shade one point take the darker of their shares, as one shadow
+      if (banded) {
+        share.x = std.min(share.x, 1 - coverOf(read.$[at].allBand, read.$[at].allAt, height, climb, spacing));
+        share.y = std.min(share.y, 1 - coverOf(read.$[at].farBand, read.$[at].farAt, height, climb, spacing));
+      }
+      // Under the column's own floating stretches, the slice the point lies in says whether its sun ray meets them
+      const roof = read.$[at].roof;
+      const highest = d.f32(roof & 0x7ff);
+      const slice = d.u32(std.max((highest - position.y) / SLICE, 0));
+      if (position.y < highest && slice < SLICES && ((roof >>> (11 + slice)) & 1) !== 0) share.x = 0;
+    }
+    return share;
+  };
+
+  /** The share of sunlight past the land in one level, as `litBy` gives it, read between its four nearest columns. */
   const litIn = (level: number, position: d.v3f, banded: boolean) => {
     'use gpu';
     const spacing = d.f32(d.i32(1) << d.u32(level));
     const corner = (position.xz - d.vec2f(aim.$.origins[level].xy)) / spacing - 0.5;
     const base = d.vec2i(std.floor(corner));
     const blend = std.fract(corner);
-    const climb = std.max(aim.$.climb, 0.004);
-    const height = position.y + spacing * 0.5;
     let lit = d.vec2f(0);
     for (const z of tgpu.unroll([0, 1])) {
       for (const x of tgpu.unroll([0, 1])) {
         const cell = std.clamp(base + d.vec2i(x, z), d.vec2i(0), d.vec2i(SPAN - 1));
-        const at = indexOf(level, cell);
-        const tops = read.$[at].tops;
-        const distance = d.vec2f(read.$[at].all, read.$[at].far);
-        // A level's own step and the sun's disc soften the edge of a far caster's shadow
-        const soft = distance * DISC + spacing * 0.5;
-        const above = height - (d.vec2f(d.f32(tops & (HELD - 1)), d.f32(tops >>> 16)) / PARTS - distance * climb);
-        let share = std.smoothstep(std.neg(soft), soft, above);
-        if ((tops & HELD) !== 0) {
-          // Casters that shade one point take the darker of their shares, as one shadow
-          if (banded) {
-            share.x = std.min(share.x, 1 - coverOf(read.$[at].allBand, read.$[at].allAt, height, climb, spacing));
-            share.y = std.min(share.y, 1 - coverOf(read.$[at].farBand, read.$[at].farAt, height, climb, spacing));
-          }
-          // Under the column's own floating stretches, the slice the point lies in says whether its sun ray meets them
-          const roof = read.$[at].roof;
-          const highest = d.f32(roof & 0x7ff);
-          const slice = d.u32(std.max((highest - position.y) / SLICE, 0));
-          if (position.y < highest && slice < SLICES && ((roof >>> (11 + slice)) & 1) !== 0) share.x = 0;
-        }
+        const share = litBy(indexOf(level, cell), position, spacing, banded);
         lit += share * (std.select(1 - blend.x, blend.x, x === 1) * std.select(1 - blend.y, blend.y, z === 1));
       }
     }
@@ -329,14 +337,30 @@ export function create(root: TgpuRoot, terrain: Terrain, near: number) {
     return litAt(position, true);
   };
 
+  /** The share of sunlight past the land that the nearest column of one level lets reach a point of the air, as `litBy` gives it without bands. */
+  const nearestIn = (level: number, position: d.v3f) => {
+    'use gpu';
+    const spacing = d.f32(d.i32(1) << d.u32(level));
+    const cell = std.clamp(d.vec2i(std.floor((position.xz - d.vec2f(aim.$.origins[level].xy)) / spacing)), d.vec2i(0), d.vec2i(SPAN - 1));
+    return litBy(indexOf(level, cell), position, spacing, false).x;
+  };
+
   /**
    * The share of sunlight that the land lets reach a point of the air, from every caster: the
    * bands of floating stretches, which a column keeps for its top, are left out, and a column's
-   * own floating stretches still shade the air under them as they shade its points.
+   * own floating stretches still shade the air under them as they shade its points. It reads the
+   * nearest column rather than the four nearest, blended into the next level as `sunlit` is, so a
+   * point keeps its light as the eye moves: the air is sampled at places that move each frame and
+   * averaged over frames, which smooths the columns' steps.
    */
   const airlit = (position: d.v3f) => {
     'use gpu';
-    return litAt(position, false).x;
+    const octave = octaveOf(position);
+    const level = std.clamp(d.i32(std.floor(octave)), 0, LEVELS - 1);
+    const lit = nearestIn(level, position);
+    const edge = std.saturate((octave - d.f32(level) - 0.7) / 0.3);
+    if (edge <= 0 || level === LEVELS - 1) return lit;
+    return std.mix(lit, nearestIn(level + 1, position), edge);
   };
 
   const levels = (1 << LEVELS) - 1;

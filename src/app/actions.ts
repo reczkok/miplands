@@ -721,9 +721,9 @@ export function create(world: World) {
       let felling = felled.length > 0;
       for (const [cause, cells] of changing) {
         // The trunks fell only once their last cells are taken away
-        const then = cause === 'sweep' && felling ? fell : undefined;
-        if (then) felling = false;
-        blocks.place(cells, { source: { cause, edit: 0, stroke: 0 }, ...(then && { then }) });
+        const after = cause === 'sweep' && felling ? fell : undefined;
+        if (after) felling = false;
+        blocks.place(cells, { source: { cause, edit: 0, stroke: 0 }, ...(after && { after }) });
       }
       changing.clear();
       if (felling) fell();

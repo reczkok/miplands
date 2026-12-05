@@ -3,7 +3,7 @@ import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { VIEW } from '../app/reach.ts';
 import { cornerOf, FADE, FADING, keptOf, TURNS } from '../render/faces.ts';
 import { LEVELS, levelReach, MARGIN, SPAN, STRIP, WATERS, WETS, type Terrain } from '../terrain/terrain.ts';
-import { LEVEL, STOREYS, VOLUME } from '../world/cells.ts';
+import { CEILING, LEVEL, STOREYS, VOLUME } from '../world/cells.ts';
 import { seaOf, surfaceOf, wetOf } from '../world/land.ts';
 import { banksOf, edgeOf, lipOf, riseOf } from './edges.ts';
 import { beds, boxCorners, lineOf, Wave, WET, waterline, type Fluid } from './fluid.ts';
@@ -46,26 +46,56 @@ export const kindOf = (word: number) => {
   'use gpu';
   return RunKind({ cells: word & RUN_FIELDS.cells, level: (word >>> RUN_FIELDS.levelAt) & RUN_FIELDS.levels, shelf: (word & RUN_FIELDS.shelf) !== 0 });
 };
+/** Whether the box from `low` to `high` reaches into a plane's side of clip space: its corner farthest along the plane's normal does. */
+const reachesInto = (plane: d.v4f, low: d.v3f, high: d.v3f) => {
+  'use gpu';
+  return std.dot(plane, d.vec4f(std.select(low, high, std.ge(plane.xyz, d.vec3f())), 1)) >= 0;
+};
+/**
+ * Whether a box, grown `BOUNDS` each way, may lie in the view, its sides widened by `EDGES`: false
+ * only where it lies wholly outside one of the view's six planes, as `cameras.sees` tests a sphere.
+ * A box takes the planes far closer than a sphere about it where it stands tall or long.
+ */
+const seesBox = (view: cameras.Camera, low: d.v3f, high: d.v3f) => {
+  'use gpu';
+  const rows = std.transpose(view.viewProjection);
+  const x = rows.columns[0];
+  const y = rows.columns[1];
+  const z = rows.columns[2];
+  const w = rows.columns[3];
+  const wide = w * EDGES;
+  const from = low - BOUNDS;
+  const to = high + BOUNDS;
+  return (
+    reachesInto(wide + x, from, to) &&
+    reachesInto(wide - x, from, to) &&
+    reachesInto(wide + y, from, to) &&
+    reachesInto(wide - y, from, to) &&
+    reachesInto(z, from, to) &&
+    reachesInto(w - z, from, to)
+  );
+};
 /** The four cells beside one. */
 const BESIDE = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(-1, 0), d.vec2i(1, 0), d.vec2i(0, -1), d.vec2i(0, 1)]);
 /** A run's top and the four sides that stand from it, six vertices each. */
 const FACES = 5;
-/** A draw of chunks or of runs, `FACES` quads each, and how many runs it has had no room to list. */
+/** A draw of boxed cells, `CELL` vertices each, or of runs, `FACES` quads each, and how many runs it has had no room to list. */
 const Draw = d.struct({ vertexCount: d.atomic(d.u32), instanceCount: d.u32, firstVertex: d.u32, firstInstance: d.u32, lost: d.atomic(d.u32) });
 const DRAW = d.sizeOf(Draw);
 /**
  * The levels below this draw each boxed cell's top through corners it shares with the cells
- * beside, in chunks of `CHUNK` by `CHUNK` cells, so a slope is one surface; the levels from it
- * draw runs.
+ * beside, so a slope is one surface, listed from chunks of `CHUNK` by `CHUNK` cells; the levels
+ * from it draw runs.
  */
 const CHUNKED = 2;
 const CHUNK = 16 * VIEW;
 const CHUNKS = (SPAN / CHUNK) ** 2;
+/** The cells of a level's map, the most a chunked level may box. */
+const CELLS = SPAN * SPAN;
 /** A cell's top and its two sides that may face the eye, six vertices each. */
 const CELL = 18;
-const CHUNK_VERTICES = CHUNK * CHUNK * CELL;
 /** The vertices of a chunked level's draw, and where the runs' start, a run's `FACES` quads each. */
-const CHUNKED_VERTICES = CHUNKS * CHUNK_VERTICES;
+const CHUNKED_VERTICES = CELLS * CELL;
 const RUNS_FROM = CHUNKED * CHUNKED_VERTICES;
 const RUN_VERTICES = FACES * 6;
 /** A chunk of a level's map that holds boxed cells, by its first cell, with a bit for each of its cells that is boxed. */
@@ -86,6 +116,18 @@ const Stands = d.struct({ floors: d.vec4f, levels: d.vec4f, surfaces: d.vec4f })
  */
 const Top = d.struct({ position: d.vec4f, near: d.vec3f, level: d.u32, normal: d.vec3f, deep: d.f32, facing: d.vec2f });
 const NOWHERE = d.vec4f(0, 0, 2, 1);
+/**
+ * Over any height a box may stand: its top no higher than water over the tallest column, its
+ * sides no lower than a cell under the ground, which never lies under 0.
+ */
+const TALLEST = 2 * CEILING;
+/** How far past its own a box's bounds reach, so rounding never culls a box the view holds. */
+const BOUNDS = 1;
+/**
+ * How much wider than the view the culling takes the screen, so the jitter the pass adds, under a
+ * pixel, never moves onto it a box culled past its edge, down to a picture 40 pixels across.
+ */
+const EDGES = 1.05;
 /** How far the surface's plane reaches from the eye, past the farthest level. */
 const REACH = 36000;
 /** How far over the window's water at its edge a far box's side may stand and still not show. */
@@ -130,9 +172,10 @@ export function create(
   /** Each chunked level's draw, then a draw of each half of the run list. */
   const draws = root.createBuffer(d.arrayOf(Draw, CHUNKED + 2)).$usage('storage', 'indirect');
   const counts = draws.as('mutable');
-  const chunks = root.createBuffer(d.arrayOf(Chunk, CHUNKED * CHUNKS)).$usage('storage');
-  const chunked = chunks.as('readonly');
-  const chunking = chunks.as('mutable');
+  /** The boxed cells each chunked level's draw reads, `CELLS` places a level, a cell's x in the low 16 bits and its z in the high. */
+  const boxedCells = root.createBuffer(d.arrayOf(d.u32, CHUNKED * CELLS)).$usage('storage');
+  const boxedListed = boxedCells.as('readonly');
+  const boxing = boxedCells.as('mutable');
   const stale = root.createUniform(d.u32);
   /** The strips each listing level lists again, `STRIPS` bits a level, two levels a word. */
   const strips = root.createUniform(d.vec4u);
@@ -491,8 +534,10 @@ export function create(
   });
 
   /**
-   * Gathers a listing chunked level's chunks that hold boxed cells, a workgroup to a strip of
-   * them, into the list its draw reads. Every chunk has its place, so none goes unlisted.
+   * Gathers a listing chunked level's boxed cells, a workgroup to a strip of its chunks and a thread
+   * to a chunk, into the list its draw reads: a chunk takes room for exactly the cells it boxes, so
+   * the draw runs over boxed cells alone. A level boxes at most every cell of its map, so none goes
+   * unlisted.
    */
   const gatherChunks = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [CHUNKS_ALONG], in: { group: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } })(({ group, lid }) => {
@@ -500,12 +545,22 @@ export function create(
       const strip = group.x;
       const level = group.y;
       if (((stale.$ >>> (level + 1)) & 1) === 0) return;
-      const chunk = stripping.$[level * CHUNKS + strip * CHUNKS_ALONG + lid];
-      let any = false;
-      for (let n = 0; n < CHUNK_WORDS; n++) if (chunk.boxed[n] !== 0) any = true;
-      if (!any) return;
-      const slot = std.intdiv(std.atomicAdd(counts.$[level].vertexCount, CHUNK_VERTICES), CHUNK_VERTICES);
-      chunking.$[level * CHUNKS + slot] = Chunk(chunk);
+      const chunk = level * CHUNKS + strip * CHUNKS_ALONG + lid;
+      let count = d.u32(0);
+      for (let n = 0; n < CHUNK_WORDS; n++) count += std.countOneBits(stripping.$[chunk].boxed[n]);
+      if (count === 0) return;
+      let slot = level * CELLS + std.intdiv(std.atomicAdd(counts.$[level].vertexCount, count * CELL), CELL);
+      const first = stripping.$[chunk].cell;
+      for (let n = d.u32(0); n < CHUNK_WORDS; n++) {
+        let bits = stripping.$[chunk].boxed[n];
+        while (bits !== 0) {
+          const at = n * 32 + std.countTrailingZeros(bits);
+          const cell = first + d.vec2i(d.i32(at % CHUNK), d.i32(std.intdiv(at, CHUNK)));
+          boxing.$[slot] = d.u32(cell.x) | (d.u32(cell.y) << 16);
+          slot++;
+          bits = bits & (bits - 1);
+        }
+      }
     }),
   });
 
@@ -515,24 +570,23 @@ export function create(
    * there, so a slope is one surface and the window's edge meets it; or the side of the two that
    * may face the eye, from those corners down past the lowest the land drawn there may stand.
    * Behind water its top meets, a side lies under that water's top and shows only where that top
-   * is not drawn, so the box stays whole. Nowhere where the cell is not boxed, is dry now or lies
-   * wholly past its level's band, or where the side faces away.
+   * is not drawn, so the box stays whole. Nowhere where the cell is dry now, lies wholly outside the
+   * view or past its level's band, or where the side faces away.
    */
   const cellAt = (vertexIndex: number) => {
     'use gpu';
     const level = std.intdiv(vertexIndex, CHUNKED_VERTICES);
-    const inLevel = vertexIndex % CHUNKED_VERTICES;
-    const chunk = chunked.$[level * CHUNKS + std.intdiv(inLevel, CHUNK_VERTICES)];
-    const n = std.intdiv(inLevel % CHUNK_VERTICES, CELL);
+    const packed = boxedListed.$[level * CELLS + std.intdiv(vertexIndex % CHUNKED_VERTICES, CELL)];
     const face = std.intdiv(vertexIndex % CELL, 6);
     const quad = boxCorners.$[vertexIndex % 6];
     const view = cameras.current.$;
     const nowhere = Top({ position: NOWHERE, near: d.vec3f(), level, normal: d.vec3f(), deep: 0, facing: d.vec2f() });
-    if (((chunk.boxed[n >>> 5] >>> (n & 31)) & 1) === 0) return nowhere;
-    const cell = chunk.cell + d.vec2i(d.i32(n % CHUNK), d.i32(std.intdiv(n, CHUNK)));
+    const cell = d.vec2i(d.i32(packed & 0xffff), d.i32(packed >>> 16));
     const spacing = spacingOf(level);
     const origin = d.vec2f(where.$.levels[level].xy);
     const low = origin + d.vec2f(cell) * spacing;
+    // The box's top and sides keep over its cell, from a cell under the ground to water over the tallest column
+    if (!seesBox(view, d.vec3f(low.x, -spacing, low.y), d.vec3f(low.x + spacing, TALLEST, low.y + spacing))) return nowhere;
     const own = waterIn(d.i32(level), cell);
     if (own.x < -1e8) return nowhere;
     const off = std.max(std.max(low - view.position.xz, view.position.xz - low - spacing), d.vec2f());
@@ -621,10 +675,14 @@ export function create(
     const facing = std.select(std.select(d.vec2f(fixed * 2 - 1, 0), d.vec2f(0, fixed * 2 - 1), face < 3), d.vec2f(), face === 0);
     const edge = low + along * size;
     const tagged = std.select(level, level + LEVELS, shelved);
-    if (!wet || !banded || (face > 0 && std.dot(view.position.xz - edge, facing) <= 0)) {
+    const corners = run.corners;
+    // The box from its bottom to its highest corner, over the run's cells
+    const lowest = std.min(bottom, std.min(std.min(corners.x, corners.y), std.min(corners.z, corners.w)));
+    const highest = std.max(bottom, std.max(std.max(corners.x, corners.y), std.max(corners.z, corners.w)));
+    const seen = seesBox(view, d.vec3f(low.x, lowest, low.y), d.vec3f(low.x + size.x, highest, low.y + size.y));
+    if (!wet || !banded || !seen || (face > 0 && std.dot(view.position.xz - edge, facing) <= 0)) {
       return Top({ position: NOWHERE, near: d.vec3f(), level: tagged, normal: d.vec3f(), deep: 0, facing: d.vec2f() });
     }
-    const corners = run.corners;
     const height = std.mix(std.mix(corners.x, corners.y, along.x), std.mix(corners.z, corners.w, along.x), along.y);
     const world = d.vec3f(edge.x, std.select(height, std.mix(bottom, height, quad.y), face > 0), edge.y);
     // The top's slope as the window's corners give it, a side its own way
@@ -697,7 +755,7 @@ export function create(
     ),
     /**
      * The far water as boxes into the waterline the sea reads, in a pass of their own whose depth
-     * starts clear, so the nearest box's fragment holds each pixel; each drops behind the land.
+     * starts as the land's, so the nearest box's fragment in front of the land holds each pixel.
      */
     tops: passes.drawing({
       label: 'water boxes',
@@ -709,7 +767,6 @@ export function create(
         'use gpu';
         const pixel = d.vec2i(top.position.xy);
         const depth = std.textureLoad(beds.$.depth, pixel, 0);
-        if (top.position.z <= depth) return true;
         const kept = keptOf(std.textureLoad(beds.$.land, pixel, 0).w);
         if (kept >= 0) return kept !== d.i32(top.level % LEVELS) || unowned(top);
         // Over the sky no land says a level, and a coarse box near the eye would hang in it: each
@@ -807,7 +864,7 @@ export function create(
     initAsync: () => Promise.all([listTops, listChunks, listShelves, carry, gatherChunks].map((kernel) => kernel.initAsync())).then(() => undefined),
 
     destroy() {
-      for (const made of [runs, chunks, draws, stripChunks]) made.destroy();
+      for (const made of [runs, boxedCells, draws, stripChunks]) made.destroy();
     },
   };
 }

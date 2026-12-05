@@ -5,7 +5,7 @@ import { bottomOf, runOf, topOf } from '../../world/runs.ts';
 import { HANDLES, hiddenBy, LOOKS, overhead, SPAN, WATERS, type Terrain } from '../../terrain/terrain.ts';
 import { FLANKS, GENTLE, TURNS } from '../lod.ts';
 import { cornerShade, sideShade, towards } from './pack.ts';
-import { RICH } from './layout.ts';
+import { BY_FACE, RICH, richFace } from './layout.ts';
 
 /**
  * How far from a far lake's surface its shore's land stands, in its level's cells: under it where
@@ -40,10 +40,13 @@ export function createColumns(terrain: Terrain) {
     'use gpu';
     return map.$[HANDLES + mapIndex(d.u32(level), cell)];
   };
-  /** The block a ring's face shapes by, 0 where `RICH` is off, as the faces away from stretches need none. */
+  /** The block a ring's face shapes by, 0 where `RICH` or the face's `richFace` is off, as the faces away from stretches need none. */
   const blockAt = (level: number, cell: d.v2i) => {
     'use gpu';
     if (!RICH.$) return d.u32(0);
+    if (BY_FACE.$) {
+      if (!richFace.$) return d.u32(0);
+    }
     return handleAt(level, cell);
   };
   /** How many runs a cell's column holds, from its block or, where it has none, its top. */
@@ -254,6 +257,9 @@ export function createColumns(terrain: Terrain) {
     // A corner no lake's cell touches lies a cell or more from every lake
     if (wet === 0 && odd.x + odd.y === 0) return d.vec2f(ground, wet);
     if (!RICH.$) return d.vec2f(ground, wet);
+    if (BY_FACE.$) {
+      if (!richFace.$) return d.vec2f(ground, wet);
+    }
     // The highest lake within two half cells, and how far the nearest of its cells lies, in half cells
     let lake = d.f32(-1);
     let near = d.f32(2);

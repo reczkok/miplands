@@ -64,7 +64,7 @@ export function create(root: TgpuRoot, stilts: Stilts) {
       return set.add(cube, { scale: 0, color, roughness: 0.85 });
     }),
   );
-  const drawn = new Array<boolean>(count).fill(false);
+  const drawn = Array.from({ length: count }, () => false);
 
   const ringSet = instances.create(root, pool, { capacity: RING.most });
   const ringFields = ringSet.fields;

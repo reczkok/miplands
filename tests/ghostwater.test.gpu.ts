@@ -123,12 +123,10 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
     return sheets;
   }
 
-  const rows: string[] = [];
   const check = async (name: string, inverse: boolean, pad: readonly [number, number], top: number, at: number) => {
     const tick = tickAt(pad[0] + at, top, pad[1] + 6, inverse);
     const shown = await sheetsOf(tick);
     const poured = await streamed(tick, pad);
-    rows.push(`${name}: ${Object.keys(poured).length} columns poured or drained, ${Object.keys(shown).length} shown`);
     expect.soft(shown, name).toEqual(poured);
     return Object.keys(poured).length;
   };
@@ -148,7 +146,6 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
   const after = (await spacesIn(pad)).get(key)!;
   expect(after.find((gap) => gap.floor === floor + 4)?.water).toBe(0);
   expect(after[0]!.water).toBeCloseTo(before[0]!.water, 3);
-  console.log(rows.join('\n'));
 }, 300_000);
 
 /**

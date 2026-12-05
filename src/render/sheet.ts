@@ -26,8 +26,8 @@ const LOW_SUN = [0.08, 0.25] as const;
 /**
  * Where the sheet's bake is centred in its drifting air, and the sky's state beside it: one
  * uniform, written by both, since the land's pipelines bind as many uniform buffers as WebGPU
- * guarantees. The CPU patches its fields one at a time and the sky's bake writes `skyLight` on
- * the GPU, so a whole-struct `write` from the CPU would zero that field.
+ * guarantees. The CPU patches its fields one at a time and the sky's bake writes `skyLight`,
+ * `heapSky` and `heapGround` on the GPU, so a whole-struct `write` from the CPU would zero them.
  */
 export const Weather = d.struct({
   /** How far the night has come, from 0 by day to 1. */
@@ -38,6 +38,9 @@ export const Weather = d.struct({
   heaped: d.vec2f,
   /** The sky's light on the sheet from under it and over it, the same along every ray: set where the sky is baked. */
   skyLight: d.vec3f,
+  /** The sky's light on the low banks from over them, the zenith's blue lent it, and the ground's from under them: set where the sky is baked. */
+  heapSky: d.vec3f,
+  heapGround: d.vec3f,
   /** The sun's colour on the low banks and on the sheet, which see it set after the land: the land's by day and at night. */
   heapSun: d.vec3f,
   sheetSun: d.vec3f,

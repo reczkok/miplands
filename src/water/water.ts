@@ -19,6 +19,8 @@ export { kindOf, kindWord, RUN_FIELDS, RunKind } from './surface.ts';
  */
 const BRIGHTEST = 4096;
 const Seen = d.struct({ color: d.vec4f });
+/** A corner of the screen's triangle, as `passes.fullScreen` lays it, with the water over the eye, the same for every pixel. */
+const Corner = d.struct({ position: d.vec4f, uv: d.vec2f, eye: d.vec2f });
 
 /** Whether a float is a number, read from its bits, which fast maths cannot fold away. */
 const finite = (value: number) => {
@@ -81,7 +83,7 @@ export function create(
    * tints and dims it and no cloud lies before it; from over it, the clouds lie over the land and
    * the sea alike, and water under a veil of cloud keeps its history as the cloud does.
    */
-  const pixelOf = (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
+  const pixelOf = (corner: d.Infer<typeof Corner>) => {
     'use gpu';
     const view = cameras.current.$;
     const ndc = d.vec2f(corner.uv.x * 2 - 1, 1 - corner.uv.y * 2);
@@ -91,7 +93,7 @@ export function create(
     const landed = std.textureLoad(scenery.$.land, pixel, 0);
     const reach = cameras.distanceOf(view, depth) / std.dot(ray.direction, cameras.forwardOf(view));
     const wave = waveOf(std.textureLoad(scenery.$.waterline, pixel, 0));
-    const lens = under.lensAt(ray, depth, reach, wave.distance);
+    const lens = under.lensAt(ray, depth, reach, wave.distance, corner.eye);
     const meniscus = beneathOf.meniscusAt(lens.meniscus);
     if (lens.sunken) {
       return seen(under.beneath(ray.origin, ray.direction, landed.xyz, depth === cameras.farDepth(), reach, lens.surface, ndc) * meniscus, 1);
@@ -137,9 +139,15 @@ export function create(
     initAsync: surface.initAsync,
     destroy: surface.destroy,
     drawing: passes.drawing({
-      ...passes.fullScreen,
       label: 'sea',
+      Vertex: Corner,
+      at: (vertexIndex: number, instanceIndex: number) => {
+        'use gpu';
+        const corner = passes.fullScreen.at(vertexIndex, instanceIndex);
+        return Corner({ position: corner.position, uv: corner.uv, eye: under.eyeOver() });
+      },
       pixelOf,
+      flat: ['eye'],
       color: passes.shaded,
       inject: () => (cfg) => cfg.with(shading.ambient, over.mirror).with(shading.reflect, over.glint),
       draw: (pass) => pass.draw(3),

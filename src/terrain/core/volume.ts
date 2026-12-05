@@ -114,30 +114,24 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     return word;
   };
 
-  // The fills dispatch whole workgroups over the volume, so every thread meets the barrier
-  const fillVolume = root.createComputePipeline({
-    compute: tgpu.computeFn({
-      workgroupSize: [4, 8, 8],
-      in: { id: d.builtin.globalInvocationId, wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
-    })(({ id, wid, lid }) => {
-      'use gpu';
-      gatherOaks(wid, lid);
-      std.workgroupBarrier();
-      if (id.x >= ROW || id.y >= VOLUME || id.z >= STOREYS) return;
-      cells.$.voxels[id.x + ROW * (id.y + VOLUME * id.z)] = generatedWord(id);
-      if (id.x + id.y + id.z === 0) cells.$.origin = d.vec4i(where.$.levels[0].xy + MARGIN, where.$.floor, 0);
-    }),
-  });
-
   /**
    * The volume's cells as last generated, before the bricks, so a move of level 0 or of the floor
    * takes the cells it keeps from here and generates only the slabs it uncovered.
    */
   const generated = root.createBuffer(d.arrayOf(d.u32, VOXEL_WORDS)).$usage('storage');
   const generatedBefore = generated.as('readonly');
-  /** How far the volume moved since it was generated, in words along x, rows along z and storeys up. */
+  /**
+   * How far the volume moved since it was generated, in words along x, rows along z and storeys up;
+   * `WHOLE` for a fill that keeps nothing, which takes no cell from before.
+   */
   const slide = root.createUniform(d.vec3i);
-  const scrollVolume = root.createComputePipeline({
+  const WHOLE = d.vec3i(ROW, VOLUME, STOREYS);
+  /**
+   * Generates the volume's cells, sliding those it keeps from before by `slide`, so one kernel
+   * fills and slides. The fills dispatch whole workgroups over the volume, so every thread meets
+   * the barrier.
+   */
+  const fillVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [4, 8, 8],
       in: { id: d.builtin.globalInvocationId, wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
@@ -235,7 +229,6 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     roof,
     grounds,
     fillVolume,
-    scrollVolume,
     raise,
 
     /** The height of the volume's lowest layer. */
@@ -270,10 +263,8 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
       const [x, z] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
       const [dx, dz, dy] = [x - generatedAt[0]!, z - generatedAt[1]!, floor - generatedAt[2]!];
       const slid = slides && dx % 4 === 0 && Math.abs(dx) < VOLUME && Math.abs(dz) < VOLUME && Math.abs(dy) < STOREYS;
-      if (slid) {
-        slide.write(d.vec3i(dx / 4, dz, dy));
-        scrollVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
-      } else fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
+      slide.write(slid ? d.vec3i(dx / 4, dz, dy) : WHOLE);
+      fillVolume.with(pass).dispatchWorkgroups(VOLUME / 16, VOLUME / 8, STOREYS / 8);
       generatedAt.splice(0, 3, x, z, floor);
       return !slid || dx !== 0 || dz !== 0 || dy !== 0;
     },

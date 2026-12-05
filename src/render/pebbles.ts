@@ -30,11 +30,14 @@ const FACES = tgpu.const(d.arrayOf(d.u32, VERTICES), [
   6,8,7, 6,9,8, 0,6,1, 1,6,7, 1,7,2, 2,7,3, 3,7,8, 3,8,4, 4,8,9, 4,9,5, 5,9,0, 0,9,6,
 ]);
 
-/** A corner of a pebble stretched by `stretch`, turned by `turn` about the vertical and set at `middle`. */
-const cornerOf = (corner: number, stretch: d.v3f, turn: number, middle: d.v3f) => {
+/**
+ * A corner of a pebble stretched by `stretch`, turned about the vertical by the angle whose cosine
+ * and sine `turn` holds, and set at `middle`.
+ */
+const cornerOf = (corner: number, stretch: d.v3f, turn: d.v2f, middle: d.v3f) => {
   'use gpu';
   const p = CORNERS.$[corner] * stretch;
-  return middle + d.vec3f(p.x * std.cos(turn) - p.z * std.sin(turn), p.y, p.x * std.sin(turn) + p.z * std.cos(turn));
+  return middle + d.vec3f(p.x * turn.x - p.z * turn.y, p.y, p.x * turn.y + p.z * turn.x);
 };
 
 const SHALE = pigment('shale');
@@ -87,7 +90,8 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f) {
     // Mostly gravel, a few stones; each flattened, turned and sunk half into the ground
     const grade = randf.sample();
     const size = (0.05 + 0.2 * grade * grade * grade) * shown;
-    const turn = randf.sample() * 6.2832;
+    const angle = randf.sample() * 6.2832;
+    const turn = d.vec2f(std.cos(angle), std.sin(angle));
     const stretch = d.vec3f(1 + 0.5 * randf.sample(), 0.3 + 0.2 * randf.sample(), 0.8) * size;
     const tone = 0.72 + 0.56 * randf.sample();
     const middle = d.vec3f(centre.x, top, centre.y);
