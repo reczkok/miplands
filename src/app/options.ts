@@ -231,14 +231,29 @@ export function create(
     let applying = 0;
     const pick = (n: number) => {
       if (offered[n] === values[name]) return;
+      const previous = values[name];
       (values as Record<Name, unknown>)[name] = offered[n];
       show();
-      save();
       const done = apply(name);
-      if (!done) return;
+      if (!done) {
+        save();
+        return;
+      }
       const mine = ++applying;
       value.classList.add('applying');
-      void done.finally(() => mine === applying && value.classList.remove('applying'));
+      done.then(
+        () => {
+          if (mine !== applying) return;
+          save();
+          value.classList.remove('applying');
+        },
+        () => {
+          if (mine !== applying) return;
+          (values as Record<Name, unknown>)[name] = previous;
+          show();
+          value.classList.remove('applying');
+        },
+      );
     };
     picks.set(name, pick);
     slots.forEach((slot, n) => slot.addEventListener('click', () => pick(n)));

@@ -210,8 +210,10 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
   const lakeWords = new Int32Array(LAKE_TILES * LAKE_WORDS);
   const lakeLevels = new Float32Array(lakeWords.buffer);
   let drawing = 0;
-  /** The lake word, as `TileWater.lake`, of each of the lake's tiles that holds another body's water. */
+  /** The lake word, as `TileWater.lake`, of each of the active lake's tiles that holds another body's water, and persistent mask slots across lakes. */
   const masked = new Map<number, number>();
+  const keptMasks = new Map<string, number>();
+  let usedMasks = 0;
   const lakeWordOf = (key: number) => masked.get(key) ?? 1;
   /** Surveys asked for and not yet dispatched, the blocks of the one dispatched this frame, and what reads it back. */
   const surveys: { blocks: readonly (readonly [number, number])[]; resolve: (columns: Uint32Array) => void; reject: (error: unknown) => void }[] = [];
@@ -354,9 +356,11 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
 
     set lake(next) {
       lake = next;
-      // Its tiles, and the masks of those that hold another body's water; past `LAKE_MASKS`, a tile draws as its lake's whole
+      // Its tiles, and the masks of those that hold another body's water; past `LAKE_MASKS`, a tile draws as its lake's whole.
+      // Mask slots are kept monotonically across lake switches so previously settled lakes never have their masks overwritten.
       masked.clear();
-      const masks = new Uint32Array(LAKE_MASKS * 8);
+      const start = usedMasks;
+      const added: Uint32Array[] = [];
       const members = new Uint32Array(SETTLED_ENTRIES);
       for (const [key, heights] of next?.members ?? []) {
         const [bx, bz] = placeOf(key);
@@ -370,12 +374,23 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
           at = (at + 1) & (SETTLED_ENTRIES - 1);
         }
         const mask = outsideOf(heights);
-        if (!mask || masked.size === LAKE_MASKS) continue;
-        masks.set(mask, masked.size * 8);
-        masked.set(key, masked.size + 2);
+        if (!mask) continue;
+        const sig = mask.join();
+        let word = keptMasks.get(sig);
+        if (word === undefined) {
+          if (usedMasks === LAKE_MASKS) continue;
+          word = usedMasks++ + 2;
+          keptMasks.set(sig, word);
+          added.push(mask);
+        }
+        masked.set(key, word);
       }
       root.device.queue.writeBuffer(root.unwrap(pools.buffer), MEMBERS_AT, members);
-      if (masked.size) root.device.queue.writeBuffer(root.unwrap(pools.buffer), MASKS_AT, masks, 0, masked.size * 8);
+      if (added.length) {
+        const masks = new Uint32Array(added.length * 8);
+        added.forEach((mask, n) => masks.set(mask, n * 8));
+        root.device.queue.writeBuffer(root.unwrap(pools.buffer), MASKS_AT + start * 32, masks);
+      }
     },
 
     survey: (blocks: readonly (readonly [number, number])[]) => new Promise<Uint32Array>((resolve, reject) => surveys.push({ blocks, resolve, reject })),

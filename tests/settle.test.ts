@@ -3,7 +3,7 @@ import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it, onTestFinished } from 'vitest';
 import * as editorOf from '../src/terrain/editor.ts';
 import * as terrainOf from '../src/terrain/terrain.ts';
-import { MEMBERS_AT, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf, settledKeyOf } from '../src/water/pools/schema.ts';
+import { LAKE_MASKS, MASKS_AT, MEMBERS_AT, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf, settledKeyOf } from '../src/water/pools/schema.ts';
 import * as lakesOf from '../src/water/lakes.ts';
 import { tileKey } from '../src/world/bricks.ts';
 import * as blocksOf from '../src/world/blocks.ts';
@@ -164,4 +164,56 @@ it('does not alias lake membership across SETTLED_SIDE (128-tile) wraps', () => 
   };
   expect(has(0, 0)).toBe(true);
   expect(has(SETTLED_SIDE, 0)).toBe(false);
+});
+
+it('preserves earlier lakes mask slots when switching reservoirs', async () => {
+  const { root } = recordingRoot();
+  const device = root.device as GPUDevice;
+  const origWriteBuffer = device.queue.writeBuffer.bind(device.queue);
+  const masks = new Uint32Array(LAKE_MASKS * 8);
+  const lakeWords: number[] = [];
+  const LAKE_JOB_WORDS = 8;
+  const LAKE_BUFFER_BYTES = lakesOf.MOST * LAKE_JOB_WORDS * 4;
+  Object.assign(device.queue, {
+    writeBuffer(buffer: GPUBuffer, bufferOffset: number, data: BufferSource, dataOffset?: number, size?: number) {
+      if (data instanceof Uint32Array && bufferOffset >= MASKS_AT && bufferOffset < MEMBERS_AT) {
+        const start = dataOffset ?? 0;
+        const words = size ?? data.length - start;
+        masks.set(data.subarray(start, start + words), (bufferOffset - MASKS_AT) / 4);
+      }
+      if (buffer.size === LAKE_BUFFER_BYTES && data instanceof Int32Array) {
+        const start = dataOffset ?? 0;
+        const words = size ?? data.length - start;
+        for (let at = 0; at < words; at += LAKE_JOB_WORDS) lakeWords.push(data[start + at + 6]!);
+      }
+      return origWriteBuffer(buffer, bufferOffset, data, dataOffset, size);
+    },
+  });
+  let terrain!: terrainOf.Terrain;
+  const blocks = blocksOf.create(
+    (x, z) => terrain.landAt(x, z),
+    (draft) => terrain.water.reserveEdit(draft),
+  );
+  terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing));
+  await terrain.later();
+  const loop = frames.create(root, (frame) => terrain.record(frame, 3850.5, 60, -2735.5));
+  onTestFinished(() => {
+    loop.destroy();
+    terrain.destroy();
+    root.destroy();
+  });
+
+  const makeTile = (otherCol: number) => {
+    const heights = new Int16Array(256).fill(32);
+    heights[otherCol] = lakesOf.OTHER;
+    return heights;
+  };
+  terrain.lake = lakesOf.create(new Map([[tileKey(0, 0), makeTile(0)]]), () => true, 0);
+  loop.run(1 / 60);
+  terrain.lake = lakesOf.create(new Map([[tileKey(1, 0), makeTile(1)]]), () => true, 0);
+  loop.run(1 / 60);
+
+  expect(lakeWords).toEqual([2, 3]);
+  expect(masks[0]).toBe(0b01);
+  expect(masks[8]).toBe(0b10);
 });

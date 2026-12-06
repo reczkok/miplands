@@ -127,8 +127,9 @@ Architecture and engineering notes for Miplands.
   `VIEW`, `WATER`, and `PHONE` in `src/app/reach.ts` are resolved once at page load before modules
   sized by them evaluate. Terrain, fluid, face-meshing, and sky/cloud modules deliberately capture
   those values as TypeGPU WGSL compile-time constants so buffer sizes, clipmap strides, and loop
-  bounds specialize directly in generated WGSL. The tradeoff is that changing View distance or Water
-  step requires a page reload (and tests pass `VIEW`/`WATER` env vars before importing the scene).
+  bounds specialize directly in generated WGSL. The tradeoff is that changing View distance or
+  Water's far-tile capacity takes a page reload (Water solver substeps update live, and tests pass
+  `VIEW`/`WATER` env vars before importing the scene).
   `src/app/rows.ts` coordinates progressive background pipeline compilation rows used by
   `src/terrain/terrain.ts`, `src/terrain/editor.ts`, and `src/effects/effects.ts`.
 
