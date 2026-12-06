@@ -4,7 +4,7 @@ import { bottomOf, topKindOf, topOf, underKindOf } from '../../world/runs.ts';
 import { groundKind, LEVELS, SPAN, type Terrain } from '../../terrain/terrain.ts';
 import { QUARTERED, SLIDING, SMOOTH } from '../lod.ts';
 import type { Columns } from './columns.ts';
-import { Cluster, CLUSTERS, clusterRegion, firstTileOf, PAGE, Pages, POOL_PAGES, RING_SIDE, RING_TILES, STAGE, STAGED_PAGES, STARTS, wrapRing } from './layout.ts';
+import { Cluster, CLUSTERS, clusterRegion, firstTileOf, PAGE, pagesOf, POOL_PAGES, RING_SIDE, RING_TILES, STAGE, STAGED_PAGES, STARTS, wrapRing } from './layout.ts';
 import type { Mesher } from './mesher.ts';
 import { AXES, axisOf, cornerShade, directionOf, dryBits, extentOf, Face, FLAT, GROUND, HUNG, lowOf, NO_TRUNK, occlusionOf, OPEN, ROOF, sidesOf, towards, wallShade } from './pack.ts';
 import { Claim, createTrees, RingCell } from './trees.ts';
@@ -42,7 +42,7 @@ const levelsOf = (regions: number) => {
  * pool. A tile with more faces than its stage holds lists them again straight into its pages, each
  * lane after the lanes before it.
  */
-export function createRings(root: TgpuRoot, terrain: Terrain, columns: Columns, mesher: Mesher) {
+export function createRings(root: TgpuRoot, terrain: Terrain, columns: Columns, mesher: Mesher, poolPages = POOL_PAGES) {
   const { where } = terrain;
   const { columnAt, waterAt, blockAt, countIn, runIn, cellUnder, skyUnder, topNear, topOver, sweptShade } = columns;
   const { faces, counts, faceOf } = mesher;
@@ -52,11 +52,11 @@ export function createRings(root: TgpuRoot, terrain: Terrain, columns: Columns, 
   const invalidates = { land: true };
   const clusters = root.createBuffer(d.arrayOf(Cluster, CLUSTERS)).$usage('storage');
   const clustersOut = clusters.as('mutable');
-  const pagesBuffer = root.createBuffer(Pages, {
-    free: POOL_PAGES,
-    stack: Array.from({ length: POOL_PAGES }, (_, n) => POOL_PAGES - 1 - n),
-    fills: Array.from({ length: POOL_PAGES }, () => 0),
-    next: Array.from({ length: POOL_PAGES }, () => 0),
+  const pagesBuffer = root.createBuffer(pagesOf(poolPages), {
+    free: poolPages,
+    stack: Array.from({ length: poolPages }, (_, n) => poolPages - 1 - n),
+    fills: Array.from({ length: poolPages }, () => 0),
+    next: Array.from({ length: poolPages }, () => 0),
     cut: -1,
   }).$usage('storage');
   const pages = pagesBuffer.as('mutable');

@@ -1,5 +1,5 @@
 import { d, std, tgpu } from 'typegpu';
-import { pigment } from '../../render/leaftile.ts';
+import { pigment } from '../pigment.ts';
 import { Kind, SEA, turfy } from '../cells.ts';
 import * as perlin from '../perlin.ts';
 import { ALPINE, kept, SEED, STRATA, stratumOf } from './relief.ts';

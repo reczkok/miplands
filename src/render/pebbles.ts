@@ -1,4 +1,4 @@
-import { pigment } from './leaftile.ts';
+import { pigment } from '../world/pigment.ts';
 import { cameras, materials, passes, shading } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std, tgpu } from 'typegpu';

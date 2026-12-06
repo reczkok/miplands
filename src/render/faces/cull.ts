@@ -71,6 +71,7 @@ export function createCull(
   rings: Rings,
   shown: TgpuUniform<typeof Shown>,
   eye: cameras.CameraBase,
+  poolPages = POOL_PAGES,
 ) {
   const { map, cellUnder } = columns;
   const { listed } = corners;
@@ -229,7 +230,7 @@ export function createCull(
    * a workgroup a run in rows of `WIDE`; how many there are and the most a frame has opened; and
    * how many faces each group listed.
    */
-  const viewChunks = root.createBuffer(d.arrayOf(d.vec2u, POOL_PAGES)).$usage('storage');
+  const viewChunks = root.createBuffer(d.arrayOf(d.vec2u, poolPages)).$usage('storage');
   const viewCount = root.createBuffer(d.atomic(d.u32)).$usage('storage');
   const viewPlan = root.createBuffer(d.struct({ dispatch: d.vec3u, chunks: d.u32, most: d.u32, fresh: d.u32, counts: d.arrayOf(d.u32, GROUPS) })).$usage('storage', 'indirect');
   const viewCounted = readback.create(root, viewPlan, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
@@ -245,11 +246,11 @@ export function createCull(
    * One list holds every group's faces in view, as a face lists in one group at most: its first
    * `GROUPS` words where each group starts, then the groups, each draw's rounded up to whole runs.
    */
-  const viewList = root.createBuffer(d.arrayOf(d.u32, GROUPS + POOL_PAGES * PAGE + DRAWS.length * CHUNK)).$usage('storage');
+  const viewList = root.createBuffer(d.arrayOf(d.u32, GROUPS + poolPages * PAGE + DRAWS.length * CHUNK)).$usage('storage');
   const viewSlots = viewList.as('mutable');
   const viewSlotsRead = viewList.as('readonly');
   /** Each of the pool's faces' group and place in it, or `NOT_LISTED`. */
-  const viewPlaces = root.createBuffer(d.arrayOf(d.u32, POOL_PAGES * PAGE)).$usage('storage');
+  const viewPlaces = root.createBuffer(d.arrayOf(d.u32, poolPages * PAGE)).$usage('storage');
   const placesOut = viewPlaces.as('mutable');
   const placesRead = viewPlaces.as('readonly');
   const viewGroups = root.createBuffer(d.arrayOf(d.atomic(d.u32), GROUPS)).$usage('storage');

@@ -1,6 +1,7 @@
 import { cameras } from '@typegpu/kit';
 import { d, std } from 'typegpu';
-import { QUARTERED, smoothedIn, turnedIn } from '../render/faces.ts';
+import { QUARTERED } from '../render/lod.ts';
+import { smoothedIn, turnedIn } from '../render/faces/fades.ts';
 import { levelReach, SPAN, WATERS } from '../terrain/terrain.ts';
 import { heightOf, seaOf, surfaceOf, wetOf } from '../world/land.ts';
 import { LEVEL, NEAR, VOLUME } from '../world/cells.ts';

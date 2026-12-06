@@ -17,7 +17,8 @@
     "build": "vite build",
     "typecheck": "tsc",
     "test": "vitest run --project unit --project gpu",
-    "shots": "vitest run --project shots tests/gallery.shot.ts",
+    "test:unit": "vitest run --project unit",
+    "shots": "vitest run --project shots tests/shots/gallery.shot.ts",
     "test:visual": "vitest run --project visual"
   },
   "dependencies": {

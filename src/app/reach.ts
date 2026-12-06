@@ -41,10 +41,14 @@ const offeredOf = <T extends number>(offered: readonly T[], asked: unknown) => (
 export let VIEW: View = offeredOf(VIEWS, Number(flag('view'))) ?? VIEWS[0];
 /** The View distance a first visit takes, as `decide` finds it. */
 export let VIEW_DEFAULT: View = VIEWS[0];
+/** The farthest View distance the adapter's limits hold, as `decide` finds it. */
+export let VIEW_MAX: View = VIEWS[VIEWS.length - 1]!;
 /** The Water step the page loads with, which sizes the awake tiles' buffers. Until `decide`, the address's, else the first. */
 export let WATER: Water = offeredOf(WATER_STEPS, Number(flag('water'))) ?? WATER_STEPS[0];
 /** The Water step a first visit takes, as `decide` finds it. */
 export let WATER_DEFAULT: Water = WATER_STEPS[0];
+/** The farthest Water step the adapter's limits hold, as `decide` finds it. */
+export let WATER_MAX: Water = WATER_STEPS[WATER_STEPS.length - 1]!;
 
 /** Whether `limits` hold each step's needs. */
 const fits = {
@@ -92,8 +96,12 @@ export function decide(limits?: Limits): Reach {
     if (lower === undefined) throw new Error(`This GPU’s limits cannot hold ${words(asked)}.`);
     return { value: lower, fallback, lowered: lower };
   };
-  const view = choose('view', VIEWS, { low: 1, medium: 1, high: 1, max: 1.5 }, (step) => !limits || fits.view(limits, step), (step) => `View distance ${step}×`);
-  const water = choose('water', WATER_STEPS, { low: 1, medium: 1, high: 2, max: 4 }, (step) => !limits || fits.water(limits, step), (step) => `Water ${step}×`);
+  const viewHolds = (step: View) => !limits || fits.view(limits, step);
+  const waterHolds = (step: Water) => !limits || fits.water(limits, step);
+  const view = choose('view', VIEWS, { low: 1, medium: 1, high: 1, max: 1.5 }, viewHolds, (step) => `View distance ${step}×`);
+  const water = choose('water', WATER_STEPS, { low: 1, medium: 1, high: 2, max: 4 }, waterHolds, (step) => `Water ${step}×`);
+  VIEW_MAX = limits ? (VIEWS.filter(viewHolds).at(-1) ?? VIEWS[0]!) : VIEWS[VIEWS.length - 1]!;
+  WATER_MAX = limits ? (WATER_STEPS.filter(waterHolds).at(-1) ?? WATER_STEPS[0]!) : WATER_STEPS[WATER_STEPS.length - 1]!;
   [VIEW, VIEW_DEFAULT, WATER, WATER_DEFAULT] = [view.value, view.fallback, water.value, water.fallback];
   return { view: VIEW, water: WATER, lowered: { ...(view.lowered && { view: view.lowered }), ...(water.lowered && { water: water.lowered }) } };
 }

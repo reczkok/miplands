@@ -12,7 +12,7 @@ it('hands each page of the pool to one tile, and loses none, when every ring lis
   const misplaced = async (parked: number[]) => {
     const pool = (await scene.faces.pages.read()) as Pool;
     const tiles = (await scene.faces.clusters.read()) as Tile[];
-    const held = new Array<number>(POOL_PAGES).fill(0);
+    const held = Array.from({ length: POOL_PAGES }, () => 0);
     for (const page of [...pool.stack.slice(0, pool.free), ...parked]) held[page]!++;
     for (const { paged, first, retiredPaged } of tiles) {
       expect(retiredPaged).toBe(0);

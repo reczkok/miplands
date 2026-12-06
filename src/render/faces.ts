@@ -8,7 +8,7 @@ import { createColumns } from './faces/columns.ts';
 import { createCorners } from './faces/corners.ts';
 import { createCull } from './faces/cull.ts';
 import { createFades, Nearest } from './faces/fades.ts';
-import { Corner, plainly, POOL_PAGES, volumeAlone } from './faces/layout.ts';
+import { Corner, PAGE, plainly, POOL_PAGES, STARTS, volumeAlone } from './faces/layout.ts';
 import { createMaterial } from './faces/material.ts';
 import { createMesher } from './faces/mesher.ts';
 import { createRings } from './faces/rings.ts';
@@ -73,16 +73,19 @@ export function create(
   stands: Stands,
   /** The faces' patterns, `PATTERNS` layers of `public/blocks.png`. Default plain. */
   blocks?: readonly images.Picture[],
+  options?: { readonly anisotropy?: number; readonly lean?: boolean },
 ) {
+  const poolPages = options?.lean ? Math.max(1024, Math.floor(POOL_PAGES / 2)) : POOL_PAGES;
+  const listed = STARTS[1]! + poolPages * PAGE;
   const columns = createColumns(terrain);
-  const mesher = createMesher(root, terrain, columns);
-  const rings = createRings(root, terrain, columns, mesher);
+  const mesher = createMesher(root, terrain, columns, listed);
+  const rings = createRings(root, terrain, columns, mesher, poolPages);
   const corners = createCorners(root, mesher.list, eye, columns);
-  const cull = createCull(root, terrain, columns, corners, rings, shown, eye);
-  const casters = createCasters(root, terrain, corners, rings, cull);
+  const cull = createCull(root, terrain, columns, corners, rings, shown, eye, poolPages);
+  const casters = createCasters(root, terrain, corners, rings, cull, poolPages);
   const woods = createWoods(root, terrain, columns, shown);
   const fades = createFades(shown);
-  const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks);
+  const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks, options?.anisotropy);
   const { pixelOf, twigPixelOf } = material;
   const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
 
@@ -122,8 +125,8 @@ export function create(
       const regions = Array.from({ length: REGIONS }, (_, region) => mesher.room(region));
       return {
         regions,
-        pool: { used: regions.reduce((sum, region) => sum + region.pages, 0), pages: POOL_PAGES },
-        inView: { most: cull.most, room: POOL_PAGES },
+        pool: { used: regions.reduce((sum, region) => sum + region.pages, 0), pages: poolPages },
+        inView: { most: cull.most, room: poolPages },
         casters: casters.capacity,
       };
     },

@@ -8,7 +8,7 @@ import { Kind, laidOf } from './world/cells.ts';
 import * as hintsOf from './app/hints.ts';
 import * as gpu from './app/gpu.ts';
 import * as optionsOf from './app/options.ts';
-import { PHONE, VIEW, VIEWS, WATER, WATER_STEPS } from './app/reach.ts';
+import { PHONE, VIEW, VIEW_MAX, VIEWS, WATER, WATER_MAX, WATER_STEPS } from './app/reach.ts';
 import * as rowsOf from './app/rows.ts';
 import { KINDS, patterns } from './app/cubes.ts';
 import type { Loading } from './app/loading.ts';
@@ -179,13 +179,26 @@ function addressed() {
  * telling `loading` of each compile and of the world's first frame.
  */
 export async function boot(loading: Loading, adapter: GPUAdapter) {
+  // The loading cover lands a block for each compile
+  const unobserve = gpu.observeCompiles(loading);
+  /** Resolves once the page's side below is made, which each generation's world is built after. */
+  const prepared = Promise.withResolvers<void>();
+  prepared.promise.catch(() => {});
+  let session: ReturnType<typeof gpu.begin> | undefined;
+  try {
+    await setup(loading, adapter, prepared, (started) => (session = started));
+  } catch (error) {
+    prepared.reject(error);
+    unobserve();
+    session?.stop();
+    throw error;
+  }
+}
+
+async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWithResolvers<void>, started: (session: ReturnType<typeof gpu.begin>) => void) {
   const canvas = document.querySelector('canvas')!;
   canvas.ariaLabel = `${NAME}, a world of blocks`;
   const readout = document.querySelector<HTMLElement>('#readout')!;
-  // The loading cover lands a block for each compile
-  gpu.observeCompiles(loading);
-  /** Resolves once the page's side below is made, which each generation's world is built after. */
-  const prepared = Promise.withResolvers<void>();
   const address = addressed();
   const { profiling, stats, fixed } = address;
   // The debug panel adds `timestamp-query` to the devices asked for after it installs, the first among them
@@ -195,14 +208,26 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
   if (debug) Object.assign(window, { miplandsDebug: watching, measureText: debug.measureText });
   // The first device is asked for while the patterns load; a lost one builds the world again under a new cover, and a stop takes the cover away
   // TAA keeps its history in half the bytes where the device can draw into `rg11b10ufloat`
-  gpu.begin(
-    adapter,
-    ['indirect-first-instance', 'timestamp-query', 'rg11b10ufloat-renderable'],
-    async (root, generation) => {
-      await prepared.promise;
-      return host(root, generation);
-    },
-    { recovering: () => loading.show('The graphics stopped. Building the world again…'), stalled: () => loading.stalled(), stopped: () => loading.stop() },
+  started(
+    gpu.begin(
+      adapter,
+      ['indirect-first-instance', 'timestamp-query', 'rg11b10ufloat-renderable'],
+      async (root, generation) => {
+        await prepared.promise;
+        if (generation.signal.aborted) return { destroy() {}, run: () => Promise.reject(new Error('destroyed')) };
+        return host(root, generation);
+      },
+      {
+        recovering: (lean) =>
+          loading.show(
+            lean
+              ? 'The graphics stopped. Rebuilding in lower-memory mode…'
+              : 'The graphics stopped. Rebuilding the world and terrain edits…',
+          ),
+        stalled: () => loading.stalled(),
+        stopped: () => loading.stop(),
+      },
+    ),
   );
   /** Whether the page runs from the home screen, which fills the screen without asking. */
   const installed = matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
@@ -299,8 +324,11 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
         upscale = smallerOf(QUALITY[settings.quality]);
         return world?.setQuality(QUALITY[settings.quality]);
       }
-      if (name === 'water' && world) world.fluid.steps = settings.water;
-      if (name === 'fps') fps = settings.fps;
+      if (name === 'water' && world) world.fluid.steps = Math.min(settings.water, WATER_MAX);
+      if (name === 'fps') {
+        fps = settings.fps;
+        world?.setFps(fps);
+      }
       if (name === 'world') world?.setWorld(settings.world);
       if (name === 'budget') world?.setBudget(settings.budget || undefined);
       if (name === 'puffs') return world?.setFlatPuffs(settings.puffs === 'flat');
@@ -315,22 +343,29 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
       }
       hints = hintsOf.create(undefined, keep);
     },
+    { view: VIEW_MAX, water: WATER_MAX },
   );
 
   /** Hosts generation `generation`'s world on `root`, in the place and with the tool the last one kept. */
   function host(root: TgpuRoot, generation: gpu.Generation) {
-    gpu.tell({ quality: settings.quality, view: VIEW, water: WATER, budget: settings.budget, world: settings.world });
+    const lean = generation.lean;
+    const preset = lean ? QUALITY.low : QUALITY[settings.quality];
+    const world = lean ? Math.min(settings.world, 0.75) : settings.world;
+    const resolved = lean ? Math.min(address.resolved ?? 1, 0.75) : address.resolved;
+    gpu.tell({ quality: lean ? 'low' : settings.quality, view: VIEW, water: WATER, budget: settings.budget, world, ...(lean && { lean: 1 }) });
     /** Whether the world has told the session it is ready. */
     let readied = false;
     return web.host(
       createScene,
       {
-        ...QUALITY[settings.quality],
+        ...preset,
+        lean,
         blocks,
         stats,
-        resolved: address.resolved,
-        world: settings.world,
+        resolved,
+        world,
         budget: settings.budget || undefined,
+        fps,
         flatPuffs: settings.puffs === 'flat',
         bob: settings.bob,
         after: generation.playable,
@@ -338,14 +373,19 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
         asked: () => loading.asked(),
         compiled: () => loading.compiled(),
         tell: (words: string) => ui.tell(words),
+        onMirrorFailure: (error: unknown) => generation.fail(error),
       },
       {
         canvas,
-        schedule: paced(() => fps),
+        schedule: paced(() => fps, root.device.queue),
         root,
         size: address.size,
         attach: (stage) => attach(stage, generation),
         onFrame({ scene, root }, frame) {
+          if (scene.mirrorError) {
+            generation.fail(scene.mirrorError);
+            return;
+          }
           if (!readied && scene.blocks.ready) {
             readied = true;
             generation.ready();
@@ -353,7 +393,10 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
           if (load) {
             if (load.world === 0) {
               load.world = -1;
-              void root.device.queue.onSubmittedWorkDone().then(() => (load.world = performance.now()));
+              void root.device.queue.onSubmittedWorkDone().then(
+                () => (load.world = performance.now()),
+                () => {},
+              );
             }
             if (load.mirror === 0 && scene.blocks.ready) load.mirror = performance.now();
           }
@@ -636,9 +679,24 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
       thumbs?.cancel();
     };
     window.addEventListener('blur', letGo, listen);
+    document.addEventListener('visibilitychange', () => !document.hidden && scene.resetTiming(), listen);
     const release = () => {
       letGo();
-      if (locked()) document.exitPointerLock();
+      if (locked()) document.exitPointerLock?.();
+    };
+    /** Asks for the pointer on `target`, guarding browsers that return undefined or refuse lock. */
+    const requestLock = (target: HTMLCanvasElement) => {
+      if (typeof target.requestPointerLock !== 'function') {
+        ui.tell('Pointer lock unavailable: click again, or open the page directly');
+        return;
+      }
+      try {
+        void Promise.resolve(target.requestPointerLock() as Promise<void> | undefined).catch(() => {
+          ui.tell('Pointer lock unavailable: click again, or open the page directly');
+        });
+      } catch {
+        ui.tell('Pointer lock unavailable: click again, or open the page directly');
+      }
     };
     document.addEventListener(
       'pointerlockchange',
@@ -657,12 +715,19 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
       },
       listen,
     );
+    document.addEventListener(
+      'pointerlockerror',
+      () => {
+        if (!touching) ui.tell('Pointer lock unavailable: click again, or open the page directly');
+      },
+      listen,
+    );
     // Turning the phone lets go of every thumb and stroke; the block, the tool and the hand stay
     portrait.addEventListener('change', () => touching && letGo(), listen);
 
     /** Asks for the pointer from the gesture that called, which a browser may refuse. */
     const resume = () => {
-      if (!touching) Promise.resolve(canvas.requestPointerLock() as Promise<void> | undefined).catch(() => {});
+      if (!touching) requestLock(canvas);
     };
     /** Starts play by touch. */
     const play = () => {
@@ -730,7 +795,7 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
     void generation.playable.then(() => {
       loading.ready(() => {
         if (touching) play();
-        else if (navigator.userActivation?.isActive) void canvas.requestPointerLock().catch(() => {});
+        else if (navigator.userActivation?.isActive) requestLock(canvas);
       });
       if (profiling) loading.skip();
     });
@@ -755,7 +820,7 @@ export async function boot(loading: Loading, adapter: GPUAdapter) {
         thumbs?.destroy();
         thumbs = undefined;
         attached = undefined;
-        if (locked()) document.exitPointerLock();
+        if (locked()) document.exitPointerLock?.();
         playing = false;
         ui.playing(false);
       },

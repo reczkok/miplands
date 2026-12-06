@@ -1,12 +1,34 @@
-// A local copy of @typegpu/kit 0.1.1's post/taa.ts for the reconstruction experiments; what wins
-// goes back into the kit
+/*
+ * Adapted from @typegpu/kit's `post/taa.ts` with Miplands-specific `rg11b10ufloat` history
+ * and 5-tap mobile cross filtering.
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Software Mansion <swmansion.com>
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to
+ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+ * the Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ * IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
 import { cameras, history, passes, targets, type Frame } from '@typegpu/kit';
 import { memo, passInto } from '@typegpu/kit/memo';
 import { within, type FloatTexture, type Rendered, type Source } from '@typegpu/kit/post';
 import { type CameraBase } from '@typegpu/kit/cameras';
 import { type Depth, type SizeSource } from '@typegpu/kit/targets';
 import { common, d, std, tgpu, type TgpuBindGroup, type TgpuCommandEncoder, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { PHONE } from '../app/reach.ts';
 
 type Timed = { timestampWrites?: GPURenderPassTimestampWrites };
 
@@ -107,6 +129,8 @@ export interface Options {
   readonly reactive?: () => FloatTexture;
   /** The sharpening `setSharpen` sets, from the start. Default 0, none. */
   readonly sharpen?: number;
+  /** Reads a 5-tap cross instead of a 9-tap box around each pixel. Default false. */
+  readonly cross?: boolean;
   /** Sets initial values over `defaults`. Default `defaults`, with blend 0.1, spread 1 and no reactive. */
   readonly settings?: Partial<d.InferInput<typeof Settings>>;
 }
@@ -295,13 +319,6 @@ const fromYCoCg = (color: d.v3f) => {
 };
 
 const NEAR = [-1, 0, 1];
-/**
- * Whether the neighbour `x, y` is read, for colour, its spread and the nearest depth: a phone's
- * reads a cross, the middle and its four sides, and the rest all nine.
- */
-const readsAt = tgpu.comptime((x: number, y: number) => !PHONE || x === 0 || y === 0);
-/** How many source pixels `readsAt` reads around each. */
-const READ = PHONE ? 5 : 9;
 
 /** Lanczos-2 at `x` output pixels, from -2 to 2, as a polynomial, for each of three. */
 const lanczos = (x: d.v3f) => {
@@ -346,6 +363,14 @@ export function create(root: TgpuRoot, options: Options): Taa {
   const pictures = moving ? movingLayout : layout;
   const upscaled = options.size !== undefined;
   const responsive = options.reactive !== undefined;
+  const cross = options.cross === true;
+  /**
+   * Whether the neighbour `x, y` is read, for colour, its spread and the nearest depth: a 5-tap
+   * cross reads the middle and its four sides, else all nine.
+   */
+  const readsAt = tgpu.comptime((x: number, y: number) => !cross || x === 0 || y === 0);
+  /** How many source pixels `readsAt` reads around each. */
+  const READ = cross ? 5 : 9;
 
   const full: SizeSource = {
     get width() {

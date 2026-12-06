@@ -24,6 +24,8 @@ import { tally, type Tally } from './tally.ts';
 const PHONE_GPU = /^(qualcomm|arm|samsung|img-tec|imagination|mediatek)$|adreno|mali|valhall|bifrost|xclipse|powervr/i;
 /** With compiles pending and none settled for this long, the list shows even without `?compile=debug`, or the cover says the load is slow. */
 const STALLED = 25_000;
+/** With compiles pending and no progress for this long of visible time while warming, treat compilation as hung and trigger loss recovery. */
+const WARM_TIMEOUT = 60_000;
 /** How many frames apart the GPU's progress is checked. */
 const CHECKED = 30;
 
@@ -44,6 +46,21 @@ export interface Doing {
 interface Pending {
   label: string;
   since: number;
+}
+
+/** An out-of-memory GPU error, from `GPUOutOfMemoryError` or an error message naming one. */
+export function isOomError(error: unknown): boolean {
+  if (typeof GPUOutOfMemoryError !== 'undefined' && error instanceof GPUOutOfMemoryError) return true;
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'object' && error !== null && 'message' in error
+        ? String((error as { message: unknown }).message)
+        : String(error);
+  if (/out[- ]of[- ]memory/i.test(message)) return true;
+  if (!(error instanceof Error)) return false;
+  if (error instanceof AggregateError && error.errors.some(isOomError)) return true;
+  return error.cause !== undefined && isOomError(error.cause);
 }
 
 /** One session's record: its device, its compiles, what it allocated and what its frames did. */
@@ -77,6 +94,7 @@ function diagnostics() {
     /** The last verbs the player used, each with its second. */
     verbs: [] as string[],
     stopped: false,
+    aborted: false,
     ready: false,
   };
 }
@@ -94,6 +112,8 @@ interface Page {
   inFlight: number;
   /** The compiles waiting for a turn, each woken to look again. */
   waiting: (() => void)[];
+  /** The active warming watchdog's visibility handler, if any. */
+  onVisibility?: () => void;
 }
 let page: Page | undefined;
 /** The session the page's wrappers count into, the latest. */
@@ -122,7 +142,10 @@ function install(): Page {
   const asked = flag('compile');
   const phone = /Android/i.test(navigator.userAgent);
   page = { asked, serial: asked === 'serial', debug: asked === 'debug' || asked === 'serial', phone, inFlight: inFlight(asked, phone), waiting: [] };
-  document.addEventListener('visibilitychange', wake);
+  document.addEventListener('visibilitychange', () => {
+    page?.onVisibility?.();
+    wake();
+  });
   countPipelines();
   return page;
 }
@@ -175,7 +198,10 @@ function shown() {
 }
 /** Waits for a turn and takes it in the step of its last look, so compiles asked together cannot all pass one free slot. */
 async function turn(session: Diagnostics, entry: Pending) {
-  while (session.pending.size >= page!.inFlight || (page!.phone && document.hidden)) await new Promise<void>((resume) => page!.waiting.push(resume));
+  while (!session.aborted && (session.pending.size >= page!.inFlight || (page!.phone && document.hidden))) {
+    await new Promise<void>((resume) => page!.waiting.push(resume));
+  }
+  if (session.aborted) throw new Error('The GPU device was lost: session aborted');
   entry.since = performance.now();
   if (session.pending.size === 0) session.moved = entry.since;
   session.pending.add(entry);
@@ -197,7 +223,12 @@ export function observeCompiles(observer: CompileObserver) {
 async function compile<T>(session: Diagnostics, label: string, bytes: number, create: () => Promise<T>) {
   const entry = { label, since: 0 };
   for (const observer of observers) observer.ask(entry);
-  await turn(session, entry);
+  try {
+    await turn(session, entry);
+  } catch (error) {
+    for (const observer of observers) observer.settle(entry, false);
+    throw error;
+  }
   session.created++;
   for (const observer of observers) observer.start(entry);
   let ok = false;
@@ -241,10 +272,13 @@ function watch(session: Diagnostics, watched: GPUDevice) {
     submit(buffers);
     const made = ++submits.made;
     if (made % CHECKED === 0) {
-      void watched.queue.onSubmittedWorkDone().then(() => {
-        submits.done = made;
-        submits.doneAt = performance.now();
-      });
+      void watched.queue.onSubmittedWorkDone().then(
+        () => {
+          submits.done = made;
+          submits.doneAt = performance.now();
+        },
+        () => {},
+      );
     }
   };
   session.held = tally(watched);
@@ -292,6 +326,10 @@ function bursts({ submits: { made }, set }: Diagnostics) {
 export interface Generation {
   /** Counts from 1, and up by one with each world built again after a lost device. */
   readonly number: number;
+  /** Whether this generation starts in lower-memory lean mode (from `?gpu=lean` or after a startup failure). */
+  readonly lean: boolean;
+  /** Aborted immediately when this generation is torn down or left. */
+  readonly signal: AbortSignal;
   /** Resolves once the world is playable, which what compiles behind the load waits for. */
   readonly playable: Promise<void>;
   /** Tells the session the world compiled and adopted its first volume. */
@@ -309,7 +347,7 @@ export interface Hosted {
 export type Build = (root: TgpuRoot, generation: Generation) => Hosted | Promise<Hosted>;
 /** What the page shows as the session moves: the cover again while the world is built again, a line while compiles stall, and the stop. */
 export interface Cover {
-  recovering(): void;
+  recovering(lean?: boolean): void;
   stalled?(): void;
   stopped(): void;
 }
@@ -320,7 +358,10 @@ interface Live {
   readonly session: Diagnostics;
   readonly device: GPUDevice;
   readonly root: TgpuRoot;
+  readonly abort: AbortController;
   readonly playable: () => void;
+  torn: boolean;
+  hosted?: Hosted;
   hosting?: Promise<Hosted | undefined>;
 }
 
@@ -341,40 +382,138 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
   if (taken.debug) Object.assign(window, { miplandsGpu: { allocations } });
   let state: State = NEGOTIATING;
   let live: Live | undefined;
+  let activeAbort: AbortController | undefined;
+  let tearing: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
 
   const send = (event: Event) => {
     const from = state;
     state = transition(from, event);
-    if (state !== from) void enter(state);
+    if (state !== from) {
+      const entered = enter(state);
+      if (state.state === 'stopped') stopping = entered;
+    }
   };
 
+  /** Destroys `target`'s world, its root and its device once; safe when already torn down. */
+  async function destroy(target: Live | undefined) {
+    if (!target || target.torn) return;
+    target.torn = true;
+    if (live === target) live = undefined;
+    target.session.aborted = true;
+    target.abort.abort();
+    wake();
+    const work = (async () => {
+      try {
+        if (target.hosted) {
+          target.hosted.destroy();
+          // Only drain `run()` once scene creation already delivered; while warming, `createScene`
+          // may still be hung in a compile and must never block device destruction
+          if (target.session.ready) await target.hosted.run(() => {}).catch(() => {});
+        }
+      } catch {
+        // A lost device fails what still reaches it: the world goes with the device all the same
+      }
+      try {
+        target.root.destroy();
+      } catch {
+        // Root teardown may fail on an already-lost device
+      }
+      target.device.destroy();
+    })();
+    tearing = work;
+    await work;
+  }
+
   /** Builds the world of generation `number` on a new device from `adapter`. */
-  async function warm(number: number) {
+  async function warm(number: number, lean: boolean) {
     const session = diagnostics();
     current = session;
+    const abort = new AbortController();
+    activeAbort = abort;
     const fail = (error: unknown) => {
-      if (isGpuLoss(error)) session.atLoss ??= pendingOf(session);
-      send(isGpuLoss(error) ? { type: 'loss', generation: number, ...(session.atLoss?.[0] && { pending: session.atLoss[0] }) } : { type: 'error', generation: number, error });
+      if (isGpuLoss(error)) {
+        session.atLoss ??= pendingOf(session);
+        return send({ type: 'loss', generation: number, ...(session.atLoss?.[0] && { pending: session.atLoss[0] }) });
+      }
+      if (!lean && isOomError(error)) {
+        return send({ type: 'loss', generation: number, pending: 'oom' });
+      }
+      send({ type: 'error', generation: number, error });
     };
     let playable!: () => void;
-    const generation: Generation = { number, playable: new Promise<void>((resolve) => (playable = resolve)), ready: () => send({ type: 'ready', generation: number }), fail };
+    const generation: Generation = {
+      number,
+      lean,
+      signal: abort.signal,
+      playable: new Promise<void>((resolve) => (playable = resolve)),
+      ready: () => send({ type: 'ready', generation: number }),
+      fail,
+    };
     try {
       const device = await adapter.requestDevice({ requiredFeatures: featuresOf(optionalFeatures).filter((feature) => adapter.features.has(feature)), requiredLimits: required(adapter.limits) });
+      if (state.state !== 'warming' || state.generation !== number) {
+        session.aborted = true;
+        abort.abort();
+        wake();
+        device.destroy();
+        return;
+      }
       const root = tgpu.initFromDevice({ device });
       session.device = device;
       const { vendor, architecture } = device.adapterInfo;
       taken.phone ||= PHONE_GPU.test(vendor) || PHONE_GPU.test(architecture);
       taken.inFlight = inFlight(taken.asked, taken.phone);
       watch(session, device);
-      const alive: Live = { number, session, device, root, playable };
+      const alive: Live = { number, session, device, root, abort, playable, torn: false };
       live = alive;
       void device.lost.then(({ reason, message }) => {
         if (reason !== 'destroyed') fail(new Error(`The GPU device was lost: ${message}`));
       });
+      if (typeof device.addEventListener === 'function') {
+        device.addEventListener(
+          'uncapturederror',
+          (event) => {
+            const err = (event as GPUUncapturedErrorEvent).error;
+            if (isOomError(err)) fail(err);
+          },
+          { signal: abort.signal },
+        );
+      }
       if (taken.debug) show(session);
-      else stalled(session, cover);
-      alive.hosting = Promise.resolve(build(root, generation));
-      await alive.hosting;
+      stalled(
+        session,
+        cover,
+        () => fail(new Error('The GPU device was lost: startup timed out')),
+        abort.signal,
+        taken.debug,
+      );
+      const built = build(root, generation);
+      if (built && typeof (built as PromiseLike<Hosted>).then === 'function') {
+        const hosting = Promise.resolve(built);
+        alive.hosting = hosting;
+        void hosting.then(
+          (hosted) => {
+            alive.hosted = hosted;
+            if (alive.torn && hosted) {
+              try {
+                hosted.destroy();
+              } catch {}
+            }
+          },
+          () => {},
+        );
+        await hosting;
+      } else {
+        const hosted = built as Hosted;
+        alive.hosted = hosted;
+        alive.hosting = Promise.resolve(hosted);
+        if (alive.torn && hosted) {
+          try {
+            hosted.destroy();
+          } catch {}
+        }
+      }
     } catch (error) {
       fail(error);
     }
@@ -386,30 +525,20 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
       send({ type: 'torn', generation, reason: 'unknown' });
       return;
     }
-    const { number, session, root, device, hosting } = live;
+    const target = live;
     live = undefined;
-    const { buffers, textures } = allocations(0, session);
-    session.heldAtLoss = { buffers, textures };
-    const hosted = await hosting?.catch(() => undefined);
-    try {
-      if (hosted) {
-        hosted.destroy();
-        // A call sent after the destroy is dropped once the world is destroyed
-        await hosted.run(() => {}).catch(() => {});
-      }
-      root.destroy();
-    } catch {
-      // A lost device fails what still reaches it: the world goes with the device all the same
-    }
-    device.destroy();
-    const { reason } = await device.lost;
-    send({ type: 'torn', generation: number, reason });
+    const { buffers, textures } = allocations(0, target.session);
+    target.session.heldAtLoss = { buffers, textures };
+    await destroy(target);
+    const { reason } = await target.device.lost;
+    send({ type: 'torn', generation: target.number, reason });
   }
 
   /** Asks for a new adapter once the page shows, which must hold the reach the page loaded with. */
-  async function recover() {
-    cover.recovering();
+  async function recover(lean: boolean) {
+    cover.recovering(lean);
     await shown();
+    if (state.state !== 'recovering') return;
     const next = await navigator.gpu.requestAdapter().catch(() => null);
     if (!next) return send({ type: 'refused' });
     if (!holds(next.limits)) return send({ type: 'refused', message: 'The GPU now offered cannot hold the land’s reach that the page loaded with.' });
@@ -418,18 +547,36 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
   }
 
   async function enter(now: State) {
-    if (now.state === 'warming') return warm(now.generation);
+    if (now.state === 'warming') return warm(now.generation, off.has('lean') || now.cause?.phase === 'warming' || now.cause?.pending === 'oom');
     if (now.state === 'playable') {
       live!.session.ready = true;
       live!.playable();
       if (!taken.debug) screen.hide();
       return;
     }
-    if (now.state === 'lost') return tear(now.generation);
-    if (now.state === 'recovering') return recover();
+    if (now.state === 'lost') {
+      activeAbort?.abort();
+      return tear(now.generation);
+    }
+    if (now.state === 'recovering') return recover(now.cause.phase === 'warming' || now.cause.pending === 'oom');
     if (now.state === 'stopped') {
+      activeAbort?.abort();
+      const snap = live?.session ?? current;
+      if (snap) {
+        snap.stopped = true;
+        snap.aborted = true;
+        wake();
+      }
+      const target = live;
+      live = undefined;
+      if (target) await destroy(target);
+      else if (now.why === 'disposed' && tearing) await tearing;
+      try {
+        if (typeof document !== 'undefined' && document.pointerLockElement) document.exitPointerLock?.();
+      } catch {}
+      if (now.why === 'disposed') return;
       cover.stopped();
-      halt(now, live?.session ?? current);
+      halt(now, snap);
     }
   }
 
@@ -439,21 +586,76 @@ export function begin(adapter: GPUAdapter, optionalFeatures: readonly GPUFeature
     get state() {
       return state;
     },
+    /** Stops the session and tears down any live device, without showing the stop panel. */
+    stop() {
+      send({ type: 'dispose' });
+      return stopping ?? Promise.resolve();
+    },
   };
 }
 
 /**
- * Once compiles have been pending with none settled for `STALLED`, unless the session settles
- * first, lists them under the developer switch, or else has the cover say the load is slow.
+ * Tracks visible warming time until the session becomes playable: warns after `STALLED` of no
+ * progress, and invokes `onTimeout` after `WARM_TIMEOUT` (covering both hung compiles and a
+ * stalled GPU queue waiting on the first playable frame). Pauses cleanly across suspended tabs.
  */
-function stalled(session: Diagnostics, cover: Cover) {
-  setTimeout(function check() {
-    if (session !== current || session.stopped || session.ready || screen.showing()) return;
+function stalled(session: Diagnostics, cover: Cover, onTimeout: () => void, signal: AbortSignal, debug = false) {
+  let warned = debug;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let lastMoved = session.moved;
+  let visibleMs = 0;
+  let visibleSince: number | undefined = typeof document !== 'undefined' && document.hidden ? undefined : performance.now();
+  const onVisibility = () => {
     const now = performance.now();
-    if (session.pending.size === 0 || now - session.moved <= STALLED) return void setTimeout(check, 1000);
-    if (dev()) show(session);
-    else cover.stalled?.();
-  }, 1000);
+    if (document.hidden) {
+      if (visibleSince !== undefined) visibleMs += now - visibleSince;
+      visibleSince = undefined;
+    } else if (visibleSince === undefined) {
+      visibleSince = now;
+    }
+  };
+  if (page) page.onVisibility = onVisibility;
+  signal.addEventListener(
+    'abort',
+    () => {
+      clearTimeout(timer);
+      if (page?.onVisibility === onVisibility) page.onVisibility = undefined;
+    },
+    { once: true },
+  );
+  const schedule = () => {
+    timer = setTimeout(check, 1000);
+  };
+  function check() {
+    if (session !== current || session.stopped || session.aborted || session.ready) return;
+    const now = performance.now();
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    if (session.moved !== lastMoved) {
+      lastMoved = session.moved;
+      visibleMs = 0;
+      visibleSince = hidden ? undefined : now;
+    }
+    if (hidden) {
+      visibleSince = undefined;
+      return schedule();
+    }
+    if (visibleSince === undefined) visibleSince = now;
+    const elapsed = visibleMs + (now - visibleSince);
+    if (!warned && elapsed > STALLED) {
+      warned = true;
+      if (dev()) {
+        if (!screen.showing()) show(session);
+      } else {
+        cover.stalled?.();
+      }
+    }
+    if (elapsed > WARM_TIMEOUT) {
+      onTimeout();
+      return;
+    }
+    schedule();
+  }
+  schedule();
 }
 
 /** Stops on the screen with what stopped the session, its record and the keys that load the page again. */

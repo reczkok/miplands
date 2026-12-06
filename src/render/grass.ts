@@ -3,7 +3,7 @@ import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRenderCommands, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { PHONE } from '../app/reach.ts';
 import { Kind, TREE_SHIFT } from '../world/cells.ts';
-import { pigment } from './leaftile.ts';
+import { pigment } from '../world/pigment.ts';
 import type { Shown } from './lod.ts';
 import { bladeOf, BLOOMING, bloomOf, clumpOf, dryOf, heightOf, kindOf, LAWN, unpackLook } from '../world/land.ts';
 import { SPAN, type Terrain } from '../terrain/terrain.ts';

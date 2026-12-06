@@ -2,9 +2,8 @@ import { cameras, lighting, passes, targets, type Frame, type shading } from '@t
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { mat4, vec3 } from 'wgpu-matrix';
 import * as horizonOf from './horizon.ts';
-import { CASTS, type Faces } from '../render/faces.ts';
-import { PHONE } from '../app/reach.ts';
-import { off } from '../app/suspects.ts';
+import type { Faces } from '../render/faces.ts';
+import { SPAN, STEP } from './core/layout.ts';
 import type { Terrain } from './terrain.ts';
 
 /** Cascades in each aim, the view distance they cover and where they split it. */
@@ -19,8 +18,9 @@ const SPLITS = [0, 1 / 9, 4 / 9, 1] as const;
  */
 const RECEIVE = 240;
 const FADING = 48;
-const REACH = CASTS - RECEIVE;
-const SIZE = off.has('lean') || PHONE ? 1024 : 2048;
+/** The regions that cast the sun's shadow: the volume and the three finest rings (matches `render/faces/layout.ts`). */
+const CASTING = 4;
+const CASTS = ((SPAN / 2) << (CASTING - 2)) - (STEP << (CASTING - 2)) * 0.75;
 /**
  * A cascade's square is this much wider than the part of the view it covers, so it can stand on a
  * coarse grid of whole texels: it moves, and is drawn again, only when the view crosses a line of
@@ -41,8 +41,6 @@ const AGED = [0, 16, 32] as const;
 export const AROUND = 40;
 /** How far a shaded point moves out along its normal before its comparison, in texels. */
 const LIFT = 1.6;
-/** A point's comparisons reach this far out from it, the filter's half width and the lift, in clip space. */
-const INSIDE = 1 - (2 * (1 + LIFT)) / SIZE;
 
 const Layer = d.struct({ clip: d.mat4x4f, texel: d.f32 });
 const Sun = d.struct({
@@ -93,14 +91,25 @@ interface LayerState extends Square {
  * the land changes. Moving bodies cast from a layer of their own drawn each frame. Past the
  * cascades, and from casters too far towards the sun for them, the land's horizon shades.
  */
-export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, day: { readonly length: number }, casting: Faces['casting']) {
+export function create(
+  root: TgpuRoot,
+  eye: cameras.CpuView,
+  terrain: Terrain,
+  day: { readonly length: number },
+  casting: Faces['casting'],
+  options: { readonly size?: number; readonly casts?: number } = {},
+) {
+  const size = options.size ?? 2048;
+  const reach = (options.casts ?? CASTS) - RECEIVE;
+  /** A point's comparisons reach this far out from it, the filter's half width and the lift, in clip space. */
+  const inside = 1 - (2 * (1 + LIFT)) / size;
   /**
    * Hours between aims: a second of the day, over which the shade fades from one to the next, the
    * sun moving half a degree, about its own width, so the fade still glides.
    */
   const step = 24 / day.length;
-  const horizon = horizonOf.create(root, terrain, REACH);
-  const map = targets.create(root, { width: SIZE, height: SIZE }, { depth: { format: 'depth16unorm', sampled: true, layers: MOVING + 1 } });
+  const horizon = horizonOf.create(root, terrain, reach);
+  const map = targets.create(root, { width: size, height: size }, { depth: { format: 'depth16unorm', sampled: true, layers: MOVING + 1 } });
   const depth = map.textures.depth.createView(d.textureDepth2dArray());
   const comparison = root.createComparisonSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
   const views = cameras.layered(root, MOVING + 1);
@@ -125,9 +134,9 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         const sphere = casting.bounds(row);
         const layer = sun.$.layers[Chosen.$.layer];
         const clip = (layer.clip * d.vec4f(sphere.xyz, 1)).xyz;
-        const half = layer.texel * (SIZE / 2);
+        const half = layer.texel * (size / 2);
         const across = 1 + sphere.w / half;
-        const deep = sphere.w / (2 * half + REACH);
+        const deep = sphere.w / (2 * half + reach);
         // A side turned from the sun, along which the layer's depth grows, draws nothing into it
         const away = (layer.clip * d.vec4f(casting.side(row), 0)).z > 0;
         if (sphere.w >= 0 && !away && std.max(std.abs(clip.x), std.abs(clip.y)) <= across && clip.z >= -deep && clip.z <= 1 + deep) group = 0;
@@ -145,7 +154,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   };
   const holds = (clip: d.v3f) => {
     'use gpu';
-    return std.max(std.abs(clip.x), std.abs(clip.y)) < INSIDE && clip.z >= 0 && clip.z <= 1;
+    return std.max(std.abs(clip.x), std.abs(clip.y)) < inside && clip.z >= 0 && clip.z <= 1;
   };
   /** The share of light past what a layer holds, from four filtered comparisons a texel apart. */
   const litIn = (layer: number, clip: d.v3f) => {
@@ -154,7 +163,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
     let lit = d.f32(0);
     for (const y of tgpu.unroll([-0.5, 0.5])) {
       for (const x of tgpu.unroll([-0.5, 0.5])) {
-        lit += std.textureSampleCompareLevel(depth.$, comparison.$, uv + d.vec2f(x, y) / SIZE, layer, clip.z);
+        lit += std.textureSampleCompareLevel(depth.$, comparison.$, uv + d.vec2f(x, y) / size, layer, clip.z);
       }
     }
     return lit / 4;
@@ -182,7 +191,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
         let lit = d.f32(0);
         if (k === 0) lit = litIn(layer, clip);
         else lit = litOnce(layer, clip);
-        const edge = std.saturate((std.max(std.abs(clip.x), std.abs(clip.y)) / INSIDE - 0.8) * 5);
+        const edge = std.saturate((std.max(std.abs(clip.x), std.abs(clip.y)) / inside - 0.8) * 5);
         if (edge <= 0) return lit;
         let next = beyond;
         if (k < CASCADES - 1) {
@@ -271,7 +280,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
   const slices = Array.from({ length: CASCADES }, () => ({ x: 0, y: 0, z: 0, radius: 1 }));
   const middle = { origin: [0, 0, 0], direction: [0, 0, 0] };
   /** What `lighting.fitSlices` fits each aim's cascades from, made once. */
-  const fitting = aims.map((aim) => ({ eye, right: aim.right, up: aim.up, sun: aim.sun, far: FAR, splits: SPLITS, size: SIZE }));
+  const fitting = aims.map((aim) => ({ eye, right: aim.right, up: aim.up, sun: aim.sun, far: FAR, splits: SPLITS, size }));
 
   /** Turns an aim's axes towards a direction. */
   function aimAt(aim: Aim, towards: ArrayLike<number>) {
@@ -282,15 +291,15 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
 
   /** Places a layer as a cube of half width `half` around a light-space point, to draw at the end of the frame. */
   function place(layer: number, aim: Aim, { x, y, z, half }: Square) {
-    const texel = (2 * half) / SIZE;
+    const texel = (2 * half) / size;
     const at = layers[layer]!;
     at.state = 'placed';
     at.x = x;
     at.y = y;
     at.z = z;
     at.half = half;
-    const top = z + half + REACH;
-    const span = 2 * half + REACH;
+    const top = z + half + reach;
+    const span = 2 * half + reach;
     view.fill(0);
     projection.fill(0);
     for (let i = 0; i < 3; i++) {
@@ -321,7 +330,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       // Half widths come in eighths of an octave, so a view that widens a little keeps its texels;
       // the grid's step leaves the slice inside the square wherever its centre rounds to
       const half = 2 ** (Math.ceil(Math.log2(radius * HOLD) * 8) / 8);
-      const texel = (2 * half) / SIZE;
+      const texel = (2 * half) / size;
       const grid = Math.max(texel, Math.floor((2 * (half - radius)) / texel) * texel);
       const x = Math.round(slice.x / grid) * grid;
       const y = Math.round(slice.y / grid) * grid;
@@ -434,7 +443,7 @@ export function create(root: TgpuRoot, eye: cameras.CpuView, terrain: Terrain, d
       if (fits) {
         // The bodies cast along the later aim, so their shadows turn with the land's
         const aim = aims[later]!;
-        const texel = (2 * AROUND) / SIZE;
+        const texel = (2 * AROUND) / size;
         around.x = Math.round(vec3.dot(aim.right, middle.origin) / texel) * texel;
         around.y = Math.round(vec3.dot(aim.up, middle.origin) / texel) * texel;
         around.z = Math.round(vec3.dot(aim.sun, middle.origin) / texel) * texel;

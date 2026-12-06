@@ -27,8 +27,13 @@ export type { Surface } from './core/far.ts';
 const ringOf = (levels: number) => levels << 1;
 const VOLUME_STALE = 1;
 
+export interface TerrainOptions {
+  /** Called if the initial volume mirror exhausts its retries without adopting a copy. */
+  readonly onMirrorFailure?: (error: unknown) => void;
+}
+
 /** Creates the terrain. */
-export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, recipes: Recipes = recipesOf.create(root)) {
+export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, recipes: Recipes = recipesOf.create(root), options?: TerrainOptions) {
   const water = createPools(root);
   const { pools, beds, rims, seas, records: recorded } = water;
   const pool = pools.as('mutable');
@@ -46,7 +51,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const shelter = shelterOf.create(root, { where, maps, volume });
   const { store } = maps;
 
-  const editor = edit?.({ where, cells: volume.cells, map: maps.map, looks: maps.look, pools: pool, stills: maps.still, records: recorded, water, volume: volume.volume, blastedAt: burns.blastedAt, landAt: maps.landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes });
+  const editor = edit?.({ where, cells: volume.cells, map: maps.map, looks: maps.look, pools: pool, stills: maps.still, records: recorded, water, volume: volume.volume, blastedAt: burns.blastedAt, landAt: maps.landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes, onMirrorFailure: options?.onMirrorFailure });
   const far = farOf.create(root, { maps, levels, recipes, editor });
   /** No strips of any level changed. */
   const unchanged = new Uint32Array(LEVELS);
@@ -81,6 +86,11 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     fieldIn: shelter.fieldIn,
     /** Each volume column's ground under any tree, by its place in the volume. */
     grounds: volume.grounds,
+    /** The error that ended the initial volume mirror after retries, if any. */
+    get mirrorError() {
+      return editor?.error;
+    },
+
     /** The revision of the bricks the maps the CPU reads were laid over: an edit after it may not show in `surfaceAt`, `heightAt` and `landAt` yet. */
     get mapsRevision() {
       return far.revision;
@@ -117,7 +127,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const burnsVolume = (burning & 1) !== 0 && burns.meetsVolume(vx, vz);
       const shifted = volume.rise(y, far.landUnder(vx, vz)) || (moved & 1) !== 0 || burnsVolume;
       const edited = editor?.changed() ?? false;
-      if (moved === 0 && !shifted && !edited && !burning) {
+      const retryCopy = editor?.needsCopy ?? false;
+      if (moved === 0 && !shifted && !edited && !burning && !retryCopy) {
         editor?.capture(frame);
         far.capture(frame);
         return { stale: listed, moved, wet: 0, strips: unchanged, edited: false, patched: false, scrolled: 0, touched: untouched, burnt: 0 };
@@ -125,18 +136,18 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
 
       if (moved) maps.scroll(frame, moved, whole, editor?.listing ?? false);
       for (let level = 0; level < LEVELS; level++) if ((burning >> level) & 1) editor?.relay(level, ...burns.cellsOf(level));
-      editor?.upload(origins, kept, redone, volume.floor, moved, shifted, counts);
+      editor?.upload(origins, kept, redone, volume.floor, moved, shifted || retryCopy, counts);
       if (!editor) counts.touched.fill(0);
       const burnt = burns.columns(burning, counts.touched);
       where.write({ levels: origins, kept, redone, burned: burns.burned, moved, floor: volume.floor, edits: counts.edits });
 
       let pass = frame.encoder.beginComputePass();
       if (moved || counts.patches || burnt) maps.fill(pass, moved, tileRow.ready && !whole && !counts.patches && !counts.edits && !counts.landed && !burnt);
-      if (shifted || counts.refill) {
-        const fresh = volume.generate(pass, tileRow.ready && (whole & 1) === 0 && !burnsVolume);
+      if (shifted || counts.refill || retryCopy) {
+        const fresh = volume.generate(pass, tileRow.ready && (whole & 1) === 0 && !burnsVolume && !retryCopy);
         pass.end();
         if (fresh) volume.keep(frame);
-        if (shifted) editor?.copy(frame);
+        if (shifted || retryCopy) editor?.copy(frame);
         pass = frame.encoder.beginComputePass();
       }
       editor?.apply(pass, counts);

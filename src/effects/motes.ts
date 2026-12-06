@@ -2,9 +2,8 @@ import { cameras, clock, environment, particles, shading, type Frame } from '@ty
 import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { WIND } from '../sim/air.ts';
-import { PHONE } from '../app/reach.ts';
 import * as billowsOf from './billows.ts';
-import { outlived } from './effects.ts';
+import { outlived } from './billows.ts';
 import { Kind } from '../world/cells.ts';
 import { COLORS } from '../world/land.ts';
 
@@ -102,7 +101,7 @@ const litBy = (normal: d.v3f, wrap: number, sun: number) => {
  * Creates the motes the world kicks up: dust and turf under a landing and a takeoff, a splash on
  * water, mist, foam and spray at the foot of falls. They draw with the world's airborne things.
  */
-export function create(root: TgpuRoot, view: cameras.CustomCamera) {
+export function create(root: TgpuRoot, view: cameras.CustomCamera, options: { readonly shadowedSpray?: boolean } = {}) {
   const sim = clock.fixedStep({ step: 1 / 60 });
   const billows = billowsOf.create(root);
   /**
@@ -152,7 +151,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera) {
   const puffs = puffsOf('mote puffs', 2048, 1.3, false);
   // A phone lights the falls' mist as `litBy` does big puffs, unshadowed: its many layers over the
   // falls would each read the shadow's cascades at every pixel
-  const spray = puffsOf('fall mist', 1024, 2.2, !PHONE);
+  const spray = puffsOf('fall mist', 1024, 2.2, options.shadowedSpray ?? true);
   const bits = particles.create(root, view, {
     label: 'mote bits',
     capacity: 3072,

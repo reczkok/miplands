@@ -1,7 +1,8 @@
 import { cameras, passes, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { VIEW } from '../app/reach.ts';
-import { cornerOf, FADE, FADING, keptOf, TURNS } from '../render/faces.ts';
+import { FADE, FADING, keptOf, TURNS } from '../render/lod.ts';
+import { cornerOf } from '../render/faces/pack.ts';
 import { LEVELS, levelReach, MARGIN, SPAN, STRIP, WATERS, WETS, type Terrain } from '../terrain/terrain.ts';
 import { CEILING, LEVEL, STOREYS, VOLUME } from '../world/cells.ts';
 import { seaOf, surfaceOf, wetOf } from '../world/land.ts';
@@ -20,7 +21,7 @@ const JOINS = 2;
 const Surface = d.struct({ position: d.vec4f, world: d.vec3f });
 /**
  * The runs the list holds, of every run level, tops and shelves together, in each of its two
- * halves: three times the most 085101 ever listed at once, about 11 000.
+ * halves: roughly three times the peak observed in dense water views (~11 000).
  */
 const POOL = (1 << 15) * VIEW * VIEW;
 /** The most cells a run covers, a top whose corners meet as one along x or a shelf's. */

@@ -84,7 +84,11 @@ export const SETTLED_ENTRIES = SETTLED_SIDE * SETTLED_SIDE;
 export const LAKE_MASKS = 512;
 /** The most entries a tile's lookup passes before it takes the tile to hold none. */
 export const SETTLED_PROBES = 32;
-/** The key of the tile `bx, bz` in the settled tiles' table, never 0, which an empty entry holds. */
+/**
+ * The key of the tile `bx, bz` in the settled tiles' table, packing signed 16-bit tile
+ * coordinates (`[-32768, 32767]`, ±524,288 cells); occupancy is tracked by `TileWater.state !== 0`,
+ * not by a non-zero key.
+ */
 export const settledKeyOf = (bx: number, bz: number) => (((bx & 0xffff) << 16) | (bz & 0xffff)) ^ 0x80008000;
 /** The entry a tile's lookup in the settled tiles' table starts at. */
 export const settledEntryOf = (bx: number, bz: number) => ((bx & (SETTLED_SIDE - 1)) * SETTLED_SIDE) | (bz & (SETTLED_SIDE - 1));
@@ -114,8 +118,8 @@ export const PoolData = d.struct({
   banked: d.arrayOf(d.atomic(d.u32), 2),
   /** Of the lake's tiles that hold another body's water, its columns, a bit each, x fastest, 8 words a tile. */
   masks: d.arrayOf(d.u32, LAKE_MASKS * 8),
-  /** The lake's tiles, a bit each at their tile's entry, `settledEntryOf`. */
-  members: d.arrayOf(d.u32, SETTLED_ENTRIES / 32),
+  /** The lake's tiles, open-addressed by `settledKeyOf` (0 = empty) starting at `settledEntryOf`. */
+  members: d.arrayOf(d.u32, SETTLED_ENTRIES),
 });
 export type PoolBuffer = TgpuBuffer<typeof PoolData> & StorageFlag;
 

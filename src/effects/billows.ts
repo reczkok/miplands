@@ -1,3 +1,4 @@
+import type { clock } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 
@@ -10,6 +11,12 @@ const BILLOWS = 512;
 const TILE = 16;
 /** How strongly the billows bend a puff's surface. */
 export const BUMPY = 0.22;
+
+/**
+ * The simulated time a burst of particles `life` seconds long, `variance` of it either way, made
+ * by now, has aged out by: a step on, for the steps' rounding.
+ */
+export const outlived = (sim: clock.FixedStep, life: number, variance = 0.25) => sim.time + life * (1 + variance) + sim.step;
 
 /** A puff's lumps at a point of its card: its density, how its surface rises, and the large billows' and both billows' values. */
 const Lumps = d.struct({ density: d.f32, slope: d.vec2f, lump: d.f32, billow: d.f32 });

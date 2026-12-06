@@ -22,7 +22,6 @@ import {
   tonedTreeColorOf,
   turfOf,
 } from '../../world/land.ts';
-import { PHONE } from '../../app/reach.ts';
 import type { Terrain } from '../../terrain/terrain.ts';
 import { brackenFaces, brackenTiles, brackenWidths, flowerLayer } from '../bracken.ts';
 import * as foliage from '../foliage.ts';
@@ -166,12 +165,13 @@ export function createMaterial(
   eye: cameras.CameraBase,
   stands: Stands,
   blocks: readonly images.Picture[] = PLAIN,
+  anisotropy = 8,
 ) {
   const { fieldIn, shelterAt } = terrain;
   const { lookSmoothed, coarserShadeAt, skyUnder } = columns;
   const texture = images.array(root, blocks, { color: 'linear', mips: blocks !== PLAIN });
   const patterns = texture.createView(d.texture2dArray(d.f32));
-  const smooth = images.sampler(root, { anisotropy: PHONE ? 4 : 8 });
+  const smooth = images.sampler(root, { anisotropy });
   const pixelated = images.sampler(root, { filter: 'nearest' });
   /** The grass blades' ink, which they cut out by, read without anisotropy: a thin blade's edge gains little from its extra samples. */
   const plain = images.sampler(root);

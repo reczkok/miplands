@@ -3,8 +3,8 @@ import { createRequire } from 'node:module';
 import type { Plugin } from 'vite';
 import { NAME } from './src/app/name.ts';
 
-/** The game's name, which may yet change, and the address it is published at, which link previews need whole. */
-const SITE = 'https://miplands.vercel.app';
+/** The game's canonical origin, which link previews need whole (overridable via `SITE_ORIGIN`). */
+const SITE = (process.env.SITE_ORIGIN ?? 'https://miplands.vercel.app').replace(/\/+$/, '');
 const DESCRIPTION = 'Dig, build, glide and flood a world of blocks, right in your browser.';
 /** The link preview's picture, in `public/`, and its size. */
 const PREVIEW = { path: 'og.jpg', width: 1200, height: 630, alt: `A lone tree by a lake at golden hour in ${NAME}, a world of blocks` };
@@ -33,11 +33,16 @@ const MANIFEST = {
  */
 export function site(): Plugin {
   const manifest = JSON.stringify(MANIFEST, null, 2);
+  let base = '/';
   const meta = (key: 'name' | 'property', pairs: Record<string, string | number>) =>
     Object.entries(pairs).map(([name, content]) => ({ tag: 'meta', attrs: { [key]: name, content: String(content) }, injectTo: 'head' as const }));
   return {
     name: 'miplands-site',
     config: () => ({ define: { 'import.meta.env.KIT_VERSION': JSON.stringify(KIT) } }),
+    configResolved(config) {
+      const trimmed = config.base.replace(/^\/+|\/+$/g, '');
+      base = trimmed ? `/${trimmed}/` : '/';
+    },
     transformIndexHtml: (html) => ({
       html: html.replace('<title></title>', `<title>${NAME}</title>`),
       tags: [
@@ -57,7 +62,7 @@ export function site(): Plugin {
       ],
     }),
     configureServer(server) {
-      server.middlewares.use('/manifest.webmanifest', (_, response) => {
+      server.middlewares.use(`${base}manifest.webmanifest`, (_, response) => {
         response.setHeader('Content-Type', 'application/manifest+json');
         response.end(manifest);
       });

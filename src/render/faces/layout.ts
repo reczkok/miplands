@@ -32,13 +32,15 @@ export const LARGEST_BINDING = LISTED * d.sizeOf(Face);
  * 0 for a free one, and the next page of its tile's chain; and the free count a tile was first
  * refused at since the last settle, -1 if none.
  */
-export const Pages = d.struct({
-  free: d.atomic(d.i32),
-  stack: d.arrayOf(d.u32, POOL_PAGES),
-  fills: d.arrayOf(d.u32, POOL_PAGES),
-  next: d.arrayOf(d.u32, POOL_PAGES),
-  cut: d.atomic(d.i32),
-});
+export const pagesOf = (poolPages: number) =>
+  d.struct({
+    free: d.atomic(d.i32),
+    stack: d.arrayOf(d.u32, poolPages),
+    fills: d.arrayOf(d.u32, poolPages),
+    next: d.arrayOf(d.u32, poolPages),
+    cut: d.atomic(d.i32),
+  });
+export const Pages = pagesOf(POOL_PAGES);
 
 /**
  * A region's draw; how many faces it lost when last listed, the volume's past its part and a

@@ -29,7 +29,8 @@ Verify and build:
 
 ```sh
 npm run typecheck
-npm test
+npm run test:unit   # pure CPU unit tests — runs anywhere without a GPU
+npm test            # adds headless Dawn GPU tests (Metal / Vulkan / DX12)
 npm run build
 ```
 
@@ -58,31 +59,33 @@ Click the canvas to lock the pointer; press `Esc` to release it. `H` opens the c
 
 | Input | Action |
 | --- | --- |
-| `W A S D`, `Space` | Move, jump, or swim up. Press `Space` while falling to open wings; dive for speed, climb to spend it, and hold `Shift` to stoop. |
+| `W A S D`, `Space`, `Shift` | Move, jump, or swim up; hold `Shift` or double-tap `W` to sprint. Press `Space` while falling to open wings; dive for speed, climb to spend it, and hold `Shift` to stoop. |
 | `F`, `-` / `=`, `Alt` | Toggle flight, adjust flight speed, or boost. In flight, `Space` rises and `Shift` descends. |
 | Left click, right click, `1`–`9`, wheel | Dig, place, or select a block. |
 | `G`, `B`, `M` | Throw a charge, plant a charge, or throw a big charge. |
-| `Tab`, `1`–`5`, `X`, `R`, `Z`, `Shift+Z` | Toggle brushes; pick or cycle brushes, switch to the water brush (again for fill), undo or redo a stroke. Hold left mouse to carve and right mouse to add. Wheel or `,` / `.` sets radius; `Shift` sets strength. |
-| `T`, `J`, `N` | Cycle time-of-day presets, hold the hour, or pause water. |
-| `L`, `U`, `V`, `O` | Tint LODs, toggle draw scale or TAA, or start/stop a session recording (with `?dev`). |
+| `Tab`, `1`–`5`, `X`, `R`, `Z`, `Shift+Z` | Toggle brushes; pick or cycle brushes, switch to the water brush (again for fill), undo or redo a stroke. Left/right mouse acts on the active brush (Sphere carves/adds, Level samples/flattens, Grade shapes a ramp, Water drains/pours, Fill floods a basin). Wheel or `,` / `.` sets radius; `Shift` sets strength. |
+| `T` | Cycle time-of-day presets. |
+| `[` / `]`, `J`, `N`, `L`, `U`, `V`, `O` | Slow down or speed up time, hold the hour, pause water, tint LODs, toggle draw scale or TAA, or start/stop a session recording (with `?dev`). |
 
 ## Tests, captures & developer flags
 
-- `npm test` runs the CPU unit tests and Dawn headless WebGPU correctness suite. The GPU projects (`gpu`, `visual`, `shots`) run on the [`webgpu`](https://www.npmjs.com/package/webgpu) package's `dawn.node`, which needs a working GPU driver: Metal on macOS, Vulkan on Linux (Mesa's lavapipe works without a GPU). `npx vitest run --project unit` runs the CPU tests alone.
+- `npm test` runs the CPU unit tests and Dawn headless WebGPU correctness suite. The GPU projects (`gpu`, `visual`, `shots`) run on the [`webgpu`](https://www.npmjs.com/package/webgpu) package's `dawn.node`, which needs a working GPU driver: Metal on macOS, Vulkan on Linux (Mesa's lavapipe works without a GPU), or DX12 on Windows. `npm run test:unit` runs the pure-CPU tests alone without Dawn or a GPU. Test files under `tests/` follow four layouts: `tests/*.test.ts` (CPU unit), `tests/*.test.gpu.ts` (Dawn GPU), `tests/*.visual.ts` (rendered regressions), and `tests/shots/*.shot.ts` (targeted gallery, benchmark, and probe scripts — pass a specific file rather than running `--project shots` unfiltered).
 - `npm run test:visual` runs the opt-in rendered visual regression suite.
 - `npm run shots` captures gallery stills under `shots/generated/gallery/`. Select views with `ONLY=forest-edge,stilts-wide`, set width with `WIDTH=1280`, or frame a custom spot with `SPOTS='x,z,yaw,pitch,lift,hour'`. `SEEDED=1` fixes randomness and terrain budget timing.
 
-In the browser, `?dev` enables developer mode (persisted until `?dev=0`), unlocking:
+In the browser, `?dev` enables developer mode (persisted until `?dev=0`), exposing `window.miplands` and unlocking:
 
 - `?stats` — frame and world diagnostics readout (`?wheel` adds wheel/trackpad deltas)
 - `?quality=low|medium|high|max`, `?view=1|1.5|2`, `?water=1|2|4`, `?at=x,y,z,yaw,pitch`
-- `?profile=2560x1440` — opens the GPU debug panel and exposes `window.miplands`, `window.miplandsDebug`, and `window.miplandsTime()`
-- Session replay: `SESSION=/path/to/recording.json AT=2,5 npx vitest run --project shots tests/replay.shot.ts`
+- `?profile=2560x1440` — opens the GPU debug panel and also exposes `window.miplandsDebug` and `window.miplandsTime()`
+- Session replay: `SESSION=/path/to/recording.json AT=2,5 npx vitest run --project shots tests/shots/replay.shot.ts`
 
 ## Assets & credits
 
-- Block face textures in `art/bracken/` bake into `public/blocks.png` via `python3 tools/art.py`. To regenerate the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py`, and `tools/bracken-props.py`; `tools/bracken-proofs.py` lays every block's faces out for review, `tools/texels.py` holds the pigments and marks they share, `tools/bracken_font.py` cuts the HUD font's extra marks into `public/bracken-cut.woff`, and `tools/brand.py` generates `public/logo.png`, the app icons, and the favicon. The scripts need Python 3 with Pillow and NumPy (`pip install pillow numpy`) and run from the repository root.
+- Block face textures in `art/bracken/` bake into `public/blocks.png` via `python3 tools/art.py`. To regenerate the sources, run `tools/draw-tiles.py`, `tools/bracken-fields.py`, and `tools/bracken-props.py`; `tools/bracken-proofs.py` lays every block's faces out for review, `tools/texels.py` holds the pigments and marks they share, `tools/bracken_font.py` cuts the HUD font's extra marks into `public/bracken-cut.woff`, `tools/brand.py` generates `public/logo.png`, the app icons, and the favicon, and `public/harbour/` holds the loading-screen diorama art. The scripts need Python 3 with Pillow, NumPy, and FontTools (`pip install pillow numpy fonttools`) and run from the repository root.
+- **Bracken Cut** (`art/bracken-cut.woff`, `public/bracken-cut.woff`) is an original pixel font created for Miplands and licensed under the repository's [MIT License](LICENSE).
+- Third-party code and artwork notices (including Software Mansion's `@typegpu/kit` adaptations and badge) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions and notices.

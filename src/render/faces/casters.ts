@@ -13,7 +13,8 @@ import type { Rings } from './rings.ts';
  * The near rings' faces that cast into one layer of the sun's shadow, listed again before each
  * layer draws: a layer holds a small part of the rings, and every face drawn runs its corners.
  */
-export function createCasters(root: TgpuRoot, terrain: Terrain, corners: Corners, rings: Rings, cull: Cull) {
+export function createCasters(root: TgpuRoot, terrain: Terrain, corners: Corners, rings: Rings, cull: Cull, poolPages = POOL_PAGES) {
+  const lastCastPage = poolPages - 1;
   const { where } = terrain;
   const { listed } = corners;
   const { pages } = rings;
@@ -44,7 +45,7 @@ export function createCasters(root: TgpuRoot, terrain: Terrain, corners: Corners
   // many: its compaction runs 256 rows a workgroup along one dimension. Past that, at a far View,
   // the list is a budget, and `capacity` reports what a layer lost.
   const castersIn = liveLists.create(root, {
-    capacity: Math.floor(Math.min(POOL_PAGES * PAGE, root.device.limits.maxComputeWorkgroupsPerDimension * 256) / CHUNK) * CHUNK,
+    capacity: Math.floor(Math.min(poolPages * PAGE, root.device.limits.maxComputeWorkgroupsPerDimension * 256) / CHUNK) * CHUNK,
     label: 'casters in layer',
   });
   if (castersIn.workgroupSize !== PAGE) throw new Error(`A workgroup of the casters is a page, ${PAGE} faces, not ${castersIn.workgroupSize}.`);
@@ -53,7 +54,7 @@ export function createCasters(root: TgpuRoot, terrain: Terrain, corners: Corners
    * them, a workgroup a page in rows of `WIDE`, with how many there are; and the most casters
    * a layer has listed and the most it has lost past the list's capacity.
    */
-  const castPages = root.createBuffer(d.arrayOf(d.u32, POOL_PAGES)).$usage('storage');
+  const castPages = root.createBuffer(d.arrayOf(d.u32, poolPages)).$usage('storage');
   const castCount = root.createBuffer(d.atomic(d.u32)).$usage('storage');
   const castPlan = root.createBuffer(d.struct({ dispatch: d.vec3u, pages: d.u32, listed: d.u32, lost: d.u32 })).$usage('storage', 'indirect');
   const castCounted = readback.create(root, castPlan, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
@@ -149,7 +150,7 @@ export function createCasters(root: TgpuRoot, terrain: Terrain, corners: Corners
       row: (workgroup: d.v3u, lane: number) => {
         'use gpu';
         const at = workgroup.y * WIDE + workgroup.x;
-        return std.select(castPagesRead.$[std.min(at, POOL_PAGES - 1)] * PAGE + lane, d.u32(PAST), at >= castPlanRead.$.pages);
+        return std.select(castPagesRead.$[std.min(at, lastCastPage)] * PAGE + lane, d.u32(PAST), at >= castPlanRead.$.pages);
       },
       PAST,
       bounds: castBounds,

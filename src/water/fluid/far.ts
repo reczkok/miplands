@@ -137,7 +137,7 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
             } else {
               // A tile that settled after this one was bedded holds its record's level, not its rim's
               const found = settled.at(me.tile + SIDES.$[side]);
-              if (found.key !== 0) surface = std.max(found.level, edge.x);
+              if (found.state !== 0) surface = std.max(found.level, edge.x);
             }
             if (offHere || offThere) {
               if ((water > WET && top > surface + WAKE_HEAD) || (surface > edge.x + WET && surface > top + WAKE_HEAD)) marks |= d.u32(1) << d.u32(side);

@@ -42,6 +42,8 @@ export interface Editing {
   readonly store: Store;
   /** The recipes' trees, which the land's trees give way to. */
   readonly recipes: Recipes;
+  /** Called if the initial volume mirror exhausts its retries without adopting a copy. */
+  readonly onMirrorFailure?: (error: unknown) => void;
 }
 
 /** What an editor puts into the volume and maps this frame, for the terrain's `Where`. */
@@ -72,6 +74,10 @@ export interface Edits {
 export interface Editor {
   /** Takes the volume as filled when last copied into the CPU's world. */
   take(): void;
+  /** The error that ended the initial volume mirror after retries, if any. */
+  readonly error: unknown;
+  /** Whether an initial volume mirror retry needs the pure generated volume copied before edits apply. */
+  readonly needsCopy: boolean;
   /** Whether any land was ever edited, so map cells may hold run lists. */
   readonly listing: boolean;
   /** Whether the land was edited since the last call. */

@@ -147,12 +147,18 @@ async function negotiate(): Promise<{ adapter: GPUAdapter } | { refused: readonl
   return { adapter };
 }
 const negotiating = negotiate();
+negotiating.catch(() => {});
 // The cover paints before the world's script is fetched and run
 requestAnimationFrame(() =>
   setTimeout(async () => {
-    const negotiated = await negotiating;
-    if ('adapter' in negotiated) return void (await import('../index.ts')).boot(loading, negotiated.adapter);
-    loading.stop();
-    say(...negotiated.refused, [navigator.userAgent]);
+    try {
+      const negotiated = await negotiating;
+      if ('adapter' in negotiated) return await (await import('../index.ts')).boot(loading, negotiated.adapter);
+      loading.stop();
+      say(...negotiated.refused, [navigator.userAgent]);
+    } catch (error) {
+      loading.stop();
+      say(`${NAME} could not load.`, error instanceof Error ? error.message : String(error), [navigator.userAgent], [{ label: 'Reload', press: () => location.reload() }]);
+    }
   }),
 );

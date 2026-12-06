@@ -36,13 +36,21 @@ import {
  * The list every region's faces go into, and the volume's own listing: a kernel that lists every
  * exposed cell side of the volume, with the occlusion of its corners, and pads its last run.
  */
-export function createMesher(root: TgpuRoot, terrain: Terrain, columns: Columns) {
+export function createMesher(root: TgpuRoot, terrain: Terrain, columns: Columns, listed = LISTED) {
   const { where, voxelAt, uneditedAt, recipes } = terrain;
   const { map, columnAt, blockAt, countIn, runAt, solidIn } = columns;
-  const list = root.createBuffer(d.arrayOf(Face, LISTED)).$usage('storage');
+  const list = root.createBuffer(d.arrayOf(Face, listed)).$usage('storage');
   const draws = root.createBuffer(d.arrayOf(Draw, REGIONS)).$usage('storage', 'indirect');
   draws.write(
-    Array.from({ length: REGIONS }, (_, region) => ({ vertexCount: 0, instanceCount: 1, firstVertex: STARTS[region]! * 6, firstInstance: 0, lost: 0, kept: 0, pages: 0 })),
+    Array.from({ length: REGIONS }, (_, region) => ({
+      vertexCount: 0,
+      instanceCount: 1,
+      firstVertex: region === 0 ? 0 : STARTS[region]! < listed ? STARTS[region]! * 6 : 0,
+      firstInstance: 0,
+      lost: 0,
+      kept: 0,
+      pages: 0,
+    })),
   );
   // The bytes are mapped only for the decode
   const counted = readback.create(root, draws, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });

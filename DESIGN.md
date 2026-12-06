@@ -97,9 +97,10 @@ Architecture and engineering notes for Miplands.
 
 ## Presets and budgets
 
-- The browser defaults to drawing 1.5× smaller per side. Max requests full size and all tree
-  detail; Medium requests 1.5× and Low 2×, both omitting fine twigs and falling leaves while
-  keeping the same world and carrying wood.
+- Quality presets share the same world and carrying wood: Max draws at `0.75` per side resolved to
+  full via TAA with all tree detail; High draws 1.5× smaller per side with all tree detail; Medium
+  draws 1.5× smaller without fine twigs or falling leaves; and Low draws 2× smaller without fine
+  twigs, falling leaves, or low clouds.
 - `drawn()` targets a 2560×1440 pixel budget while keeping a per-side scale floor of
   `1 / max(1.5, upscale)`. TAA resolves up to 1.5× per side and the finish scales the remainder.
   Land tones use the resolved-pixel footprint.
@@ -109,13 +110,39 @@ Architecture and engineering notes for Miplands.
   smoothly over several frames. Water has 512 awake far-tile slots (scaled by Water setting)
   and reserves credit for admitted edits so new work cannot starve in-flight edits.
 
+## Module boundaries & extractability
+
+- **Pure CPU simulation & state modules:** `src/sim/player.ts`, `src/sim/collision.ts`,
+  `src/sim/modes.ts`, `src/app/machine.ts`, `src/app/hints.ts`, and `src/app/wheel.ts` have zero
+  WebGPU or DOM imports; `src/tools/level-state.ts`, `src/world/blocks.ts`, `src/water/lakes.ts`,
+  and `src/sim/air.ts` share world data constants/types and run purely on the CPU under
+  `npm run test:unit` without a GPU runtime.
+- **Standalone & decoupled GPU modules:** `src/render/taa.ts` is a zero-internal-dependency
+  standalone TypeGPU module (depending only on `@typegpu/kit` and `typegpu`).
+  `src/terrain/shadow.ts`, `src/effects/motes.ts`, and `src/render/faces/material.ts` are
+  option-parameterized Miplands subsystems with no direct app-state imports, zero `src/render/`
+  runtime imports from `shadow.ts`, zero `effects.ts` import from `motes.ts`, and zero
+  `src/world/` → `src/render/` runtime edges.
+- **Compile-time reach constants (`src/app/reach.ts`) & compilation rows (`src/app/rows.ts`):**
+  `VIEW`, `WATER`, and `PHONE` in `src/app/reach.ts` are resolved once at page load before modules
+  sized by them evaluate. Terrain, fluid, face-meshing, and sky/cloud modules deliberately capture
+  those values as TypeGPU WGSL compile-time constants so buffer sizes, clipmap strides, and loop
+  bounds specialize directly in generated WGSL. The tradeoff is that changing View distance or Water
+  step requires a page reload (and tests pass `VIEW`/`WATER` env vars before importing the scene).
+  `src/app/rows.ts` coordinates progressive background pipeline compilation rows used by
+  `src/terrain/terrain.ts`, `src/terrain/editor.ts`, and `src/effects/effects.ts`.
+
 ## Testing
 
 - `npm test` runs CPU unit checks and Dawn headless WebGPU checks. Recording-root tests warm
   staging rings and first particle bursts before asserting zero GPU allocations and one submit
-  per steady frame. Shader tests enforce Safari WebGPU compatibility (no `atomicCompareExchangeWeak`,
-  no lone `vec3f` uniform) and single-call generator inlining.
+  per steady frame. `tests/shaders.test.ts` runs offline static WGSL checks (including clouds) for
+  two known Safari WebGPU regressions (`atomicCompareExchangeWeak` and lone `vec3f` uniform
+  structs), and `tests/inlining.test.ts` checks single-call generator inlining — these are static
+  checks in CI rather than Safari runtime execution.
 - `npm run test:visual` checks rendered coverage, water seams, crowns, waterfalls, tone, far-land
   rest, and speckles.
 - The browser bench (`?dev&profile=2560x1440`, `window.miplandsTime()`) reports per-pass GPU
-  timestamps, and the Dawn bench reports CPU frame-recording and queue-completion wall time.
+  timestamps, and the Dawn bench (`tests/shots/flightcost.shot.ts`, e.g.
+  `QUALITY=medium PATHS=held PASSES=1 npx vitest run --project shots tests/shots/flightcost.shot.ts`)
+  reports CPU frame-recording and queue-completion wall time.

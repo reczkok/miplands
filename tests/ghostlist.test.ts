@@ -59,7 +59,7 @@ function outcomes(machines: readonly Machine[], ahead: number) {
 /** What is wrong with a final state: the count not the faces listed, or rooms that overlap or leave a gap. */
 function wrong({ count, starts }: { count: number; starts: number[] }, sizes: readonly number[], ahead: number) {
   const listed = [[0, ahead] as const, ...sizes.map((many, n) => [starts[n]!, many] as const).filter(([start]) => start >= 0)];
-  const cells = new Array<number>(Math.max(count, FACES)).fill(0);
+  const cells = Array.from({ length: Math.max(count, FACES) }, () => 0);
   for (const [start, many] of listed) for (let at = start; at < start + many; at++) cells[at]!++;
   if (cells.some((times, at) => (at < count ? times !== 1 : times !== 0))) return `count ${count}, rooms ${JSON.stringify(listed)}`;
   return undefined;

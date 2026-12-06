@@ -9,9 +9,9 @@
 /** A lost GPU process, as the page learns of it: from `device.lost`, or first from a compile Dawn cancelled. */
 const INSTANCE_GONE = 'A valid external Instance reference no longer exists';
 export function isGpuLoss(error: unknown): boolean {
-  if (typeof GPUPipelineError !== 'undefined' && error instanceof GPUPipelineError) return error.reason === 'internal';
-  if (!(error instanceof Error)) return String(error).includes(INSTANCE_GONE);
-  if (error.message.includes(INSTANCE_GONE) || error.message.includes('device was lost')) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes(INSTANCE_GONE) || message.includes('device was lost')) return true;
+  if (!(error instanceof Error)) return false;
   if (error instanceof AggregateError && error.errors.some(isGpuLoss)) return true;
   return error.cause !== undefined && isGpuLoss(error.cause);
 }
@@ -60,17 +60,19 @@ export function row(name: string, { required = false, ready = false } = {}): Row
     start(compile) {
       if (now.state !== 'waiting') return started ?? Promise.resolve();
       now = { state: 'compiling' };
-      started = compile().then(
-        () => {
-          now = { state: 'ready' };
-          settle(now);
-        },
-        (error: unknown) => {
-          if (isGpuLoss(error)) return lose(error);
-          now = { state: 'failed', error };
-          settle(now);
-        },
-      );
+      started = Promise.resolve()
+        .then(compile)
+        .then(
+          () => {
+            now = { state: 'ready' };
+            settle(now);
+          },
+          (error: unknown) => {
+            if (isGpuLoss(error)) return lose(error);
+            now = { state: 'failed', error };
+            settle(now);
+          },
+        );
       return started;
     },
   };
@@ -88,6 +90,8 @@ export interface Rows {
   readonly heavy: Row;
   /** The brushes' ring and ghost: a brush still works without them. */
   readonly preview: Row;
+  /** The fill brush's GPU basin search, independent of preview overlays. */
+  readonly fill: Row;
   /** Falling leaves a preset asked for that the load left out. */
   readonly leaves: Row;
   /** The plume's look the load did not take, lit at every pixel or each puff once. */
@@ -95,7 +99,7 @@ export interface Rows {
 }
 
 /** The rows that start together as the session becomes playable; the rest start when a setting asks. */
-export const AT_PLAY = ['edits', 'tiles', 'far', 'heavy', 'preview'] as const satisfies readonly (keyof Rows)[];
+export const AT_PLAY = ['edits', 'tiles', 'far', 'heavy', 'preview', 'fill'] as const satisfies readonly (keyof Rows)[];
 
 /** Resolves once every row that starts at play has settled; rejects with a lost GPU process. */
 export const settled = (rows: Rows) => Promise.all(AT_PLAY.map((name) => rows[name].settled)).then(() => undefined);

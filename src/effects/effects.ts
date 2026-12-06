@@ -3,9 +3,10 @@ import { perlin2d } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
 import type { Boxes } from '../render/boxes.ts';
 import { COLORS } from '../world/land.ts';
+import { row } from '../app/rows.ts';
+import { outlived } from './billows.ts';
 import * as mushroomOf from './mushroom.ts';
 import * as plumeOf from './plume.ts';
-import { row } from '../app/rows.ts';
 import * as smokeOf from './smoke.ts';
 
 /** Fireflies born a second at night, each living about `LIFE` seconds. */
@@ -70,12 +71,6 @@ const puff = (particle: particles.Particle) => {
   const strength = particle.color.w * (1 - particle.age / particle.life);
   return d.vec4f(particle.color.xyz * shading.incoming(particle.position) * (strength * 0.3), strength * 0.8);
 };
-
-/**
- * The simulated time a burst of particles `life` seconds long, `variance` of it either way, made
- * by now, has aged out by: a step on, for the steps' rounding.
- */
-export const outlived = (sim: clock.FixedStep, life: number, variance = 0.25) => sim.time + life * (1 + variance) + sim.step;
 
 /** The seconds a blast's dust hangs. */
 const DUST_LIFE = 4.5;

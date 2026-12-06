@@ -22,6 +22,8 @@ interface EditorOptions {
   readonly size?: number;
   /** How many tiles of derived columns the pool holds at once. Default 4096, 4 MiB. */
   readonly pooled?: number;
+  /** Called if the initial volume mirror exhausts its retries without adopting a copy. */
+  readonly onMirrorFailure?: (error: unknown) => void;
 }
 
 /**
@@ -35,7 +37,7 @@ export function create(
   root: TgpuRoot,
   blocks: Blocks,
   editing: Editing,
-  { size = cacheOf.CACHE, pooled = deriveOf.POOL }: EditorOptions = {},
+  { size = cacheOf.CACHE, pooled = deriveOf.POOL, onMirrorFailure }: EditorOptions = {},
 ): Editor & { readonly cached: Readonly<Record<'lives' | 'copied' | 'words' | 'used' | 'derived' | 'laid' | 'pooled' | 'refused', number>> } {
   const context = contextOf(editing);
   const { water, store, records } = context;
@@ -51,7 +53,7 @@ export function create(
   const settling = settleOf.create(root, context, pool);
   const bedding = bedsOf.create(root, context, pool, { tileOf, indexTile: places.index, lakeOf: () => settling.lake });
   const gen = genOf.create(root, context, pool, { survey: settling.asked, derive: pool.asked, bed: bedding.asked, sides: bedding.askedSides, lay: laying.asked });
-  const mirror = mirrorOf.create(root, blocks, context);
+  const mirror = mirrorOf.create(root, blocks, context, { onInitialError: onMirrorFailure ?? editing.onMirrorFailure });
   /** The run lists the store had no room for, which kept their last, as last read. */
   const FAILED = d.memoryLayoutOf(store.heap.dataType, (heap) => heap.failed).offset;
   const refusals = readback.create(root, store.heap, { bytes: true, hz: 2, decode: (bytes) => new DataView(bytes).getUint32(FAILED, true) });
@@ -83,6 +85,14 @@ export function create(
   };
 
   return {
+    get error() {
+      return mirror.error;
+    },
+
+    get needsCopy() {
+      return mirror.needsCopy;
+    },
+
     get listing() {
       return listing;
     },

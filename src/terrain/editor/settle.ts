@@ -28,14 +28,17 @@ const LAKE_WORDS = d.sizeOf(LakeJob) / 4;
 /** The most tiles a lake's reservoir owns. */
 const LAKE_TILES = MOST;
 
-interface Settling {
+interface Queued {
   slot: number;
   index: number;
-  entry: number;
   key: number;
   bx: number;
   bz: number;
   lake: boolean;
+}
+
+interface Settling extends Queued {
+  entry: number;
 }
 
 /**
@@ -110,8 +113,9 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       const lake = job.lake !== 0;
       const level = std.select(std.select(d.f32(0), d.f32(std.atomicLoad(settledSums.$[0])) / 64 / d.f32(std.max(wet, 1)), wet > 0), job.level, lake);
       const had = TileWater(pools.$.settled[job.entry]);
-      const sea = lake || std.atomicLoad(settledSums.$[3]) !== 0 || (had.key === job.key && (had.state & SETTLE.plane) !== 0);
+      const sea = lake || std.atomicLoad(settledSums.$[3]) !== 0 || (had.state !== 0 && had.key === job.key && (had.state & SETTLE.plane) !== 0);
       const plane = (wet > 0 || lake) && sea && seaBand(level);
+      std.storageBarrier();
       if (lid === 0) {
         pools.$.settled[job.entry] = TileWater({
           key: job.key,
@@ -145,7 +149,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
         pools.$.settled[job.entry] = TileWater({
           key: job.key,
           level,
-          volume: std.select(d.f32(0), had.volume, had.key === job.key),
+          volume: std.select(d.f32(0), had.volume, had.state !== 0 && had.key === job.key),
           state: d.u32(SETTLE.settled | SETTLE.lake) | std.select(d.u32(0), d.u32(SETTLE.plane), plane) | (job.sides << SIDES_SHIFT),
           lake: job.lake,
         });
@@ -197,7 +201,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
   const entries = new Map<number, number>();
   const taken = new Uint8Array(SETTLED_ENTRIES);
   /** The tiles to settle at the next upload, and those it uploaded. */
-  let settles: Settling[] = [];
+  let settles: Queued[] = [];
   let settling: Settling[] = [];
   const settleWords = new Uint32Array(SETTLES * SETTLE_WORDS);
   const settleLevels = new Float32Array(settleWords.buffer);
@@ -214,14 +218,35 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
   let surveying = 0;
   const surveyReader = readback.create(root, surveyed.buffer, { bytes: true, staging: 1, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
 
+  const probe = (bx: number, bz: number, busy: (at: number) => boolean) => {
+    const start = settledEntryOf(bx, bz);
+    for (let n = 0; n < SETTLED_PROBES; n++) {
+      const at = (start + n) & (SETTLED_ENTRIES - 1);
+      if (!busy(at)) return at;
+    }
+    return -1;
+  };
+
+  /** Whether `(bx, bz)` fits alongside already-queued settles without reserving a slot ahead of dispatch. */
+  function canFit(bx: number, bz: number, record: number) {
+    if (entries.has(record)) return true;
+    const pending = new Set<number>();
+    const busy = (at: number) => taken[at] !== 0 || pending.has(at);
+    for (const queued of settles) {
+      if (entries.has(queued.key)) continue;
+      const at = probe(queued.bx, queued.bz, busy);
+      if (at >= 0) pending.add(at);
+    }
+    return probe(bx, bz, busy) >= 0;
+  }
+
   /** The entry of the tile `bx, bz` in the settled tiles' table, taking one if it has none, or -1 where its probes are full. */
   function entryFor(bx: number, bz: number) {
     const record = settledKeyOf(bx, bz) >>> 0;
     const entry = entries.get(record);
     if (entry !== undefined) return entry;
-    let at = settledEntryOf(bx, bz);
-    for (let n = 0; n < SETTLED_PROBES && taken[at]; n++) at = (at + 1) & (SETTLED_ENTRIES - 1);
-    if (taken[at]) return -1;
+    const at = probe(bx, bz, (slot) => taken[slot] !== 0);
+    if (at < 0) return -1;
     taken[at] = 1;
     entries.set(record, at);
     return at;
@@ -255,10 +280,18 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
 
   /** Writes the jobs keeping the records of the tiles queued to settle. */
   function settleTiles() {
-    settling = settles;
+    const queued = settles;
     settles = [];
-    settling.forEach(({ slot, index, entry, key, bx, bz, lake: joined }, n) => {
-      const at = n * SETTLE_WORDS;
+    settling = [];
+    for (const item of queued) {
+      const { slot, index, key, bx, bz, lake: joined } = item;
+      const entry = entryFor(bx, bz);
+      if (entry < 0) {
+        if (joined) lake?.cancel(tileKey(bx, bz));
+        continue;
+      }
+      const at = settling.length * SETTLE_WORDS;
+      settling.push({ slot, index, entry, key, bx, bz, lake: joined });
       // A tile the window took before its record was kept settles as its own water
       const joins = joined && !!lake?.owns(tileKey(bx, bz));
       settleWords.set([bx, bz], at + SETTLE_JOB.tile);
@@ -270,7 +303,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       const level = lake?.levelAt(tileKey(bx, bz)) ?? 0;
       settleLevels[at + SETTLE_JOB.level] = level;
       if (joins) lake!.dispatched(tileKey(bx, bz), level);
-    });
+    }
     if (settling.length) root.device.queue.writeBuffer(root.unwrap(settleJobs), 0, settleWords, 0, settling.length * SETTLE_WORDS);
   }
 
@@ -282,16 +315,26 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       return surveying;
     },
 
-    /** Whether the tile at `bx, bz` has a record of settled water. */
-    recorded: (bx: number, bz: number) => entries.has(settledKeyOf(bx, bz) >>> 0),
+    /** Whether the tile at `bx, bz` has a record of settled water (committed or queued to settle). */
+    recorded: (bx: number, bz: number) => {
+      const key = settledKeyOf(bx, bz) >>> 0;
+      return entries.has(key) || settles.some((queued) => queued.key === key);
+    },
 
     /** Queues the tile at `bx, bz`, its water in `slot`, to keep its record; false when the frame's jobs or its probes are full. */
     queue(slot: number, index: number, bx: number, bz: number, joins: boolean) {
+      const key = settledKeyOf(bx, bz) >>> 0;
+      const existing = settles.find((queued) => queued.key === key);
+      if (existing) {
+        existing.slot = slot;
+        existing.index = index;
+        existing.lake = joins && !!lake;
+        return true;
+      }
       if (settles.length === SETTLES) return false;
-      const entry = entryFor(bx, bz);
-      if (entry < 0) return false;
+      if (!canFit(bx, bz, key)) return false;
       // The slot stays the tile's until the record is kept, so nothing reads the tile without either
-      settles.push({ slot, index, entry, key: settledKeyOf(bx, bz) >>> 0, bx, bz, lake: joins && !!lake });
+      settles.push({ slot, index, key, bx, bz, lake: joins && !!lake });
       return true;
     },
 
@@ -314,10 +357,18 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       // Its tiles, and the masks of those that hold another body's water; past `LAKE_MASKS`, a tile draws as its lake's whole
       masked.clear();
       const masks = new Uint32Array(LAKE_MASKS * 8);
-      const members = new Uint32Array(SETTLED_ENTRIES / 32);
+      const members = new Uint32Array(SETTLED_ENTRIES);
       for (const [key, heights] of next?.members ?? []) {
-        const entry = settledEntryOf(...placeOf(key));
-        members[entry >>> 5]! |= 1 << (entry & 31);
+        const [bx, bz] = placeOf(key);
+        const tag = (settledKeyOf(bx, bz) >>> 0) || 1;
+        let at = settledEntryOf(bx, bz);
+        for (let n = 0; n < SETTLED_PROBES; n++) {
+          if (members[at] === 0 || members[at] === tag) {
+            members[at] = tag;
+            break;
+          }
+          at = (at + 1) & (SETTLED_ENTRIES - 1);
+        }
         const mask = outsideOf(heights);
         if (!mask || masked.size === LAKE_MASKS) continue;
         masks.set(mask, masked.size * 8);

@@ -461,11 +461,20 @@ const gradeTick = ({ a, b, width }: handOf.Fired, kind: number): Tick => ({
 
 const NOTHING: Preview = { at: 'none' };
 
+export interface BrushOptions {
+  /** Tracks whether the brush preview pipelines (ring, ghost, shelf) have compiled. */
+  readonly previewRow?: { readonly ready: boolean; readonly now: { readonly state: string } };
+  /** Tracks whether the fill brush's GPU basin search has compiled. */
+  readonly fillRow?: { readonly ready: boolean; readonly now: { readonly state: string } };
+  /** Reports status messages to the player when a brush cannot act. */
+  readonly tell?: (words: string) => void;
+}
+
 /**
  * Creates brush mode, off. Off, it costs a frame nothing but the tests of `on`; on, it walks the
  * view to the land each frame and draws its ring over the finished picture.
  */
-export function create(root: TgpuRoot, land: Land) {
+export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }: BrushOptions = {}) {
   const { blocks } = land;
   const ring = root.createUniform(Ring);
   const points = Array.from({ length: POINTS }, () => d.vec4f());
@@ -810,7 +819,7 @@ export function create(root: TgpuRoot, land: Land) {
       sync();
       fill?.settle(dt);
     },
-    initFill: () => fill?.initAsync(),
+    initFill: () => fill?.initAsync() ?? Promise.resolve(),
     get needsFillFrame() {
       return fill?.busy ?? false;
     },
@@ -835,9 +844,12 @@ export function create(root: TgpuRoot, land: Land) {
      */
     record(frame: Recording) {
       if (stroke.is !== 'idle' && stroke.queued > 0) return;
-      preview = on ? previewOf(frame.dt) : NOTHING;
-      fill?.record(frame, on && target.found && NAMES[chosen] === 'fill' && stroke.is !== 'held' ? fillAt(target) : undefined);
-      ghost.showBasin(fill?.shows ?? false);
+      const fillReady = !fillRow || fillRow.ready;
+      const previewReady = !previewRow || previewRow.ready;
+      preview = on && previewReady ? previewOf(frame.dt) : NOTHING;
+      if (fillReady) fill?.record(frame, on && target.found && NAMES[chosen] === 'fill' && stroke.is !== 'held' ? fillAt(target) : undefined);
+      if (!previewReady) return;
+      ghost.showBasin(fillReady && (fill?.shows ?? false));
       if (preview.at !== 'live') {
         ghost.plan(undefined);
         return;
@@ -1025,6 +1037,10 @@ export function create(root: TgpuRoot, land: Land) {
     apply(tick: Tick): boolean {
       if (tick.brush === 'water') return (pourOn(tick), true);
       if (tick.brush === 'fill') {
+        if (fillRow && !fillRow.ready) {
+          tell?.(fillRow.now.state === 'failed' ? 'Fill is unavailable on this graphics session' : 'Fill is still getting ready');
+          return false;
+        }
         fill?.press(fillAt(tick.target));
         return fill !== undefined;
       }

@@ -2,7 +2,7 @@ import { bindings, cameras, environment, materials, shading } from '@typegpu/kit
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuBuffer, type TgpuUniform, type UniformFlag } from 'typegpu';
 import { PHONE } from '../app/reach.ts';
-import { FADE, FADING, HANDOVER, keptOf, type Shown } from '../render/faces.ts';
+import { FADE, FADING, HANDOVER, keptOf, type Shown } from '../render/lod.ts';
 import type { Weather } from '../render/sheet.ts';
 import { levelReach, octaveOf, type Terrain } from '../terrain/terrain.ts';
 import { wetOf } from '../world/land.ts';

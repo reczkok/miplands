@@ -41,6 +41,8 @@ import * as playerOf from '../sim/player.ts';
 import * as stiltsOf from '../sim/stilts.ts';
 import * as wispsOf from '../sim/wisps.ts';
 import * as editorOf from '../terrain/editor.ts';
+import * as cacheOf from '../terrain/editor/cache.ts';
+import * as deriveOf from '../terrain/editor/derive.ts';
 import * as shadowOf from '../terrain/shadow.ts';
 import * as terrainOf from '../terrain/terrain.ts';
 import * as brushesOf from '../tools/brushes.ts';
@@ -60,6 +62,7 @@ import * as actionsOf from './actions.ts';
 import * as groundOf from './ground.ts';
 import { PHONE } from './reach.ts';
 import { row, type Rows } from './rows.ts';
+import { off } from './suspects.ts';
 
 export type { Aim, Command, Verb } from './actions.ts';
 
@@ -253,9 +256,11 @@ export interface Options {
   /**
    * Keeps the picture's GPU time, from the frame's first pass to its last, under this many
    * milliseconds by drawing the world smaller, down to half per side, where the device times
-   * passes. Default none.
+   * passes, or falls back to smoothed frame intervals otherwise. Default none.
    */
   readonly budget?: number;
+  /** The target frame rate in frames a second, or 0 for uncapped; used by dynamic resolution without `timestamp-query`. Default 60. */
+  readonly fps?: number;
   /** How many edited tiles the editor's pool holds at once, for tests. Default the editor's. */
   readonly pooled?: number;
   /** Plants the recipe bench and starts the player there. */
@@ -281,6 +286,10 @@ export interface Options {
   readonly without?: readonly ('twigs' | 'leaves')[];
   /** Bobs the view with the steps on foot and the strokes under the water. Default on. */
   readonly bob?: boolean;
+  /** Uses smaller GPU allocations (e.g. 1024 shadow map) for constrained or recovering startups. Default false. */
+  readonly lean?: boolean;
+  /** Called once if the initial terrain volume mirror exhausts its retries without adopting a copy. */
+  readonly onMirrorFailure?: (error: unknown) => void;
 }
 
 export async function createScene(root: TgpuRoot, surface: Surface, options: Options = {}) {
@@ -347,7 +356,20 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const planted = benched ? recipesOf.BENCH : [];
   const library = await recipesOf.bake(planted, (share) => options.progress?.('trees', share));
   const recipes = own(recipesOf.create(root, planted, library));
-  const terrain = own(terrainOf.create(root, (editing) => (editor = editorOf.create(root, blocks, editing, { pooled: options.pooled })), recipes));
+  const leanMode = options.lean || off.has('lean');
+  const terrain = own(
+    terrainOf.create(
+      root,
+      (editing) =>
+        (editor = editorOf.create(root, blocks, editing, {
+          ...(leanMode && { size: Math.floor(cacheOf.CACHE / 2) }),
+          pooled: options.pooled ?? (leanMode ? Math.floor(deriveOf.POOL / 2) : undefined),
+          onMirrorFailure: options.onMirrorFailure,
+        })),
+      recipes,
+      { onMirrorFailure: options.onMirrorFailure },
+    ),
+  );
   const trees = own(treesOf.create(root, terrain, recipes, library));
   const shown = root.createUniform(facesOf.Shown);
   const time = root.createUniform(d.f32);
@@ -374,20 +396,38 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const drawn = () => Math.max(1 / Math.max(UPSCALE, upscale), Math.min(1 / upscale, Math.sqrt(PIXELS / (surface.width * surface.height))));
   // A budget times the picture and draws the world smaller while it runs over, made once one is first set
   let budget = options.budget;
+  let targetFps = options.fps ?? 60;
+  const hasTimestamps = root.device.features.has('timestamp-query');
   let timing: ReturnType<typeof profiler.create> | undefined;
   let pictureBegins: ReturnType<NonNullable<typeof timing>['timer']> | undefined;
   let worldBegins: typeof pictureBegins;
   let pictureEnds: typeof pictureBegins;
+  let frameTiming: { readonly name: string; ms: number | undefined; count: number; last: number | undefined; lastFrame: number; slowSpike: boolean; skipNext: boolean } | undefined;
   let budgeted: ReturnType<typeof dynamicResolution.create> | undefined;
   const timeBudget = () => {
-    if (timing || !budget) return;
-    // The picture starts at an empty pass before the frame's first work, and at the world's first
-    // pass where a device stamps an empty pass's start and end alike, which the profiler skips
-    timing = own(profiler.create(root, { capacity: 3 }));
-    pictureBegins = timing.timer('picture begins');
-    worldBegins = timing.timer('world begins');
-    pictureEnds = timing.timer('picture ends');
-    budgeted = dynamicResolution.create(timing.frame, { budget: () => budget ?? Infinity });
+    if (budgeted || !budget) return;
+    if (hasTimestamps) {
+      // The picture starts at an empty pass before the frame's first work, and at the world's first
+      // pass where a device stamps an empty pass's start and end alike, which the profiler skips
+      timing = own(profiler.create(root, { capacity: 3 }));
+      pictureBegins = timing.timer('picture begins');
+      worldBegins = timing.timer('world begins');
+      pictureEnds = timing.timer('picture ends');
+      budgeted = dynamicResolution.create(timing.frame, { budget: () => budget ?? Infinity });
+      return;
+    }
+    // Without `timestamp-query`, feed smoothed frame intervals against the target frame period so
+    // vsync-floored smooth frames never shrink resolution, and skip creating an unused GPU profiler
+    frameTiming = { name: 'frame', ms: undefined, count: 0, last: undefined, lastFrame: -1, slowSpike: false, skipNext: false };
+    budgeted = dynamicResolution.create(frameTiming, {
+      budget: (interval) => {
+        const ms = budget ?? 12;
+        const period = targetFps > 0 ? 1000 / targetFps : Math.min(interval, 1000 / 60);
+        // Keep AIM (0.85) * headroom > 1 so scale can step back up once frames return to the target period
+        const headroom = Math.min(1.6, Math.max(1.25, 1.1 + (ms / 12) * 0.4));
+        return Math.max(ms, period * headroom);
+      },
+    });
   };
   timeBudget();
   const drawnShare = () => flightScale * (budget && budgeted ? budgeted.scale : 1);
@@ -454,14 +494,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // every so many cells of noise
   const gradients = own(perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) }));
   const stands = own(standsOf.create(root, gradients));
-  const faces = own(facesOf.create(root, terrain, shown, view, pick(sampled.nearest).nearest, stands, options.blocks));
+  const faces = own(facesOf.create(root, terrain, shown, view, pick(sampled.nearest).nearest, stands, options.blocks, { anisotropy: PHONE ? 4 : 8, lean: leanMode }));
   const fadesRead = bindings.share(root, { nearest: faces.nearest });
   const aimed = own(options.aim === false ? undefined : highlightOf.create(root));
   const lamps = own(table.create(root, lighting.PointLight, {
     capacity: 24,
     defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
   }));
-  const shadow = own(shadowOf.create(root, view, terrain, { length: skyOf.DAY }, faces.casting));
+  const shadow = own(shadowOf.create(root, view, terrain, { length: skyOf.DAY }, faces.casting, { size: leanMode || PHONE ? 1024 : 2048, casts: facesOf.CASTS }));
   const sheet = own(sheetOf.create(root, time));
   const boxes = own(boxesOf.create(root));
   const banks = own(options.clouds ? cloudsOf.create(root, sheet.weather, boxes, options.cloudRooms) : undefined);
@@ -511,7 +551,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     warm: (cells) => effects.warm(cells),
     stream: fluid.stream,
   }));
-  const motes = own(motesOf.create(root, view));
+  const motes = own(motesOf.create(root, view, { shadowedSpray: !PHONE }));
   // A falling leaf comes to rest on the ground under the trees, or on the water over it
   const restAt = (column: d.v2i) => {
     'use gpu';
@@ -539,19 +579,25 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const changes = blocks.bricks.reader();
   own(() => changes.close());
   const { refused, answered } = actionsOf.refusalsOf((words) => options.tell?.(words), terrain.rows.edits!);
-  const brushes = own(brushesOf.create(root, {
-    ground: groundOf.create(terrain, fluid, blocks),
-    blocks,
-    solid,
-    kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
-    waterAt: fluid.waterAt,
-    stream: fluid.stream,
-    player: () => player.cells,
-    refused,
-    told: answered,
-    // The volume here follows the bricks put back from a volume the GPU copies out anew
-    restored: () => terrain.refill(1),
-  }));
+  const previewRow = row('brush preview');
+  const fillRow = row('brush fill');
+  const brushes = own(brushesOf.create(
+    root,
+    {
+      ground: groundOf.create(terrain, fluid, blocks),
+      blocks,
+      solid,
+      kindAt: (x, z) => terrain.surfaceAt(x, z)?.kind,
+      waterAt: fluid.waterAt,
+      stream: fluid.stream,
+      player: () => player.cells,
+      refused,
+      told: answered,
+      // The volume here follows the bricks put back from a volume the GPU copies out anew
+      restored: () => terrain.refill(1),
+    },
+    { previewRow, fillRow, tell: options.tell },
+  ));
   const birds = own(birdsOf.create(root, air, boxes));
 
   const aa = own(taa.create(root, {
@@ -564,6 +610,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     // far shores, which otherwise change from frame to frame on a still view
     settings: { blend: 0.07, spread: 1.4, reactive: options.reactive ?? 0 },
     sharpen: options.sharpen ?? 0,
+    cross: PHONE,
   }));
   /**
    * Draws as the preset chose or, swapped, at full size without its reconstruction, or `UPSCALE`
@@ -698,7 +745,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     tiles: terrain.rows.tiles,
     far: row('far water'),
     heavy: effects.rows.heavy,
-    preview: row('brush preview'),
+    preview: previewRow,
+    fill: fillRow,
     // The leaves compile behind the first frames, as the load's preset or a later one asks for them
     leaves: row('leaves'),
     look: row('plume look'),
@@ -862,7 +910,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     // once it is; their failure fails only their own row
     const falling = leafy ? fall() : Promise.resolve();
     void effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid, wind, { initAsync: () => falling }]);
-    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), shelfUnder.initAsync(), shelfOver.initAsync(), brushes.initFill()]));
+    void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), shelfUnder.initAsync(), shelfOver.initAsync()]));
+    void rows.fill.start(() => brushes.initFill());
   });
 
   player.position.splice(0, 3, ...spawn.position);
@@ -1071,7 +1120,28 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         flightScale = 1 - (1 - FAST_DRAW) * Math.round(flightRamp * FAST_STEPS) / FAST_STEPS;
       }
     }
-    if (budget) budgeted?.update(frame);
+    if (budget) {
+      if (frameTiming) {
+        if (frameTiming.skipNext) {
+          frameTiming.skipNext = false;
+        } else {
+          const dtMs = frame.dt * 1000;
+          if (dtMs > 500 && !frameTiming.slowSpike) {
+            frameTiming.slowSpike = true;
+            frameTiming.last = undefined;
+          } else if (dtMs > 0) {
+            frameTiming.slowSpike = dtMs > 500;
+            const sample = Math.min(dtMs, 250);
+            const smoothed = frameTiming.last === undefined ? sample : frameTiming.last + (sample - frameTiming.last) * 0.25;
+            frameTiming.last = smoothed;
+            frameTiming.ms = smoothed;
+            frameTiming.lastFrame = frame.index;
+            frameTiming.count++;
+          }
+        }
+      }
+      budgeted?.update(frame);
+    }
     if (screen.fit()) for (const refill of refills.values()) refill();
     // A blast shakes the view, hard at first and dying fast, and a big one's ring
     for (let n = 0; n < 3; n++) eye[n] = player.position[n]! + (n === 1 ? player.eyeHeight : 0);
@@ -1197,7 +1267,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     else if (brushing && brushes.target.found) overlaid = windy ? ringedInWind : ringed;
     const ends = budget && pictureEnds ? pictureEnds.writes() : undefined;
     final.record(frame, surface.view(frame), ends && overlaid.length === 0 ? { timestampWrites: ends } : undefined);
-    if ((brushes.on || brushes.needsFillFrame) && rows.preview.ready) brushes.record(frame);
+    if ((brushes.on && (rows.preview.ready || rows.fill.ready)) || (brushes.needsFillFrame && rows.fill.ready)) brushes.record(frame);
     if (overlaid.length > 0) overlay.record(frame, overlaid, ends ? { ...kept, timestampWrites: ends } : kept);
     if (budget) timing?.capture(frame);
   }
@@ -1348,7 +1418,27 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
      */
     setBudget(ms: number | undefined) {
       budget = ms;
+      if (frameTiming) {
+        frameTiming.last = undefined;
+        frameTiming.ms = undefined;
+        frameTiming.slowSpike = false;
+        frameTiming.skipNext = false;
+      }
       timeBudget();
+    },
+
+    /** Clears smoothed frame-interval timing after a tab hide or visibility resume. */
+    resetTiming() {
+      if (!frameTiming) return;
+      frameTiming.last = undefined;
+      frameTiming.ms = undefined;
+      frameTiming.slowSpike = false;
+      frameTiming.skipNext = true;
+    },
+
+    /** Sets the target frame rate used by frame-interval dynamic resolution when `timestamp-query` is unavailable. */
+    setFps(fps: number) {
+      targetFps = fps;
     },
 
     /** Lights each puff of a big charge's plume once, or at every pixel, compiling the other look the first time; a look that fails keeps the loaded one. */
@@ -1384,9 +1474,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       showing.levels = mode ? facesOf.CAPTURES[mode] : 0;
     },
 
-    /** What the frames cost: the milliseconds pipelines took to compile and the scene's own CPU work. */
     /** What compiles behind the first frames, each its own row: edits lay, blasts smoke and the brushes' ring shows. */
     rows,
+    /** The error that ended the initial terrain volume mirror after retries, if any. */
+    get mirrorError() {
+      return terrain.mirrorError;
+    },
     /** The terrain's last streaming and the work still going on, as short words for a record. */
     doing: () => ({
       streaming: `moved ${streamed.moved.toString(2)}, stale ${streamed.stale.toString(2)}, scrolled ${streamed.scrolled} ${((performance.now() - streamed.at) / 1000).toFixed(1)} s ago`,

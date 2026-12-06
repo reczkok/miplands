@@ -19,7 +19,7 @@ const SETTINGS = {
     icon: 'tree',
     values: ['low', 'medium', 'high', 'max'],
     words: ['Low', 'Medium', 'High', 'Max'],
-    tells: ['half resolution, no twigs or falling leaves, and from the next load no clouds: the lightest', 'two-thirds resolution, no twigs or falling leaves', 'two-thirds resolution, every twig and falling leaf', 'full resolution, every twig and falling leaf'],
+    tells: ['half resolution, no twigs or falling leaves, and from the next load no clouds: the lightest', 'two-thirds resolution, no twigs or falling leaves', 'two-thirds resolution, every twig and falling leaf', 'three-quarters resolution resolved to full, every twig and falling leaf'],
     stacks: true,
   },
   view: {
@@ -34,7 +34,7 @@ const SETTINGS = {
     icon: 'drop',
     values: [1, 2, 4],
     words: ['Light', 'Smooth', 'Smoothest'],
-    tells: ['water flows in 60 steps a second and settle a short way past you: the lightest', 'smoother flow, and from the next load a flood keeps running twice as far from you', 'smoothest flow, and from the next load a flood keeps running four times as far from you'],
+    tells: ['water flows in 60 steps a second and settles a short way past you: the lightest', 'smoother flow, and from the next load twice as many far tiles stay awake', 'smoothest flow, and from the next load four times as many far tiles stay awake'],
   },
   fps: { label: 'Frame rate', icon: 'clock', values: [30, 60, 0], words: ['30', '60', 'Max'], tells: ['thirty frames a second: cooler and quieter', 'sixty frames a second', 'as many frames as the screen shows'] },
   world: { label: 'Resolution', icon: 'grid', values: [0.75, 0.9, 1], words: ['75%', '90%', '100%'], tells: ['the world drawn at three quarters and scaled up, for speed', 'the world drawn at nine tenths and scaled up, for speed', 'the world drawn at the quality’s full size'] },
@@ -43,7 +43,7 @@ const SETTINGS = {
     icon: 'gauge',
     values: [0, 6, 8, 12],
     words: ['Off', 'Strong', 'Medium', 'Light'],
-    tells: ['the resolution never drops', 'lowers the resolution as soon as frames slow: the smoothest', 'lowers the resolution when frames slow', 'lowers the resolution only when frames slow a lot'],
+    tells: ['no frame-time resolution scaling', 'lowers the resolution as soon as frames slow: the smoothest', 'lowers the resolution when frames slow', 'lowers the resolution only when frames slow a lot'],
   },
   puffs: { label: 'Explosion smoke', icon: 'smoke', values: ['full', 'flat'], words: ['Detailed', 'Simple'], tells: ['smoke lit in full detail', 'simpler smoke, lighter on the graphics'] },
   look: { label: 'Look speed', icon: 'eye', values: [0.5, 0.75, 1, 1.5, 2], words: ['0.5×', '0.75×', '1×', '1.5×', '2×'], tells: ['the view turns at half speed', 'the view turns at three quarters', 'the view turns as far as the mouse or thumb moves', 'the view turns half again as fast', 'the view turns twice as fast'] },
@@ -112,6 +112,7 @@ export function create(
   loaded: Partial<Values>,
   apply: (name: Name) => void | Promise<void>,
   hints: () => void,
+  max?: Partial<Record<Name, Values[Name]>>,
 ) {
   const save = () => {
     const kept = Object.fromEntries(Object.entries(values).filter(([name]) => !fixed.has(name as Name)));
@@ -172,9 +173,21 @@ export function create(
      */
     let pointed = -1;
     const of = (n: number) => `<b>${setting.words[n]}:</b> ${setting.tells[n]}`;
-    // The choice stays the player's where the GPU holds less, which the page loaded with
+    // Distinguish choices capped by GPU capability from choices that simply wait for the next load
     const held = offered.indexOf(loaded[name] as Values[Name]);
-    const lowered = () => (held >= 0 && held !== chosen() ? `. This graphics card reaches ${setting.words[held]} at most, so the game loaded with that` : '');
+    const maxIdx = max && max[name] !== undefined ? offered.indexOf(max[name] as Values[Name]) : -1;
+    const lowered = () => {
+      if (maxIdx >= 0 && chosen() > maxIdx) {
+        if (held === maxIdx) return `. This graphics card reaches ${setting.words[maxIdx]} at most, so the game loaded with that`;
+        if (held >= 0) return `. Loaded with ${setting.words[held]}; this graphics card reaches ${setting.words[maxIdx]} at most on the next load`;
+        return `. This graphics card reaches ${setting.words[maxIdx]} at most`;
+      }
+      if (held >= 0 && held !== chosen()) {
+        if (name === 'water') return '. Solver steps updated; far-tile capacity takes effect on the next load';
+        return '. Takes effect on the next load';
+      }
+      return '';
+    };
     const byAddress = () => (fixed.has(name) ? '. Set by the address' : '');
     told(line, () => (pointed >= 0 ? of(pointed) : chosen() >= 0 ? of(chosen()) + byAddress() : `<b>${setting.label}:</b> set by the address`) + lowered());
     const slots = offered.map((_, n) => {

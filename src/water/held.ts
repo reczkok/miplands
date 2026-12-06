@@ -1,6 +1,6 @@
 import { cameras } from '@typegpu/kit';
 import { d, std, type TgpuUniform } from 'typegpu';
-import { FADE, fadeOf, type Shown } from '../render/faces.ts';
+import { FADE, fadeOf, type Shown } from '../render/lod.ts';
 import { LEVELS, levelReach, SHELVES, SPAN, UNDER_BAND, WATERS, WETS, type Terrain } from '../terrain/terrain.ts';
 import { heightOf, seaOf, surfaceOf, wetOf } from '../world/land.ts';
 import type { Fluid } from './fluid.ts';
