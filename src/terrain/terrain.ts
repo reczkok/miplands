@@ -9,6 +9,7 @@ import * as burnsOf from './core/burns.ts';
 import type { Burn } from './core/burns.ts';
 import type { Editing, Editor, Edits } from './core/editing.ts';
 import * as farOf from './core/far.ts';
+import * as giOf from './core/gi.ts';
 import { LEVELS, MARGIN, TREE_REACH, Where } from './core/layout.ts';
 import * as levelsOf from './core/levels.ts';
 import * as mapsOf from './core/maps.ts';
@@ -30,6 +31,8 @@ const VOLUME_STALE = 1;
 export interface TerrainOptions {
   /** Called if the initial volume mirror exhausts its retries without adopting a copy. */
   readonly onMirrorFailure?: (error: unknown) => void;
+  /** Allocates full `128³` ping-pong radiance fields for live-toggleable multi-bounce GI. Default false. */
+  readonly giAllocated?: boolean;
 }
 
 /** Creates the terrain. */
@@ -49,6 +52,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
   const maps = mapsOf.create(root, { where, levels, burns, recipes, pool });
   const volume = volumeOf.create(root, { where, levels, maps, recipes });
   const shelter = shelterOf.create(root, { where, maps, volume });
+  const giFields = giOf.createFields(root, { where, allocated: options?.giAllocated ?? false });
   const { store } = maps;
 
   const editor = edit?.({ where, cells: volume.cells, map: maps.map, looks: maps.look, pools: pool, stills: maps.still, records: recorded, water, volume: volume.volume, blastedAt: burns.blastedAt, landAt: maps.landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes, onMirrorFailure: options?.onMirrorFailure });
@@ -81,8 +85,13 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     where,
     origins,
     voxelAt: volume.voxelAt,
+    clearTo: volume.clearTo,
+    roofs: volume.roofs,
     uneditedAt: maps.uneditedAt,
     shelterAt: shelter.shelterAt,
+    shelterInfoAt: shelter.shelterInfoAt,
+    giFields,
+    bounceAt: giFields.bounceAt,
     fieldIn: shelter.fieldIn,
     /** Each volume column's ground under any tree, by its place in the volume. */
     grounds: volume.grounds,
@@ -283,7 +292,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       ]).then(() => undefined),
 
     destroy() {
-      for (const made of [maps.maps, store.heap, maps.looks, maps.stills, water, maps.scratch, maps.tiles, volume.volume, volume.generated, volume.roofs, volume.grounds, shelter.shelters, far.far, burns.prepared]) made.destroy();
+      for (const made of [maps.maps, store.heap, maps.looks, maps.stills, water, maps.scratch, maps.tiles, volume.volume, volume.generated, volume.roofs, volume.grounds, shelter.shelters, giFields, far.far, burns.prepared]) made.destroy();
       editor?.destroy();
     },
   };

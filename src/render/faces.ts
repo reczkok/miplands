@@ -1,4 +1,4 @@
-import { passes, type cameras, type Frame, type images } from '@typegpu/kit';
+import { passes, shading, type cameras, type Frame, type images, type Inject } from '@typegpu/kit';
 import type { d, TgpuRenderCommands, TgpuRoot, TgpuUniform } from 'typegpu';
 import type { Terrain } from '../terrain/terrain.ts';
 import { CROWNS_REACH, FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, REGIONS, Shown, TURNS } from './lod.ts';
@@ -73,7 +73,7 @@ export function create(
   stands: Stands,
   /** The faces' patterns, `PATTERNS` layers of `public/blocks.png`. Default plain. */
   blocks?: readonly images.Picture[],
-  options?: { readonly anisotropy?: number; readonly lean?: boolean },
+  options?: { readonly anisotropy?: number; readonly lean?: boolean; readonly time?: TgpuUniform<d.F32> },
 ) {
   const poolPages = options?.lean ? Math.max(1024, Math.floor(POOL_PAGES / 2)) : POOL_PAGES;
   const listed = STARTS[1]! + poolPages * PAGE;
@@ -85,8 +85,9 @@ export function create(
   const casters = createCasters(root, terrain, corners, rings, cull, poolPages);
   const woods = createWoods(root, terrain, columns, shown);
   const fades = createFades(shown);
-  const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks, options?.anisotropy);
+  const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks, options?.anisotropy, options?.time);
   const { pixelOf, twigPixelOf } = material;
+  const volumeShaded = (): Inject => (cfg) => volumeAlone()(cfg).with(shading.attenuation, material.pointReach);
   const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
 
   const volumeGeometry = { Vertex: Corner, primitive, indices: corners.chunkIndices, draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(mesher.volumeRuns, 0) };
@@ -164,7 +165,7 @@ export function create(
       pixelOf,
       color: passes.shaded,
       invariant: true,
-      inject: volumeAlone,
+      inject: volumeShaded,
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     }),
     /** The recipes' thin wood near the eye, as the volume's wood. */

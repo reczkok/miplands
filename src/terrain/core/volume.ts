@@ -162,6 +162,63 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
   };
 
   /**
+   * Exact 3D Amanatides–Woo voxel DDA occlusion walk from world point `start` along unit `toLight`
+   * for distance `span`. Returns `1` along clear air/lamps, attenuates `0.8` per leaf cell, and
+   * stops immediately at `blocked` upon entering any solid rock/earth block (zero 1-block wall leaks).
+   */
+  const clearTo = (start: d.v3f, toLight: d.v3f, span: number, blocked: number) => {
+    'use gpu';
+    if (span <= 0) return d.f32(1);
+    const origin = d.vec3i(where.$.levels[0].xy.x + MARGIN, where.$.floor, where.$.levels[0].xy.y + MARGIN);
+    let cell = d.vec3i(std.floor(start));
+    const stepDir = d.vec3i(
+      std.select(d.i32(-1), d.i32(1), toLight.x >= 0),
+      std.select(d.i32(-1), d.i32(1), toLight.y >= 0),
+      std.select(d.i32(-1), d.i32(1), toLight.z >= 0),
+    );
+    const inv = d.vec3f(
+      std.select(d.f32(1e9), 1 / std.abs(toLight.x), std.abs(toLight.x) > 1e-5),
+      std.select(d.f32(1e9), 1 / std.abs(toLight.y), std.abs(toLight.y) > 1e-5),
+      std.select(d.f32(1e9), 1 / std.abs(toLight.z), std.abs(toLight.z) > 1e-5),
+    );
+    const nextEdge = d.vec3f(
+      std.select(d.f32(cell.x), d.f32(cell.x + 1), toLight.x >= 0),
+      std.select(d.f32(cell.y), d.f32(cell.y + 1), toLight.y >= 0),
+      std.select(d.f32(cell.z), d.f32(cell.z + 1), toLight.z >= 0),
+    );
+    let tMax = std.abs(nextEdge - start) * inv;
+    let vis = d.f32(1);
+    for (let step = d.i32(0); step < 28; step++) {
+      let t = d.f32(0);
+      if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+        t = tMax.x;
+        tMax.x += inv.x;
+        cell.x += stepDir.x;
+      } else if (tMax.y <= tMax.z) {
+        t = tMax.y;
+        tMax.y += inv.y;
+        cell.y += stepDir.y;
+      } else {
+        t = tMax.z;
+        tMax.z += inv.z;
+        cell.z += stepDir.z;
+      }
+      if (t >= span) break;
+      const v = cell - origin;
+      if (v.x < 0 || v.x >= VOLUME || v.y < 0 || v.y >= STOREYS || v.z < 0 || v.z >= VOLUME) break;
+      const kind = voxelAt(v);
+      if (kind === Kind.air || kind === Kind.lamp) continue;
+      if (leafy(kind)) {
+        vis *= 0.8;
+      } else {
+        vis = blocked;
+        break;
+      }
+    }
+    return vis;
+  };
+
+  /**
    * Each volume column's roof, the top of its highest solid cell, and over it its crown of leaves;
    * a column solid to the volume's top takes its roof from level 0's map.
    */
@@ -225,6 +282,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     cells,
     generated,
     voxelAt,
+    clearTo,
     roofs,
     roof,
     grounds,

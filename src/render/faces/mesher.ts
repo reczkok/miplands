@@ -131,7 +131,8 @@ export function createMesher(root: TgpuRoot, terrain: Terrain, columns: Columns,
     const y = p.y + where.$.floor;
     if (y < 0) return true;
     if (std.any(std.lt(p, d.vec3i())) || std.any(std.ge(p, d.vec3i(VOLUME, STOREYS, VOLUME)))) return solidIn(0, p.xz + MARGIN, y);
-    return voxelAt(p) !== 0;
+    const k = voxelAt(p);
+    return k !== 0 && k !== Kind.lamp;
   });
   const listVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -142,7 +143,7 @@ export function createMesher(root: TgpuRoot, terrain: Terrain, columns: Columns,
       if (id.x >= VOLUME || id.y >= VOLUME || id.z >= STOREYS) return;
       const p = d.vec3i(d.i32(id.x), d.i32(id.z), d.i32(id.y));
       const kind = voxelAt(p);
-      if (kind === 0) return;
+      if (kind === 0 || kind === Kind.lamp) return;
       const volume = where.$.levels[0].xy + MARGIN;
       const corner = d.vec3i(volume.x, where.$.floor, volume.y);
       const column = columnAt(0, p.xz + MARGIN);

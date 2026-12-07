@@ -30,22 +30,22 @@ export const MOST = 32_768;
  * `clockOf` gives, so it rises and hangs as long as its size calls for.
  */
 export const LIFE = 14;
-const THINS = 7;
+const THINS = 8.2;
 /** The scale a mushroom's clock runs at a second a second. */
-const CLOCKED = 50;
-/** The seconds the fireball takes to swell, and its radius in the blast's scale. */
-const FIREBALL = 0.3;
-const BALL = 0.52;
+const CLOCKED = 75;
+/** The seconds the fireball takes to violently snap out, and its radius in the blast's scale. */
+const FIREBALL = 0.28;
+const BALL = 0.6;
 /**
- * The stem lets go of the land from its foot up, between `lets` and `gone` on the mushroom's
- * clock, all but its top `top` share; it flares `flares` of the scale wider at its foot.
+ * The stem stays anchored in the crater through the entire buoyant climb, then lets go of the land
+ * from its foot up between `lets` and `gone` on the mushroom's clock; it flares `flares` wider at its foot.
  */
-const STEM = { lets: 0.9, gone: 4.2, top: 0.4, flares: 0.4 };
+const STEM = { lets: 4.4, gone: 8.8, top: 0.34, flares: 0.52 };
 /** From `drifts` on the cloud drifts downwind at `speed` of its scale for each second of its clock. */
-const DRIFT = { drifts: 4.5, speed: 0.23 };
-/** The smoke's warm grey, before it whitens into cloud between `whitens` on its clock. */
-const SMOKE = d.vec3f(0.6, 0.54, 0.48);
-const WHITENS = [3, 11] as const;
+const DRIFT = { drifts: 4.8, speed: 0.22 };
+/** The volcanic charcoal-ash smoke albedo, before it whitens into high-altitude cloud between `whitens` on its clock. */
+const SMOKE = d.vec3f(0.3, 0.27, 0.25);
+const WHITENS = [5.5, 12.2] as const;
 /** How far from the eye a cube is always drawn, its far side too, and how near it stops being drawn, in cells. */
 const CAVE = 160;
 const NEAR_CUT = 1;
@@ -57,7 +57,7 @@ const NEAR_CUT = 1;
  */
 export const heatOf = (t: number) => {
   'use gpu';
-  return std.exp(-t / 1.1) * (1 - std.smoothstep(3, 6, t));
+  return std.exp(-t / 2.2) * (1 - std.smoothstep(5.5, 10.5, t));
 };
 
 /** How many seconds a second a mushroom of `scale` lives through: slower the larger it is. */
@@ -96,12 +96,13 @@ const Shape = d.struct({
   whiten: d.f32,
 });
 
-/** Fire's light at a `heat` from 0 to 1: white hot, cooling through orange, never red. */
+/** Fire's light at a `heat` from 0 to 1: white-hot core cooling through gold to molten magma embers. */
 const fireOf = (heat: number) => {
   'use gpu';
-  const warm = std.mix(d.vec3f(0.95, 0.46, 0.14), d.vec3f(1, 0.74, 0.38), std.smoothstep(0.15, 0.5, heat));
-  const fire = std.mix(warm, d.vec3f(1, 0.96, 0.9), std.smoothstep(0.55, 0.9, heat));
-  return fire * (heat * heat * 60 + heat * 2.5);
+  const ember = std.mix(d.vec3f(0.75, 0.14, 0.02), d.vec3f(1.0, 0.48, 0.10), std.smoothstep(0.04, 0.36, heat));
+  const warm = std.mix(ember, d.vec3f(1.0, 0.80, 0.36), std.smoothstep(0.34, 0.68, heat));
+  const fire = std.mix(warm, d.vec3f(1.0, 0.97, 0.90), std.smoothstep(0.68, 0.94, heat));
+  return fire * (heat * heat * 64 + heat * 4.2);
 };
 
 /** Creates the mushroom: `burst` raises one, `record` heaps its cubes for the frame once `heavy` is ready, and `renderer` draws them. */
@@ -120,30 +121,52 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   const countedOut = counted.as('mutable');
   const listedIn = listed.as('readonly');
 
-  /** How far inside the mushroom a point lies, in cells, negative outside, and how hot it is there. */
+  /** How far inside the mushroom a point lies, in cells, its heat (.y), and whether it is the voxel condensation skirt (.z). */
   const insideAt = (at: d.v3f) => {
     'use gpu';
     const s = shape.$;
     const from = at - s.origin;
     const cap = from - s.drift;
     // The cap rolls: its lumps turn out of the tube's middle and rise as it does
-    const rolls = perlin3d.sample(cap / 95 + d.vec3f(0, -s.slow * 0.22, 0));
-    const boils = perlin3d.sample(cap / 40 + d.vec3f(5.1, s.slow * 0.35, 1.7));
-    // A torus about the ring, filled in its middle a little lower, so the cap's top dips
+    const rolls = perlin3d.sample(cap / 95 + d.vec3f(0, -s.slow * 0.26, 0));
+    const boils = perlin3d.sample(cap / 40 + d.vec3f(5.1, s.slow * 0.4, 1.7));
+    // A torus about the ring, filled in its middle a little lower, so the cap's top domes proudly
     let across = std.length(cap.xz) - s.ring;
-    if (across < 0) across *= 0.2;
+    if (across < 0) across *= 0.22;
     const head = s.tube - std.length(d.vec2f(across, (cap.y - s.head) / s.flat)) + (rolls * 0.6 + boils * 0.35) * std.min(s.tube, 70);
     // The stem leans downwind with the cap, flares at its foot and lets go of the land from there up
     const along = std.saturate(from.y / std.max(s.head, 1));
     const foot = std.pow(1 - along, 4);
-    const radius = s.scale * (0.2 + STEM.flares * foot) * std.smoothstep(0.1, 0.9, s.slow);
+    const radius = s.scale * (0.21 + STEM.flares * foot) * std.smoothstep(0.15, 1.0, s.slow);
     const frayed = along - s.cut - boils * 0.08;
     const stem = std.min(std.min(radius - std.length(from.xz - s.drift.xz * along) + boils * radius * 0.3, frayed * s.head * 0.5), s.head - from.y);
     const inside = std.max(head, stem);
     // It thins cube by cube from `THINS` on, some lumps sooner than others, until none is left
     const thins = std.pow(s.aged, 1.3) * s.tube * 2.6 * (0.35 + 0.65 * (perlin3d.sample(cap / 120 + d.vec3f(9.3, 2.1, 4.4)) * 0.5 + 0.5));
-    const hot = heatOf(s.t) * std.mix(0.55, 1, std.saturate(inside / std.max(s.tube, 1))) * (0.8 + 0.4 * boils);
-    return d.vec2f(inside - thins, hot);
+    const smokeVal = inside - thins;
+    const coreHeat = heatOf(s.t) * std.mix(0.55, 1, std.saturate(inside / std.max(s.tube, 1))) * (0.8 + 0.4 * boils);
+    // Glowing under-cap magma convection veins and stem throat embers illuminate the rolling crown
+    const underCap = std.smoothstep(s.head + s.tube * 0.25, s.head - s.tube * 0.35, cap.y) * std.smoothstep(s.head * 0.3, s.head * 0.72, cap.y);
+    const veins = std.smoothstep(-0.15, 0.55, boils) * underCap * (1 - std.smoothstep(2.5, 9.5, s.t)) * 0.58;
+    const throat = std.smoothstep(0.7, 0.0, along) * (1 - s.cut) * std.smoothstep(0.05, 0.6, rolls) * (1 - std.smoothstep(1.2, 4.4, s.t)) * 0.34;
+    const smokeHeat = std.max(coreHeat, std.max(veins, throat));
+    // Pure-voxel Wilson condensation skirt: forms at the atmospheric dew-point layer as the fireball
+    // punches through it, expands with the pressure wave, and erodes away cube by cube
+    const skirtLife = std.smoothstep(0.32, 0.72, s.t) * (1 - std.smoothstep(1.85, 3.3, s.t));
+    let skirt = d.f32(-1e4);
+    if (skirtLife > 0.01) {
+      const skirtSpread = std.smoothstep(0.32, 3.2, s.t);
+      const skirtR = s.scale * (0.72 + 0.48 * skirtSpread);
+      const skirtY = s.scale * (0.98 + 0.18 * skirtSpread);
+      const radial = std.length(cap.xz) - skirtR;
+      const dy = cap.y - skirtY + std.max(radial, 0) * 0.16;
+      const halfW = s.scale * (0.15 + 0.05 * skirtSpread);
+      const halfH = d.f32(13);
+      const ringDist = std.length(d.vec2f(radial / halfW, dy / halfH));
+      skirt = (skirtLife * 1.05 - ringDist + boils * 0.42 + rolls * 0.25) * halfH;
+    }
+    const isSkirt = skirt > smokeVal && skirt > 0;
+    return d.vec3f(std.max(smokeVal, skirt), std.select(smokeHeat, d.f32(0), isSkirt), std.select(d.f32(0), d.f32(1), isSkirt));
   };
 
   /** Heaps the volume's cubes from the shape. */
@@ -156,7 +179,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       // Its outermost cubes stay empty, so the light's volume clamps to air
       if (id.x > 0 && id.z > 0 && id.y > 0 && id.x < N - 1 && id.z < N - 1 && id.y < LAYERS - 1) {
         const found = insideAt(at);
-        if (found.x > 0) held = d.vec4f(1, std.saturate(found.y), 0, 1);
+        if (found.x > 0) held = d.vec4f(1, std.saturate(found.y), found.z, 1);
       }
       std.textureStore(volumeOut.$, id, held);
     }),
@@ -255,11 +278,13 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   const shade = (point: shading.Point) => {
     'use gpu';
     const at = point.position - shape.$.low;
-    const lit = light(at, point.normal, point.view) * std.mix(SMOKE, d.vec3f(1), shape.$.whiten);
-    // Each cube glows with its own heat
-    const heat = sampleAt(at - point.normal * (CUBE * 0.5)).y;
+    // Each cube carries its own heat (.y) and condensation-vapor flag (.z)
+    const sample = sampleAt(at - point.normal * (CUBE * 0.5));
+    const smokeAlbedo = std.mix(SMOKE, d.vec3f(1), shape.$.whiten);
+    const albedo = std.mix(smokeAlbedo, d.vec3f(1.04, 1.06, 1.08), sample.z);
+    const lit = light(at, point.normal, point.view) * albedo;
     const air = shading.fog.$(point);
-    return (lit + fireOf(heat)) * air.through + air.added;
+    return (lit + fireOf(sample.y)) * air.through + air.added;
   };
   const cubes = listedOf.create(root, boxes, { label: 'Mushroom', most: MOST, place, visible, shade });
 
@@ -300,10 +325,10 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const { origin, scale } = burst!;
       const slow = t * clockOf(scale);
       const grown = 1 - (1 - Math.min(t / FIREBALL, 1)) ** 3;
-      const settled = smoothstep(FIREBALL, 1.8, slow);
+      const settled = smoothstep(0.22, 1.55, slow);
       const aged = Math.min(1, Math.max(0, (slow - THINS) / (LIFE - THINS)));
-      const high = scale * (0.3 + 4 * (1 - Math.exp(-slow / 3.2)));
-      const wide = scale * (0.5 + 0.75 * (1 - Math.exp(-slow / 2.8)));
+      const high = scale * (0.42 + 3.65 * (1 - Math.exp(-slow / 1.85)));
+      const wide = scale * (0.58 + 0.8 * (1 - Math.exp(-slow / 2.0)));
       const ball = scale * BALL * grown;
       const drifted = Math.max(slow - DRIFT.drifts, 0);
       const away = ((drifted * drifted) / (drifted + 2)) * scale * DRIFT.speed;
@@ -316,10 +341,10 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
         t,
         slow,
         scale,
-        head: ball * 0.45 + (high - ball * 0.45) * settled,
-        ring: wide * 0.66 * (1 + 0.35 * aged) * settled,
-        tube: ball + (wide * 0.3 * (1 + 0.6 * aged) - ball) * settled,
-        flat: 1 + (0.75 * (1 - 0.45 * aged) - 1) * settled,
+        head: ball * 0.58 + (high - ball * 0.58) * settled,
+        ring: wide * 0.68 * (1 + 0.3 * aged) * settled,
+        tube: ball + (wide * 0.31 * (1 + 0.45 * aged) - ball) * settled,
+        flat: 1 + (0.72 * (1 - 0.38 * aged) - 1) * settled,
         cut: smoothstep(STEM.lets, STEM.gone, slow) * (1 - STEM.top),
         aged,
         whiten: smoothstep(WHITENS[0], WHITENS[1], slow),

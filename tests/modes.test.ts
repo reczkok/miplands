@@ -75,4 +75,35 @@ describe('the rows that change what the body does', () => {
     expect(player.position[0] - entered!).toBeGreaterThan(4);
     expect(player.position[0] - entered!).toBeLessThan(5.5);
   });
+
+  it('preserves ballistic momentum when folding wings, converts dive speed on reopen, and brakes on S', () => {
+    const sky = { solid: (_x: number, y: number) => y < 0, water: () => null };
+    const player = glider(sky, [0.5, 220, 0.5], [40, 0, 0], 0);
+    // Tap Space to fold wings mid-flight: horizontal speed stays ballistic instead of slamming to a stop
+    player.keys.add('Space');
+    player.update(1 / 60);
+    player.keys.delete('Space');
+    expect(player.gliding).toBe(false);
+    const xFold = player.position[0];
+    for (let n = 0; n < 45; n++) player.update(1 / 60); // 0.75s steepening ballistic drop
+    expect(player.position[0] - xFold).toBeGreaterThan(24);
+    // Tap Space to snap wings back open while looking level: dive speed converts into forward speed
+    player.face(-Math.PI / 2, 0.15);
+    player.keys.add('Space');
+    player.update(1 / 60);
+    player.keys.delete('Space');
+    expect(player.gliding).toBe(true);
+    const afterOpen = Math.hypot(player.velocity[0], player.velocity[2]);
+    expect(afterOpen).toBeGreaterThan(36);
+    // Holding S flares the wings and brakes faster than coasting
+    const coast = glider(sky, [0.5, 220, 0.5], [55, 0, 0], 0);
+    const brake = glider(sky, [0.5, 220, 0.5], [55, 0, 0], 0);
+    brake.keys.add('KeyS');
+    for (let n = 0; n < 60; n++) {
+      coast.update(1 / 60);
+      brake.update(1 / 60);
+    }
+    expect(brake.flare).toBeGreaterThan(0.9);
+    expect(Math.hypot(...brake.velocity)).toBeLessThan(Math.hypot(...coast.velocity) * 0.85);
+  });
 });

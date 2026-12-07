@@ -99,13 +99,12 @@ async function smoke() {
   lookAt([target[0]!, target[1]! + LIFT, target[2]!], half + ASIDE);
   await shot.run(60, 1 / 30);
   const region = { ...screen.regions.hdr };
-  const reduced = { ...screen.regions.puffs };
   const alloc = [root.unwrap(screen.textures.hdr).width, root.unwrap(screen.textures.hdr).height];
   // Dropped from high enough to burst as it lands
   pin([target[0]!, target[1]! + 45, target[2]!]);
   player.face(player.yaw, -Math.PI / 2 + 0.01);
   scene.use('big');
-  const numbers: Record<string, unknown> = { size: [W, H], region, reduced, alloc, mod4: [region.width % 4, region.height % 4] };
+  const numbers: Record<string, unknown> = { size: [W, H], region, alloc, mod4: [region.width % 4, region.height % 4] };
   for (let n = 1; n <= 300; n++) {
     pin(eye);
     lookAt([target[0]!, target[1]! + LIFT, target[2]!], half + ASIDE);
@@ -117,11 +116,6 @@ async function smoke() {
     save(`smoke-${TAG}-${n}-edge`, 96, H, crop(final, W, W - 96, 0, 96, H));
     const lit = root.unwrap(screen.textures.lit);
     const litPicture = toned(await halvesOf(root, lit), lit.width, lit.height);
-    const puffs = root.unwrap(screen.textures.puffs);
-    const puffValues = await halvesOf(root, puffs);
-    const alpha = new Uint8Array(puffs.width * puffs.height * 4);
-    for (let i = 0; i < puffs.width * puffs.height; i++) alpha.set([Math.min(255, puffValues[i * 4 + 3]! * 255), 0, i % puffs.width < reduced.width && Math.floor(i / puffs.width) < reduced.height ? 60 : 0, 255], i * 4);
-    save(`smoke-${TAG}-${n}-puffs`, puffs.width, puffs.height, alpha);
     save(`smoke-${TAG}-${n}-lit-edge`, 48, region.height, crop(litPicture, lit.width, region.width - 48, 0, 48, region.height));
   }
   note(numbers);

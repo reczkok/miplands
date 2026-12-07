@@ -49,9 +49,9 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   };
 
   // A mesh pool compiles its own kernel as each shape goes in, while loading: the stilts' box and
-  // ring, the wisps' core and ring and the box the birds, the clouds and the mushroom share; and
-  // noise's 2D gradients fill the land's cache. The caustics hash theirs as they bake
-  expect(log.blocking).toBe(6);
+  // ring, the wisps' core and ring, the charges' body and band, and the box the birds, the clouds
+  // and the mushroom share; and noise's 2D gradients fill the land's cache. The caustics hash theirs as they bake
+  expect(log.blocking).toBe(8);
   warmRings(stage, edit);
   // The first night makes one bind group more
   scene.day.hour = 23;
@@ -67,7 +67,35 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   scene.day.skip();
   expect(run(30)).toBeGreaterThan(steady);
   expect(log.counts()).toEqual(before);
-  expect(log.blocking).toBe(6);
+  expect(log.blocking).toBe(8);
+});
+
+it('creates no GPU objects in steady frames, edits, moves, or hour skips with multi-bounce GI enabled', async () => {
+  const stage = await recordedScene({ gi: 'multi' });
+  const { scene, log, run } = stage;
+  await scene.rows.gi.settled;
+  expect(scene.rows.gi.ready).toBe(true);
+  const edit = () => {
+    const [x, , z] = scene.player.position.map(Math.floor) as [number, number, number];
+    scene.put(x, 60, z, Kind.lamp);
+  };
+  expect(log.blocking).toBe(8);
+  warmRings(stage, edit);
+  // Warm the first night's firefly bind group before measuring steady counts
+  scene.day.hour = 23;
+  run(30);
+  const before = log.counts();
+  const submitted = log.submissions;
+  run(30);
+  expect(log.counts()).toEqual(before);
+  expect(log.submissions).toBe(submitted + 30);
+
+  scene.player.position[0] += 600;
+  edit();
+  scene.day.skip();
+  run(30);
+  expect(log.counts()).toEqual(before);
+  expect(log.blocking).toBe(8);
 });
 
 it('creates nothing and waits on nothing while it flies fast over new land', async () => {

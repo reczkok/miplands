@@ -18,7 +18,11 @@ import type { Sources } from '../world/sources.ts';
 import * as treesOf from '../world/trees.ts';
 
 /** A blast's flash: its light at the start, how long it fades, and how many may shine at once. */
-const FLASH = { intensity: 600, fades: 0.5, most: 2 };
+const FLASH = { intensity: 160, fades: 0.55, most: 2 };
+/** How many active burning charges may cast live pulsing fuse firelight at once. */
+const FUSE_LIGHTS = 2;
+/** Seconds a big nuke crater smolders with rising embers after detonation. */
+const SMOLDER = 18;
 /**
  * The big charge: its crater's radius; its fireball's light and how long it shines, fading as the
  * plume's heat; its blast's scale, which its mushroom stands in; how bright its burst lights all
@@ -30,13 +34,13 @@ const FLASH = { intensity: 600, fades: 0.5, most: 2 };
 const BIG = {
   radius: 48,
   scale: 230,
-  flash: 14,
-  flashes: 0.6,
-  light: 60000,
-  glows: 6,
-  white: 0.07,
-  whitens: 0.4,
-  whitest: 0.2,
+  flash: 18,
+  flashes: 0.75,
+  light: 65000,
+  glows: 11,
+  white: 0.08,
+  whitens: 0.55,
+  whitest: 0.28,
   near: 300,
   burns: 430,
   shove: 30,
@@ -115,7 +119,7 @@ export type Verb = 'dig' | 'place' | 'throw' | 'set' | 'big' | 'spring';
 export type Command =
   | { readonly command: 'dig' | 'set' | 'spring'; readonly cell: Vec }
   | { readonly command: 'place'; readonly cell: Vec; readonly kind: number }
-  | { readonly command: 'throw'; readonly eye: Vec; readonly facing: Vec }
+  | { readonly command: 'throw'; readonly eye: Vec; readonly facing: Vec; readonly power?: number }
   | { readonly command: 'big'; readonly eye: Vec; readonly facing: Vec; readonly velocity: Vec }
   | { readonly command: 'tick'; readonly tick: brushesOf.Tick }
   | { readonly command: 'lift' | 'undo' | 'redo' };
@@ -171,8 +175,10 @@ export interface World {
 export function create(world: World) {
   const { blocks, terrain, trees, fluid, effects, motes, sources, lamps, sheet, player, brushes, eye } = world;
   let selected: number = Kind.soil;
-  /** The blasts' flashes still fading, and how hard the view shakes. */
+  /** The blasts' flashes still fading, live burning fuse lights, smoldering nuke craters, and how hard the view shakes. */
   const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number; fades: number; intensity: number; heat?: boolean }[] = [];
+  const fuseLights = new Map<blastsOf.Charge, table.RowId<typeof lighting.PointLight>>();
+  const craters: { at: readonly number[]; left: number; since: number }[] = [];
   let shake = 0;
   let blasted = 0;
   /** Big charges' craters being shaped while they fall, by charge, and whether one is carving. */
@@ -202,7 +208,21 @@ export function create(world: World) {
   /** The cells `put` set since they last went to the blocks. */
   const putting: blocksOf.Cell[] = [];
   // Out of the volume a charge lands on the land's height
-  const blasts = blastsOf.create({ solid: world.solid }, (charge) => (charge.big ? burstBig(charge) : explode(charge.position, charge.radius)));
+  const blasts = blastsOf.create(
+    { solid: world.solid },
+    (charge) => {
+      const lit = fuseLights.get(charge);
+      if (lit !== undefined) {
+        lamps.remove(lit);
+        fuseLights.delete(charge);
+      }
+      if (charge.big) burstBig(charge);
+      else explode(charge.position, charge.radius);
+    },
+    (charge, speed) => {
+      if (speed > 3.5) effects.bounce(charge.position);
+    },
+  );
 
   /**
    * A blast at a point: the crater it carves and the rock it scorches, the chips, dust and
@@ -216,9 +236,10 @@ export function create(world: World) {
       if (kind !== Kind.air) kinds.add(kind);
     }
     blocks.stamp(blastsOf.crater(at, radius, ++blasted), undefined, { source: { cause: 'charge', edit: 0, stroke: 0 }, told: world.answered });
+    blasts.trigger(at, radius);
     effects.blast(at, radius, [...kinds]);
     if (flashes.length < FLASH.most) {
-      const row = lamps.add({ position: [at[0]!, at[1]! + 1, at[2]!], color: [1, 0.62, 0.3], intensity: FLASH.intensity, range: radius * 6 });
+      const row = lamps.add({ position: [at[0]!, at[1]! + 1, at[2]!], color: [1, 0.72, 0.34], intensity: FLASH.intensity, range: radius * 6 });
       flashes.push({ row, left: FLASH.fades, fades: FLASH.fades, intensity: FLASH.intensity });
     }
     const away = Math.hypot(player.position[0]! - at[0]!, player.eye[1] - at[1]!, player.position[2]! - at[2]!);
@@ -270,7 +291,12 @@ export function create(world: World) {
       },
     );
     const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
-    if (look.plume) effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
+    blasts.trigger(centre, BIG.radius);
+    if (look.plume) {
+      effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
+      craters.push({ at: centre, left: SMOLDER, since: 0 });
+      if (craters.length > BIG_MOST) craters.shift();
+    }
     if (look.burns) {
       burns.push(burnAt(centre));
       if (burns.length > terrainOf.BLASTS) burns.shift();
@@ -296,12 +322,14 @@ export function create(world: World) {
       const { age, at } = burst;
       const fading = age < BIG.white ? 1 : Math.max(0, 1 - (age - BIG.white) / BIG.whitens);
       white = Math.max(white, burst.white * fading * fading * (3 - 2 * fading));
-      // The newest burst lights the land and the sheet, and its shock front runs out over the land
+      // The newest burst lights the land and the sheet with an atmospheric thermal double-peak, and its shock front runs out
       const front = shockOf(age);
       if (!lit && front < SHOCKS) {
         lit = true;
-        const easing = Math.min(1, Math.max(0, (age - BIG.flashes) / BIG.flashes));
-        const flash = BIG.flash * burst.flash * (1 - easing * easing * (3 - 2 * easing) + 0.1 * heatOf(age));
+        const firstPeak = Math.exp(-((age / 0.065) ** 2));
+        const secondEase = Math.min(1, Math.max(0, (age - 0.14) / (BIG.flashes * 1.4)));
+        const secondPeak = age < 0.14 ? 0.24 : (1 - secondEase * secondEase * (3 - 2 * secondEase)) * 1.22;
+        const flash = BIG.flash * burst.flash * (Math.max(firstPeak * 1.35, secondPeak) + 0.18 * heatOf(age));
         shining.blast = d.vec4f(at[0]!, at[1]! + BIG.scale * 0.45, at[2]!, flash);
         shining.front = d.vec4f(at[0]!, at[2]!, front, shockStrength(front, BIG.scale));
         sheet.setBlast(shining);
@@ -328,14 +356,19 @@ export function create(world: World) {
     if (white !== whitened) world.whiteout.write((whitened = white));
   }
 
-  /** Fades the blasts' flashes by `dt`, putting out those gone dark. */
+  /** Fades the blasts' flashes by `dt`, cooling small flashes toward deep ember red and putting out those gone dark. */
   function fadeFlashes(dt: number) {
     for (let n = flashes.length - 1; n >= 0; n--) {
       const flash = flashes[n]!;
       flash.left -= dt;
-      const fading = flash.heat ? heatOf(flash.fades - flash.left) : (flash.left / flash.fades) ** 3;
-      if (flash.left > 0) lamps.write(flash.row, { intensity: flash.intensity * fading });
-      else {
+      const t = Math.max(0, flash.left / flash.fades);
+      const fading = flash.heat ? heatOf(flash.fades - flash.left) : t * t * t;
+      if (flash.left > 0) {
+        lamps.write(flash.row, {
+          intensity: flash.intensity * fading,
+          ...(!flash.heat && { color: [1, 0.34 + 0.38 * t, 0.08 + 0.26 * t * t] }),
+        });
+      } else {
         lamps.remove(flash.row);
         flashes.splice(n, 1);
       }
@@ -486,13 +519,13 @@ export function create(world: World) {
    * falling to a landing fast enough to burst it.
    */
   function quietens(charge: blastsOf.Charge) {
-    if (charge.resting) return charge.fuse < 1;
+    if (charge.resting) return charge.fuse < 0.85;
     const [x, y, z] = charge.position as [number, number, number];
     const ground = terrain.surfaceAt(x, z)?.height;
     if (ground === undefined) return false;
     const rise = charge.velocity[1]!;
     const landing = (rise + Math.sqrt(rise * rise + 2 * blastsOf.GRAVITY * Math.max(0, y - ground))) / blastsOf.GRAVITY;
-    return landing < 1 && Math.hypot(charge.velocity[0]!, rise - blastsOf.GRAVITY * landing, charge.velocity[2]!) > blastsOf.IMPACT;
+    return landing < 0.85 && Math.hypot(charge.velocity[0]!, rise - blastsOf.GRAVITY * landing, charge.velocity[2]!) > blastsOf.IMPACT;
   }
 
   /** The way on the ground away from the rock standing round a cell at a height, such as a fall's cliff; any way if none. */
@@ -549,11 +582,11 @@ export function create(world: World) {
    * The command a verb gives at an aim, the player's unless a recording's, with its target
    * resolved; or nothing, when the land refuses it, telling the player why.
    */
-  function command(verb: Verb, aim: Aim = player.aim): Command | undefined {
+  function command(verb: Verb, aim: Aim = player.aim, power?: number): Command | undefined {
     if (world.refused()) return;
     const at: Vec = [...player.eye];
     const facing: Vec = [...playerOf.facing(player.yaw, player.pitch)];
-    if (verb === 'throw') return { command: 'throw', eye: at, facing };
+    if (verb === 'throw') return power ? { command: 'throw', eye: at, facing, power } : { command: 'throw', eye: at, facing };
     if (verb === 'big') {
       const live = blasts.burning.filter((charge) => charge.big).length + flashes.filter((flash) => flash.heat).length;
       if (live < BIG_MOST) return { command: 'big', eye: at, facing, velocity: player.gliding ? [...player.velocity] : [...CALM] };
@@ -592,10 +625,11 @@ export function create(world: World) {
         return true;
       }
       case 'place':
+        effects.placed(...done.cell, done.kind);
         edit(...done.cell, done.kind, 'place');
         return true;
       case 'throw':
-        blasts.throw(done.eye, done.facing);
+        blasts.throw(done.eye, done.facing, undefined, done.power);
         return true;
       case 'big':
         prepare(blasts.heave(done.eye, done.facing, done.velocity, BIG.radius));
@@ -623,8 +657,8 @@ export function create(world: World) {
     command,
     apply,
     /** Does a verb where the player aims now, and gives the command it was, or nothing when refused. */
-    use(verb: Verb): Command | undefined {
-      const done = command(verb);
+    use(verb: Verb, power?: number): Command | undefined {
+      const done = command(verb, player.aim, power);
       if (done) apply(done);
       return done;
     },
@@ -632,7 +666,7 @@ export function create(world: World) {
     blast: explode,
     /** Sets a big charge off at once on the cell at a point, as one landing there does, as a shot from afar asks. */
     setOffBig(at: readonly number[]) {
-      const charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true };
+      const charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true, bounces: 0 };
       prepare(charge);
       burstBig(charge);
     },
@@ -664,12 +698,38 @@ export function create(world: World) {
         kickUp(dt);
         blasts.update(dt);
         for (const charge of blasts.burning) {
-          if (!charge.big) effects.fizz(charge.position);
-          else {
-            effects.shell(charge.position, charge.resting ? CALM : charge.velocity);
-            if (!quietens(charge)) effects.fizz(charge.position, true);
+          const hotWindow = charge.big ? 3.2 : 1.1;
+          const urgency = charge.big && !charge.resting ? 0.15 : Math.min(1, Math.max(0, 1 - charge.fuse / hotWindow));
+          if (!charge.big) {
+            effects.fizz(charge.position, false, urgency);
+          } else {
+            if (!quietens(charge)) effects.fizz(charge.position, true, urgency, !charge.resting);
             else foresee(charge);
           }
+          let lit = fuseLights.get(charge);
+          if (lit === undefined && fuseLights.size < FUSE_LIGHTS) {
+            lit = lamps.add({ position: [charge.position[0]!, charge.position[1]! + 0.4, charge.position[2]!], color: [1, 0.52, 0.14], intensity: 3, range: charge.big ? 14 : 8 });
+            fuseLights.set(charge, lit);
+          }
+          if (lit !== undefined) {
+            const pulse = 0.65 + 0.35 * Math.sin((12 + urgency * 30) * charge.fuse);
+            lamps.write(lit, {
+              position: [charge.position[0]!, charge.position[1]! + (charge.big ? 0.9 : 0.4), charge.position[2]!],
+              color: [1, 0.48 + 0.42 * urgency, 0.12 + 0.45 * urgency * urgency],
+              intensity: ((charge.big ? 7 : 2.5) + urgency * (charge.big ? 16 : 6.5)) * pulse,
+              range: charge.big ? 14 : 8,
+            });
+          }
+        }
+        for (let n = craters.length - 1; n >= 0; n--) {
+          const crater = craters[n]!;
+          crater.left -= dt;
+          crater.since += dt;
+          if (crater.since >= 0.18) {
+            crater.since = 0;
+            effects.embers(crater.at, BIG.radius);
+          }
+          if (crater.left <= 0) craters.splice(n, 1);
         }
       }
       spreadBursts(dt);

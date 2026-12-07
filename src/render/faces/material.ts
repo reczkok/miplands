@@ -2,6 +2,7 @@ import { cameras, images, materials, shading } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
 import { barky, floored, Kind, layered, leafy, rocky, woody } from '../../world/cells.ts';
+import { GAIN as GI_GAIN, PLANE as GI_PLANE } from '../../terrain/core/gi.ts';
 import {
   alpineToneOf,
   broadleafOf,
@@ -30,6 +31,7 @@ import { CROWN_CLOSING_TEXELS } from '../leaftile.ts';
 import { FADE, KEPT, REGIONS, Shown, SLIDING } from '../lod.ts';
 import { COVER, REACH as PEBBLES } from '../pebbles.ts';
 import type { Stands } from '../stands.ts';
+import { bounceShare, surfaceSun } from '../surface.ts';
 import type { Columns } from './columns.ts';
 import { fadedOf, handing, handReachFrom, PARENT, reachFrom, smoothedIn } from './fades.ts';
 import { CROWNS, farCrownsLit, farLandOf } from './farland.ts';
@@ -166,8 +168,9 @@ export function createMaterial(
   stands: Stands,
   blocks: readonly images.Picture[] = PLAIN,
   anisotropy = 8,
+  time: TgpuUniform<d.F32> = root.createUniform(d.f32, 0),
 ) {
-  const { fieldIn, shelterAt } = terrain;
+  const { bounceAt, clearTo, fieldIn, shelterAt, shelterInfoAt } = terrain;
   const { lookSmoothed, coarserShadeAt, skyUnder } = columns;
   const texture = images.array(root, blocks, { color: 'linear', mips: blocks !== PLAIN });
   const patterns = texture.createView(d.texture2dArray(d.f32));
@@ -470,7 +473,10 @@ export function createMaterial(
     let outside = std.select(1, look.open, earthen);
     if (baked) outside *= d.f32(corner.shade & 0xff) / 255;
     else if (roofed && fieldIn(at) < 1) outside *= skyUnder(d.u32(level), at + normal * 0.5);
-    let sky = shelterAt(at + normal * 0.5, outside);
+    const shelterInfo = shelterInfoAt(at + normal * 0.5, outside);
+    let sky = shelterInfo.x;
+    const bounceGi = shelterInfo.z;
+    const caveDepth = shelterInfo.w;
     // Under a canopy wood sees the shaded ground and sky its leaves see, so it keeps their shade
     const seen = foliage.groundSeen(sky);
     const bark = barky(kind);
@@ -485,9 +491,22 @@ export function createMaterial(
     const rough = std.mix(roughnessOf(kind), 0.9, smoothing);
     material.roughness = std.sqrt(std.min(rough * rough + std.min(changing * 0.5, 0.18), 1));
     material.occlusion = (0.22 + 0.78 * creased * creased) * sky;
-    if (kind === Kind.lamp) material.emission = d.vec3f(1.1, 0.48, 0.12) * (0.1 + mask);
+    if (kind === Kind.lamp) {
+      const lampCell = std.floor(at - facing * 0.5);
+      randf.seed3(lampCell);
+      const phase = randf.sample() * 6.2832;
+      const t = time.$;
+      const breath = 0.91 + 0.09 * (0.65 * std.sin(t * 4.8 + phase) + 0.35 * std.sin(t * 11.3 + phase * 2.1));
+      const glass = std.saturate(mask);
+      const hot = d.vec3f(2.6, 1.38, 0.38) * glass + d.vec3f(1.5, 1.15, 0.62) * (glass * glass);
+      const frame = d.vec3f(0.015, 0.005, 0.001) * (1 - glass);
+      material.emission = (hot + frame) * breath;
+    }
     let lit = d.vec3f();
     let leafSky = d.f32(1);
+    let bounced = d.f32(0);
+    if (volumeOnly()) bounced = shown.$.gi * fieldIn(at);
+    bounceShare.$ = bounced;
     if (!noLeaves() && leafing) {
       const place = foliage.placeOf(at, height, sky);
       leafSky = place.y;
@@ -508,6 +527,26 @@ export function createMaterial(
         const canopy = std.select(look.canopy, d.f32(1), leaves);
         const crowns = farCrownsLit(at, std.normalize(std.neg(corner.near)), size, canopy, leaves, crown, material.color, material.roughness, material.occlusion);
         lit = std.mix(lit, crowns, crownBlend);
+      }
+      // Multi-bounce coloured voxel GI when enabled (compiles out of ring shaders via `volumeOnly()`)
+      if (volumeOnly() && bounced > 0) {
+        const air = shading.settings();
+        const own = air.sunColor * (air.sunIntensity * std.max(std.dot(facing, shading.towardsSun()), 0) * std.max(surfaceSun.$, 0));
+        const around = std.max(bounceAt(at, facing, shown.$.giFrom) - colorOf(kind) * own * GI_PLANE, d.vec3f());
+        lit += material.color * around * (GI_GAIN * bounced * (0.45 + 0.55 * creased));
+      }
+      // 1-bounce warm daylight GI fallback around cave mouths, stone archways, and canyon alcoves
+      const fallbackShare = 1 - bounced;
+      if (bounceGi > 0.001 && fallbackShare > 0.001) {
+        const air = shading.settings();
+        const sunUp = std.max(shading.towardsSun().y, 0);
+        const bounceTint = std.mix(d.vec3f(0.65, 0.72, 0.85), d.vec3f(1.06, 0.88, 0.68), std.saturate(sunUp * 2.5));
+        const upwardCatch = 0.55 + 0.45 * (0.5 - 0.5 * shaded.y);
+        const gi = bounceGi * std.smoothstep(0, 0.025, bounceGi);
+        lit += material.color * air.sunColor * bounceTint * (air.sunIntensity * sunUp * gi * 0.085 * upwardCatch * (0.45 + 0.55 * creased) * fallbackShare);
+      }
+      if (caveDepth > 0.2) {
+        lit += material.color * d.vec3f(0.0009, 0.0012, 0.0022) * (caveDepth * (0.4 + 0.6 * creased));
       }
     }
     // Bedrock stays grey in the sky's blue light, and shows its chunks however little light
@@ -595,9 +634,23 @@ export function createMaterial(
     return Seen({ color: d.vec4f(lit, d.f32(KEPT)) });
   };
 
+  /**
+   * Point-light attenuation with exact 3D Amanatides-Woo voxel DDA occlusion inside the editable
+   * volume: torches and small blasts cast crisp straight-edged shadows behind walls without
+   * staircase stepping or corner leaks, while broad nuke flashes (`range > 40`) stay unclipped.
+   */
+  const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
+    'use gpu';
+    const fall = shading.falloff(distance, range);
+    if (fall <= 0) return d.f32(0);
+    if (distance <= 0.85 || range > 40) return fall;
+    return fall * clearTo(point.position + point.normal * 0.06, toLight, std.max(distance - 0.45, 0), 0.04 * (1 - bounceShare.$));
+  };
+
   return {
     pixelOf,
     twigPixelOf,
+    pointReach,
     /** The leaves' cut-out as the eye sees it, its holes closing as their pixels shrink on the screen. */
     holeIn: (corner: d.Infer<typeof Corner>) => {
       'use gpu';

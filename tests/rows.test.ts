@@ -74,7 +74,7 @@ it('fails only the optional row on standalone GPUPipelineError internal while ro
     preview: row('preview'),
     fill: row('fill'),
     leaves: row('leaves'),
-    look: row('look'),
+    gi: row('gi'),
   });
 
   const standalone = new FakeGPUPipelineError('driver rejected pipeline', { reason: 'internal' });

@@ -78,14 +78,14 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
     { icon: 'eye', words: 'Look', desk: 'mouse', thumb: (side) => `drag on the ${side === 'left' ? 'right' : 'left'}` },
     { icon: 'jump', words: 'Jump', desk: key('Space'), thumb: chip('jump', 'Jump') },
     { icon: 'run', words: 'Run', desk: `double-tap ${key('W')} or hold ${key('Shift')}`, thumb: 'drag the stick far' },
-    { verb: 'wings', icon: 'wings', words: 'Glide', desk: `jump off a height, then ${key('Space')}`, thumb: `jump off a height, then ${chip('wings', 'Wings')}` },
-    { verb: 'dive', icon: 'dive', words: 'Dive while gliding', desk: `hold ${key('Shift')}`, thumb: `hold ${chip('dive', 'Dive')}` },
+    { verb: 'wings', icon: 'wings', words: 'Glide / fold wings', desk: `${key('Space')} in air`, thumb: `jump off a height, then ${chip('wings', 'Wings')}` },
+    { verb: 'dive', icon: 'dive', words: 'Dive or airbrake while gliding', desk: `hold ${key('Shift')} dive, ${key('S')} flare`, thumb: `hold ${chip('dive', 'Dive')}` },
     { verb: 'fly', icon: 'fly', words: 'Fly', desk: key('F'), thumb: more('Fly') },
   ]],
   ['Build', [
     { verb: 'dig', icon: 'dig', words: 'Dig', desk: key('click'), thumb: chip('dig', 'Dig') },
     { verb: 'place', icon: 'place', words: 'Place', desk: key('right click'), thumb: chip('place', 'Place') },
-    { icon: 'hand', words: 'Choose a block', desk: `${key('1')}–${key('9')} or ${key('wheel')}`, thumb: 'tap a cube' },
+    { icon: 'hand', words: 'Choose a block', desk: `${key('1')}–${key('9')}, ${key('wheel')} or ${key('Q')} to pick`, thumb: 'tap a cube' },
   ]],
   ['More to try', [
     { verb: 'speed', icon: 'gauge', words: 'Flight speed', desk: `${key('-')}${key('=')}, hold ${key('Alt')} for a burst`, thumb: 'the slider, top left' },

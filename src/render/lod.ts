@@ -79,4 +79,6 @@ export const Shown = d.struct({
   resolved: d.f32,
   twigs: d.u32,
   world: d.f32,
+  gi: d.f32,
+  giFrom: d.u32,
 });

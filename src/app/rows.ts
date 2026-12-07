@@ -94,8 +94,8 @@ export interface Rows {
   readonly fill: Row;
   /** Falling leaves a preset asked for that the load left out. */
   readonly leaves: Row;
-  /** The plume's look the load did not take, lit at every pixel or each puff once. */
-  readonly look: Row;
+  /** Multi-bounce coloured voxel GI compute solver, compiled only when enabled. */
+  readonly gi: Row;
 }
 
 /** The rows that start together as the session becomes playable; the rest start when a setting asks. */

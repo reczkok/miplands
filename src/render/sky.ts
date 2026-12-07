@@ -6,6 +6,7 @@ import { Kind, SEA } from '../world/cells.ts';
 import { BASE_Y, groundUnderCloud, skyOverCloud } from './clouds.ts';
 import { COLORS, SNOW } from '../world/land.ts';
 import { blastLight, frontAt, HIGH, type Atmosphere, type Weather } from './sheet.ts';
+import { bounceShare, surfaceSun } from './surface.ts';
 
 /** Seconds a whole day takes. */
 export const DAY = 720;
@@ -110,12 +111,12 @@ const FRESH = 4;
 /** The golden ratio's fraction, by which the place a froxel is lit at moves on each frame, evenly over its slice. */
 const GOLDEN_STEP = 0.618034;
 /**
- * The haze under a canopy per cell, where the air sees `WOODED[0]` of the sky or less, thinning
- * to none at `WOODED[1]`; its share of the sky's light, which the leaves over it filter.
+ * Forest canopy haze (from the shelter field's foliage channel) and subtle cavern dust (from its
+ * rock-enclosure channel), so sun shafts stay crisp without making open daytime air hazy.
  */
 const WOODS = 0.012;
-const WOODED = [0.3, 0.75] as const;
 const WOOD_SKY = 0.5;
+const CAVE_AIR = 0.011;
 /**
  * Air in shadow keeps this share of the haze's light, the sky's; the rest is the sun's. Looking
  * towards the sun, sunlit air glows by `GLOW` of the sunlight, narrowing by `NARROW`.
@@ -136,12 +137,14 @@ const fillLayout = tgpu.bindGroupLayout({
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
 const TIMES = ['Dawn', 'Noon', 'Evening', 'Night'] as const;
 
-/** How thick the low mist lies at an hour: thickest at dawn, burnt off by late morning, back a little at dusk. */
+/** How thick the low mist lies at an hour: crisp and clear by day, rising through dusk, night, and dawn. */
 const mistAt = (hour: number) => {
   const fromDawn = ((hour - 6.2 + 36) % 24) - 12;
   const dawn = Math.exp(-(fromDawn ** 2) / 4);
-  const dusk = Math.exp(-((hour - 19.5) ** 2) / 8);
-  return Math.max(0.12, dawn, dusk * 0.45);
+  const dusk = Math.exp(-((hour - 19.8) ** 2) / 9);
+  const fromMidnight = ((hour + 12) % 24) - 12;
+  const night = Math.exp(-(fromMidnight ** 2) / 14) * 0.72;
+  return Math.max(0.12, dawn, dusk * 0.5, night);
 };
 
 const sunAt = (hour: number) => environment.sunAt(hour, LATITUDE, DECLINATION);
@@ -165,7 +168,7 @@ export function towards(hour: number) {
  */
 export function create(
   root: TgpuRoot,
-  lamps: lighting.LightTable,
+  lamps: lighting.PointLights,
   eye: Injectable,
   weather: TgpuBuffer<typeof Weather> & UniformFlag & StorageFlag,
   shade: {
@@ -179,9 +182,18 @@ export function create(
     readonly airCloudAt?: (position: d.v3f) => number;
     /** How much of the sky a point of the air near the eye sees, 1 further out. */
     readonly skyAt: (position: d.v3f) => number;
+    /** Optional 4-channel shelter info `(open, canopy, bounce, enclosed)` at a point of the air. */
+    readonly airInfoAt?: (position: d.v3f) => d.v4f;
   },
 ) {
   const { sunlit, sunAt: reaches, cloudAt, skyAt } = shade;
+  const airInfoAt =
+    shade.airInfoAt ??
+    ((position: d.v3f) => {
+      'use gpu';
+      const open = skyAt(position);
+      return d.vec4f(open, 1 - std.smoothstep(0.3, 0.75, open), 0, 0);
+    });
   const airCloudAt = shade.airCloudAt ?? cloudAt;
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
@@ -197,12 +209,6 @@ export function create(
     const settings = shading.settings();
     return settings.sunColor * (settings.sunIntensity * scattered);
   };
-
-  /**
-   * The sun's share `clouded` found for the surface this invocation shades, so the mist in front
-   * of it reuses it; negative where nothing lit a surface, as on water, clouds and the sky.
-   */
-  const surfaceSun = tgpu.privateVar(d.f32, -1);
 
   /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
   const clouded = (point: shading.Point) => {
@@ -343,16 +349,20 @@ export function create(
     // a ray through less than a pixel can show of it skips it, and a little more fades it in
     const misted = 1 - std.exp(-depth.w);
     if (misted > MIST_SEEN) {
-      let lit = surfaceSun.$;
-      if (lit < 0) {
-        const end = view.position + direction * distance;
-        lit = reaches(end) * cloudAt(end);
+      const mid = airInfoAt(view.position + direction * (distance * 0.5));
+      const openMist = 1 - mid.w * (1 - mid.x);
+      if (openMist > 0.01) {
+        let lit = surfaceSun.$;
+        if (lit < 0) {
+          const end = view.position + direction * distance;
+          lit = reaches(end) * cloudAt(end);
+        }
+        lit *= held.$.beams;
+        added +=
+          std.exp(std.neg(depth.xyz)) *
+          (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(scatterOf(direction)) * lit) *
+          (misted * std.saturate(misted / MIST_SEEN - 1) * openMist);
       }
-      lit *= held.$.beams;
-      added +=
-        std.exp(std.neg(depth.xyz)) *
-        (hazeAlong(direction) * (MIST_LIGHT * (SHADED + (1 - SHADED) * lit)) + glowOf(scatterOf(direction)) * lit) *
-        (misted * std.saturate(misted / MIST_SEEN - 1));
     }
     if (distance > SLICES[1]) added += hazeBeyond(direction, distance);
     return shading.Air({ added, through: passed });
@@ -391,7 +401,7 @@ export function create(
     const below = 0.5 - 0.5 * point.normal.y;
     const snowfield = std.smoothstep(SNOW.line - 80, SNOW.line + 40, point.position.y);
     const ground = std.mix(material.color, SNOWFIELD, snowfield);
-    const bounce = sunlit * (ground - BAKED_GROUND) * (std.mix(BOUNCE, 1, snowfield) * below * material.occlusion);
+    const bounce = sunlit * (ground - BAKED_GROUND) * (std.mix(BOUNCE, 1, snowfield) * below * material.occlusion * (1 - bounceShare.$));
     // A big charge's burst lights everything round it for a moment, and its shock front raises a
     // band of dust off the land as it runs out, lit by the sun and the sky
     const burst = blastLight(held.$.blast, point.position, point.normal);
@@ -416,7 +426,9 @@ export function create(
     compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
       'use gpu';
       const ground = groundUnderCloud();
-      written.$.skyLight = ground * 0.5 + environment.irradiance(d.vec3f(0, 1, 0)) * 0.22;
+      const skyUp = environment.irradiance(d.vec3f(0, 1, 0));
+      written.$.skyLight = ground * 0.5 + skyUp * 0.22;
+      written.$.skyUp = d.vec3f(skyUp);
       written.$.heapSky = skyOverCloud();
       written.$.heapGround = d.vec3f(ground);
     }),
@@ -473,20 +485,46 @@ export function create(
         const clipFrom = clipBefore(ray.origin);
         const clipAlong = clipAlongBefore(ray.direction);
         let to = d.f32(SLICES[0]);
+        const lightCount = lamps.gpu.span();
         for (let slice = 0; slice < FROXELS[2]; slice++) {
           const point = ray.origin + ray.direction * std.mix(from, to, std.fract(randf.sample() + step));
           const thick = thickness(point.y);
           const seen = reaches(point) * airCloudAt(point) * held.$.beams;
-          // The haze's light only: the mist's adds per pixel, but it still dims the sun's glow
-          const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * seen;
+          // Forest canopy shafts (canopy) and cavern sunbeams (enclosed) stay distinct from open sky
+          const info = airInfoAt(point);
+          const open = info.x;
+          const canopy = info.y;
+          const enclosed = info.w;
+          // The haze's light only: suppress open-sky shadow haze inside sealed rock caverns
+          const skyShade = SHADED * std.mix(1, open, enclosed);
+          const lightIn = behind * (skyShade + (1 - SHADED) * seen) + glowing * seen;
           const hazy = std.exp(std.neg(thick.xyz) * (to - from));
-          // Under the trees the air holds more: lit by the sky its air sees through the leaves,
-          // and by the sun in the shafts the leaves let through
-          const open = skyAt(point);
-          const woods = WOODS * (1 - std.smoothstep(WOODED[0], WOODED[1], open));
-          const veiled = std.exp(-woods * (to - from));
+          const woods = WOODS * std.smoothstep(0.25, 0.75, canopy);
+          const caveAir = CAVE_AIR * std.smoothstep(0.3, 0.85, enclosed);
+          const veiled = std.exp(-(woods + caveAir) * (to - from));
           const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from)) * veiled;
-          added += hazed * (lightIn * (1 - hazy) + (behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing) * seen) * (1 - veiled));
+          const woodLight = behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing) * seen;
+          const caveLight = behind * (0.03 * open) + (behind * 0.45 + glowing * 1.25) * seen;
+          const localAir = std.mix(woodLight, caveLight, enclosed);
+          added += hazed * (lightIn * (1 - hazy) + localAir * (1 - veiled));
+          // Nearby point lights (lamps, blast flashes, wisps) cast tight velvety volumetric halos (slightly richer inside dark caves)
+          if (lightCount > 0 && to < 72) {
+            let halo = d.vec3f();
+            for (let i = d.u32(0); i < lightCount; i++) {
+              if (!lamps.gpu.alive(i)) continue;
+              const lp = lamps.gpu.host.$[i];
+              if (lp.range <= 0 || lp.intensity <= 0) continue;
+              const toLamp = lp.position - point;
+              const dist = std.length(toLamp);
+              if (dist >= lp.range) continue;
+              const edge = 1 - dist / lp.range;
+              const fall = shading.falloff(dist, lp.range) * edge * edge;
+              const forwardLamp = std.dot(ray.direction, toLamp / std.max(dist, 1e-4));
+              const phase = 0.55 + 0.45 * std.pow(std.saturate(forwardLamp * 0.5 + 0.5), 3);
+              halo += lp.color * (std.min(lp.intensity * fall, 2.2) * phase);
+            }
+            added += hazed * halo * (0.00055 * (1 + held.$.mist * 1.1 + enclosed * 1.4) * (to - from));
+          }
           hazed *= hazy * veiled;
           wooded *= veiled;
           glow += tone.luminance(through * (1 - kept)) * seen * forward;

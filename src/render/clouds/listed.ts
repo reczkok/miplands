@@ -1,4 +1,4 @@
-import { cameras, meshPool, passes, shading } from '@typegpu/kit';
+import { cameras, meshPool, passes, shading, type Inject } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuCommandEncoder, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 import type { Boxes } from '../boxes.ts';
 
@@ -36,6 +36,8 @@ export interface Options {
    * counts after each gather. Without it the cull looks at all `most`.
    */
   readonly held?: { readonly count: () => number; readonly entry: (lane: number) => number };
+  /** Optional extra bindings injected into both the cull compute pipeline and the box render pipeline. */
+  readonly inject?: Inject;
   /** The light a point of a box's face sends to the eye, with its box's `heap`. */
   readonly shade: (point: shading.Point) => d.v3f;
 }
@@ -52,7 +54,7 @@ const bottomOf = (_i: number, where: d.Infer<typeof Placed>) => {
  * camera sees, which `clear` empties and `cull` fills, and draws it indirectly, so no row on the CPU
  * stands for an entry.
  */
-export function create(root: TgpuRoot, { pool, box }: Boxes, { label, most, place, floorOf = bottomOf, visible, held, shade }: Options) {
+export function create(root: TgpuRoot, { pool, box }: Boxes, { label, most, place, floorOf = bottomOf, visible, held, inject, shade }: Options) {
   const views = new Set<{ readonly into: passes.Into; readonly args: GPUBuffer; cull(pass: TgpuComputePass): void; destroy(): void }>();
   const { count, entry } = held ?? {
     count: () => {
@@ -86,7 +88,8 @@ export function create(root: TgpuRoot, { pool, box }: Boxes, { label, most, plac
       const shownOut = shown.as('mutable');
       const shownIn = shown.as('readonly');
       const counted = args.as('mutable');
-      const listing = root.pipe(into.inject()).createComputePipeline({
+      const fill = inject ? root.pipe(inject) : root;
+      const listing = fill.pipe(into.inject()).createComputePipeline({
         compute: tgpu.computeFn({ workgroupSize: [LANES], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
           'use gpu';
           if (id.x >= count()) return;
@@ -119,7 +122,7 @@ export function create(root: TgpuRoot, { pool, box }: Boxes, { label, most, plac
           color: passes.shaded,
           primitive: { cullMode: 'back' },
         },
-        root.pipe(into.inject()).pipe(pool.inject()),
+        fill.pipe(into.inject()).pipe(pool.inject()),
       );
       const indexed = pipeline.withIndexBuffer(pool.indices);
       const view = {

@@ -5,11 +5,15 @@ import { Kind } from '../world/cells.ts';
 export const GRAVITY = 22;
 const FUSE = 2.2;
 /** How long a thrown charge burns after it lands, and how hard it is thrown. */
-const LANDED = 0.35;
+const LANDED = 0.55;
 const THROW = 17;
+/** Extra throw speed added at full charge hold. */
+const THROW_BOOST = 14;
+/** Bounce restitution off floors and walls, tangential damping, and max bounces before settling. */
+const BOUNCE = { floor: 0.44, wall: 0.52, friction: 0.72, settle: 3.2, max: 3 };
 /** A big charge burns this long after it comes to rest, unless it lands faster than `IMPACT` and bursts at once. */
-const HEAVY_FUSE = 10;
-export const IMPACT = 40;
+const HEAVY_FUSE = 4.2;
+export const IMPACT = 34;
 
 /** Numbers from 0 to 1 that follow from a seed, the same each time. */
 export function sequence(seed: number) {
@@ -146,13 +150,18 @@ export interface Charge {
   resting: boolean;
   radius: number;
   big: boolean;
+  bounces: number;
 }
 
 /**
- * Creates the charges: thrown along a direction to burst soon after they land, or set down to
- * burst after a fuse. `burst` takes each where it goes off.
+ * Creates the charges: thrown along a direction to bounce and burst soon after they settle, or set
+ * down to burst after a fuse. `burst` takes each where it goes off.
  */
-export function create(world: World, burst: (charge: Readonly<Charge>) => void) {
+export function create(
+  world: World,
+  burst: (charge: Readonly<Charge>) => void,
+  onBounce?: (charge: Readonly<Charge>, speed: number) => void,
+) {
   const charges: Charge[] = [];
   /** A flight's next place after `dt`, its velocity pulled down as it goes, or undefined where that place is solid. */
   const flown = (position: readonly number[], velocity: number[], dt: number) => {
@@ -167,9 +176,18 @@ export function create(world: World, burst: (charge: Readonly<Charge>) => void) 
       return charges;
     },
 
-    /** Throws a charge from a point along a direction. */
-    throw(from: readonly number[], direction: readonly number[], radius = 6) {
-      charges.push({ position: [...from], velocity: direction.map((v, n) => v * THROW + (n === 1 ? 4 : 0)), fuse: 4, resting: false, radius, big: false });
+    /** Throws a charge from a point along a direction, with optional charge-up `power` in [0, 1]. */
+    throw(from: readonly number[], direction: readonly number[], radius = 6, power = 0) {
+      const speed = THROW + THROW_BOOST * Math.min(1, Math.max(0, power));
+      charges.push({
+        position: [...from],
+        velocity: direction.map((v, n) => v * speed + (n === 1 ? 4 + 2.5 * power : 0)),
+        fuse: 4.5,
+        resting: false,
+        radius,
+        big: false,
+        bounces: 0,
+      });
     },
 
     /**
@@ -177,7 +195,15 @@ export function create(world: World, burst: (charge: Readonly<Charge>) => void) 
      * throws it: it burns for `HEAVY_FUSE` once it comes to rest, or bursts as it lands from high.
      */
     heave(from: readonly number[], direction: readonly number[], carried: readonly number[], radius: number) {
-      const charge = { position: [...from], velocity: direction.map((v, n) => v * THROW + carried[n]! + (n === 1 ? 4 : 0)), fuse: HEAVY_FUSE, resting: false, radius, big: true };
+      const charge: Charge = {
+        position: [...from],
+        velocity: direction.map((v, n) => v * THROW + carried[n]! + (n === 1 ? 4 : 0)),
+        fuse: HEAVY_FUSE,
+        resting: false,
+        radius,
+        big: true,
+        bounces: 0,
+      };
       charges.push(charge);
       return charge as Readonly<Charge>;
     },
@@ -200,7 +226,29 @@ export function create(world: World, burst: (charge: Readonly<Charge>) => void) 
 
     /** Sets a charge down on a cell's top. */
     place(x: number, y: number, z: number, radius = 8) {
-      charges.push({ position: [x + 0.5, y + 0.15, z + 0.5], velocity: [0, 0, 0], fuse: FUSE, resting: true, radius, big: false });
+      charges.push({ position: [x + 0.5, y + 0.15, z + 0.5], velocity: [0, 0, 0], fuse: FUSE, resting: true, radius, big: false, bounces: 0 });
+    },
+
+    /** Chain-triggers nearby charges with a staggered ripple and a small blast knock. */
+    trigger(at: readonly number[], radius: number) {
+      const reach = radius * 2.4;
+      for (const charge of charges) {
+        const dx = charge.position[0]! - at[0]!;
+        const dy = charge.position[1]! - at[1]!;
+        const dz = charge.position[2]! - at[2]!;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist > reach) continue;
+        const delay = 0.1 + 0.16 * (dist / Math.max(reach, 1));
+        charge.fuse = Math.min(charge.fuse, delay);
+        if (!charge.big && dist > 0.2) {
+          const knock = 9 * (1 - dist / reach);
+          charge.resting = false;
+          charge.bounces = Math.max(charge.bounces, BOUNCE.max - 1);
+          charge.velocity[0] = (charge.velocity[0] ?? 0) + (dx / dist) * knock;
+          charge.velocity[1] = Math.max(charge.velocity[1] ?? 0, 3.5 + knock * 0.45);
+          charge.velocity[2] = (charge.velocity[2] ?? 0) + (dz / dist) * knock;
+        }
+      }
     },
 
     update(dt: number) {
@@ -208,12 +256,45 @@ export function create(world: World, burst: (charge: Readonly<Charge>) => void) 
         const charge = charges[n]!;
         if (!charge.big || charge.resting) charge.fuse -= dt;
         if (!charge.resting) {
-          const next = flown(charge.position, charge.velocity, dt);
-          if (!next) {
-            charge.resting = true;
-            if (charge.big && Math.hypot(...charge.velocity) > IMPACT) charge.fuse = 0;
-            else if (!charge.big) charge.fuse = Math.min(charge.fuse, LANDED);
-          } else charge.position = next;
+          if (charge.big) {
+            const next = flown(charge.position, charge.velocity, dt);
+            if (!next) {
+              charge.resting = true;
+              if (Math.hypot(...charge.velocity) > IMPACT) charge.fuse = 0;
+            } else charge.position = next;
+          } else {
+            charge.velocity[1]! -= GRAVITY * dt;
+            const prev = charge.position;
+            const pos = [prev[0]!, prev[1]!, prev[2]!];
+            let hitAxis = -1;
+            let hitSpeed = 0;
+            for (const axis of [0, 2, 1] as const) {
+              const cand = pos[axis]! + charge.velocity[axis]! * dt;
+              const cx = Math.floor(axis === 0 ? cand : pos[0]!);
+              const cy = Math.floor(axis === 1 ? cand : pos[1]!);
+              const cz = Math.floor(axis === 2 ? cand : pos[2]!);
+              if (world.solid(cx, cy, cz)) {
+                hitAxis = axis;
+                hitSpeed = Math.max(hitSpeed, Math.abs(charge.velocity[axis]!));
+                const rest = axis === 1 ? BOUNCE.floor : BOUNCE.wall;
+                charge.velocity[axis] = -charge.velocity[axis]! * rest;
+                for (let other = 0; other < 3; other++) if (other !== axis) charge.velocity[other]! *= BOUNCE.friction;
+              } else {
+                pos[axis] = cand;
+              }
+            }
+            charge.position = pos;
+            if (hitAxis >= 0) {
+              charge.bounces++;
+              onBounce?.(charge, hitSpeed);
+              const floorRest = hitAxis === 1 && Math.abs(charge.velocity[1]!) < BOUNCE.settle;
+              if (floorRest || charge.bounces >= BOUNCE.max) {
+                charge.resting = true;
+                charge.velocity.fill(0);
+                charge.fuse = Math.min(charge.fuse, LANDED);
+              }
+            }
+          }
         }
         if (charge.fuse <= 0) {
           charges.splice(n, 1);

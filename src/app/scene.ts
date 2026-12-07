@@ -20,10 +20,11 @@ import {
 import { perlin2d } from '@typegpu/noise';
 import tgpu, { d, std, type Configurable, type TgpuRoot } from 'typegpu';
 import { mat4 } from 'wgpu-matrix';
+import * as chargesOf from '../effects/charges.ts';
 import * as effectsOf from '../effects/effects.ts';
 import * as leavesOf from '../effects/leaves.ts';
 import * as motesOf from '../effects/motes.ts';
-import * as smokeOf from '../effects/smoke.ts';
+import * as torchesOf from '../effects/torches.ts';
 import * as boxesOf from '../render/boxes.ts';
 import * as cloudsOf from '../render/clouds.ts';
 import * as facesOf from '../render/faces.ts';
@@ -43,6 +44,7 @@ import * as wispsOf from '../sim/wisps.ts';
 import * as editorOf from '../terrain/editor.ts';
 import * as cacheOf from '../terrain/editor/cache.ts';
 import * as deriveOf from '../terrain/editor/derive.ts';
+import * as giOf from '../terrain/core/gi.ts';
 import * as shadowOf from '../terrain/shadow.ts';
 import * as terrainOf from '../terrain/terrain.ts';
 import * as brushesOf from '../tools/brushes.ts';
@@ -53,7 +55,7 @@ import * as fluidOf from '../water/fluid.ts';
 import * as waterOf from '../water/water.ts';
 import * as blocksOf from '../world/blocks.ts';
 import { boxOf } from '../world/bricks.ts';
-import { LEVEL, NEAR, woody } from '../world/cells.ts';
+import { Kind, LEVEL, NEAR, SEA, woody } from '../world/cells.ts';
 import { surfaceOf, wetOf } from '../world/land.ts';
 import * as recipesOf from '../world/recipes.ts';
 import * as sourcesOf from '../world/sources.ts';
@@ -270,8 +272,6 @@ export interface Options {
    * keeps it, kept off the ground's top. Default the spawn, or the bench's, on the ground there.
    */
   readonly place?: { readonly position: readonly [number, number, number]; readonly yaw: number; readonly pitch: number };
-  /** Lights each puff of a big charge's plume once, as at its middle, rather than at every pixel. Default off. */
-  readonly flatPuffs?: boolean;
   /** Outlines the cell the player aims at; stills of the world leave it out. Default true. */
   readonly aim?: boolean;
   /** Hears how far each stage of the load has come, from 0 to 1, as the loading screen shows it. Default nothing. */
@@ -288,6 +288,8 @@ export interface Options {
   readonly bob?: boolean;
   /** Uses smaller GPU allocations (e.g. 1024 shadow map) for constrained or recovering startups. Default false. */
   readonly lean?: boolean;
+  /** Global illumination mode: `'standard'` (1-bounce shelter) or `'multi'` (real-time multi-bounce coloured voxel GI). Default `'standard'`. */
+  readonly gi?: 'standard' | 'multi';
   /** Called once if the initial terrain volume mirror exhausts its retries without adopting a copy. */
   readonly onMirrorFailure?: (error: unknown) => void;
 }
@@ -311,7 +313,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         rise = Math.max(rise, THERMAL.rise * (1 - off * off) * (1 - above / THERMAL.height));
       }
     });
-    return Math.max(rise, air.updraft(x, y, z));
+    return Math.max(rise, air.updraft(x, y, z), wisps.updraft(x, y, z));
   };
   /** The drift in the player's interval, with any falls landing in the ground interval. */
   const current = (x: number, y: number, z: number): [number, number, number] | undefined => {
@@ -367,7 +369,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           onMirrorFailure: options.onMirrorFailure,
         })),
       recipes,
-      { onMirrorFailure: options.onMirrorFailure },
+      { onMirrorFailure: options.onMirrorFailure, giAllocated: !PHONE && !leanMode },
     ),
   );
   const trees = own(treesOf.create(root, terrain, recipes, library));
@@ -450,9 +452,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       nearest: { format: 'depth32float', sampled: true },
       // The far water's boxes, nearest first
       boxes: { format: 'depth32float' },
-      // A big charge's plume at reduced resolution, and the nearest of the land under each of its pixels
-      puffs: { format: 'rgba16float', sampled: true, scale: 1 / smokeOf.REDUCE },
-      puffsDepth: { format: 'depth32float', sampled: true, scale: 1 / smokeOf.REDUCE },
       ...(options.coverage ? { probeMin: { format: 'rgba16float', sampled: true }, probeSum: { format: 'rgba16float', sampled: true } } : {}),
     },
     { resolution: drawnShare },
@@ -466,8 +465,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     behind: { depth: 'depth' },
     land: { depth: 'depth', land: 'hdr', waterline: 'waterline', nearest: 'nearest' },
     beds: { depth: 'depth', land: 'hdr', nearest: 'nearest' },
-    reducedBehind: { depth: 'puffsDepth' },
-    plumed: { puffs: 'puffs', nearest: 'puffsDepth' },
   } as const satisfies Record<string, Record<string, ScreenTarget>>;
   type ScreenTarget = keyof typeof screen.textures;
   /** The screen's current textures that `from` names, by the part's key. */
@@ -494,12 +491,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // every so many cells of noise
   const gradients = own(perlin2d.staticCache({ root, size: d.vec2u(GRADIENTS, GRADIENTS) }));
   const stands = own(standsOf.create(root, gradients));
-  const faces = own(facesOf.create(root, terrain, shown, view, pick(sampled.nearest).nearest, stands, options.blocks, { anisotropy: PHONE ? 4 : 8, lean: leanMode }));
+  const faces = own(facesOf.create(root, terrain, shown, view, pick(sampled.nearest).nearest, stands, options.blocks, { anisotropy: PHONE ? 4 : 8, lean: leanMode, time }));
   const fadesRead = bindings.share(root, { nearest: faces.nearest });
   const aimed = own(options.aim === false ? undefined : highlightOf.create(root));
   const lamps = own(table.create(root, lighting.PointLight, {
-    capacity: 24,
-    defaults: { ...lighting.WHITE, color: [1, 0.55, 0.22], intensity: 7, range: 12 },
+    capacity: 28,
+    defaults: { ...lighting.WHITE, color: [1, 0.62, 0.26], intensity: 16, range: 22 },
   }));
   const shadow = own(shadowOf.create(root, view, terrain, { length: skyOf.DAY }, faces.casting, { size: leanMode || PHONE ? 1024 : 2048, casts: facesOf.CASTS }));
   const sheet = own(sheetOf.create(root, time));
@@ -523,17 +520,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     'use gpu';
     return shadow.sunAt(position) * cloudAt(position);
   };
-  /** How much of the sky a point of the air near the eye sees. */
+  /** How much of the sky a point of the air near the eye sees, plus its canopy/enclosure channels. */
   const airSky = (position: d.v3f) => {
     'use gpu';
     return terrain.shelterAt(position, d.f32(1));
+  };
+  const airInfo = (position: d.v3f) => {
+    'use gpu';
+    return terrain.shelterInfoAt(position, d.f32(1));
   };
   const day = own(skyOf.create(
     root,
     lamps,
     view,
     sheet.weather,
-    { sunlit: shadow.sunlit, sunAt: shadow.sunAt, cloudAt, airCloudAt: sheet.shadowAt, skyAt: airSky },
+    { sunlit: shadow.sunlit, sunAt: shadow.sunAt, cloudAt, airCloudAt: sheet.shadowAt, skyAt: airSky, airInfoAt: airInfo },
   ));
   const { light } = day;
   // The cloud round the eye is lit by the scene's light, made after the clouds as it reads their shadow
@@ -544,11 +545,51 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const grass = own(grassOf.create(root, terrain, drawnBy, time, shown, faces.lawnInk));
   const pebbles = pebblesOf.create(terrain, faces.propInk);
   const effects = own(effectsOf.create(root, view, boxes));
-  /** The lamps, springs and drains the bricks hold, which light, warm and pour wherever they stand. */
+  const charges = own(chargesOf.create(root));
+  const torches = own(torchesOf.create(root));
+  const torchWall = (cx: number, cy: number, cz: number) => {
+    const k = blocks.get(cx, cy, cz);
+    return k !== Kind.air && k !== Kind.lamp;
+  };
+  /** Preallocated scratch for active torches, dancing firelights, and live spark emitters (zero steady-frame allocations). */
+  const torchPose = torchesOf.createTorchPose();
+  const lampPatch = { position: torchPose.lightPos, intensity: 16, range: 22, color: torchPose.color };
+  const lampCells = new Map<table.RowId<typeof lighting.PointLight>, [number, number, number]>();
+  const visibleTorches: [number, number, number][] = Array.from({ length: 64 }, () => [0, 0, 0]);
+  const warmCells: [number, number, number][] = Array.from({ length: sourcesOf.LIGHTS }, () => [0, 0, 0]);
+  const warmFlames: [number, number, number][] = Array.from({ length: sourcesOf.LIGHTS }, () => [0, 0, 0]);
+  let warmCount = 0;
+  let torchTime = 0;
+  /** The torches, springs and drains the bricks hold, which light, warm and pour wherever they stand. */
   const sources = own(sourcesOf.create(blocks, {
-    light: (position) => lamps.add({ position }),
-    dark: (row) => lamps.remove(row),
-    warm: (cells) => effects.warm(cells),
+    light: (position) => {
+      const cell: [number, number, number] = [Math.floor(position[0]), Math.floor(position[1]), Math.floor(position[2])];
+      torchesOf.sampleTorch(cell[0], cell[1], cell[2], torchTime, torchWall, torchPose);
+      lampPatch.intensity = torchPose.intensity;
+      const row = lamps.add(lampPatch);
+      lampCells.set(row, cell);
+      return row;
+    },
+    dark: (row) => {
+      lampCells.delete(row);
+      lamps.remove(row);
+    },
+    warm: (cells) => {
+      warmCount = Math.min(cells.length, warmCells.length);
+      for (let i = 0; i < warmCount; i++) {
+        const src = cells[i]!;
+        const dst = warmCells[i]!;
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        torchesOf.sampleTorch(dst[0], dst[1], dst[2], torchTime, torchWall, torchPose);
+        const flame = warmFlames[i]!;
+        flame[0] = torchPose.sparkPos[0];
+        flame[1] = torchPose.sparkPos[1];
+        flame[2] = torchPose.sparkPos[2];
+      }
+      effects.warm(warmFlames, warmCount);
+    },
     stream: fluid.stream,
   }));
   const motes = own(motesOf.create(root, view, { shadowedSpray: !PHONE }));
@@ -574,6 +615,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     (x, y, z, size) => bodies.ripple(x, y, z, size),
   );
   const bodies = own(bodiesOf.create(root, stilts));
+  /** Dynamic point light for the closest nearby wisp, held torch light, its mote cadence, and thermal ribbon cadence. */
+  let wispLight: table.RowId<typeof lighting.PointLight> | undefined;
+  let heldTorchLight: table.RowId<typeof lighting.PointLight> | undefined;
+  const heldTorchPos: [number, number, number] = [0, 0, 0];
+  const heldTorchColor: [number, number, number] = [1, 0.59, 0.23];
+  const heldTorchPatch = { position: heldTorchPos, color: heldTorchColor, intensity: 4.8, range: 17 };
+  let wispMoteSince = 0;
+  let thermalSince = 0;
   const wisps = own(wispsOf.create(root, terrain));
   /** The changes to the land, which the thermals, wisps and stilts read again where they reach. */
   const changes = blocks.bricks.reader();
@@ -668,30 +717,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     .pipe(day.sky.inject())
     .beneath(light.inject()));
   // Smoke over everything drawn, which it reads the depth of rather than testing against it, so
-  // it fades out softly where it meets the land
-  const smokeBehind = smokeOf.behind.bind(pick(sampled.behind), { unshared: 'Smoke reads the scene\'s depth: give it to the pass that draws smoke as `shared`.' });
-  const plumed = smokeOf.reduced.bind(pick(sampled.plumed));
-  // The smoke and the plume's depth read the scene's depth; laying the plume reads it again, beside
-  // the reduced targets, which the plume's depth pass writes and so must not bind
-  const smoky = bindings.share(root, { behind: smokeBehind });
-  const overBehind = smokeOf.behind.bind(pick(sampled.behind));
-  const smoke = own(passes
-    .create(root, screen, { lit: passes.color }, { jitter: aa.jitter, shared: smoky })
-    .pipe(view.inject())
-    .pipe(gradients.inject())
-    .pipe(day.sky.inject())
-    .beneath(light.inject()));
-  // A big charge's plume, drawn at reduced resolution over the nearest of the land each of its
-  // pixels covers and laid over the picture where its depth matches
-  const reducedBehind = smokeOf.behind.bind(pick(sampled.reducedBehind));
-  const plumeDepth = own(passes.create(root, screen, { puffsDepth: passes.depth }, { depthClear: 0, depthCompare: 'always', shared: smoky }));
-  const plumePass = own(passes
-    .create(root, screen, { puffs: passes.color }, { jitter: aa.jitter, shared: { behind: reducedBehind } })
-    .pipe(view.inject())
-    .pipe(gradients.inject())
-    .pipe(day.sky.inject())
-    .beneath(light.inject()));
-  const plumeOver = own(passes.create(root, screen, { lit: passes.color }, { shared: { behind: overBehind, reduced: plumed } }).pipe(view.inject()));
   // The main pass's parts in drawing order, named for a measure: the sky part holds the aim's
   // outline and, once the preview's row is ready, Level's preview under the water too
   const blades = grass.drawings.map((drawing) => scene.add(drawing));
@@ -705,7 +730,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [...blades, pebbled, ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer)],
+      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), scene.add(charges.renderer), scene.add(torches.renderer)],
     },
     {
       name: 'sky',
@@ -749,11 +774,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     fill: fillRow,
     // The leaves compile behind the first frames, as the load's preset or a later one asks for them
     leaves: row('leaves'),
-    look: row('plume look'),
+    // Multi-bounce voxel GI compiles lazily only when enabled in graphics settings
+    gi: row('gi'),
   };
-  /** The plumes' drawing, lit at every pixel or each puff once, the other made when first asked for. */
-  let flatPuffs = options.flatPuffs === true;
-  const plumes: [passes.Drawn | undefined, passes.Drawn | undefined] = [undefined, undefined];
   // The air rushing past the eye, over the finished picture, where nothing in the world hides it;
   // the brush's ring, which reads the scene's depth to fade where the world hides it
   const ringBehind = brushesOf.behind.bind(pick(sampled.behind));
@@ -770,44 +793,60 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // A phone's small screen spreads the glow as far over one level fewer
   const glow = own(bloom.create(root, { source: aa, region: postRegion, bright: glowing, levels: PHONE ? 5 : 6 }));
   const adapted = own(exposure.create(root, { source: aa, region: postRegion, settings: DAY_EXPOSURE }));
-  /** The adapted exposure's range at a share of the night and of its lift: the day's, lifted, closing to the night's fixed exposure. */
-  const exposureRange = (night: number, lift: number) => {
-    const highest = DAY_EXPOSURE.highest * DUSK_LIFT ** lift;
+  /** The adapted exposure's range at a share of the night, its lift, and rock cave cover: deep caves cap the ceiling while shallow alcoves transition smoothly. */
+  const exposureRange = (night: number, lift: number, cave: number) => {
+    const dayHigh = DAY_EXPOSURE.highest * DUSK_LIFT ** lift;
+    const highest = dayHigh + (NIGHT.exposure - dayHigh) * night;
+    const deep = Math.max(0, Math.min(1, (cave - 0.35) / 0.58));
+    const smoothDeep = deep * deep * (3 - 2 * deep);
+    const caveGoal = 1.85 + (NIGHT.exposure - 1.85) * night;
+    const caveCap = caveGoal + (highest - caveGoal) * (1 - smoothDeep) ** 2;
     return {
       lowest: DAY_EXPOSURE.lowest + (NIGHT.exposure - DAY_EXPOSURE.lowest) * night,
-      highest: highest + (NIGHT.exposure - highest) * night,
+      highest: Math.min(highest, caveCap),
     };
   };
-  /** The night and lift the exposure was last set for: a dark scene keeps a low key and a fixed exposure. */
+  /** The night, lift, canopy shade, and cave cover the exposure was last set for. */
   let keyed = -1;
   let keyedLift = -1;
   /** Whether a matched shot holds the exposure at a value. */
   let exposureHeld = false;
   /** How far into dusk bloom's threshold was last set for. */
   let thresholdFor = -1;
-  /** How much of the sky over the eye the canopy hides, as last looked, and as the exposure was last set for. */
+  /** How much of the sky over the eye foliage canopy or a solid rock roof hides. */
   let shaded = 0;
   let keyedShade = 0;
+  let caved = 0;
+  let keyedCave = 0;
   let canopyIn = 0;
   /**
-   * How much of the sky over the eye the canopy hides, from 0 in the open to 1 under a closed
-   * one: the share of the columns round the eye with a tree over it.
+   * Measures foliage canopy and solid rock roof over the eye: under trees the exposure aims lower,
+   * and inside rock caves/shelters the exposure ceiling tightens so caves feel genuinely dark until lit.
    */
-  const canopyOver = (at: readonly number[]) => {
-    let covered = 0;
+  const coverOver = (at: readonly number[]) => {
+    let leaves = 0;
+    let rock = 0;
     const [x, y, z] = at.map(Math.floor) as [number, number, number];
     for (let dx = -CANOPY.reach; dx <= CANOPY.reach; dx += CANOPY.step) {
       for (let dz = -CANOPY.reach; dz <= CANOPY.reach; dz += CANOPY.step) {
+        let sawLeaf = false;
+        let sawRock = false;
         for (let up = 1; up <= CANOPY.height; up++) {
-          if (woody(blocks.get(x + dx, y + up, z + dz))) {
-            covered++;
+          const kind = blocks.get(x + dx, y + up, z + dz);
+          if (kind === Kind.air) continue;
+          if (woody(kind)) sawLeaf = true;
+          else if (kind !== Kind.lamp) {
+            sawRock = true;
             break;
           }
         }
+        if (sawRock) rock++;
+        else if (sawLeaf) leaves++;
       }
     }
     const side = (2 * CANOPY.reach) / CANOPY.step + 1;
-    return covered / (side * side);
+    const total = side * side;
+    return { leaves: leaves / total, rock: rock / total };
   };
   /** How white a big charge's burst turns the picture, from 0 to 1. */
   const whiteout = root.createUniform(d.f32);
@@ -843,15 +882,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // What the first frames never draw or dispatch compiles behind them, the editor's laying first:
   // until each has, edits and moves wait for it, and blasts, falling leaves and the brushes' ring
   // and Level's preview go without
-  plumes[Number(flatPuffs)] = plumePass.add(effects.plumes[Number(flatPuffs)]);
-  const smoked = [smoke.add(effects.dust)];
-  let plume = plumes[Number(flatPuffs)]!;
-  /** The plume's look the load compiled; the other is the look row's. */
-  const loadedLook = Number(flatPuffs);
-  const plumeReduced = plumeDepth.add(smokeOf.reduction);
-  const plumeLaid = plumeOver.add(smokeOf.composite);
-  /** A big charge's body and its mushroom. */
-  const shells = aloft.add(effects.shells);
+  /** Crisp 3D voxel explosion smoke, big-charge base surge + shockwave, and mushroom cubes drawn inside `aloft`. */
+  const blastSmoke = aloft.add(effects.dust);
+  const plume = aloft.add(effects.plumes);
   const mushroom = aloft.add(effects.mushroom.renderer);
   const wind = overlay.add(effects.overlay);
   const ring = overlay.add(brushes.drawing);
@@ -889,7 +922,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     const shown = [...(previewing ? [shelfOver] : []), ...floating, ...(leafy && fallen && rows.leaves.ready ? [fallen] : [])];
     airborne = shown;
-    heavyAirborne = [...shown, shells, mushroom];
+    heavyAirborne = [...shown, mushroom, plume, blastSmoke];
     rushing = rows.heavy.ready ? [wind] : [];
     // Brush mode draws the ring, and the ghost under it while it shows
     ringedInWind = [...rushing, ...ringed];
@@ -903,13 +936,40 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const [made, drawn] = [leaves, fallen];
     return made && drawn ? rows.leaves.start(() => gate.then(() => pipelines.compile([made, drawn]))) : Promise.resolve();
   };
+  /** Multi-bounce coloured voxel GI solver: created and compiled lazily when first enabled on capable GPUs. */
+  let giGoal = options.gi === 'multi' && terrain.giFields.allocated ? 1 : 0;
+  let giBlend = 0;
+  let giSolver: giOf.GiSolver | undefined;
+  const startGi = () => {
+    if (!terrain.giFields.allocated) return Promise.resolve();
+    if (!giSolver) {
+      giSolver = own(
+        giOf.createSolver(root, {
+          fields: terrain.giFields,
+          where: terrain.where,
+          origins: terrain.origins,
+          floorOf: () => terrain.floor,
+          voxelAt: terrain.voxelAt,
+          clearTo: terrain.clearTo,
+          roofs: terrain.roofs,
+          view,
+          light,
+          weather: sheet.weather,
+          lamps,
+          pointSun,
+        }),
+      );
+    }
+    return rows.gi.start(() => gate.then(() => giSolver!.initAsync()));
+  };
   void gate.then(() => {
     void terrain.later();
     void rows.far.start(() => Promise.all([fluid.later(), falls.later()]));
     // The heavy row settles after the leaves the load's preset asks for, so every row at play is in
     // once it is; their failure fails only their own row
     const falling = leafy ? fall() : Promise.resolve();
-    void effects.later([shells, mushroom, ...smoked, plume, plumeReduced, plumeLaid, wind, { initAsync: () => falling }]);
+    const bouncing = giGoal > 0 ? startGi() : Promise.resolve();
+    void effects.later([mushroom, plume, blastSmoke, wind, { initAsync: () => falling }, { initAsync: () => bouncing }]);
     void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), shelfUnder.initAsync(), shelfOver.initAsync()]));
     void rows.fill.start(() => brushes.initFill());
   });
@@ -961,6 +1021,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     resolved: 1,
     twigs: options.without?.includes('twigs') ? 0 : 1,
     world: 1,
+    gi: 0,
+    giFrom: 0,
   };
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline'] } } as const;
   /**
@@ -1008,7 +1070,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     },
   });
   const nearestRead = read(faces.nearest, sampled.nearest);
-  const behindRead = read(smokeBehind, sampled.behind);
   /** The screen's passes in the order the frame records them, each reading only what a row before it wrote, and the falls' compute between them. */
   const screenPasses = [
     screenPass('nearest', nearest, {
@@ -1030,16 +1091,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     screenPass('sea', over, { draws: () => water, writes: ['lit'], reads: [read(sea.part, sampled.land)] }),
     screenPass('sea depth', level, { draws: () => surfaced, begin: () => kept, writes: ['depth'] }),
     screenPass('aloft', aloft, { draws: () => (effects.heavy ? heavyAirborne : airborne), begin: () => kept, writes: ['lit', 'depth'] }),
-    screenPass('smoke', smoke, { when: () => effects.smoky, draws: () => smoked, begin: () => kept, writes: ['lit'], reads: [behindRead] }),
-    screenPass('plume depth', plumeDepth, { when: () => effects.plumy, draws: () => plumeReduced, writes: ['puffsDepth'], reads: [behindRead], reduced: true }),
-    screenPass('plume', plumePass, { when: () => effects.plumy, draws: () => plume, writes: ['puffs'], reads: [read(reducedBehind, sampled.reducedBehind)], reduced: true }),
-    screenPass('plume over', plumeOver, {
-      when: () => effects.plumy,
-      draws: () => plumeLaid,
-      begin: () => kept,
-      writes: ['lit'],
-      reads: [read(overBehind, sampled.behind), read(plumed, sampled.plumed)],
-    }),
   ];
   /** Each part the rows sample through once, to bind the screen's new textures after a resize. */
   const refills = new Map(screenPasses.flatMap((row) => row.reads.map((sample) => [sample.part, sample.refill] as const)));
@@ -1088,6 +1139,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       player.update(dt);
     }
     actions.update(dt, blocks.ready);
+    charges.update(actions.charges, dt);
     changes.take((deltas) => {
       actions.took(deltas);
       for (const delta of deltas) {
@@ -1098,13 +1150,48 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     });
     const dark = day.dark;
-    const caught = wisps.update(dt, player.position);
+    const heading: [number, number] = [-Math.sin(player.yaw), -Math.cos(player.yaw)];
+    const caught = wisps.update(dt, player.position, { gliding: player.gliding, heading });
     if (caught) {
-      player.boost();
+      const chain = wisps.chain;
+      player.boost(1 + Math.min(4, chain - 1) * 0.12);
       const course = player.gliding ? player.velocity : playerOf.facing(player.yaw, 0).map((v) => v * 6);
-      effects.caught(caught, player.eye, course);
+      effects.caught(caught, player.eye, course, chain);
+      if (chain >= 2) options.tell?.(`Glide chain ×${chain}`);
     }
-    aimed?.aim(player.aim);
+    const nearWisp = wisps.nearest;
+    if (nearWisp && nearWisp.distance < 65) {
+      const warm = Math.min(1, Math.max(0, (wisps.chain - 1) / 3));
+      const fade = Math.min(1, (65 - nearWisp.distance) / 18);
+      const pulse = 0.85 + 0.15 * Math.sin(frame.time * 3.1);
+      const color: [number, number, number] = [0.42 + warm * 0.58, 0.92 - warm * 0.14, 1.0 - warm * 0.62];
+      const intensity = 10 * fade * pulse;
+      if (wispLight === undefined) wispLight = lamps.add({ position: nearWisp.position, color, intensity, range: 20 });
+      else lamps.write(wispLight, { position: nearWisp.position, color, intensity, range: 20 });
+    } else if (wispLight !== undefined) {
+      lamps.remove(wispLight);
+      wispLight = undefined;
+    }
+    if (nearWisp && nearWisp.distance < 85) {
+      wispMoteSince += dt;
+      if (wispMoteSince >= 0.22) {
+        wispMoteSince = 0;
+        const warm = Math.min(1, Math.max(0, (wisps.chain - 1) / 3));
+        effects.burst(nearWisp.position, {
+          count: 2,
+          scatter: 1.5,
+          color: [0.8 + warm * 2.4, 2.2 + warm * 0.2, 2.8 - warm * 1.6, 1],
+          size: 0.09,
+          life: 1.4,
+        });
+      }
+    }
+    const { aim } = player;
+    const placeable =
+      aim.found &&
+      !brushes.on &&
+      !player.overlaps(aim.x + aim.nx, aim.y + aim.ny, aim.z + aim.nz);
+    aimed?.aim(aim, placeable);
     time.write(frame.time);
     // The levels' shared dither moves on with each frame TAA blends, and holds still without it
     if (aa.enabled) showing.frame = (showing.frame + 1) % 64;
@@ -1156,7 +1243,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const speed = gliding ? Math.hypot(velocity[0]!, velocity[1]!, velocity[2]!) : 0;
     const rush = Math.min(1, Math.max(0, (speed - RUSHING[0]) / (RUSHING[1] - RUSHING[0])));
     const kick = player.surge * (gliding ? KICK[0] : KICK[1]);
-    fov += (FOV + RUSH * rush + kick + SPRINT_WIDENS * Number(player.sprinting) - TUCK_NARROWS * player.tuck - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
+    fov += (FOV + RUSH * rush + kick + SPRINT_WIDENS * Number(player.sprinting) - TUCK_NARROWS * player.tuck - 0.04 * player.flare - fov) * (1 - Math.exp(-(caught ? 30 : 3) * frame.dt));
     const bank = gliding ? Math.max(-BANKED, Math.min(BANKED, -player.turning * BANK)) : 0;
     roll += (bank - roll) * (1 - Math.exp(-4 * frame.dt));
     const [dx, dy, dz] = playerOf.facing(player.yaw, player.pitch, direction);
@@ -1171,7 +1258,62 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     ahead[2] = eye[2] + dz;
     if (brushes.on) brushes.show(eye, direction, surface.width, surface.height);
     brushes.settle(dt);
+    torchTime = frame.time;
     sources.update(dt, player.position);
+    let visibleCount = 0;
+    const [tx, , tz] = player.position;
+    sources.lamps(Math.floor(tx - 96), Math.floor(tz - 96), Math.ceil(tx + 96), Math.ceil(tz + 96), (cx, cy, cz) => {
+      if (visibleCount >= visibleTorches.length) return;
+      const slot = visibleTorches[visibleCount++]!;
+      slot[0] = cx;
+      slot[1] = cy;
+      slot[2] = cz;
+    });
+    torches.update(visibleTorches, visibleCount, torchWall, torchTime);
+    if (lampCells.size > 0) {
+      for (const [row, cell] of lampCells) {
+        torchesOf.sampleTorch(cell[0], cell[1], cell[2], torchTime, torchWall, torchPose);
+        lampPatch.intensity = torchPose.intensity;
+        lamps.write(row, lampPatch);
+      }
+    }
+    if (warmCount > 0) {
+      for (let i = 0; i < warmCount; i++) {
+        const cell = warmCells[i]!;
+        torchesOf.sampleTorch(cell[0], cell[1], cell[2], torchTime, torchWall, torchPose);
+        const flame = warmFlames[i]!;
+        flame[0] = torchPose.sparkPos[0];
+        flame[1] = torchPose.sparkPos[1];
+        flame[2] = torchPose.sparkPos[2];
+      }
+      effects.warm(warmFlames, warmCount);
+    }
+    // Carrying a torch on the hotbar casts warm living lantern light around the player (clamped out of solid walls)
+    if (actions.selected === Kind.lamp && !brushes.on) {
+      const rx = -dz / side;
+      const rz = dx / side;
+      let hx = eye[0] + dx * 0.20 + rx * 0.26;
+      let hy = eye[1] + dy * 0.14 - 0.18;
+      let hz = eye[2] + dz * 0.20 + rz * 0.26;
+      if (torchWall(Math.floor(hx), Math.floor(hy), Math.floor(hz))) {
+        hx = eye[0];
+        hy = eye[1] - 0.10;
+        hz = eye[2];
+      }
+      heldTorchPos[0] = hx;
+      heldTorchPos[1] = hy;
+      heldTorchPos[2] = hz;
+      const breath = 0.65 * Math.sin(2.5 * torchTime + 0.4 * Math.sin(1.1 * torchTime)) + 0.35 * Math.sin(5.3 * torchTime);
+      const warm = 0.5 + 0.5 * breath;
+      heldTorchPatch.intensity = 4.8 * (1 + 0.06 * breath);
+      heldTorchColor[1] = 0.56 + 0.05 * warm;
+      heldTorchColor[2] = 0.20 + 0.05 * warm;
+      if (heldTorchLight === undefined) heldTorchLight = lamps.add(heldTorchPatch);
+      else lamps.write(heldTorchLight, heldTorchPatch);
+    } else if (heldTorchLight !== undefined) {
+      lamps.remove(heldTorchLight);
+      heldTorchLight = undefined;
+    }
     const clearance = eye[1] - (terrain.heightAt(eye[0], eye[2]) ?? eye[1]);
     const near = nearFor(clearance);
     mat4.perspectiveReverseZ(fov, surface.width / surface.height, near, FAR, projection);
@@ -1192,9 +1334,23 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     showing.resolved = width / resolve.width;
     showing.depths[0] = -near / (FAR - near);
     showing.depths[1] = (-near * FAR) / (FAR - near);
-    shown.patch(showing);
 
     effects.trail(eye, gliding ? velocity : calm, player.surge);
+    // Shimmering daytime thermal air motes let gliders read rising warm columns in the sky
+    if ((gliding || eye[1]! > SEA + 28) && day.night < 0.7) {
+      thermalSince += dt;
+      if (thermalSince >= 0.24) {
+        thermalSince = 0;
+        const columns = air.thermals(eye[0]!, eye[2]!);
+        let emitted = 0;
+        for (const column of columns) {
+          if (Math.hypot(column.x - eye[0]!, column.z - eye[2]!) > 240) break;
+          const bandY = Math.min(column.top - 20, Math.max(column.base + 18, eye[1]! - 12));
+          effects.thermal([column.x, bandY, column.z], column.rise);
+          if (++emitted >= 3) break;
+        }
+      }
+    }
     birds.update(dt, eye[0], eye[2]);
     // The picture's time starts before the frame's first work
     const begins = budget ? pictureBegins?.writes() : undefined;
@@ -1205,7 +1361,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     day.update(frozen.hour ? paused(frame) : hastened(play));
     if (--canopyIn <= 0) {
       canopyIn = CANOPY.every;
-      shaded = canopyOver(eye);
+      const overhead = coverOver(eye);
+      shaded = overhead.leaves;
+      caved = overhead.rock;
     }
     const night = day.night;
     const dusk = Math.min(1, Math.max(0, (0.1 - skyOf.sunHeightAt(day.hour)) / 0.16));
@@ -1214,13 +1372,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       glow.settings.patch({ threshold: 1 + (NIGHT.threshold - 1) * dusk });
     }
     const lift = Math.min(1, Math.max(0, (LIFTS[0] - skyOf.sunHeightAt(day.hour)) / (LIFTS[0] - LIFTS[1])));
-    if (Math.abs(night - keyed) > 0.01 || Math.abs(lift - keyedLift) > 0.01 || shaded !== keyedShade) {
+    if (Math.abs(night - keyed) > 0.01 || Math.abs(lift - keyedLift) > 0.01 || shaded !== keyedShade || caved !== keyedCave) {
       keyed = night;
       keyedLift = lift;
       keyedShade = shaded;
-      // Under a canopy by day the eye keeps a lower key, so a wood stays darker than the open
-      const under = 1 - (1 - CANOPY.key) * shaded * (1 - keyed);
-      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, ...(exposureHeld ? {} : exposureRange(keyed, keyedLift)) });
+      keyedCave = caved;
+      // Under a canopy or deep inside a cave by day the eye keeps a lower key and capped ceiling while shallow alcoves stay readable
+      const deepCave = Math.max(0, Math.min(1, (keyedCave - 0.35) / 0.58));
+      const under = 1 - (1 - CANOPY.key) * Math.min(1, shaded + deepCave * 1.1) * (1 - keyed);
+      adapted.settings.patch({ key: (0.18 - 0.15 * keyed) * under, ...(exposureHeld ? {} : exposureRange(keyed, keyedLift, keyedCave)) });
       nightGrade.write(keyed);
       falls.setNight(keyed);
     }
@@ -1250,6 +1410,15 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     banks?.record(frame, day.towards, eye, generation);
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0 || patched || (burnt & 0b111) !== 0, edited, generation);
     day.record(frame, generation);
+    if (giGoal > 0 && rows.gi.ready && giSolver) {
+      showing.giFrom = giSolver.record(frame, generation);
+      giBlend = Math.min(1, giBlend + (frame.dt > 0 ? frame.dt / 0.8 : 0.05));
+    } else if (giBlend > 0) {
+      giBlend = Math.max(0, giBlend - (frame.dt > 0 ? frame.dt / 0.35 : 0.1));
+      if (giBlend === 0) giSolver?.reset();
+    }
+    showing.gi = giBlend;
+    shown.patch(showing);
     // High over the land the lawn's nearest blade is too far to see: it is neither listed nor drawn
     const highest = terrain.highestWithin(0, eye[0], eye[2], grassOf.OUTER);
     lawnShown = highest === undefined || eye[1] - highest <= LAWN_CLEAR;
@@ -1412,6 +1581,24 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       world = share;
     },
 
+    /** Live-toggles multi-bounce coloured voxel GI (`'standard'` vs `'multi'`), compiling lazily on first enable. */
+    async setGi(mode: 'standard' | 'multi') {
+      if (mode === 'multi' && terrain.giFields.allocated) {
+        giGoal = 1;
+        await startGi();
+      } else {
+        giGoal = 0;
+      }
+    },
+    /** The GI compute pipeline once compiled, for binding-limit tests. */
+    get giPipeline() {
+      return giSolver?.pipeline;
+    },
+    /** The active ping-pong radiance field index (`0` or `1`), for GPU tests. */
+    get giLatest() {
+      return showing.giFrom as 0 | 1;
+    },
+
     /**
      * Keeps the picture's GPU time under `ms` milliseconds by drawing the world smaller, down to
      * half per side, or stops with undefined. The timing it needs is made the first time.
@@ -1439,17 +1626,6 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Sets the target frame rate used by frame-interval dynamic resolution when `timestamp-query` is unavailable. */
     setFps(fps: number) {
       targetFps = fps;
-    },
-
-    /** Lights each puff of a big charge's plume once, or at every pixel, compiling the other look the first time; a look that fails keeps the loaded one. */
-    async setFlatPuffs(flat: boolean) {
-      flatPuffs = flat;
-      const at = Number(flat);
-      if (at !== loadedLook) {
-        const other = (plumes[at] ??= plumePass.add(effects.plumes[at]!));
-        await rows.look.start(() => gate.then(() => other.initAsync()));
-      }
-      if (flatPuffs === flat && (at === loadedLook || rows.look.ready)) plume = plumes[at]!;
     },
 
     /** Turns TAA off or on again, and says which. */
@@ -1501,7 +1677,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     /** Holds the exposure at a value, as matched shots do; `undefined` lets it adapt again. */
     expose(value: number | undefined) {
       exposureHeld = value !== undefined;
-      adapted.settings.patch(value === undefined ? exposureRange(keyed, keyedLift) : { lowest: value, highest: value });
+      adapted.settings.patch(value === undefined ? exposureRange(keyed, keyedLift, keyedCave) : { lowest: value, highest: value });
     },
 
     /**

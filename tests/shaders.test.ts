@@ -1,4 +1,4 @@
-import { frames } from '@typegpu/kit';
+import { frames, pipelines } from '@typegpu/kit';
 import { offscreenSurface, recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
 import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
@@ -61,8 +61,11 @@ it('statically checks generated WGSL (including clouds) against two known Safari
     return encoder;
   };
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
-  const scene = await createScene(root, surface, { clouds: true });
+  const scene = await createScene(root, surface, { clouds: true, gi: 'multi' });
   await settled(scene.rows);
+  await scene.rows.gi.settled;
+  expect(scene.rows.gi.ready).toBe(true);
+  expect(pipelines.bindingsOf(scene.giPipeline!).over).toEqual([]);
   const loop = frames.create(root, (frame) => scene.frame(frame));
   let frame = 0;
   const run = (count: number) => {

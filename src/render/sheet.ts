@@ -38,6 +38,8 @@ export const Weather = d.struct({
   heaped: d.vec2f,
   /** The sky's light on the sheet from under it and over it, the same along every ray: set where the sky is baked. */
   skyLight: d.vec3f,
+  /** Upward-facing sky irradiance baked alongside the sky cubemap, read by the voxel GI compute solver. */
+  skyUp: d.vec3f,
   /** The sky's light on the low banks from over them, the zenith's blue lent it, and the ground's from under them: set where the sky is baked. */
   heapSky: d.vec3f,
   heapGround: d.vec3f,

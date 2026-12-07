@@ -22,6 +22,13 @@ const SETTINGS = {
     tells: ['half resolution, no twigs or falling leaves, and from the next load no clouds: the lightest', 'two-thirds resolution, no twigs or falling leaves', 'two-thirds resolution, every twig and falling leaf', 'three-quarters resolution resolved to full, every twig and falling leaf'],
     stacks: true,
   },
+  gi: {
+    label: 'Global illumination',
+    icon: 'sun',
+    values: ['standard', 'multi'],
+    words: ['Standard', 'Multi-bounce'],
+    tells: ['fast single-bounce shelter lighting: lightest on the graphics card', 'real-time multi-bounce coloured voxel GI for caves, arches, and torchlight (stronger GPUs)'],
+  },
   view: {
     label: 'View distance',
     icon: 'far',
@@ -45,7 +52,6 @@ const SETTINGS = {
     words: ['Off', 'Strong', 'Medium', 'Light'],
     tells: ['no frame-time resolution scaling', 'lowers the resolution as soon as frames slow: the smoothest', 'lowers the resolution when frames slow', 'lowers the resolution only when frames slow a lot'],
   },
-  puffs: { label: 'Explosion smoke', icon: 'smoke', values: ['full', 'flat'], words: ['Detailed', 'Simple'], tells: ['smoke lit in full detail', 'simpler smoke, lighter on the graphics'] },
   look: { label: 'Look speed', icon: 'eye', values: [0.5, 0.75, 1, 1.5, 2], words: ['0.5×', '0.75×', '1×', '1.5×', '2×'], tells: ['the view turns at half speed', 'the view turns at three quarters', 'the view turns as far as the mouse or thumb moves', 'the view turns half again as fast', 'the view turns twice as fast'] },
   bob: { label: 'Head bob', icon: 'jump', values: [false, true], words: ['Off', 'On'], tells: ['the view holds still as you walk and swim', 'the view bobs with your steps and strokes'] },
   hints: { label: 'Hints', icon: 'scroll', values: [false, true], words: ['Off', 'On'], tells: ['no prompts and no first steps', 'a prompt once, the first time each move can be done, and a few first steps'] },
@@ -59,7 +65,7 @@ export type Values = { -readonly [K in Name]: Settings[K]['values'][number] };
 
 /** The book's pages of settings, by their tabs' names: each its lines, then under a heading the rarer ones. */
 const GROUPS: Readonly<Record<string, { readonly lines: readonly Name[]; readonly advanced?: readonly Name[] }>> = {
-  graphics: { lines: ['quality', 'view', 'water', 'fps'], advanced: ['world', 'budget', 'puffs'] },
+  graphics: { lines: ['quality', 'gi', 'view', 'water', 'fps'], advanced: ['world', 'budget'] },
   controls: { lines: ['look', 'invert', 'bob', 'hints', 'buttons', 'stick'] },
 };
 
@@ -71,7 +77,7 @@ const DEV = /^(localhost|127\.|\[?::1\]?$|0\.0\.0\.0$|10\.|192\.168\.|172\.(1[6-
  * the world drawn smaller while a frame takes over 12 ms; hints off while the game is made. Saved
  * choices and the address still win.
  */
-const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', view: VIEW_DEFAULT, water: WATER_DEFAULT, fps: 60, world: 1, budget: PHONE ? 12 : 0, puffs: 'full', look: 1, invert: false, bob: true, hints: !DEV, buttons: 1, stick: 'left' };
+const DEFAULTS: Values = { quality: PHONE ? 'medium' : 'high', gi: 'standard', view: VIEW_DEFAULT, water: WATER_DEFAULT, fps: 60, world: 1, budget: PHONE ? 12 : 0, look: 1, invert: false, bob: true, hints: !DEV, buttons: 1, stick: 'left' };
 
 /**
  * Reads the saved settings over the defaults, and `fixed`, the settings the address sets, over

@@ -58,7 +58,7 @@ export interface Event {
 }
 
 /** How far the player reaches to dig and place, in cells. */
-const REACH = 5;
+const REACH = 6;
 /** The body: a column `RADIUS` either side of the point between its feet, `HEIGHT` tall, standing. */
 export const RADIUS = 0.28;
 export const HEIGHT = 1.75;
@@ -183,6 +183,12 @@ const TUCKS = 0.15;
 const TUCK_TURN = 1 / 3;
 const TUCK_DRAG = 1 / 3;
 const CARRIES = 3;
+/** Wing flare (airbrake): holding S while gliding adds aerodynamic braking drag and cushions sink for pinpoint landings. */
+const FLARES = 0.18;
+const FLARE_BRAKE = 0.45;
+const FLARE_LIFT = 6.5;
+/** Light aerodynamic drag on horizontal drift while wings are folded mid-flight (vs 5/s friction on foot or water). */
+const AIR_DRAG = 0.25;
 /** The speed wings open with when the body falls slower. */
 const OPENING = 9;
 /**
@@ -313,8 +319,12 @@ export function create(world: World) {
   /** What is left of a wisp's surge, from 1 as it is caught. */
   let surge = 0;
   /** How far the wings are tucked, from 0 to 1, and how much of a stoop's soft drag is left. */
+  /** How far the wings are tucked (0–1), how much low-drag stoop speed carries over, and wing-flare brake (0–1). */
   let tuck = 0;
   let carried = 0;
+  let flare = 0;
+  let folded = false;
+  let foldedCarry = 0;
   /** How long flight has climbed or dived without a pause, as a share of `RAMP`. */
   let climbing = 0;
   /** Flight's pace, the doublings of its speed from `FLY`. */
@@ -413,18 +423,27 @@ export function create(world: World) {
         pushZ = velocity[2] * SLIDES;
         return;
       case 'openWings': {
-        // Open in a fall, the wings take the way the body drifted and the keys push it, at least `OPENING`, along the view
+        // Open in a fall: preserve horizontal drift; out of a deep or folded dive, convert fall speed into pull-out momentum
         const [dx, , dz] = facing(yaw, 0, direction);
-        const ahead = Math.max(OPENING, Math.hypot(pushX + alongX * WALK, pushZ + alongZ * WALK));
-        velocity.splice(0, 3, dx * ahead, rising, dz * ahead);
+        const horiz = Math.hypot(pushX + alongX * WALK, pushZ + alongZ * WALK);
+        const drop = Math.max(0, -rising - (folded ? 6 : 14));
+        const pullout = drop > 0 ? saturate((pitch + 0.35) / 0.9) : 0;
+        const ahead = Math.max(OPENING, horiz + drop * 0.55 * pullout);
+        const nextRising = rising * (1 - 0.5 * pullout);
+        velocity.splice(0, 3, dx * ahead, nextRising, dz * ahead);
+        if (folded || drop > 0) carried = Math.max(carried, foldedCarry, saturate(drop / 45));
+        folded = false;
+        foldedCarry = 0;
         sprinting = false;
         return;
       }
       case 'closeWings':
-        // Closed wings keep the course as a fall and a drift
+        // Folded wings keep their ballistic course through the air and carry stoop momentum for re-opening
         rising = velocity[1];
         pushX = velocity[0];
         pushZ = velocity[2];
+        folded = true;
+        foldedCarry = Math.max(tuck, carried);
         return;
       case 'course':
         velocity.splice(0, 3, ...opened);
@@ -437,12 +456,32 @@ export function create(world: World) {
         pushZ = velocity[2] * SLIDES;
         return;
       case 'flightOn':
-      case 'flightOff':
         rising = 0;
+        folded = false;
+        foldedCarry = 0;
         velocity.fill(0);
         wanted.fill(0);
         sprinting = false;
         return;
+      case 'flightOff': {
+        // Dropping out of moving creative flight in open air carries gentle forward drift so tapping Space glides cleanly
+        const horiz = mode === 'air' ? Math.hypot(velocity[0], velocity[2]) : 0;
+        if (horiz > 4) {
+          const kept = Math.min(32, horiz * 0.35) / horiz;
+          pushX = velocity[0] * kept;
+          pushZ = velocity[2] * kept;
+          rising = -(OPENS + 0.25);
+          folded = true;
+        } else {
+          rising = 0;
+          folded = false;
+        }
+        foldedCarry = 0;
+        velocity.fill(0);
+        wanted.fill(0);
+        sprinting = false;
+        return;
+      }
       case 'shove':
         pushX = shoved[0];
         pushZ = shoved[1];
@@ -493,7 +532,13 @@ export function create(world: World) {
   function step(dt: number) {
     hauled = false;
     surge *= Math.exp(-dt / FADES);
-    if (mode !== 'glide') tuck = carried = 0;
+    if (mode !== 'glide') {
+      tuck = carried = flare = 0;
+      if (mode !== 'air') {
+        folded = false;
+        foldedCarry = 0;
+      }
+    }
     const forward = Math.max(-1, Math.min(1, held('KeyW') - held('KeyS') + stick[1]));
     const right = Math.max(-1, Math.min(1, held('KeyD') - held('KeyA') + stick[0]));
     const thumbed = !keys.has('KeyW') && stick[1] > 0;
@@ -516,8 +561,11 @@ export function create(world: World) {
       fly(dt, alongX / scale, alongZ / scale);
       rising = 0;
     } else if (mode === 'glide') {
-      tuck += ((TUCKED.some(pressed) ? 1 : 0) - tuck) * (1 - Math.exp(-dt / TUCKS));
+      const tucking = TUCKED.some(pressed);
+      tuck += ((tucking ? 1 : 0) - tuck) * (1 - Math.exp(-dt / TUCKS));
       carried = Math.max(tuck, carried * Math.exp(-dt / CARRIES));
+      const flaring = !tucking && forward < -0.25 ? 1 : 0;
+      flare += (flaring - flare) * (1 - Math.exp(-dt / FLARES));
       glide(dt);
     } else walk(dt, forward, right, space);
     // What the sweep met and the water where it ended move the machine on
@@ -567,8 +615,9 @@ export function create(world: World) {
       pushX += (flow[0] * kept - pushX) * eased;
       pushZ += (flow[2] * kept - pushZ) * eased;
     } else {
-      pushX *= Math.exp(-5 * dt);
-      pushZ *= Math.exp(-5 * dt);
+      const damp = Math.exp(-(mode === 'air' && folded ? AIR_DRAG : 5) * dt);
+      pushX *= damp;
+      pushZ *= damp;
     }
 
     move[0] = (pushX + alongX * speed) * dt;
@@ -727,7 +776,7 @@ export function create(world: World) {
     if (speed > 1e-4) {
       for (let axis = 0; axis < 3; axis++) course[axis] = velocity[axis]! / speed;
       const dive = DIVE * Math.max(0, -course[1]);
-      const cruise = speed < STALL ? 0 : CRUISE.push * saturate((CRUISE.speed - speed) / 10) * saturate(1 - 100 * Math.max(0, course[1]));
+      const cruise = speed < STALL ? 0 : CRUISE.push * (1 - flare) * saturate((CRUISE.speed - speed) / 10) * saturate(1 - 100 * Math.max(0, course[1]));
       for (let axis = 0; axis < 3; axis++) velocity[axis]! += course[axis]! * (dive + cruise) * dt;
     }
     for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * PUSH * surge * dt;
@@ -736,9 +785,10 @@ export function create(world: World) {
       for (let axis = 0; axis < 3; axis++) course[axis] = velocity[axis]! / speed;
       const cos = Math.max(-1, Math.min(1, course[0]! * want[0] + course[1]! * want[1] + course[2]! * want[2]));
       const apart = Math.acos(cos);
-      // Below stall speed the wings bite less, and the body drops
+      // Below stall speed the wings bite less, and the body drops; steep pull-ups out of a fast stoop get crisp authority
       const authority = Math.min(1, (speed / STALL) ** 2);
-      const turn = Math.min(apart, TURN * (1 - (1 - TUCK_TURN) * tuck) * authority * dt);
+      const snapOut = 1 + 0.35 * carried * (1 - tuck) * saturate((want[1] - 0.22) * 3);
+      const turn = Math.min(apart, TURN * (1 - (1 - TUCK_TURN) * tuck) * snapOut * authority * dt);
       if (apart > 1e-5) {
         // Turn the course within the plane it shares with the view
         const sin = Math.sin(apart);
@@ -746,9 +796,13 @@ export function create(world: World) {
         const b = Math.sin(turn) / sin;
         for (let axis = 0; axis < 3; axis++) velocity[axis] = (course[axis]! * a + want[axis]! * b) * speed;
       }
+      if (flare > 0.01) {
+        velocity[1]! += flare * FLARE_LIFT * authority * dt;
+      }
       let drag = DRAG * speed + DRAG_SQUARED * speed * speed;
-      // A stoop's tucked wings drag less
+      // A stoop's tucked wings drag less; flaring brakes smoothly for precision ridge landings
       if (carried > 0) drag *= 1 - carried * (1 - TUCK_DRAG);
+      if (flare > 0.01) drag += flare * FLARE_BRAKE * speed;
       // Past its top speed it slows hard
       drag += Math.max(0, speed - (TOP[0] + (TOP[1] - TOP[0]) * carried)) * OVER;
       const slowed = Math.max(0, speed - drag * dt) / speed;
@@ -867,13 +921,17 @@ export function create(world: World) {
     get tuck() {
       return tuck;
     },
+    /** How far the wings are flared to airbrake, from 0 to 1. */
+    get flare() {
+      return flare;
+    },
 
     /** A caught wisp: a kick along the view on open wings, a sprint and a higher jump on foot. */
-    boost() {
-      surge = 1;
+    boost(strength = 1) {
+      surge = Math.max(surge, strength);
       if (mode !== 'glide') return;
       const want = facing(yaw, pitch, direction);
-      for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * KICK;
+      for (let axis = 0; axis < 3; axis++) velocity[axis]! += want[axis]! * KICK * strength;
     },
 
     /** Faces a yaw and a pitch at once, as at the start. */

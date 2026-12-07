@@ -4,13 +4,13 @@ import type { TgpuRoot } from 'typegpu';
 import { NAME } from './app/name.ts';
 import { brackenPictures } from './render/bracken.ts';
 import type { Snapshot } from './world/bricks.ts';
-import { Kind, laidOf } from './world/cells.ts';
+import { barky, Kind, laidOf, leafy } from './world/cells.ts';
 import * as hintsOf from './app/hints.ts';
 import * as gpu from './app/gpu.ts';
 import * as optionsOf from './app/options.ts';
 import { PHONE, VIEW, VIEW_MAX, VIEWS, WATER, WATER_MAX, WATER_STEPS } from './app/reach.ts';
 import * as rowsOf from './app/rows.ts';
-import { KINDS, patterns } from './app/cubes.ts';
+import { KINDS, NAMES, patterns } from './app/cubes.ts';
 import type { Loading } from './app/loading.ts';
 import { paced } from './app/pace.ts';
 import { createScene, type Scene, QUALITY, type Verb } from './app/scene.ts';
@@ -67,6 +67,8 @@ interface Attached {
   release(): void;
   /** Names the tool in hand over the bar. */
   held(): void;
+  /** Repeats held block dig/place presses cleanly outside brush mode. */
+  tickHeld(): void;
 }
 
 /** What a key does as it goes down, from the keyboard or a thumb. */
@@ -147,18 +149,20 @@ function addressed() {
   const budgetMs = Number(flag('budget'));
   /** The frames a second the loop may run, `?fps=30|60|max`. */
   const fpsAsked = flag('fps');
+  /** Global illumination mode, `?gi=standard|multi`. */
+  const giAsked = flag('gi');
   /**
-   * The settings the address fixes for the visit: its flags, `?puffs=flat` among them, and while
-   * profiling every graphics setting, at full size and every refresh unless asked, so timings hold.
+   * The settings the address fixes for the visit, and while profiling every graphics setting, at
+   * full size and every refresh unless asked, so timings hold.
    */
   const fixed: Partial<Record<optionsOf.Name, unknown>> = {
     quality: preset ?? (profiling ? 'max' : undefined),
+    gi: giAsked === 'standard' || giAsked === 'multi' ? giAsked : profiling ? 'standard' : undefined,
     view: VIEWS.find((view) => view === Number(flag('view'))) ?? (profiling ? 1 : undefined),
     water: WATER_STEPS.find((water) => water === Number(flag('water'))) ?? (profiling ? 1 : undefined),
     fps: fpsAsked === 'max' ? 0 : Number(fpsAsked) > 0 ? Number(fpsAsked) : profiling ? 0 : undefined,
     world: worldPercent > 0 && worldPercent <= 100 ? worldPercent / 100 : profiling ? 1 : undefined,
     budget: budgetMs > 0 ? budgetMs : profiling ? 0 : undefined,
-    puffs: flag('puffs') === 'flat' ? 'flat' : profiling ? 'full' : undefined,
   };
   return {
     profiling,
@@ -324,6 +328,7 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
         upscale = smallerOf(QUALITY[settings.quality]);
         return world?.setQuality(QUALITY[settings.quality]);
       }
+      if (name === 'gi') return world?.setGi(settings.gi);
       if (name === 'water' && world) world.fluid.steps = Math.min(settings.water, WATER_MAX);
       if (name === 'fps') {
         fps = settings.fps;
@@ -331,7 +336,6 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       }
       if (name === 'world') world?.setWorld(settings.world);
       if (name === 'budget') world?.setBudget(settings.budget || undefined);
-      if (name === 'puffs') return world?.setFlatPuffs(settings.puffs === 'flat');
       if (name === 'bob' && world) world.bob = settings.bob;
       if (name === 'buttons' || name === 'stick') fit();
     },
@@ -343,7 +347,7 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       }
       hints = hintsOf.create(undefined, keep);
     },
-    { view: VIEW_MAX, water: WATER_MAX },
+    { view: VIEW_MAX, water: WATER_MAX, ...(PHONE ? { gi: 'standard' as const } : {}) },
   );
 
   /** Hosts generation `generation`'s world on `root`, in the place and with the tool the last one kept. */
@@ -360,13 +364,13 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       {
         ...preset,
         lean,
+        gi: lean || PHONE ? 'standard' : settings.gi,
         blocks,
         stats,
         resolved,
         world,
         budget: settings.budget || undefined,
         fps,
-        flatPuffs: settings.puffs === 'flat',
         bob: settings.bob,
         after: generation.playable,
         ...(kept && { place: kept.place }),
@@ -450,7 +454,10 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
     // ?speed=N runs the hour N times faster from the start; [ and ] halve and double it
     scene.pace = Number(flag('speed') ?? 1) || 1;
 
+    /** Desktop hold-to-dig / hold-to-place repeat timer while a mouse button stays down in block mode. */
+    let heldBlock: { inverse: boolean; next: number } | undefined;
     const lift = () => {
+      heldBlock = undefined;
       if (!brushes.stroking) return;
       brushes.lift();
       recorder?.command({ command: 'lift' });
@@ -480,9 +487,9 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       ui.select(kind);
     };
     /** Does a verb where the player aims and records it, and says whether the world accepted it. */
-    const give = (verb: Verb) => {
+    const give = (verb: Verb, power?: number) => {
       gpu.did(verb);
-      const done = scene.use(verb);
+      const done = scene.use(verb, power);
       if (done) recorder?.command(done);
       return !!done;
     };
@@ -500,6 +507,34 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       return true;
     };
 
+    /** When `G` went down, so holding `G` charges a farther bomb throw and releasing throws it. */
+    let throwHeldAt = 0;
+    const releaseThrow = () => {
+      if (!throwHeldAt) return;
+      const heldMs = performance.now() - throwHeldAt;
+      throwHeldAt = 0;
+      if (!live()) return;
+      const power = heldMs < 110 ? 0 : Math.min(1, (heldMs - 110) / 550);
+      if (give('throw', power)) used('charge');
+    };
+    /** Picks the hotbar block closest to the aimed cell (`Q` or middle-click). */
+    const pickAimed = () => {
+      if (brushes.on || !player.aim.found) return;
+      const got = scene.blocks.get(player.aim.x, player.aim.y, player.aim.z);
+      let picked: number | undefined = (KINDS as readonly number[]).includes(got) ? got : undefined;
+      if (picked === undefined) {
+        if (barky(got)) picked = Kind.wood;
+        else if (leafy(got)) picked = Kind.leaf;
+        else if (got === Kind.moss) picked = Kind.grass;
+        else if (got === Kind.podzol || got === Kind.coarse) picked = Kind.soil;
+        else if (got === Kind.ash || got === Kind.clay || got === Kind.basalt || got === Kind.gravel || got === Kind.bedrock) picked = Kind.stone;
+        else if (got === Kind.snow) picked = Kind.sand;
+      }
+      if (picked === undefined) return;
+      choose(picked);
+      const label = NAMES[KINDS.indexOf(picked as (typeof KINDS)[number])];
+      if (label) ui.tell(label[0]!.toUpperCase() + label.slice(1));
+    };
     /** Slows or speeds flight. */
     const fly = (by: number) => () => {
       if (player.flying) pace(player.pace + by);
@@ -534,9 +569,17 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       Equal: { run: fly(1) },
       KeyF: { act: 'toggleFlying', run: () => void player.toggleFlying() },
       KeyT: { act: 'skip', verb: 'hour', run: () => ui.tell(scene.day.skip()) },
-      KeyG: { verb: 'charge', run: () => give('throw') },
+      KeyG: {
+        verb: 'charge',
+        run: () => {
+          if (touching) return give('throw');
+          throwHeldAt = performance.now();
+          return false;
+        },
+      },
       KeyB: { verb: 'set', run: () => give('set') },
       KeyM: { verb: 'big', run: () => give('big') },
+      KeyQ: { run: pickAimed },
       // The hints count turning the brushes on
       Tab: {
         act: 'toggleBrushes',
@@ -606,8 +649,19 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       'mousedown',
       (event) => {
         if (touching) return;
-        if (!locked()) resume();
-        else if (event.button === 0 || event.button === 2) use(event.button === 2);
+        if (!locked()) {
+          resume();
+          return;
+        }
+        if (event.button === 1) {
+          event.preventDefault();
+          pickAimed();
+          return;
+        }
+        if (event.button === 0 || event.button === 2) {
+          const inverse = event.button === 2;
+          if (use(inverse)) heldBlock = { inverse, next: performance.now() + 260 };
+        }
       },
       listen,
     );
@@ -670,9 +724,17 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       },
       listen,
     );
-    document.addEventListener('keyup', (event) => player.keys.delete(event.code), listen);
+    document.addEventListener(
+      'keyup',
+      (event) => {
+        player.keys.delete(event.code);
+        if (event.code === 'KeyG') releaseThrow();
+      },
+      listen,
+    );
     /** Ends a stroke and lets go of the keys, the stick and every thumb held. */
     const letGo = () => {
+      throwHeldAt = 0;
       lift();
       player.keys.clear();
       player.stick.fill(0);
@@ -800,7 +862,14 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       if (profiling) loading.skip();
     });
 
-    attached = { scene, recorder, choose, pick, pace, resume, release, held };
+    const tickHeld = () => {
+      if (!heldBlock || !live() || brushes.on) return;
+      const now = performance.now();
+      if (now < heldBlock.next) return;
+      heldBlock.next = now + 150;
+      use(heldBlock.inverse);
+    };
+    attached = { scene, recorder, choose, pick, pace, resume, release, held, tickHeld };
     return {
       destroy() {
         // What is held lets go first, a stroke and a thumb's repeat, while its listeners still hear
@@ -886,6 +955,8 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       for (const tick of brushes.ticks(frame.dt, laidOf(scene.selected))) {
         if (brushes.apply(tick)) recorder?.command({ command: 'tick', tick });
       }
+    } else {
+      attached?.tickHeld();
     }
     if (recorder?.on) {
       const stopped = recorder.frame(frame);
