@@ -18,11 +18,25 @@ export { CROWNS_REACH, FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, REGION
 export { APART, CAPTURES, type Capture, smoothedIn, turnedIn } from './faces/fades.ts';
 export { CASTS, LARGEST_BINDING, PAGE, POOL_PAGES, STARTS } from './faces/layout.ts';
 export { PATTERNS } from './faces/material.ts';
-export { AXES, cornerOf, DIRECTION_SHIFT, faceKindOf, FLAT, GROUND, HEIGHT_AT, HUNG, kindShade, REGION_AT, ROOF, sidesOf, towards } from './faces/pack.ts';
+export {
+  AXES,
+  cornerOf,
+  DIRECTION_SHIFT,
+  faceKindOf,
+  FLAT,
+  GROUND,
+  HEIGHT_AT,
+  HUNG,
+  kindShade,
+  REGION_AT,
+  ROOF,
+  sidesOf,
+  towards,
+} from './faces/pack.ts';
 export { WOODS_NEAR } from './faces/woods.ts';
 
 const primitive = { cullMode: 'back' } as const;
-/** Draws `drawings` one after another as one drawing, each its own pipeline. */
+/** Draws several pipelines in order as one compound drawing */
 const together = <P>(...drawings: readonly passes.Drawing<typeof Corner, P>[]): passes.Compound<P, d.Infer<typeof Corner>> => ({
   build(into) {
     const drawn = drawings.map((drawing) => into.add(drawing));
@@ -39,49 +53,49 @@ const together = <P>(...drawings: readonly passes.Drawing<typeof Corner, P>[]): 
     };
   },
 });
-/** Blends a coverage probe's marks, the largest of each channel. */
-const MAX_BLEND = { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } } as const;
-/** Pass 1 of optical glass: multiplicative Beer–Lambert tint (`dst * src`). */
+
+/** Coverage probes keep the per-channel max */
+const MAX_BLEND = {
+  color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
+  alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' },
+} as const;
+/** Glass pass 1: multiplicative Beer-Lambert tint (`dst * src`) */
 const GLASS_TINT_BLEND = {
   color: { operation: 'add', srcFactor: 'zero', dstFactor: 'src' },
   alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
 } as const;
-/** Pass 2 of optical glass: additive Fresnel specular, reflections, and outer iron frame. */
+/** Glass pass 2: additive Fresnel specular, reflections and the iron frame */
 const GLASS_REFLECT_BLEND = {
   color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
   alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
 } as const;
 
 /**
- * Creates the terrain's faces: kernels that list every exposed rectangle of the volume and of
- * each level's ring, with the occlusion of its corners, and the drawings that pull their vertices
- * from the list.
+ * Kernels list every exposed rectangle of the volume and of each level's ring, with corner
+ * occlusion, and the drawings pull their vertices from that list.
  *
- * `shown` says what the faces show: `levels` 1 tints each level its own colour, 2 and 3 fill the
- * bands between levels with the finer or the coarser alone, and from `CAPTURES.unculled` on it
- * takes the coverage test's captures; `frame` counts the frames TAA blends; `drawn` is the size of
- * the picture drawn, in pixels, and `resolved` its width over the picture TAA resolves, which turns
- * a drawn pixel's measures into a shown one's; `world` the share of each side of the preset's
- * picture the world is drawn at, which turns a drawn pixel's measures into the preset's, so no
- * switch measured in pixels comes nearer as it shrinks; `focal` is in the preset's pixels; a depth
- * lies `depths.y / (depths.x - depth)` ahead of the eye, from the projection's near and far planes
- * on the CPU, which keeps the far land's distance as exact as its depth; and `twigs` 1 draws the
- * recipe trees' fine twigs, 0 only the wood that carries a mass.
+ * `shown` fields:
+ * - `levels`: 1 tints each level, 2 and 3 fill fade bands with the finer or coarser level alone,
+ *   `CAPTURES.unculled` and up take coverage-test captures
+ * - `frame`: frames blended by TAA
+ * - `drawn`: render size in pixels. `resolved` is its width over TAA's output width
+ * - `world`: render scale relative to the preset, so pixel-measured switches do not move as it shrinks
+ * - `focal`: in preset pixels
+ * - `depths`: view distance is `depths.y / (depths.x - depth)`, from CPU near and far planes so far
+ *   land keeps full precision
+ * - `twigs`: 1 draws fine recipe twigs, 0 only load-bearing wood
  */
 export function create(
   root: TgpuRoot,
   terrain: Terrain,
   shown: TgpuUniform<typeof Shown>,
-  /**
-   * The eye the rings are drawn for, which keeps only the faces it may see and places the land
-   * in every pass, the sun's shadow too, as it sees it.
-   */
+  /** Culls ring faces and places land in every pass, the sun shadow included */
   eye: cameras.CameraBase,
-  /** The depth target the fading land's nearest depth is laid into, as it stands now. */
+  /** Target for the fading land's nearest depth */
   nearest: Parameters<typeof Nearest.bind>[0]['nearest'],
-  /** The stands round the eye, which the crowns take their colours from. */
+  /** Crowns take their colours from these */
   stands: Stands,
-  /** The faces' patterns, `PATTERNS` layers of `public/blocks.png`. Default plain. */
+  /** `PATTERNS` layers of `public/blocks.png`. Plain when omitted */
   blocks?: readonly images.Picture[],
   options?: { readonly anisotropy?: number; readonly lean?: boolean; readonly time?: TgpuUniform<d.F32> },
 ) {
@@ -90,83 +104,73 @@ export function create(
   const columns = createColumns(terrain);
   const mesher = createMesher(root, terrain, columns, listed);
   const rings = createRings(root, terrain, columns, mesher, poolPages);
-  const corners = createCorners(root, mesher.list, eye, columns);
+  const corners = createCorners(root, mesher.list, mesher.glassList, eye, columns);
   const cull = createCull(root, terrain, columns, corners, rings, shown, eye, poolPages);
   const casters = createCasters(root, terrain, corners, rings, cull, poolPages);
   const woods = createWoods(root, terrain, columns, shown);
   const fades = createFades(shown);
+
   const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks, options?.anisotropy, options?.time);
   const { pixelOf, twigPixelOf, glassTintPixelOf, glassReflectPixelOf } = material;
-  const volumeShaded = (): Inject => (cfg) => volumeAlone()(cfg).with(shading.attenuation, material.pointReach).with(shading.reflect, material.stainedReflect);
-  const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
+  const volumeShaded = (): Inject => (cfg) =>
+    volumeAlone()(cfg).with(shading.attenuation, material.pointReach).with(shading.reflect, material.stainedReflect);
+  const laid = Nearest.bind(
+    { nearest },
+    { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' },
+  );
 
-  const volumeGeometry = { Vertex: Corner, primitive, indices: corners.chunkIndices, draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(mesher.volumeRuns, 0) };
+  const volumeGeometry = {
+    Vertex: Corner,
+    primitive,
+    indices: corners.chunkIndices,
+    draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(mesher.volumeRuns, 0),
+  };
+  const glassGeometry = {
+    Vertex: Corner,
+    at: corners.glassCorner,
+    primitive,
+    indices: corners.chunkIndices,
+    draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(mesher.glassRuns, 0),
+  };
   const handoverGeometry = { ...volumeGeometry, at: corners.volumeAt('handing'), invariant: true, inject: plainly };
+
   /**
-   * The rings' faces in view clear of where their levels fade, in two draws: the plain faces, the
-   * ones near stretches and lakes after the rest, in a shader that holds no leaves' shading, then
-   * the leaves, in the shader `fadingGeometry`'s colour shares.
+   * Ring faces outside fade bands draw twice: plain faces (stretch and lake faces last) in a
+   * shader without leaf shading, then leaves in the shader shared with `fadingGeometry`
    */
   const ringGeometry = { Vertex: Corner, at: cull.ringAt, invariant: true, primitive, indices: corners.chunkIndices };
   const plainGeometry = { ...ringGeometry, ...cull.plain };
   const leafyGeometry = { ...ringGeometry, ...cull.leafy };
-  /** The rings' faces in view where their levels fade, all in one group, drawn as faces near stretches and lakes. */
+  /** Ring faces inside fade bands, one group drawn like stretch and lake faces */
   const fadingGeometry = { ...ringGeometry, ...cull.fading };
+
   const pipelines = [...mesher.pipelines, ...rings.pipelines, ...cull.pipelines, ...casters.pipelines, ...woods.pipelines];
 
   return {
-    propInk: material.propInk,
-    lawnInk: material.lawnInk,
-    /** How many faces each region held when its list was last read back. */
-    get counts() {
-      return Array.from({ length: REGIONS }, (_, region) => mesher.room(region).faces);
-    },
-    /** How many faces each region lost to its capacity when its list was last read back. */
-    get lost() {
-      return Array.from({ length: REGIONS }, (_, region) => mesher.room(region).lost);
-    },
     /**
-     * The lists' room as last read back: each region's faces, the faces it lost and, for a ring,
-     * the tiles that kept their last list and the pool's pages it holds; the pool's pages in use
-     * of all it has; the most runs of the rings' faces in view a frame opened, of the pool's
-     * pages, which holds them all; and the most casters a layer of the sun's shadow listed and
-     * lost, of the room its list has.
-     */
-    get capacity() {
-      const regions = Array.from({ length: REGIONS }, (_, region) => mesher.room(region));
-      return {
-        regions,
-        pool: { used: regions.reduce((sum, region) => sum + region.pages, 0), pages: poolPages },
-        inView: { most: cull.most, room: poolPages },
-        casters: casters.capacity,
-      };
-    },
-    /**
-     * Every region's faces, for tests that read what was listed: the volume's from `STARTS[0]`, as
-     * many as `counts` read, and the rings' in the pool's pages of `PAGE` from `STARTS[1]`, each
-     * holding as many as its fill in `pages`, a face's region in its shade.
-     */
-    list: mesher.list,
-    /** The rings' pool: its free pages, a word, then their stack, each page's fill and each page's next, a word a page, then its cut. */
-    pages: rings.pagesBuffer,
-    /** Each ring's tiles' lists, as `Cluster` holds one, for tests that rewrite the pool's chains. */
-    clusters: rings.clusters,
-    /** The runs of the rings' faces in view the last frame opened, a tile and a page each. */
-    viewChunks: cull.viewChunks,
-    waterAt: columns.waterAt,
-    /**
-     * The volume's faces near the eye in depth alone, their leaves' holes cut, for `drawing` to
-     * shade only the face each pixel keeps: first every face no hole cuts, with no fragment stage,
-     * so their depth tests stay early, then the crowns' outer leaves behind them, which cut theirs.
+     * Near volume depth prepass for `drawing`. Uncut faces go first without a fragment stage to keep
+     * early depth tests, then the cutout leaves
      */
     depth: together(
-      passes.drawing({ label: 'opaque faces depth', ...volumeGeometry, at: corners.volumeAt('near', 'whole'), invariant: true, inject: plainly }),
-      passes.drawing({ label: 'leafy faces depth', ...volumeGeometry, at: corners.volumeAt('near', 'holed'), cutout: material.holeIn, invariant: true, inject: plainly }),
+      passes.drawing({
+        label: 'opaque faces depth',
+        ...volumeGeometry,
+        at: corners.volumeAt('near', 'whole'),
+        invariant: true,
+        inject: plainly,
+      }),
+      passes.drawing({
+        label: 'leafy faces depth',
+        ...volumeGeometry,
+        at: corners.volumeAt('near', 'holed'),
+        cutout: material.holeIn,
+        invariant: true,
+        inject: plainly,
+      }),
     ),
     /**
-     * Every face of the volume, near and out where it hands over, shaded where `depth` and
-     * `handoverDepth` kept it: no ring's face fading in lies at a volume face's depth, as `PUSH`
-     * sets each back, so `equal` passes only the volume's own pixels kept.
+     * Shades volume faces where `depth` and `handoverDepth` kept them. `PUSH` moves fading ring
+     * faces back, so `equal` only passes the volume's own pixels
      */
     drawing: passes.drawing({
       label: 'faces',
@@ -178,12 +182,11 @@ export function create(
       inject: volumeShaded,
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     }),
-    /** Physically-based 2-pass optical architectural glass (`Kind.glass`, `Kind.stained`): Beer–Lambert tint + additive Fresnel reflections. */
+    /** Two-pass glass for `Kind.glass` and `Kind.stained`: Beer-Lambert tint, then additive Fresnel reflections */
     glass: together(
       passes.drawing({
         label: 'glass tint',
-        ...volumeGeometry,
-        at: corners.volumeAt('every', 'glass'),
+        ...glassGeometry,
         pixelOf: glassTintPixelOf,
         color: passes.shaded,
         blend: GLASS_TINT_BLEND,
@@ -192,8 +195,7 @@ export function create(
       }),
       passes.drawing({
         label: 'glass reflect',
-        ...volumeGeometry,
-        at: corners.volumeAt('every', 'glass'),
+        ...glassGeometry,
         pixelOf: glassReflectPixelOf,
         color: passes.shaded,
         blend: GLASS_REFLECT_BLEND,
@@ -201,46 +203,93 @@ export function create(
         depthStencil: { depthWriteEnabled: false, depthCompare: 'greater' },
       }),
     ),
-    /** The recipes' thin wood near the eye, as the volume's wood. */
+    /** Thin recipe wood near the eye */
     twigs: passes.drawing({ label: 'twigs', ...woods.bench, pixelOf: twigPixelOf, color: passes.shaded, inject: plainly }),
-    /** The world's recipe trees' thin wood where the volume reaches them. */
+    /** Thin wood of world recipe trees inside the volume */
     woodTwigs: passes.drawing({ label: 'wood twigs', ...woods.world, pixelOf: twigPixelOf, color: passes.shaded, inject: plainly }),
-    /** The world's recipe trees the volume reaches. */
-    woods: { read: woods.read },
-    /** The nearest depth of the land where levels fade, which the passes that fade read. */
+
+    /** Nearest land depth in fade bands, read by the fading passes */
     nearest: laid,
-    levelsAt: fades.levelsAt,
-    /** The faces where levels fade, as depth alone and whole, laying that nearest depth. */
+    /** Lays the nearest depth from uncut fading faces */
     nearestDepth: [
       passes.drawing({ label: 'nearest handover depth', ...handoverGeometry }),
       passes.drawing({ label: 'nearest fading depth', ...fadingGeometry }),
     ] as const,
-    /**
-     * The depth of the volume's faces out where it gives way to level 0's ring, as the rings'
-     * fading faces lay theirs, which `drawing` shades.
-     */
+    /** Volume depth in the hand-over band to level 0, shaded later by `drawing` */
     handoverDepth: passes.drawing({ label: 'handover depth', ...handoverGeometry, cutout: fades.volumeDropped }),
-    /** The rings' faces in view that stand clear of where their levels fade: the plain faces, then the leaves. */
+    /** Ring faces outside fade bands: plain, then leafy */
     rings: together(
       passes.drawing({ label: 'plain rings', ...plainGeometry, pixelOf, color: passes.shaded }),
       passes.drawing({ label: 'leafy rings', ...leafyGeometry, pixelOf, color: passes.shaded }),
     ),
     /**
-     * The rings' faces in view where their levels fade from each into the next, in two drawings:
-     * first the depth of the pixels each keeps, then their colour where that depth stands, so no
-     * pixel behind nearer land is shaded, as it would be behind faces that drop pixels. The colour
-     * pass drops nothing itself: `equal` passes only the kept depth, and `PUSH` keeps two levels'
-     * level land from sharing it.
+     * Fading ring faces draw a cutout depth pass, then an `equal` colour pass that discards nothing,
+     * so dithered faces never shade hidden pixels. `PUSH` keeps two levels from sharing a depth
      */
     fadingDepth: passes.drawing({ label: 'fading ring depth', ...fadingGeometry, cutout: fades.ringDropped }),
-    fading: passes.drawing({ label: 'fading rings', ...fadingGeometry, pixelOf, color: passes.shaded, depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' } }),
+    fading: passes.drawing({
+      label: 'fading rings',
+      ...fadingGeometry,
+      pixelOf,
+      color: passes.shaded,
+      depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
+    }),
+
+    /** Sun shadow casters for near regions: the volume through leaf holes, then the rings */
+    casters: [
+      passes.drawing({ label: 'volume shadows', ...volumeGeometry, at: corners.volumeCorner, cutout: material.castHoleIn }),
+      passes.drawing({ label: 'face shadows', ...casters.geometry }),
+    ] as const,
+    /** Lists ring casters per shadow layer before `casters` draws */
+    casting: casters.casting,
+    twigCaster: passes.drawing({ label: 'twig shadows', ...woods.bench }),
+    woodTwigCaster: passes.drawing({ label: 'wood twig shadows', ...woods.world }),
+
+    propInk: material.propInk,
+    lawnInk: material.lawnInk,
+    woods: { read: woods.read },
+    levelsAt: fades.levelsAt,
+    waterAt: columns.waterAt,
+
+    /** Per-region face counts from the last readback */
+    get counts() {
+      return Array.from({ length: REGIONS }, (_, region) => mesher.room(region).faces);
+    },
+    /** Per-region faces dropped for capacity at the last readback */
+    get lost() {
+      return Array.from({ length: REGIONS }, (_, region) => mesher.room(region).lost);
+    },
     /**
-     * For the coverage test, drawn after the scene over its depth. `nearest` keeps, as the largest
-     * `1 / distance`, the fading land at or behind each pixel's depth in red and the part of it a
-     * level keeps in green, and of that, the trees' faces in blue and alpha; `counted` marks, in
-     * the channel of its region's place among each four, each region whose fading fragment passes
-     * `equal` there, as the colour passes draw them, so a pixel two regions shade has two channels
-     * marked and one region's faces meeting have one.
+     * Last readback of list usage: per-region faces, losses and (for rings) kept tiles and pool
+     * pages; total pool use; peak in-view runs against the pool; and peak shadow casters per layer
+     */
+    get capacity() {
+      const regions = Array.from({ length: REGIONS }, (_, region) => mesher.room(region));
+      return {
+        regions,
+        pool: { used: regions.reduce((sum, region) => sum + region.pages, 0), pages: poolPages },
+        inView: { most: cull.most, room: poolPages },
+        casters: casters.capacity,
+      };
+    },
+
+    /**
+     * For tests. Volume faces start at `STARTS[0]` (`counts` long). Ring faces live in `PAGE`-sized
+     * pool pages from `STARTS[1]`, filled as `pages` says. A face's region is in its shade
+     */
+    list: mesher.list,
+    /** Pool layout: free count, free stack, per-page fill, per-page next, then the cut */
+    pages: rings.pagesBuffer,
+    /** Per-ring tile lists as `Cluster`s, for tests that rewrite pool chains */
+    clusters: rings.clusters,
+    /** Last frame's in-view runs, one tile and page each */
+    viewChunks: cull.viewChunks,
+    /**
+     * Coverage test probes drawn over the scene depth.
+     * - `nearest`: max `1 / distance` of fading land at or behind the depth (red), the part a level
+     *   keeps (green), and its tree faces (blue, alpha)
+     * - `counted`: marks the channel `region % 4` for each region whose fragment passes `equal`, so a
+     *   double-shaded pixel has two channels set
      */
     coverage: {
       nearest: [
@@ -281,35 +330,25 @@ export function create(
         }),
       ] as const,
     },
-    /** The near regions alone, for the sun's shadow: the volume's, through its leaves' holes, and the rings'. */
-    casters: [
-      passes.drawing({ label: 'volume shadows', ...volumeGeometry, at: corners.volumeCorner, cutout: material.castHoleIn }),
-      passes.drawing({ label: 'face shadows', ...casters.geometry }),
-    ] as const,
-    /** The near rings' casters, which a layer of the sun's shadow lists before it draws `casters`. */
-    casting: casters.casting,
-    twigCaster: passes.drawing({ label: 'twig shadows', ...woods.bench }),
-    woodTwigCaster: passes.drawing({ label: 'wood twig shadows', ...woods.world }),
-    /** Whether the lays list the faces over the land they laid again, which a probe of stale faces switches off. */
-    invalidates: rings.invalidates,
 
+    /** Relist faces over freshly laid land. A stale-face probe turns this off */
+    invalidates: rings.invalidates,
     /**
-     * Lists the faces of the regions `regions` has a bit for, after the terrain's own passes, and
-     * every frame the rings' faces in view, leaving out a ring the eye at `x, y, z` stands higher
-     * over than where it has faded out, over all its land that could be that near. A ring that
-     * only scrolled, as `scrolled` has a bit for each level, lists again only the tiles whose
-     * columns its level did not keep. The tiles near stretches and lakes are marked again where a
-     * ring's maps or water words changed, as `wet` has a bit for each ring whose water changed. A
-     * ring lists again the tiles about the cells `laid` names, the terrain's `touched`.
+     * Run after the terrain passes. Relists regions in the `regions` bitmask and culls in-view ring
+     * faces every frame, skipping rings the eye at `x, y, z` is too high above to see unfaded.
+     * - `scrolled`: per level, relist only tiles whose columns the level did not keep
+     * - `wet`: per ring, re-mark stretch and lake tiles whose water changed
+     * - `laid`: the terrain's `touched` cells, whose tiles relist
      */
     record(frame: Frame, regions: number, scrolled: number, wet: number, x: number, y: number, z: number, laid?: ArrayLike<number>) {
       let wanting = 0;
-      for (let region = 1; region < REGIONS; region++) if (mesher.room(region).kept) wanting |= 1 << region;
+      for (let region = 1; region < REGIONS; region++) if (mesher.kept(region)) wanting |= 1 << region;
       regions = rings.plan(regions, scrolled, wanting, laid);
       const land = terrain.landAt(x, z);
       woods.update(land === undefined ? undefined : y - land);
       cull.update(x, y, z);
       mesher.restart(regions);
+
       const pass = frame.encoder.beginComputePass();
       if (regions & 1) mesher.record(pass);
       rings.record(pass, regions);
@@ -317,15 +356,14 @@ export function create(
       woods.record(pass, regions);
       cull.record(pass, (regions | wet) >> 1 !== 0);
       pass.end();
+
       if (regions === 0) return;
       mesher.counted.request();
       mesher.counted.capture(frame);
       casters.capture(frame);
       cull.capture(frame);
     },
-
     initAsync: () => Promise.all(pipelines.map((pipeline) => pipeline.initAsync())),
-
     destroy() {
       for (const part of [mesher, rings, corners, cull, casters, woods, material]) part.destroy();
     },

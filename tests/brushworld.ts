@@ -11,10 +11,15 @@ import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
  * wood cells, the maps' land past the volume, and a player standing in it. Every brush, radius and
  * frame finds a face here.
  */
-export const height = (x: number, z: number) => 30 + Math.floor(8 * Math.sin(x / 11) * Math.cos(z / 9)) + (x >= 40 && x < 60 ? 10 : 0) + (z >= 80 && z < 90 ? 12 : 0);
+export const height = (x: number, z: number) =>
+  30 + Math.floor(8 * Math.sin(x / 11) * Math.cos(z / 9)) + (x >= 40 && x < 60 ? 10 : 0) + (z >= 80 && z < 90 ? 12 : 0);
 const DECK = { x0: 90, x1: 110, z0: 20, z1: 40, y0: 60, y1: 62 };
 const TREE = [20, 20] as const;
-export const PLACED = [[70, 0, 30], [71, 0, 30], [70, 1, 30]] as const;
+export const PLACED = [
+  [70, 0, 30],
+  [71, 0, 30],
+  [70, 1, 30],
+] as const;
 /** The cells the player stands in. */
 export const PLAYER = [64, height(64, 64), 64] as const;
 
@@ -25,19 +30,21 @@ export function generated() {
   for (let z = 0; z < VOLUME; z++) {
     for (let x = 0; x < VOLUME; x++) {
       const top = height(x, z);
-      for (let y = 0; y < top; y++) put(x, y, z, y === 0 ? Kind.bedrock : y === top - 1 ? Kind.grass : y >= top - 4 ? Kind.soil : Kind.stone);
+      for (let y = 0; y < top; y++)
+        put(x, y, z, y === 0 ? Kind.bedrock : y === top - 1 ? Kind.grass : y >= top - 4 ? Kind.soil : Kind.stone);
       if (x >= DECK.x0 && x < DECK.x1 && z >= DECK.z0 && z < DECK.z1) for (let y = DECK.y0; y < DECK.y1; y++) put(x, y, z, Kind.stone);
     }
   }
   const [tx, tz] = TREE;
   const ground = height(tx, tz);
   for (let y = ground; y < ground + 7; y++) put(tx, y, tz, Kind.wood);
-  for (let dy = 5; dy < 9; dy++) for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) if (dx || dz || dy > 6) put(tx + dx, ground + dy, tz + dz, Kind.leaf);
+  for (let dy = 5; dy < 9; dy++)
+    for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) if (dx || dz || dy > 6) put(tx + dx, ground + dy, tz + dz, Kind.leaf);
   return cells;
 }
 
 /** The kinds of the land's tops past the volume, as the maps give them. */
-export const kindAt = (x: number, z: number) => ((x >> 3) + (z >> 3)) & 1 ? Kind.grass : Kind.sand;
+export const kindAt = (x: number, z: number) => (((x >> 3) + (z >> 3)) & 1 ? Kind.grass : Kind.sand);
 
 /** The blocks over the world, with the placed wood laid as edits: the volume's `cells`, and past it the land to `tops`. */
 export function worldBlocks(tops = height, cells = generated()) {
@@ -59,18 +66,20 @@ export const waterAt = (x: number, z: number) => (x >= POOL.x0 && x < POOL.x1 &&
  * land's top past it, with the pool's water on it; none where the cell at `y` is solid or the
  * land is above it.
  */
-export const spaceOf = (blocks: blocksOf.Blocks, tops = height) => (x: number, z: number, y: number): readonly [floor: number, water: number, which: number] => {
-  let floor = Math.floor(y);
-  if (x >= 0 && z >= 0 && x < VOLUME && z < VOLUME) {
-    if (floor >= 0 && floor < STOREYS && blocks.get(x, floor, z) !== Kind.air) return [0, 0, -1];
-    floor = Math.min(floor, STOREYS);
-    while (floor > 0 && blocks.get(x, floor - 1, z) === Kind.air) floor--;
-  } else {
-    floor = tops(x, z);
-    if (floor > y) return [0, 0, -1];
-  }
-  return [floor, waterAt(x, z) ?? 0, 0];
-};
+export const spaceOf =
+  (blocks: blocksOf.Blocks, tops = height) =>
+  (x: number, z: number, y: number): readonly [floor: number, water: number, which: number] => {
+    let floor = Math.floor(y);
+    if (x >= 0 && z >= 0 && x < VOLUME && z < VOLUME) {
+      if (floor >= 0 && floor < STOREYS && blocks.get(x, floor, z) !== Kind.air) return [0, 0, -1];
+      floor = Math.min(floor, STOREYS);
+      while (floor > 0 && blocks.get(x, floor - 1, z) === Kind.air) floor--;
+    } else {
+      floor = tops(x, z);
+      if (floor > y) return [0, 0, -1];
+    }
+    return [floor, waterAt(x, z) ?? 0, 0];
+  };
 
 /** A ground that holds nothing, for tests that never build a ghost on the GPU. */
 const nowhere: ghostOf.Ground = {
@@ -107,7 +116,8 @@ const nowhere: ghostOf.Ground = {
 
 /** The land the brushes see, over `blocks`; `stamped` hears each tick's shapes as they go in. */
 export function landOf(blocks: blocksOf.Blocks, stamped?: (shapes: readonly Shape[]) => void, ground = nowhere): Land {
-  const solid = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY));
+  const solid = (x: number, y: number, z: number) =>
+    blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? Number.NEGATIVE_INFINITY);
   const watched: blocksOf.Blocks = {
     ...blocks,
     stamp: (shaping, then, asked) =>
@@ -147,7 +157,14 @@ export function seeded(seed: number) {
 }
 
 /** The six faces' normals, by frame index: +x, −x, +y, −y, +z, −z. */
-export const NORMALS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+export const NORMALS = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+] as const;
 
 /**
  * A face of frame `frame` near `x, z`: a solid cell whose neighbour along the normal is open, found

@@ -1,0 +1,6 @@
+{
+  "printWidth": 140,
+  "singleQuote": true,
+  "trailingComma": "all",
+  "ignorePatterns": ["dist/**", "shots/**", "art/**", "public/**", "docs/**", "tests/fixtures/**", "tests/canyon.json", "*.md"]
+}

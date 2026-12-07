@@ -5,18 +5,18 @@ import type { Leases } from './leases.ts';
 import { BED_PUBLISHED, BED_REPORTS, DEPARTED, DEPARTED_PAGES_SHIFT, pagesFor, PoolData, WINDOW_SPACES } from './schema.ts';
 import type { Releaser } from './store.ts';
 
-/** A tile's paid layout at its tiles' `version`, `retired` once its records were discarded. */
 type Image = LayoutCredit & { version: number; retired?: boolean };
-/** A layout being laid into `slot`, reported at `index` of the pools' `reports` with `serial`. */
 type Bed = { key: number; slot: number; index: number; serial: number; image: Image; reuse: boolean };
 
-/**
- * Which tiles' layouts are laid, being laid or leaving, and who pays for their pages: the window
- * the tiles in it own, the beds the GPU confirms through `statuses`, a copy of the pools' `status`
- * and `reports`, and the departures it confirms through `confirmations`, of their `confirmed`.
- * `retired` holds the slots the leases gave back, by tile.
- */
-export function residencyOver({ pageLedger, leases, retired, releaser, statuses, confirmations }: {
+/** Keep page credits with their layout until GPU reports confirm its replacement or retirement */
+export function residencyOver({
+  pageLedger,
+  leases,
+  retired,
+  releaser,
+  statuses,
+  confirmations,
+}: {
   pageLedger: PageLedger;
   leases: Leases;
   retired: Map<number, number>;
@@ -29,6 +29,22 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
   const pendingBeds = new Map<number, Bed>();
   const latestBeds = new Map<number, Bed>();
   const pendingByTile = new Map<number, Set<Bed>>();
+  let layoutEpoch = 0;
+
+  const live = new Set<number>();
+  const footprint = new Set<number>();
+  const departures = new Map<number, { slot: number; generation: number; image: Image | undefined }>();
+
+  const freeReports: number[] = [];
+  const returned: PageCredit[] = [];
+  let nextReport = 0;
+  let bedSerial = 0;
+  let published = 0;
+  let deferred = 0;
+  let superseded = 0;
+  let passiveArrivals = 0;
+  let heldBeds = 0;
+
   const backingBound = (key: number) => {
     let bound = images.get(key)?.bound ?? 0;
     const pending = pendingByTile.get(key);
@@ -42,19 +58,6 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
     pending.delete(bed);
     if (pending.size === 0) pendingByTile.delete(bed.key);
   };
-  let layoutEpoch = 0;
-  const live = new Set<number>();
-  const footprint = new Set<number>();
-  const departures = new Map<number, { slot: number; generation: number; image: Image | undefined }>();
-  const freeReports: number[] = [];
-  const returned: PageCredit[] = [];
-  let nextReport = 0;
-  let bedSerial = 0;
-  let published = 0;
-  let deferred = 0;
-  let superseded = 0;
-  let passiveArrivals = 0;
-  let heldBeds = 0;
 
   function backingOf(key: number) {
     const lease = leases.at(key);
@@ -127,8 +130,9 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
       if (!slot) unslotted++;
       return true;
     };
+
     for (const key of live) {
-      // Retained tiles already own their slots and pages. Edit admission covers both slice bounds.
+      // Count live tiles that still need a slot before admitting any new tiles
       if (!leases.at(key)) unslotted++;
       if (keys.has(key)) {
         spaces += windowBound(key);
@@ -145,6 +149,7 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
         changed = true;
       } else if (!footprint.has(key)) passiveArrivals++;
     }
+
     footprint.clear();
     for (const key of keys) footprint.add(key);
     if (changed) for (const bed of pendingBeds.values()) bed.image.credit.move(live.has(bed.key) ? 'window' : 'far');
@@ -157,6 +162,7 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
     const leaving = departures.get(key);
     if (pending && pending.image !== leaving?.image && pending.image.version === version && !pending.image.retired) return undefined;
     if (freeReports.length === 0 && nextReport === BED_REPORTS) return undefined;
+
     const old = images.get(key);
     const grant = admissions.take(key);
     const bound = grant?.bound ?? admissions.boundOf(key);
@@ -171,6 +177,7 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
       }
       image = { version, bound, credit, revision: grant?.revision ?? version };
     }
+
     const index = freeReports.pop() ?? nextReport++;
     const serial = ++bedSerial;
     const bed = { key, slot, index, serial, image: image!, reuse };
@@ -194,6 +201,7 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
       forgetBed(bed);
       if (latestBeds.get(slot) === bed) latestBeds.delete(slot);
       freeReports.push(index);
+
       const row = leases.at(bed.key);
       if (!row || row.slot !== slot) {
         if (!bed.reuse) returned.push(bed.image.credit);
@@ -241,24 +249,48 @@ export function residencyOver({ pageLedger, leases, retired, releaser, statuses,
   }
 
   return {
-    admissions, live: live as ReadonlySet<number>,
-    prepareBed, receiveBeds, coverWindow, currentLayout, sliceVersion, groundOnly, recordReleased,
-    departed, receiveDepartures,
+    admissions,
+    live: live as ReadonlySet<number>,
+    prepareBed,
+    receiveBeds,
+    coverWindow,
+    currentLayout,
+    sliceVersion,
+    groundOnly,
+    recordReleased,
+    departed,
+    receiveDepartures,
     publishedLayout: (key: number) => images.get(key)?.version === admissions.versionOf(key),
-    get layoutEpoch() { return layoutEpoch; },
-    get passiveArrivals() { return passiveArrivals; },
-    get heldBeds() { return heldBeds; },
-    get hasRetired() { return retired.size > 0 || returned.length > 0; },
+    get layoutEpoch() {
+      return layoutEpoch;
+    },
+    get passiveArrivals() {
+      return passiveArrivals;
+    },
+    get heldBeds() {
+      return heldBeds;
+    },
+    get hasRetired() {
+      return retired.size > 0 || returned.length > 0;
+    },
     takeBeds: () => statuses.latest,
     creditRecycled() {
       for (const credit of returned) credit.release();
       returned.length = 0;
     },
     bedReceipts: {
-      get published() { return published; },
-      get deferred() { return deferred; },
-      get superseded() { return superseded; },
-      get pending() { return pendingBeds.size; },
+      get published() {
+        return published;
+      },
+      get deferred() {
+        return deferred;
+      },
+      get superseded() {
+        return superseded;
+      },
+      get pending() {
+        return pendingBeds.size;
+      },
     },
     captureConfirmations(frame: Frame) {
       if (departures.size) confirmations.request();

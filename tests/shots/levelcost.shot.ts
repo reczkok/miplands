@@ -84,7 +84,8 @@ it('times the idle land brush', async () => {
       await shot.run(1);
     }
     frame = undefined;
-    for (let n = 0; n < 300 && all.some((pass) => pass.timestamps === 'written' && pass.end === undefined); n++) await new Promise((done) => setTimeout(done, 10));
+    for (let n = 0; n < 300 && all.some((pass) => pass.timestamps === 'written' && pass.end === undefined); n++)
+      await new Promise((done) => setTimeout(done, 10));
     all.length = 0;
     let floor = 0n;
     const gpu: number[] = [];
@@ -100,9 +101,13 @@ it('times the idle land brush', async () => {
       });
     }
     const at = (values: number[], share: number) => [...values].sort((a, b) => a - b)[Math.floor(values.length * share)]!;
-    rows.push(`${name.padEnd(26)} GPU ${at(gpu, 0.5).toFixed(3)} ms median, ${at(gpu, 0.95).toFixed(3)} p95 · bricks revision +${blocks.bricks.revision - revision}`);
+    rows.push(
+      `${name.padEnd(26)} GPU ${at(gpu, 0.5).toFixed(3)} ms median, ${at(gpu, 0.95).toFixed(3)} p95 · bricks revision +${blocks.bricks.revision - revision}`,
+    );
     // Means, not medians: a pass under the timer's step reads 0 or one step a frame, and its mean is its time
-    means.push(Object.fromEntries(Object.entries(named).map(([pass, times]) => [pass, times.reduce((sum, ms) => sum + ms, 0) / times.length])));
+    means.push(
+      Object.fromEntries(Object.entries(named).map(([pass, times]) => [pass, times.reduce((sum, ms) => sum + ms, 0) / times.length])),
+    );
   };
   const means: Record<string, number>[] = [];
   await phase('off', 240);

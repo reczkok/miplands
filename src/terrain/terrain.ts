@@ -16,64 +16,117 @@ import * as mapsOf from './core/maps.ts';
 import * as shelterOf from './core/shelter.ts';
 import * as volumeOf from './core/volume.ts';
 
-export { AWAKE, LAKE_MASKS, MASKS_AT, MEMBERS_AT, POOLS, RECORD, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf, settledIn, settledKeyOf, SIDES_SHIFT, SKY, TileWater } from '../water/pools.ts';
-export { BLASTS, CROWNED, HANDLES, levelReach, LEVELS, MARGIN, octaveOf, SHELVES, SPAN, STEP, STRIP, UNDER_BAND, WATERS, WETS } from './core/layout.ts';
+export {
+  AWAKE,
+  LAKE_MASKS,
+  MASKS_AT,
+  MEMBERS_AT,
+  RESTS,
+  SETTLE,
+  SETTLED_ENTRIES,
+  SETTLED_PROBES,
+  settledEntryOf,
+  settledKeyOf,
+  SIDES_SHIFT,
+  SKY,
+  TileWater,
+} from '../water/pools.ts';
+export {
+  BLASTS,
+  CROWNED,
+  HANDLES,
+  levelReach,
+  LEVELS,
+  MARGIN,
+  octaveOf,
+  SHELVES,
+  SPAN,
+  spacingOf,
+  STEP,
+  STRIP,
+  UNDER_BAND,
+  WATERS,
+  WETS,
+} from './core/layout.ts';
 export { groundKind, grovesNear, grownFrom, shapedColumn } from './core/shaping.ts';
 export { hiddenBy, LOOKS, overhead } from './core/shelter.ts';
 export type { Burn } from './core/burns.ts';
 export type { Editing, Editor } from './core/editing.ts';
-export type { Surface } from './core/far.ts';
 
-/** A level's bit among the rings `record`'s `stale` names, from bit 1; bit 0 is the volume's. */
+/** `stale` bitmask: bit 0 is the volume, ring bits start at 1 */
 const ringOf = (levels: number) => levels << 1;
 const VOLUME_STALE = 1;
 
 export interface TerrainOptions {
-  /** Called if the initial volume mirror exhausts its retries without adopting a copy. */
+  /** Called if the initial volume mirror runs out of retries without adopting a copy */
   readonly onMirrorFailure?: (error: unknown) => void;
-  /** Allocates full `128³` ping-pong radiance fields for live-toggleable multi-bounce GI. Default false. */
+  /** Allocates the `128³` ping-pong radiance fields so multi-bounce GI can toggle live */
   readonly giAllocated?: boolean;
 }
 
-/** Creates the terrain. */
-export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, recipes: Recipes = recipesOf.create(root), options?: TerrainOptions) {
+export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, given?: Recipes, options?: TerrainOptions) {
+  /** Recipes made here are destroyed with the terrain; given ones belong to the caller */
+  const recipes = given ?? recipesOf.create(root);
   const water = createPools(root);
   const { pools, beds, rims, seas, records: recorded } = water;
   const pool = pools.as('mutable');
   const where = root.createUniform(Where);
-  /**
-   * Whether the moves fill only the tiles they uncover and slide the volume, which the fills'
-   * kernels do from the load, once `later` has compiled what generates a burn ahead.
-   */
+  /** Ready once `later` compiles burn prefetch. Until then moves refill everything instead of only uncovered tiles */
   const tileRow = row('tiles');
   const levels = levelsOf.create(recipes);
   const { origins, kept, redone } = levels;
   const burns = burnsOf.create(root, where, levels, tileRow);
+  const placed = { levels: origins, kept, redone, burned: burns.burned, moved: 0, floor: 0, edits: 0 };
   const maps = mapsOf.create(root, { where, levels, burns, recipes, pool });
   const volume = volumeOf.create(root, { where, levels, maps, recipes });
   const shelter = shelterOf.create(root, { where, maps, volume });
   const giFields = giOf.createFields(root, { where, allocated: options?.giAllocated ?? false });
   const { store } = maps;
 
-  const editor = edit?.({ where, cells: volume.cells, map: maps.map, looks: maps.look, pools: pool, stills: maps.still, records: recorded, water, volume: volume.volume, blastedAt: burns.blastedAt, landAt: maps.landAt, beds: beds.as('mutable'), rims: rims.as('mutable'), seas: seas.as('mutable'), store, recipes, onMirrorFailure: options?.onMirrorFailure });
+  const editor = edit?.({
+    where,
+    cells: volume.cells,
+    map: maps.map,
+    looks: maps.look,
+    pools: pool,
+    stills: maps.still,
+    records: recorded,
+    water,
+    volume: volume.volume,
+    blastedAt: burns.blastedAt,
+    landAt: maps.landAt,
+    beds: beds.as('mutable'),
+    rims: rims.as('mutable'),
+    seas: seas.as('mutable'),
+    store,
+    recipes,
+    onMirrorFailure: options?.onMirrorFailure,
+  });
   const far = farOf.create(root, { maps, levels, recipes, editor });
-  /** No strips of any level changed. */
   const unchanged = new Uint32Array(LEVELS);
-  const counts: Edits = { edits: 0, patches: 0, refill: false, landed: false, laid: 0, strips: new Uint32Array(LEVELS), touched: new Int32Array(LEVELS * 4) };
+  const counts: Edits = {
+    edits: 0,
+    patches: 0,
+    refill: false,
+    landed: false,
+    laid: 0,
+    strips: new Uint32Array(LEVELS),
+    touched: new Int32Array(LEVELS * 4),
+  };
   const untouched = new Int32Array(LEVELS * 4);
 
-  /** Levels to fill again at the next frame though the eye kept to them, a bit each. */
+  /** Levels to refill next frame even if the eye did not move them */
   let forced = 0;
-  /** Rings to list their trees again at the next frame, a bit each from bit 1, as `record`'s `stale` names them. */
+  /** Rings to relist trees next frame, as `stale` bits */
   let relisted = 0;
 
   return {
     maps: maps.maps,
-    /** The trees grown from recipes, which the volume, the rings and the twigs read. */
+    /** Read by the volume, the rings and the twigs */
     recipes,
-    /** The run lists of edited columns: each map cell's handle in the first words, as `runs.ts` lays them out. */
+    /** Packed land looks per map cell, read through `unpackLook` */
     looks: maps.looks,
-    /** Level 0's still water as generated, in the first `SPAN²` words. */
+    /** Level 0's generated still water in the first `SPAN²` words */
     stills: maps.stills,
     pools,
     records: recorded,
@@ -94,33 +147,34 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     giFields,
     bounceAt: giFields.bounceAt,
     fieldIn: shelter.fieldIn,
-    /** Each volume column's ground under any tree, by its place in the volume. */
+    /** Ground height under any tree, per volume column */
     grounds: volume.grounds,
-    /** The error that ended the initial volume mirror after retries, if any. */
     get mirrorError() {
       return editor?.error;
     },
 
-    /** The revision of the bricks the maps the CPU reads were laid over: an edit after it may not show in `surfaceAt`, `heightAt` and `landAt` yet. */
+    /** Brick revision of the CPU map copy. Later edits may not show in `surfaceAt`, `heightAt` and `landAt` yet */
     get mapsRevision() {
       return far.revision;
     },
 
-    /** How many frames raised the grounds so far: the volume filled again or was edited. */
+    /** Frames that refilled or edited the volume and raised the grounds */
     get raised() {
       return volume.raised;
     },
 
     /**
-     * Records what this frame changes: maps and voxels for the levels that followed the eye, then
-     * the edits over them, those made since the last frame unless the cells were filled again.
-     * Returns `stale`, a bit for the volume and one for each level's ring whose faces are now
-     * stale, `moved`, a bit for each level that followed the eye, and `wet`, a bit for each level
-     * whose water words changed, as rings are numbered, `strips`, of each level that did not move,
-     * the strips of its map those words changed in, `edited`, whether edits or a shape that
-     * landed changed the land itself, `patched`, whether edits filled any map's columns again,
-     * `touched`, the cells of each level the lays laid land over or a burn filled again, as
-     * `Edits` has them, and `burnt`, a bit for each level a burn filled columns of again.
+     * Regenerates maps and voxels for levels that followed the eye, then lays edits over them.
+     * Returns:
+     * - `stale`: volume bit plus ring bits whose faces are stale
+     * - `moved`: levels that followed the eye
+     * - `wet`: rings whose water words changed
+     * - `strips`: for unmoved levels, the map strips whose water changed
+     * - `edited`: edits or a landed shape changed the land
+     * - `patched`: edits refilled map columns
+     * - `scrolled`: levels that only scrolled and kept their maps
+     * - `touched`: cells per level relaid by edits or refilled by a burn, as in `Edits`
+     * - `burnt`: levels where a burn refilled columns
      */
     record(frame: Frame, x: number, y: number, z: number) {
       editor?.take();
@@ -132,7 +186,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       const listed = relisted;
       relisted = 0;
       burns.readAhead(frame, burning, moved);
-      // The volume fills again as level 0 moves, as its floor does or where a burn meets it
+      // Refill the volume when level 0 or the floor moves, or a burn meets it
       const [vx, vz] = [origins[0]!.x + MARGIN, origins[0]!.y + MARGIN];
       const burnsVolume = (burning & 1) !== 0 && burns.meetsVolume(vx, vz);
       const shifted = volume.rise(y, far.landUnder(vx, vz)) || (moved & 1) !== 0 || burnsVolume;
@@ -141,7 +195,17 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       if (moved === 0 && !shifted && !edited && !burning && !retryCopy) {
         editor?.capture(frame);
         far.capture(frame);
-        return { stale: listed, moved, wet: 0, strips: unchanged, edited: false, patched: false, scrolled: 0, touched: untouched, burnt: 0 };
+        return {
+          stale: listed,
+          moved,
+          wet: 0,
+          strips: unchanged,
+          edited: false,
+          patched: false,
+          scrolled: 0,
+          touched: untouched,
+          burnt: 0,
+        };
       }
 
       if (moved) maps.scroll(frame, moved, whole, editor?.listing ?? false);
@@ -149,10 +213,14 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       editor?.upload(origins, kept, redone, volume.floor, moved, shifted || retryCopy, counts);
       if (!editor) counts.touched.fill(0);
       const burnt = burns.columns(burning, counts.touched);
-      where.write({ levels: origins, kept, redone, burned: burns.burned, moved, floor: volume.floor, edits: counts.edits });
+      placed.moved = moved;
+      placed.floor = volume.floor;
+      placed.edits = counts.edits;
+      where.write(placed);
 
       let pass = frame.encoder.beginComputePass();
-      if (moved || counts.patches || burnt) maps.fill(pass, moved, tileRow.ready && !whole && !counts.patches && !counts.edits && !counts.landed && !burnt);
+      if (moved || counts.patches || burnt)
+        maps.fill(pass, moved, tileRow.ready && !whole && !counts.patches && !counts.edits && !counts.landed && !burnt);
       if (shifted || counts.refill || retryCopy) {
         const fresh = volume.generate(pass, tileRow.ready && (whole & 1) === 0 && !burnsVolume && !retryCopy);
         pass.end();
@@ -167,8 +235,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       }
       pass.end();
       editor?.capture(frame);
-      // The CPU's copy follows the maps as they move and as edits are laid over them
-      // and as the edits laid over them come to a revision no read has had
+      // Refresh the CPU copy when maps move or a newer edit revision has been laid
       const laid = editor?.laid ?? 0;
       if (moved || counts.patches || burnt || laid > far.askedRevision) {
         for (let level = 0; level < LEVELS; level++) {
@@ -179,19 +246,25 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
       }
       far.capture(frame);
 
-      // A ring is stale when its level moved. A patched map or a shape that landed lists none again
-      // whole: the lays that lay the edits over the columns filled again list their rings' tiles
-      // again, and the finer rings' tiles under them, which read their parents' tops
+      // Only moved levels go stale whole. Patches and landed shapes relist just the laid tiles, and
+      // the finer tiles beneath that read their parents' tops
       const rings = ringOf(moved);
-      // The levels whose water words changed: those that moved, every one where edits fill the maps
-      // again, and those the lays that ran laid
       const wet = ringOf(moved) | (counts.patches ? ringOf((1 << LEVELS) - 1) : 0) | ringOf(counts.laid);
-      // The volume's faces follow its cells alone, never the water laid over the maps
-      // The levels that only scrolled, their maps kept but for the columns that came in or were redone
+      // Volume faces only follow cells, never water. Scrolled levels kept their maps except for new or redone columns
       let scrolled = counts.landed || counts.patches || counts.edits ? 0 : moved & ~whole;
       for (let level = 0; level < LEVELS; level++) if (!levels.keeps(level)) scrolled &= ~(1 << level);
       const stale = rings | listed | (shifted || counts.refill || counts.edits > 0 ? VOLUME_STALE : 0);
-      return { stale, moved, wet, strips: counts.strips, edited: counts.edits > 0 || counts.landed, patched: counts.patches > 0, scrolled, touched: counts.touched, burnt };
+      return {
+        stale,
+        moved,
+        wet,
+        strips: counts.strips,
+        edited: counts.edits > 0 || counts.landed,
+        patched: counts.patches > 0,
+        scrolled,
+        touched: counts.touched,
+        burnt,
+      };
     },
 
     highestWithin: far.highestWithin,
@@ -220,56 +293,51 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     get edited() {
       return editor?.edited ?? [];
     },
-    /** Whether edits lay over the maps yet; the player's are refused until they do. */
+    /** Player edits are refused until edit laying is ready */
     get laying() {
       return editor?.edits.ready ?? true;
     },
 
-    /** The terrain's rows: its tiled moves, and its editor's laying of edits. */
     get rows() {
       return { tiles: tileRow, edits: editor?.edits };
     },
 
-    /** The height of the volume's lowest layer. */
     get floor() {
       return volume.floor;
     },
 
     /**
-     * Burns big blasts' footprints, up to `BLASTS` of them, into the land: the levels that hold a
-     * footprint that came or went since the last burn fill again at the next frame over the
-     * footprint's columns, and the volume where it meets the footprint.
+     * Burns up to `BLASTS` blast footprints into the land. Levels where a footprint appeared or went
+     * refill its columns next frame, as does the volume where it overlaps
      */
     burn(sites: readonly Burn[]) {
       burns.burn(sites, (x0, z0, x1, z1) => editor?.regenerated(x0, z0, x1, z1));
     },
 
     /**
-     * Generates ahead, a few tiles a frame, the columns a burn adding `site` to the footprints
-     * burnt now fills, so the frame it burns reads them instead of generating them. A burn of
-     * other sites, or levels that moved before it, generates as before.
+     * Pre-generates a few tiles per frame for a burn that adds `site`, so that burn's frame reads them
+     * instead of generating. Any other burn, or a level that moves first, generates normally
      */
     prepare(site: Burn) {
       burns.plan(site);
     },
 
     /**
-     * Fells the world's tree whose trunk stands nearest the point `x, z`, in cells, for the session:
-     * the rings that hold it list their trees again without it at the next frame. The volume keeps
-     * the cells it holds, which the edits that took the tree away set, or `regenerate` fills again.
+     * Removes the nearest world tree for the session and relists the rings holding it next frame.
+     * Volume cells stay as the removal edits set them until `regenerate` refills them
      */
     fell(x: number, z: number) {
       recipes.fell(x, z);
       for (let level = 0; level < LEVELS; level++) if (levels.holds(level, x, z)) relisted |= ringOf(1 << level);
     },
 
-    /** Fills the levels that hold the column `x, z`, and the volume with level 0, again at the next frame as the land generates them, the edits laid over again. */
+    /** Refills the levels holding `x, z` next frame, the volume with level 0, and relays edits */
     regenerate(x: number, z: number) {
       editor?.regenerated(x - TREE_REACH, z - TREE_REACH, x + TREE_REACH, z + TREE_REACH);
       for (let level = 0; level < LEVELS; level++) if (levels.holds(level, x, z)) forced |= 1 << level;
     },
 
-    /** Fills the levels `levels` has a bit for again at the next frame, the volume with level 0: for timing. */
+    /** Forces a refill of the `levels` bitmask next frame, for timing */
     refill(levels: number) {
       forced |= levels;
     },
@@ -279,22 +347,34 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     heightAt: far.heightAt,
     landAt: far.landAt,
 
-    // Compiled a few at a time, so a loading screen keeps its frames
-    initAsync: () => pipelines.compile([maps.fillMaps, maps.shape, volume.fillVolume, volume.raise, shelter.shelter, ...(editor ? [editor] : [])]),
-    /**
-     * Compiles what the first frames do without: generating a burn ahead, which the moves that
-     * fill only the tiles and slide the volume wait for, filling all of them until then, and the
-     * editor's laying, with what frees its lists.
-     */
+    // Compile a few at a time so a loading screen keeps animating
+    initAsync: () =>
+      pipelines.compile([maps.fillMaps, maps.shape, volume.fillVolume, volume.raise, shelter.shelter, ...(editor ? [editor] : [])]),
+    /** Compiles what the first frames can skip: burn prefetch, which gates partial tile refills, and edit laying */
     later: () =>
-      Promise.all([
-        tileRow.start(() => pipelines.compile([burns.prepare])),
-        editor?.later([maps.release]),
-      ]).then(() => undefined),
+      Promise.all([tileRow.start(() => pipelines.compile([burns.prepare])), editor?.later([maps.release])]).then(() => undefined),
 
     destroy() {
-      for (const made of [maps.maps, store.heap, maps.looks, maps.stills, water, maps.scratch, maps.tiles, volume.volume, volume.generated, volume.roofs, volume.grounds, shelter.shelters, giFields, far.far, burns.prepared]) made.destroy();
+      for (const made of [
+        maps.maps,
+        store.heap,
+        maps.looks,
+        maps.stills,
+        water,
+        maps.scratch,
+        maps.tiles,
+        volume.volume,
+        volume.generated,
+        volume.roofs,
+        volume.grounds,
+        shelter.shelters,
+        giFields,
+        far.far,
+        burns.prepared,
+      ])
+        made.destroy();
       editor?.destroy();
+      if (!given) recipes.destroy();
     },
   };
 }

@@ -8,7 +8,9 @@ vi.mock('typegpu', async (actual) => {
     tgpu: {
       ...typegpu.tgpu,
       initFromDevice: (opts: Parameters<typeof realInit>[0]) =>
-        typeof opts.device.createBindGroupLayout === 'function' ? realInit(opts) : ({ device: opts.device, destroy: vi.fn() } as unknown as ReturnType<typeof realInit>),
+        typeof opts.device.createBindGroupLayout === 'function'
+          ? realInit(opts)
+          : ({ device: opts.device, destroy: vi.fn() } as unknown as ReturnType<typeof realInit>),
     },
   };
 });
@@ -27,20 +29,48 @@ function fakeDevice() {
     createTexture: vi.fn(() => ({ destroy() {} })),
     destroy: vi.fn(() => lose({ reason: 'destroyed', message: '' })),
   };
-  return { device: device as unknown as GPUDevice & { destroy: typeof device.destroy }, lose: () => lose({ reason: 'unknown', message: 'gone' }) };
+  return {
+    device: device as unknown as GPUDevice & { destroy: typeof device.destroy },
+    lose: () => lose({ reason: 'unknown', message: 'gone' }),
+  };
 }
 
 /** An adapter that hands out `device`. */
 const adapterOf = (device: GPUDevice) =>
-  ({ features: new Set(), limits: { maxStorageBufferBindingSize: 1 << 27, maxBufferSize: 1 << 28, maxStorageBuffersPerShaderStage: 8 }, requestDevice: async () => device }) as unknown as GPUAdapter;
+  ({
+    features: new Set(),
+    limits: { maxStorageBufferBindingSize: 1 << 27, maxBufferSize: 1 << 28, maxStorageBuffersPerShaderStage: 8 },
+    requestDevice: async () => device,
+  }) as unknown as GPUAdapter;
 
 /** Spies on every way the page could keep or hear something: storage, listeners, timers that repeat and the DOM. */
 function spies() {
   const storage = () => ({ getItem: vi.fn(() => '1'), setItem: vi.fn(), removeItem: vi.fn() });
   const body = { append: vi.fn() };
-  const element = () => ({ style: {}, append: vi.fn(), replaceChildren: vi.fn(), addEventListener: vi.fn(), remove: vi.fn(), isConnected: false });
-  const document = { hidden: false, body, addEventListener: vi.fn(), removeEventListener: vi.fn(), createElement: vi.fn(element), querySelector: vi.fn(() => null) };
-  const page = { localStorage: storage(), sessionStorage: storage(), document, addEventListener: vi.fn(), setInterval: vi.fn(), navigator: { userAgent: 'test', gpu: { requestAdapter: vi.fn() } } };
+  const element = () => ({
+    style: {},
+    append: vi.fn(),
+    replaceChildren: vi.fn(),
+    addEventListener: vi.fn(),
+    remove: vi.fn(),
+    isConnected: false,
+  });
+  const document = {
+    hidden: false,
+    body,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    createElement: vi.fn(element),
+    querySelector: vi.fn(() => null),
+  };
+  const page = {
+    localStorage: storage(),
+    sessionStorage: storage(),
+    document,
+    addEventListener: vi.fn(),
+    setInterval: vi.fn(),
+    navigator: { userAgent: 'test', gpu: { requestAdapter: vi.fn() } },
+  };
   class Pass {
     setPipeline(_pipeline: unknown) {}
   }
@@ -61,23 +91,36 @@ afterEach(() => {
 it('reads, writes and listens to nothing as it is imported', async () => {
   const page = spies();
   await import('../src/app/gpu.ts');
-  const touched = [page.localStorage, page.sessionStorage].flatMap((storage) => Object.values(storage)).filter((spy) => spy.mock.calls.length);
-  expect({ touched, listened: page.document.addEventListener.mock.calls.length + page.addEventListener.mock.calls.length, made: page.document.createElement.mock.calls.length }).toEqual({ touched: [], listened: 0, made: 0 });
+  const touched = [page.localStorage, page.sessionStorage]
+    .flatMap((storage) => Object.values(storage))
+    .filter((spy) => spy.mock.calls.length);
+  expect({
+    touched,
+    listened: page.document.addEventListener.mock.calls.length + page.addEventListener.mock.calls.length,
+    made: page.document.createElement.mock.calls.length,
+  }).toEqual({ touched: [], listened: 0, made: 0 });
 });
 
 it('builds the world again on a new device after each loss, twice a page, then stops on the screen', async () => {
   const page = spies();
   const gpu = await import('../src/app/gpu.ts');
   const devices = [fakeDevice(), fakeDevice(), fakeDevice()];
-  page.navigator.gpu.requestAdapter.mockImplementation(async () => adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device));
+  page.navigator.gpu.requestAdapter.mockImplementation(async () =>
+    adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device),
+  );
   const hosted = devices.map(() => ({ destroy: vi.fn(), run: vi.fn(() => Promise.reject(new Error('destroyed'))) }));
   const built: number[] = [];
   const cover = { recovering: vi.fn(), stopped: vi.fn() };
-  const session = gpu.begin(adapterOf(devices[0]!.device), [], (_root, generation) => {
-    built.push(generation.number);
-    generation.ready();
-    return hosted[generation.number - 1]!;
-  }, cover);
+  const session = gpu.begin(
+    adapterOf(devices[0]!.device),
+    [],
+    (_root, generation) => {
+      built.push(generation.number);
+      generation.ready();
+      return hosted[generation.number - 1]!;
+    },
+    cover,
+  );
   await vi.waitFor(() => expect(session.state.state).toBe('playable'));
   const wrapped = GPURenderPassEncoder.prototype.setPipeline;
 
@@ -106,11 +149,18 @@ it("lists only the latest session's compiles after each loss, leaving no timer o
   try {
     const gpu = await import('../src/app/gpu.ts');
     const devices = [fakeDevice(), fakeDevice(), fakeDevice()];
-    page.navigator.gpu.requestAdapter.mockImplementation(async () => adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device));
-    const session = gpu.begin(adapterOf(devices[0]!.device), [], (_root, generation) => {
-      generation.ready();
-      return { destroy: vi.fn(), run: vi.fn(() => Promise.reject(new Error('destroyed'))) };
-    }, { recovering: vi.fn(), stopped: vi.fn() });
+    page.navigator.gpu.requestAdapter.mockImplementation(async () =>
+      adapterOf(devices[page.navigator.gpu.requestAdapter.mock.calls.length]!.device),
+    );
+    const session = gpu.begin(
+      adapterOf(devices[0]!.device),
+      [],
+      (_root, generation) => {
+        generation.ready();
+        return { destroy: vi.fn(), run: vi.fn(() => Promise.reject(new Error('destroyed'))) };
+      },
+      { recovering: vi.fn(), stopped: vi.fn() },
+    );
     await vi.waitFor(() => expect(session.state.state).toBe('playable'));
     for (const [lost, { lose }] of devices.slice(0, 2).entries()) {
       lose();
@@ -143,10 +193,18 @@ it('keeps no more compiles pending than `?compile=` lets, however many are asked
       }),
   );
   const asked: Promise<unknown>[] = [];
-  gpu.begin(adapterOf(device), [], (root) => {
-    for (let n = 0; n < 6; n++) asked.push((root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({ label: `${n}` } as GPURenderPipelineDescriptor));
-    return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
-  }, { recovering: vi.fn(), stopped: vi.fn() });
+  gpu.begin(
+    adapterOf(device),
+    [],
+    (root) => {
+      for (let n = 0; n < 6; n++)
+        asked.push(
+          (root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({ label: `${n}` } as GPURenderPipelineDescriptor),
+        );
+      return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
+    },
+    { recovering: vi.fn(), stopped: vi.fn() },
+  );
   await vi.waitFor(() => expect(asked).toHaveLength(6));
   for (let settled = 0; settled < 6; settled++) {
     await vi.waitFor(() => expect(made.length).toBeGreaterThan(settled));
@@ -168,11 +226,21 @@ it('lists the compiles once none has settled for 25 s, not while every compile i
       const gpu = await import('../src/app/gpu.ts');
       const { device } = fakeDevice();
       const made: (() => void)[] = [];
-      vi.mocked(device.createRenderPipelineAsync).mockImplementation(() => new Promise((resolve) => made.push(() => resolve({} as GPURenderPipeline))));
-      gpu.begin(adapterOf(device), [], (root) => {
-        for (let n = 0; n < 40; n++) void (root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({ label: `${n}` } as GPURenderPipelineDescriptor);
-        return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
-      }, { recovering: vi.fn(), stopped: vi.fn() });
+      vi.mocked(device.createRenderPipelineAsync).mockImplementation(
+        () => new Promise((resolve) => made.push(() => resolve({} as GPURenderPipeline))),
+      );
+      gpu.begin(
+        adapterOf(device),
+        [],
+        (root) => {
+          for (let n = 0; n < 40; n++)
+            void (root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({
+              label: `${n}`,
+            } as GPURenderPipelineDescriptor);
+          return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
+        },
+        { recovering: vi.fn(), stopped: vi.fn() },
+      );
       await vi.waitFor(() => expect(made).toHaveLength(40));
       for (let t = 0; t < 60_000; t += every) {
         await vi.advanceTimersByTimeAsync(every);
@@ -475,7 +543,9 @@ it('also times out hung warming compiles under ?dev&compile=debug', async () => 
       (root, generation) => {
         gens.push(generation.number);
         if (generation.number === 1) {
-          void (root as unknown as { device: GPUDevice }).device.createRenderPipelineAsync({ label: 'hung-debug' } as GPURenderPipelineDescriptor).catch(() => {});
+          void (root as unknown as { device: GPUDevice }).device
+            .createRenderPipelineAsync({ label: 'hung-debug' } as GPURenderPipelineDescriptor)
+            .catch(() => {});
           return { destroy: vi.fn(), run: vi.fn(() => new Promise(() => {})) };
         }
         generation.ready();

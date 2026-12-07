@@ -29,18 +29,26 @@ it("lays a reduced plume as thick at the drawn region's last pixels as inside it
   screen.fit();
   const view = cameras.orbit(root, { size: surface, target: [0, 0, 0], distance: 10 });
   // The land and the plume's depth at one depth, so every tap matches; the plume an even half cover over its drawn texels, none past them
-  const depths = [passes.create(root, screen, { depth: passes.depth }, { depthClear: 0.5 }), passes.create(root, screen, { puffsDepth: passes.depth }, { depthClear: 0.5 })];
+  const depths = [
+    passes.create(root, screen, { depth: passes.depth }, { depthClear: 0.5 }),
+    passes.create(root, screen, { puffsDepth: passes.depth }, { depthClear: 0.5 }),
+  ];
   const { width, height } = screen.regions.puffs;
   const puffs = root.unwrap(screen.textures.puffs);
   const cover = new Uint16Array(width * height * 4).fill(0x3800);
   root.device.queue.writeTexture({ texture: puffs }, cover, { bytesPerRow: width * 8 }, { width, height });
   const over = passes
-    .create(root, screen, { lit: passes.color }, {
-      shared: {
-        behind: smokeOf.behind.bind({ depth: screen.textures.depth }),
-        reduced: smokeOf.reduced.bind({ puffs: screen.textures.puffs, nearest: screen.textures.puffsDepth }),
+    .create(
+      root,
+      screen,
+      { lit: passes.color },
+      {
+        shared: {
+          behind: smokeOf.behind.bind({ depth: screen.textures.depth }),
+          reduced: smokeOf.reduced.bind({ puffs: screen.textures.puffs, nearest: screen.textures.puffsDepth }),
+        },
       },
-    })
+    )
     .pipe(view.inject());
   const laid = over.add(smokeOf.composite);
   const loop = frames.create(root, (frame) => {

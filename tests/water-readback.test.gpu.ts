@@ -16,8 +16,9 @@ it('keeps full-depth queries at their captured columns through a window scroll',
   const west = terrain.origins[0]!.x + MARGIN;
   const north = terrain.origins[0]!.y + MARGIN;
   const x = west + SIDE / 2;
-  const z = Array.from({ length: VOLUME - 2 * SIDE }, (_, n) => north + SIDE + n)
-    .find((z) => blocks.ground(x, z) > SEA + 6 && (fluid.waterAt(x, z) ?? 1) === 0);
+  const z = Array.from({ length: VOLUME - 2 * SIDE }, (_, n) => north + SIDE + n).find(
+    (z) => blocks.ground(x, z) > SEA + 6 && (fluid.waterAt(x, z) ?? 1) === 0,
+  );
   expect(z, 'a dry column in the departing strip').toBeDefined();
   fluid.pour(x, z!, { water: 10, seconds: 1 });
   await shot.run(24);

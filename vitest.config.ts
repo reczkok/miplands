@@ -8,27 +8,30 @@ const gpu = {
   setupFiles: ['@typegpu/kit/testing/warnings', './tests/view.ts'],
 };
 
-export default mergeConfig(vite, defineConfig({
-  test: {
-    projects: [
-      {
-        extends: true,
-        test: {
-          name: 'unit',
-          include: ['tests/**/*.test.ts'],
-          setupFiles: ['@typegpu/kit/testing/warnings', './tests/unit-env.ts'],
-          testTimeout: 15_000,
+export default mergeConfig(
+  vite,
+  defineConfig({
+    test: {
+      projects: [
+        {
+          extends: true,
+          test: {
+            name: 'unit',
+            include: ['tests/**/*.test.ts'],
+            setupFiles: ['@typegpu/kit/testing/warnings', './tests/unit-env.ts'],
+            testTimeout: 15_000,
+          },
         },
-      },
-      { extends: true, test: { name: 'gpu', include: ['tests/**/*.test.gpu.ts'], testTimeout: 20_000, ...gpu } },
-      {
-        extends: true,
-        test: { name: 'visual', include: ['tests/**/*.visual.ts'], testTimeout: 600_000, ...gpu },
-      },
-      {
-        extends: true,
-        test: { name: 'shots', include: ['tests/shots/**/*.shot.ts'], testTimeout: 600_000, ...gpu },
-      },
-    ],
-  },
-}));
+        { extends: true, test: { name: 'gpu', include: ['tests/**/*.test.gpu.ts'], testTimeout: 20_000, ...gpu } },
+        {
+          extends: true,
+          test: { name: 'visual', include: ['tests/**/*.visual.ts'], testTimeout: 600_000, ...gpu },
+        },
+        {
+          extends: true,
+          test: { name: 'shots', include: ['tests/shots/**/*.shot.ts'], testTimeout: 600_000, ...gpu },
+        },
+      ],
+    },
+  }),
+);

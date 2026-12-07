@@ -19,11 +19,12 @@ it('shows level previews', async () => {
   /** The spread of the tops over a square about a column, inside the volume. */
   const spread = (x: number, z: number, half: number) => {
     let [low, high] = [Infinity, -Infinity];
-    for (let dz = -half; dz <= half; dz++) for (let dx = -half; dx <= half; dx++) {
-      if (!blocks.holds(x + dx, z + dz)) return 0;
-      const top = groundOf(x + dx, z + dz);
-      [low, high] = [Math.min(low, top), Math.max(high, top)];
-    }
+    for (let dz = -half; dz <= half; dz++)
+      for (let dx = -half; dx <= half; dx++) {
+        if (!blocks.holds(x + dx, z + dz)) return 0;
+        const top = groundOf(x + dx, z + dz);
+        [low, high] = [Math.min(low, top), Math.max(high, top)];
+      }
     return high - low;
   };
   const aimAt = async (x: number, z: number, back: number, up: number) => {

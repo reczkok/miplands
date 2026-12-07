@@ -1,11 +1,11 @@
-/* The game's face, which the HUD, the book and the cover's words are set in */
+/* The pixel typeface used by the HUD, the book and the loading cover */
 @font-face {
   font-family: 'Bracken Cut';
   src: url('/bracken-cut.woff') format('woff');
   font-display: block;
 }
 :root {
-  /* The HUD's cell: 2 px on a 1440-tall screen, never under 1 px */
+  /* HUD cell: 2 px on a 1440-tall screen, never under 1 px */
   --u: clamp(1px, 100vmin / 720, 2px);
   --glow: #ffe27a;
   --top: env(safe-area-inset-top, 0px);
@@ -18,17 +18,18 @@ body {
   overflow: hidden;
   background: #10141c;
   color: #fff;
-  /* The HUD's words in the book's face, Bracken Cut: an em 10 glyph pixels, each --ft, a tenth of the size asked for, on whole device pixels */
+  /* An em is 10 glyph pixels of --ft, snapped to whole device pixels */
   --ft: round(calc(var(--u) * 1.3), var(--dp, 1px));
-  font: calc(var(--ft) * 10) / 1.4 'Bracken Cut', monospace;
+  font:
+    calc(var(--ft) * 10) / 1.4 'Bracken Cut',
+    monospace;
   -webkit-font-smoothing: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   /*
-   * The HUD's one system: every button, panel slot, chip and the pace a plate the world shows
-   * through, a bevel and a dark rim, its picture beside or over a word in the ink outline;
-   * one spacing unit, every edge on it and on the safe area
+   * Shared HUD system: buttons, panel slots, chips and the pace chip are translucent plates with
+   * a bevel and dark rim. One spacing unit sets every edge, offset by the safe area
    */
   --e: 16px;
   --g: 8px;
@@ -41,23 +42,24 @@ body {
   --rim: rgb(0 0 0 / 0.6);
   --bevel: inset 0 2px 0 rgb(255 255 255 / 0.16), inset 0 -2px 0 rgb(0 0 0 / 0.22);
   --pressed: inset 0 2px 0 rgb(0 0 0 / 0.3), inset 0 -2px 0 rgb(255 255 255 / 0.12);
-  --ink: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000) drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
+  --ink: drop-shadow(var(--u) 0 0 #000) drop-shadow(calc(var(--u) * -1) 0 0 #000) drop-shadow(0 var(--u) 0 #000)
+    drop-shadow(0 calc(var(--u) * -1) 0 #000) drop-shadow(0 calc(var(--u) * 2) 0 #0008);
   --ink-1: drop-shadow(1px 0 0 #000) drop-shadow(-1px 0 0 #000) drop-shadow(0 1px 0 #000) drop-shadow(0 -1px 0 #000);
 }
-/* At a desk the unit is the HUD's cell */
+/* On desktop the spacing unit follows the HUD cell */
 body:not(.touch) {
   --e: calc(var(--u) * 16);
   --g: calc(var(--u) * 8);
   --chip: calc(var(--u) * 24);
 }
-/* No double-tap zoom, pinch or page scroll anywhere: every touch belongs to the game */
+/* No double-tap zoom, pinch or page scroll: every touch belongs to the game */
 html,
 body,
 body.touch * {
   touch-action: none;
   overscroll-behavior: none;
 }
-/* Except the book, which scrolls on a short screen */
+/* The book still scrolls on short screens */
 body.touch #book,
 body.touch #book * {
   touch-action: pan-y;
@@ -72,11 +74,12 @@ canvas {
   margin: 0;
   pointer-events: none;
 }
-/* A black outline a glyph pixel wide round text and icons alike, and a shadow under it, so they read on sky, snow, sand and water */
+/* One-glyph-pixel black outline plus a drop shadow keeps text and icons readable on any background */
 .ink {
   --o: var(--ft);
   color: #fff;
-  filter: drop-shadow(var(--o) 0 0 #000) drop-shadow(calc(var(--o) * -1) 0 0 #000) drop-shadow(0 var(--o) 0 #000) drop-shadow(0 calc(var(--o) * -1) 0 #000) drop-shadow(0 calc(var(--o) * 2) 0 #0008);
+  filter: drop-shadow(var(--o) 0 0 #000) drop-shadow(calc(var(--o) * -1) 0 0 #000) drop-shadow(0 var(--o) 0 #000)
+    drop-shadow(0 calc(var(--o) * -1) 0 #000) drop-shadow(0 calc(var(--o) * 2) 0 #0008);
 }
 #hotbar {
   --o: var(--u);
@@ -116,11 +119,13 @@ i[data-i] svg {
 #readout {
   top: calc(var(--et) + var(--chip) + var(--g));
   left: var(--el);
-  font: 12px/1.4 ui-monospace, monospace;
+  font:
+    12px/1.4 ui-monospace,
+    monospace;
   text-shadow: 0 1px 2px #000a;
   opacity: 0.75;
 }
-/* Flight's pace, a chip as wide as the corner's under them: a step for each, those up to it lit, the chosen standing tall */
+/* Flight pace chip spanning the corner: one step per pace, lit up to the current one */
 #pace {
   --step: calc(var(--u) * 7);
   grid-column: 1 / -1;
@@ -133,11 +138,14 @@ i[data-i] svg {
 #pace[hidden] {
   display: none;
 }
+/* On touch the pace chip stacks its value under the track to fit under the two corner chips, clear of the hotbar */
 body.touch #pace {
-  /* A thumb's reach: wider steps on a chip's height */
-  --step: 11px;
-  gap: 8px;
-  padding: 0 12px;
+  --step: 7px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 4px;
+  padding: 0 5px;
   pointer-events: auto;
 }
 #pace .key {
@@ -174,12 +182,21 @@ body.touch #pace {
 }
 body.touch #pace .value {
   min-width: 0;
+  margin: 0;
+  line-height: 1;
   --ft: round(1.5px, var(--dp, 1px));
   font-size: calc(var(--ft) * 10);
 }
-/* The readout stands under flight's pace */
+/* Push the readout below the pace chip */
 body:has(#pace:not([hidden])) #readout {
   top: calc(var(--et) + (var(--chip) + var(--g)) * 2);
+}
+/* On touch it stays in the corner's column, below the chips and pace, beside the hotbar and its label */
+body.touch #readout,
+body.touch:has(#pace) #readout {
+  top: calc(var(--et) + 48px + var(--chip) + var(--g) * 2);
+  max-width: calc(var(--side) - var(--el) - var(--g));
+  overflow-wrap: anywhere;
 }
 #crosshair {
   top: 50%;
@@ -192,7 +209,7 @@ body:has(#pace:not([hidden])) #readout {
     linear-gradient(#fffc, #fffc) center / 100% calc(var(--u) * 2) no-repeat;
   mix-blend-mode: difference;
 }
-/* Over the live world until play takes the pointer: in the middle, breathing, and gone at the first click */
+/* Pulsing prompt shown until play captures the pointer */
 #start {
   top: calc(50% + var(--u) * 28);
   left: 50%;
@@ -210,11 +227,11 @@ body:has(#pace:not([hidden])) #readout {
 #start.gone {
   animation: none;
 }
-/* While the book is open it stands alone over the world */
+/* Hide the HUD while the book is open */
 body:has(#book:not([hidden])) :is(#start, #hotbar, #label, #cue, #trail, #sky, #pace, #touch button) {
   visibility: hidden;
 }
-/* Close stands in the book's own header, so the corner's chips step aside */
+/* The book header has its own Close, so hide the corner chips */
 body:has(#book:not([hidden])) :is(#esc, #tab) {
   display: none;
 }
@@ -295,11 +312,28 @@ body:has(#book:not([hidden])) :is(#esc, #tab) {
 #trail li.head::before {
   display: none;
 }
+/* On touch first steps start below the corner chips and pace, on the side away from the cluster */
+body.touch #trail {
+  top: calc(var(--et) + 48px + var(--chip) + var(--g) * 2);
+  left: var(--el);
+  translate: none;
+  max-width: calc(50vw - var(--el) - var(--g));
+}
+body.touch #trail li {
+  white-space: normal;
+}
+body.touch:has(#touch.lefty) #trail {
+  left: auto;
+  right: var(--er);
+  justify-items: end;
+  max-width: calc(50vw - var(--er) - var(--g));
+  text-align: right;
+}
 #trail li i[data-i] {
   width: calc(var(--u) * 14);
   height: calc(var(--u) * 14);
 }
-/* The hour: the sun or the moon on an arc of dots */
+/* Time of day: the sun or moon on an arc of dots */
 #sky {
   top: var(--et);
   right: var(--er);
@@ -346,7 +380,22 @@ body:has(#book:not([hidden])) :is(#esc, #tab) {
   opacity: 1;
   transition: opacity 0.3s;
 }
-/* The block or brush in hand, named over the bar while it is in hand */
+/* On touch the toast and the start prompt sit just above the crosshair, below the hotbar's label */
+body.touch :is(#told, #start) {
+  top: auto;
+  bottom: calc(50% + 14px);
+}
+body.touch #told {
+  --ft: 2px;
+  font-size: calc(var(--ft) * 10);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+/* One message at a time: a toast hides the hint and first steps while it shows */
+body.touch:has(#told.shown) :is(#cue, #trail) {
+  opacity: 0;
+}
+/* Name of the block or brush in hand, above the hotbar */
 #label {
   bottom: calc(var(--bottom) + var(--u) * 90);
   left: 50%;
@@ -358,7 +407,7 @@ body:has(#book:not([hidden])) :is(#esc, #tab) {
   font-size: calc(var(--ft) * 10);
   white-space: nowrap;
 }
-/* With a brush: its name and what it would do there, and under them its strokes and the way back */
+/* Brush result line, with stroke and undo hints below */
 #label .result {
   color: var(--glow);
 }
@@ -366,12 +415,22 @@ body:has(#book:not([hidden])) :is(#esc, #tab) {
   --ft: round(max(1.2px, calc(var(--u) * 1.1)), var(--dp, 1px));
   font-size: calc(var(--ft) * 10);
 }
-/* By thumb the block's name under the hotbar, which stands on the top edge */
+/* On touch the hotbar sits at the top, so the label goes below it, wrapping within the bar's column */
 body.touch #label {
-  top: calc(var(--et) + 78px);
+  top: calc(var(--et) + var(--bar) + var(--g));
   bottom: auto;
+  /* Centred by margins rather than a translate, so it wraps at its own width rather than half the screen */
+  left: 0;
+  right: 0;
+  translate: none;
+  width: fit-content;
+  margin-inline: auto;
+  max-width: calc(100vw - 2 * var(--side));
+  white-space: normal;
+  text-align: center;
+  text-wrap: balance;
 }
-/* Unified architectural blocks dock: crisp pixel-bevel plate, Land/Studio switcher, and contextual glass tint bar */
+/* Block dock with the palette switcher and glass tint swatches */
 #hotbar {
   bottom: calc(var(--bottom) + var(--u) * 12);
   left: 50%;
@@ -393,7 +452,7 @@ body.touch #label {
   align-items: flex-end;
   gap: calc(var(--u) * 6);
 }
-/* While brushes are on, a numbered tile for each brush in place of the dock */
+/* Brush mode swaps the dock for numbered brush tiles */
 #hotbar.brushing .bar-head,
 #hotbar.brushing .dock,
 #hotbar:not(.brushing) .tile {
@@ -414,7 +473,9 @@ body.touch #label {
   padding: calc(var(--u) * 2);
   border: calc(var(--u) * 1.5) solid rgb(0 0 0 / 0.72);
   background: rgb(12 16 24 / 0.68);
-  box-shadow: var(--bevel), 0 calc(var(--u) * 2) calc(var(--u) * 6) rgb(0 0 0 / 0.38);
+  box-shadow:
+    var(--bevel),
+    0 calc(var(--u) * 2) calc(var(--u) * 6) rgb(0 0 0 / 0.38);
   backdrop-filter: blur(8px);
   pointer-events: auto;
 }
@@ -429,7 +490,9 @@ body.touch #label {
   font-size: calc(var(--ft) * 10);
   line-height: 1.1;
   cursor: pointer;
-  transition: background 0.14s, color 0.14s;
+  transition:
+    background 0.14s,
+    color 0.14s;
 }
 .pal:hover {
   color: #fff;
@@ -457,7 +520,9 @@ body.touch #label {
   padding: calc(var(--u) * 3) calc(var(--u) * 4.5);
   border: calc(var(--u) * 1.5) solid rgb(0 0 0 / 0.72);
   background: rgb(12 16 24 / 0.68);
-  box-shadow: var(--bevel), 0 calc(var(--u) * 2) calc(var(--u) * 6) rgb(0 0 0 / 0.38);
+  box-shadow:
+    var(--bevel),
+    0 calc(var(--u) * 2) calc(var(--u) * 6) rgb(0 0 0 / 0.38);
   backdrop-filter: blur(8px);
   pointer-events: auto;
 }
@@ -472,7 +537,9 @@ body.touch #label {
   background: var(--c, #fff);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.45);
   cursor: pointer;
-  transition: transform 0.12s, border-color 0.12s;
+  transition:
+    transform 0.12s,
+    border-color 0.12s;
 }
 .swatch.prism {
   background: conic-gradient(from 45deg, #e62638, #f2981a, #18c264, #1f6ff2, #a434f2, #e62638);
@@ -483,7 +550,9 @@ body.touch #label {
 .swatch.on {
   border-color: #fff;
   transform: scale(1.18);
-  box-shadow: 0 0 calc(var(--u) * 4) rgb(255 255 255 / 0.65), inset 0 1px 0 rgb(255 255 255 / 0.6);
+  box-shadow:
+    0 0 calc(var(--u) * 4) rgb(255 255 255 / 0.65),
+    inset 0 1px 0 rgb(255 255 255 / 0.6);
 }
 .dock {
   display: flex;
@@ -492,7 +561,9 @@ body.touch #label {
   padding: calc(var(--u) * 3.5);
   border: calc(var(--u) * 2) solid rgb(0 0 0 / 0.74);
   background: rgb(12 16 24 / 0.58);
-  box-shadow: var(--bevel), 0 calc(var(--u) * 4) calc(var(--u) * 12) rgb(0 0 0 / 0.42);
+  box-shadow:
+    var(--bevel),
+    0 calc(var(--u) * 4) calc(var(--u) * 12) rgb(0 0 0 / 0.42);
   backdrop-filter: blur(8px);
   pointer-events: auto;
 }
@@ -505,11 +576,16 @@ body.touch #label {
   padding: 0;
   border: calc(var(--u) * 1.5) solid rgb(255 255 255 / 0.1);
   background: rgb(6 10 16 / 0.44);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08), inset 0 -1px 0 rgb(0 0 0 / 0.42);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    inset 0 -1px 0 rgb(0 0 0 / 0.42);
   color: inherit;
   font: inherit;
   cursor: pointer;
-  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+  transition:
+    border-color 0.14s,
+    background 0.14s,
+    box-shadow 0.14s;
 }
 .dock .slot:hover {
   border-color: rgb(255 255 255 / 0.28);
@@ -518,7 +594,9 @@ body.touch #label {
 .dock .slot.chosen {
   border-color: var(--glow);
   background: rgb(255 226 122 / 0.15);
-  box-shadow: inset 0 0 calc(var(--u) * 7) rgb(255 226 122 / 0.24), 0 0 calc(var(--u) * 5) rgb(255 226 122 / 0.25);
+  box-shadow:
+    inset 0 0 calc(var(--u) * 7) rgb(255 226 122 / 0.24),
+    0 0 calc(var(--u) * 5) rgb(255 226 122 / 0.25);
 }
 .dock .slot.glowing .cube {
   filter: drop-shadow(0 0 calc(var(--u) * 4) #ff9a3c);
@@ -537,7 +615,11 @@ body.touch #label {
   right: calc(var(--u) * 2.5);
   bottom: calc(var(--u) * 1);
   color: rgb(255 255 255 / 0.62);
-  text-shadow: 1px 0 0 #000, -1px 0 0 #000, 0 1px 0 #000, 0 -1px 0 #000;
+  text-shadow:
+    1px 0 0 #000,
+    -1px 0 0 #000,
+    0 1px 0 #000,
+    0 -1px 0 #000;
   --ft: round(max(1px, calc(var(--u) * 0.85)), var(--dp, 1px));
   font-size: calc(var(--ft) * 10);
   line-height: 1;
@@ -575,15 +657,85 @@ body.touch #label {
     transition: none;
   }
 }
-/* By thumb the hotbar sits cleanly along the top edge, between the chips and the day */
+/*
+ * On touch the hotbar runs along the top edge between the corner chips and the sky: the palette
+ * switch and swatches over the dock. Cells narrow so nine of them always clear both sides
+ */
+body.touch {
+  /* Each side's clearance to the bar: the two corner chips sharing a wall, or the sky */
+  --side: calc(max(var(--el) + 96px - var(--wall), var(--er) + var(--u) * 100) + var(--g));
+  --cell: clamp(34px, round(down, calc((100vw - 2 * var(--side) - 4px + 6 * var(--wall)) / 9), var(--dp, 1px)), 44px);
+  --head: 34px;
+  /* Bar height for the label below it: head, gap and dock, or one row of brush tiles */
+  --bar: calc(var(--head) + 4px + 48px + 2 * var(--wall));
+}
+body.touch:has(#hotbar.brushing) {
+  --bar: 44px;
+}
 body.touch #hotbar {
   top: var(--et);
   bottom: auto;
   gap: 4px;
 }
+body.touch #hotbar.brushing {
+  gap: 0;
+}
 body.touch .pal-key,
 body.touch .slot-num {
   display: none;
+}
+body.touch .bar-head {
+  height: var(--head);
+}
+/* Leather plates, like the thumbs' buttons */
+body.touch :is(.palettes, .swatches, .dock) {
+  box-sizing: border-box;
+  border: var(--wall) solid var(--wall-ink);
+  background: var(--plate);
+  box-shadow: var(--bevel);
+  backdrop-filter: none;
+}
+body.touch .palettes {
+  height: var(--head);
+  padding: 2px;
+  gap: 0;
+}
+body.touch .pal {
+  height: 100%;
+  padding: 0 8px;
+  color: #e2cda6;
+  text-shadow: none;
+  font:
+    calc(var(--bt) * 10) / 1 'Bracken Cut',
+    monospace;
+  -webkit-font-smoothing: none;
+}
+body.touch .pal.on {
+  color: var(--glow);
+  background: #5b412c;
+  box-shadow: var(--pressed);
+}
+body.touch .swatches {
+  height: var(--head);
+  padding: 0 3px;
+  gap: 4px;
+}
+body.touch .swatch {
+  position: relative;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  border: var(--wall) solid var(--wall-ink);
+}
+body.touch .swatch.on {
+  border-color: var(--glow);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.6);
+}
+/* Each swatch takes taps across the gaps and the plate's full height */
+body.touch .swatch::before {
+  content: '';
+  position: absolute;
+  inset: -5px -4px;
 }
 body.touch .dock {
   gap: 0;
@@ -592,15 +744,24 @@ body.touch .dock {
 body.touch .dock .slot,
 body.touch .tile {
   box-sizing: border-box;
-  width: round(42px, var(--dp, 1px));
-  height: round(44px, var(--dp, 1px));
+  width: var(--cell);
+  height: 44px;
   padding: 4px;
 }
-body.touch .dock .slot .cube {
-  width: 28px;
-  height: 31.5px;
+/* Neighbouring cells share one wall, like the thumbs' cluster */
+body.touch .dock .slot + .slot,
+body.touch .tile + .tile {
+  margin-left: calc(var(--wall) * -1);
 }
-/* The settings and the book, chips on a shared edge in the top left, each its key or picture and its word */
+body.touch .dock .slot {
+  background: rgb(36 24 15 / 0.55);
+}
+body.touch .dock .slot .cube {
+  width: min(28px, 100%);
+  height: auto;
+  aspect-ratio: 28 / 31.5;
+}
+/* Settings and book chips in the top left, each with its key or icon and label */
 #corner {
   top: var(--et);
   left: var(--el);
@@ -625,7 +786,7 @@ body.touch .dock .slot .cube {
 #esc {
   margin-right: -2px;
 }
-/* The developer switch, on while the address or this browser keeps it */
+/* Developer toggle, persisted by URL flag or local storage */
 #dev {
   grid-column: 1 / -1;
   justify-self: start;
@@ -652,7 +813,7 @@ body.touch .dock .slot .cube {
 body.touch #esc {
   margin-right: calc(var(--wall) * -1);
 }
-/* By thumb the chips are their pictures */
+/* On touch the chips show only their icons */
 body.touch :is(#tab, #esc) {
   width: 48px;
   height: 48px;
@@ -662,9 +823,15 @@ body.touch :is(#tab, #esc) {
 body.touch :is(#tab, #esc) .word {
   display: none;
 }
-/* Flight's pace is wider than the two pictures: the chips stay side by side over it */
+/*
+ * Keep the chips side by side above the pace chip. The corner reaches at least the hotbar's bottom,
+ * so the stick, which keeps below it, also clears the hotbar; its empty part passes touches through
+ */
 body.touch #corner {
   grid-template-columns: auto 1fr;
+  align-content: start;
+  min-height: var(--bar);
+  pointer-events: none;
 }
 body.touch #tab {
   justify-self: start;
@@ -679,10 +846,8 @@ body.touch :is(#tab, #esc) i[data-i] {
   outline-offset: calc(var(--u) * 3);
 }
 /*
- * The book, a ledger: every page on one leather board under binder tabs, the page shown cut
- * from the board, each line a picture, a name, a dotted leader and how. One face, Bracken Cut;
- * one texel, --t, which every length is a whole number of; one keycap. The sheet's top stands
- * where the tallest page centres it, so a tab never moves the tabs.
+ * The book: pages on one leather board under binder tabs. Every length is a whole number of
+ * texels (--t). The sheet top is set by the tallest page so switching tabs never moves them
  */
 #book {
   --face: #3c2a1d;
@@ -701,10 +866,10 @@ body.touch :is(#tab, #esc) i[data-i] {
   --key-ink: #2a2018;
   --lit: #d4602a;
   --focus: #ffe27a;
-  /* The tallest page's sheet, its tabs and board, which the top centres */
+  /* Height of the tallest page with its tabs and board */
   --tallest: calc(var(--t) * 308);
   --sheet-top: max(round(up, var(--top), var(--t)) + var(--t) * 8, round(down, (100dvh - var(--tallest)) / 2, var(--t)));
-  /* Room under the sheet for the screen's foot: Click beside the book, and the credit */
+  /* Room under the sheet for the colophon and credit */
   --foot: max(round(up, var(--bottom), var(--t)), var(--t) * 12);
   --sheet-bottom: calc(var(--foot) + var(--t) * 12);
   inset: 0;
@@ -713,11 +878,14 @@ body.touch :is(#tab, #esc) i[data-i] {
   align-content: start;
   gap: calc(var(--t) * 12);
   overflow: hidden;
-  padding: var(--sheet-top) max(round(up, var(--right), var(--t)), var(--t) * 16) var(--sheet-bottom) max(round(up, var(--left), var(--t)), var(--t) * 16);
+  padding: var(--sheet-top) max(round(up, var(--right), var(--t)), var(--t) * 16) var(--sheet-bottom)
+    max(round(up, var(--left), var(--t)), var(--t) * 16);
   background: rgb(10 8 6 / 0.36);
   pointer-events: auto;
-  /* The face's em is 10 texels and its line 10: capitals 7 tall from the second row, the baseline on the eighth */
-  font: calc(var(--t) * 10) / calc(var(--t) * 10) 'Bracken Cut', monospace;
+  /* 10-texel em and line: capitals 7 tall from row 2, baseline on row 8 */
+  font:
+    calc(var(--t) * 10) / calc(var(--t) * 10) 'Bracken Cut',
+    monospace;
   -webkit-font-smoothing: none;
   color: var(--text);
 }
@@ -741,7 +909,7 @@ body.touch :is(#tab, #esc) i[data-i] {
   width: auto;
   height: auto;
 }
-/* An icon is its grid's cells in texels */
+/* Icons are sized in texels from their grid */
 #book i[data-i] svg {
   width: calc(var(--t) * var(--w));
   height: calc(var(--t) * var(--h));
@@ -753,7 +921,7 @@ body.touch :is(#tab, #esc) i[data-i] {
   width: min(calc(var(--t) * 608), 100%);
   max-height: calc(100dvh - var(--sheet-top) - var(--sheet-bottom));
 }
-/* Binder tabs on the board's top edge, 2 apart from 16 in; Close, its key and its word, at the end */
+/* Binder tabs along the board's top edge, with Close at the end */
 #book nav {
   display: flex;
   align-items: flex-end;
@@ -784,7 +952,7 @@ body.touch :is(#tab, #esc) i[data-i] {
 #book nav .tabs button:hover {
   color: var(--text);
 }
-/* The page shown is cut from the board: 3 taller, over the board's rim, in its face and lit edge */
+/* The active tab is 3 texels taller and merges into the board over its rim */
 #book nav .tabs button[aria-pressed='true'] {
   z-index: 1;
   height: calc(var(--t) * 21);
@@ -798,7 +966,7 @@ body.touch :is(#tab, #esc) i[data-i] {
     inset 0 var(--t) 0 var(--rim),
     inset 0 calc(var(--t) * 2) 0 var(--face-hi);
 }
-/* The moves not tried yet, counted once the first steps are done */
+/* Untried moves, counted once the first steps are done */
 #book nav .count {
   color: var(--gold);
 }
@@ -820,7 +988,7 @@ body.touch :is(#tab, #esc) i[data-i] {
 #book nav .shut .key {
   margin: 0;
 }
-/* The board: a slab, its top edge lit, a lip under it and a hard shadow, no blur */
+/* Slab with a lit top edge, a lip and a hard unblurred shadow */
 #book .board {
   position: relative;
   display: flex;
@@ -834,7 +1002,7 @@ body.touch :is(#tab, #esc) i[data-i] {
     inset 0 calc(var(--t) * 2) 0 var(--face-hi),
     0 calc(var(--t) * 4) 0 rgb(0 0 0 / 0.35);
 }
-/* The page under the tabs scrolls, the board never taller than the screen */
+/* Pages scroll so the board never exceeds the screen */
 #book :is(.ways, .rows) {
   min-height: 0;
   overflow-y: auto;
@@ -842,7 +1010,7 @@ body.touch :is(#tab, #esc) i[data-i] {
   scrollbar-width: thin;
   scrollbar-color: var(--face-hi) transparent;
 }
-/* The ways on two facing pages, a fold between them: what a first visit needs, then the rest */
+/* Controls on two facing pages with a fold between them */
 #book .ways {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -864,13 +1032,12 @@ body.touch :is(#tab, #esc) i[data-i] {
   width: calc(var(--t) * 2);
   background: linear-gradient(90deg, var(--lip) 50%, rgb(255 255 255 / 0.07) 50%);
 }
-/* Each group its heading, then its lines */
 #book .ways section {
   position: relative;
   display: grid;
   row-gap: calc(var(--t) * 6);
 }
-/* An etched line between groups, in the middle of the gap: a dark texel over a lit one */
+/* Etched divider centred in the gap: a dark texel over a lit one */
 #book .ways section + section::before,
 #book .rows .sub::before,
 #book .foot::before {
@@ -890,8 +1057,8 @@ body.touch :is(#tab, #esc) i[data-i] {
   row-gap: calc(var(--t) * 4);
 }
 /*
- * A line is a key tall: its picture, its name, a dotted leader on the baseline, then how. A name
- * too long for the line wraps 12 apart, and the leader and how stand on its last line.
+ * A key-tall line: icon, name, dotted leader on the baseline, then the input. Long names wrap
+ * 12 texels apart with the leader on the last line
  */
 #book .ways li {
   display: grid;
@@ -919,7 +1086,7 @@ body.touch :is(#tab, #esc) i[data-i] {
   white-space: nowrap;
   color: var(--muted);
 }
-/* A strut a key tall, so a how of words alone stands on the key's baseline too */
+/* Key-tall strut so text-only inputs share the key baseline */
 #book .ways li > span::before {
   content: '';
   display: inline-block;
@@ -944,8 +1111,8 @@ body.touch :is(#tab, #esc) i[data-i] {
   vertical-align: baseline;
 }
 /*
- * The keycap: 16 tall, a 12 face over a 3 lip in a 1 rim, the face's top row lit, its corners
- * cut; the text's baseline 10 down, on the line's. A mouse button is a mouse, the button lit.
+ * Keycap: 16 texels tall, a 12 face over a 3 lip inside a 1 rim, with a lit top row and cut
+ * corners. The baseline sits 10 down to match the line. Mouse buttons draw as a mouse
  */
 #book :is(.key, .press) {
   display: inline-block;
@@ -966,7 +1133,16 @@ body.touch :is(#tab, #esc) i[data-i] {
     inset 0 0 0 var(--t) var(--rim),
     inset 0 calc(var(--t) * -4) 0 var(--key-lip),
     inset 0 calc(var(--t) * 2) 0 var(--key-hi);
-  clip-path: polygon(var(--t) 0, calc(100% - var(--t)) 0, 100% var(--t), 100% calc(100% - var(--t)), calc(100% - var(--t)) 100%, var(--t) 100%, 0 calc(100% - var(--t)), 0 var(--t));
+  clip-path: polygon(
+    var(--t) 0,
+    calc(100% - var(--t)) 0,
+    100% var(--t),
+    100% calc(100% - var(--t)),
+    calc(100% - var(--t)) 100%,
+    var(--t) 100%,
+    0 calc(100% - var(--t)),
+    0 var(--t)
+  );
 }
 #book .press {
   text-transform: none;
@@ -974,14 +1150,14 @@ body.touch :is(#tab, #esc) i[data-i] {
 #book .key.glyph {
   padding: calc(var(--t) * 2) calc(var(--t) * 3) 0;
 }
-/* By thumb a key is the touch button's copy: its picture and its word */
+/* On touch a key mirrors its touch button: icon and label */
 #book .key.chip {
   display: inline-flex;
   gap: calc(var(--t) * 3);
   padding: calc(var(--t) * 2) calc(var(--t) * 4) 0 calc(var(--t) * 3);
   text-transform: none;
 }
-/* Pressed, the face drops 2 into the lip */
+/* Pressed keys drop 2 texels into the lip */
 #book .press:active:not(:disabled),
 #book .shut:active .key,
 body.touch #book .shut:active {
@@ -991,7 +1167,7 @@ body.touch #book .shut:active {
     inset 0 calc(var(--t) * -2) 0 var(--key-lip),
     inset 0 calc(var(--t) * 3) 0 var(--key-lip);
 }
-/* The settings: each line a picture, a name, a leader to its choices' blocks and the choice's name */
+/* Settings lines: icon, name, leader, choice blocks and the chosen value */
 #book .options {
   display: flex;
   flex-direction: column;
@@ -1003,7 +1179,7 @@ body.touch #book .shut:active {
   width: min(calc(var(--t) * 424), 100%);
   row-gap: calc(var(--t) * 4);
 }
-/* The rarer ones under their own heading, an etched line over it */
+/* Advanced settings under their own etched heading */
 #book .rows .sub {
   position: relative;
   margin: calc(var(--t) * 8) 0 calc(var(--t) * 2);
@@ -1019,7 +1195,7 @@ body.touch #book .shut:active {
 body:not(.touch) #book .line.thumb {
   display: none;
 }
-/* The line the foot tells of, a band as high as a line's choices; Quality's stacks rise out of it */
+/* Highlight band for the line the footer describes; Quality's stacks rise out of it */
 #book .line.current {
   background: linear-gradient(rgb(0 0 0 / 0.16) 0 0) bottom / 100% calc(var(--t) * 22) no-repeat;
 }
@@ -1054,7 +1230,7 @@ body:not(.touch) #book .line.thumb {
 #book .fixed .slot {
   cursor: default;
 }
-/* Each choice a block on a slot every line shares, the chosen lit over a gold bar, the rest ghosts */
+/* Choices share one slot grid; the chosen is lit over a gold bar and the rest are dimmed */
 #book .strip {
   display: grid;
   grid-template-columns: repeat(var(--slots), calc(var(--t) * 22));
@@ -1069,12 +1245,13 @@ body:not(.touch) #book .line.thumb {
   padding-bottom: calc(var(--t) * 4);
   line-height: 0;
 }
-/* A block in the book's ink, a cube texel round it, and its shadow two texels under */
+/* Cube icon outlined by one texel with a shadow two texels below */
 #book .slot canvas {
   width: calc(var(--c) * 32);
   height: auto;
   image-rendering: pixelated;
-  filter: drop-shadow(var(--c) 0 0 var(--rim)) drop-shadow(calc(var(--c) * -1) 0 0 var(--rim)) drop-shadow(0 var(--c) 0 var(--rim)) drop-shadow(0 calc(var(--c) * -1) 0 var(--rim)) drop-shadow(0 calc(var(--c) * 2) 0 rgb(0 0 0 / 0.45));
+  filter: drop-shadow(var(--c) 0 0 var(--rim)) drop-shadow(calc(var(--c) * -1) 0 0 var(--rim)) drop-shadow(0 var(--c) 0 var(--rim))
+    drop-shadow(0 calc(var(--c) * -1) 0 var(--rim)) drop-shadow(0 calc(var(--c) * 2) 0 rgb(0 0 0 / 0.45));
 }
 #book .slot[aria-checked='true'] .ghost,
 #book .slot[aria-checked='false'] .lit {
@@ -1095,14 +1272,14 @@ body:not(.touch) #book .line.thumb {
   height: calc(var(--t) * 2);
   background: var(--gold);
 }
-/* A press beside a line's choices, as Hints' Show again: a key that drops when pressed */
+/* Action key beside a line's choices, such as Hints' Show again */
 #book .strip .press {
   grid-column: 3 / -1;
   justify-self: start;
   margin: 0 0 calc(var(--t) * 3) calc(var(--t) * 4);
   padding-right: calc(var(--t) * 4);
 }
-/* Under every settings page what the line under the pointer does, a sentence, and the frames a second */
+/* Settings footer: the hovered line's description and the frame rate */
 #book .foot {
   position: relative;
   flex: none;
@@ -1130,7 +1307,7 @@ body:not(.touch) #book .line.thumb {
   outline: calc(var(--t) * 2) solid var(--focus);
   outline-offset: var(--t);
 }
-/* A cut key or tab shows the focus inside its rim; the page's own tab, focused on open, shows it already */
+/* Focus rings sit inside the rim; the active tab, focused on open, already shows it */
 #book .press:focus-visible {
   box-shadow:
     inset 0 0 0 var(--t) var(--focus),
@@ -1148,7 +1325,7 @@ body:not(.touch) #book .line.thumb {
     inset 0 var(--t) 0 var(--rim),
     inset 0 calc(var(--t) * 2) 0 var(--face-hi);
 }
-/* In the screen's foot, on the book's axis: Click beside the book, a dot, and what the game is made with */
+/* Colophon centred under the book */
 #book .colophon {
   position: absolute;
   left: 0;
@@ -1181,7 +1358,7 @@ body:not(.touch) #book .line.thumb {
 #book .credit img {
   margin-left: calc(var(--t) * 3);
 }
-/* By thumb at the end of How to play, under its last line */
+/* On touch the credit follows the last line of How to play */
 #book .ways > .credit {
   grid-column: 1 / -1;
   justify-self: center;
@@ -1193,7 +1370,7 @@ body:not(.touch) #book .line.thumb {
     animation: none;
   }
 }
-/* By thumb: one line a row beside the headings, tabs, Close and every choice 22 texels, 44 pixels, tall */
+/* Touch layout: one line per row, and tabs, Close and choices 22 texels (44 px) tall */
 body.touch #book {
   --sheet-top: max(round(up, var(--top), var(--t)), var(--t) * 8);
   --sheet-bottom: max(round(up, var(--bottom), var(--t)), var(--t) * 8);
@@ -1237,7 +1414,16 @@ body.touch #book nav .shut {
     inset 0 0 0 var(--t) var(--rim),
     inset 0 calc(var(--t) * -4) 0 var(--key-lip),
     inset 0 calc(var(--t) * 2) 0 var(--key-hi);
-  clip-path: polygon(var(--t) 0, calc(100% - var(--t)) 0, 100% var(--t), 100% calc(100% - var(--t)), calc(100% - var(--t)) 100%, var(--t) 100%, 0 calc(100% - var(--t)), 0 var(--t));
+  clip-path: polygon(
+    var(--t) 0,
+    calc(100% - var(--t)) 0,
+    100% var(--t),
+    100% calc(100% - var(--t)),
+    calc(100% - var(--t)) 100%,
+    var(--t) 100%,
+    0 calc(100% - var(--t)),
+    0 var(--t)
+  );
 }
 body.touch #book nav .shut > i[data-i] {
   margin-top: calc(var(--t) * -1);
@@ -1257,7 +1443,7 @@ body.touch #book .press {
 body.touch #book .press:active {
   padding-top: calc(var(--t) * 7);
 }
-/* What the game is made with and by whom: at the foot of the loading screen, and under the book */
+/* Credit line on the loading screen and under the book */
 .credit {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1292,9 +1478,8 @@ body:not(.touch) #book .thumb {
 }
 
 /*
- * Touch: a stick under the left thumb; under the right the cluster, Place, Dig and Jump the
- * biggest cells in the corner, over Place More, over Dig and Jump the air's pair while the body
- * has one; More's panel of the rarer verbs over the cluster
+ * Touch: a stick under the left thumb and the action cluster under the right. Place, Dig and Jump
+ * are the biggest cells, More sits over Place, and the air verbs sit over Dig and Jump when available
  */
 #touch {
   inset: 0;
@@ -1302,20 +1487,18 @@ body:not(.touch) #book .thumb {
   touch-action: none;
   --sr: var(--er);
   --sb: var(--eb);
-  /* The panel's slots, and the step between the cluster's columns */
+  /* Panel slot size and cluster column step */
   --tile: round(calc(66px * var(--s)), var(--dp, 1px));
   --step: calc(var(--big) - var(--wall));
   --over: calc(var(--sb) + var(--big) - var(--wall));
 }
 /*
- * By thumb every cell, the buttons, the panel's slots, the hotbar's and the chips, is the
- * Ledger's leather framed by one opaque wall on whole device pixels, which a neighbour overlaps
- * exactly, so two cells share one wall. A cell held, lit, hot or chosen stands over its
- * neighbours, its gold frame whole. The page's script sets --dp, one device pixel, as the
- * screen's density changes; --bt is the words' texel, on whole device pixels too
+ * Touch cells are leather framed by one opaque wall on whole device pixels; neighbours overlap so
+ * two cells share a wall, and a highlighted cell raises its z-index to keep its gold frame whole.
+ * Script keeps --dp at one device pixel; --bt is the text texel, also on whole device pixels
  */
 body.touch {
-  /* The buttons' size, as the settings say, and the cluster's cells, the strokes and Jump big, the row over them low */
+  /* Button scale from settings, big cluster cells and the lower row above them */
   --s: 1;
   --big: round(calc(80px * var(--s)), var(--dp, 1px));
   --low: round(calc(64px * var(--s)), var(--dp, 1px));
@@ -1336,7 +1519,7 @@ body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #t
   z-index: 1;
   border-color: var(--glow);
 }
-/* Left-handed: the buttons by the left thumb, mirrored */
+/* Left-handed layout mirrors the buttons */
 #touch.lefty {
   direction: rtl;
   --sr: var(--el);
@@ -1344,7 +1527,7 @@ body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #t
 #touch[hidden] {
   display: none;
 }
-/* The part of the screen clear of the island and the home bar, which the stick keeps to */
+/* Safe area for the stick, clear of the notch and home bar */
 #safe {
   position: absolute;
   inset: var(--top) var(--right) var(--bottom) var(--left);
@@ -1385,7 +1568,7 @@ body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #t
 #touch button[hidden] {
   display: none;
 }
-/* The plate, after the buttons' and the chips' resets */
+/* Shared plate, after the buttons' and chips' resets */
 :is(#touch button, #panel .slot, #tab, #esc, #pace) {
   box-sizing: border-box;
   border: 2px solid var(--rim);
@@ -1393,7 +1576,7 @@ body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #t
   box-shadow: var(--bevel);
   color: #fff;
 }
-/* The outline on what stands on a plate, not on the plate, whose shade it would darken */
+/* Outline the plate's content, not the plate, so its shade isn't darkened */
 :is(#tab, #esc, #pace) {
   filter: none;
 }
@@ -1403,7 +1586,7 @@ body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #t
 body.touch :is(#tab, #esc, #pace) > * {
   filter: var(--ink-1);
 }
-/* A button or a panel slot: its picture over its word */
+/* Icon above label */
 :is(#touch button, #panel .slot) {
   box-sizing: border-box;
   width: var(--tile);
@@ -1414,12 +1597,14 @@ body.touch :is(#tab, #esc, #pace) > * {
   justify-items: center;
 }
 :is(#touch button, #panel .slot) i[data-i] {
-  width: calc(28px * var(--s));
-  height: calc(28px * var(--s));
+  width: calc(28px * var(--s) * var(--fit, 1));
+  height: calc(28px * var(--s) * var(--fit, 1));
 }
 body.touch :is(#touch button, #panel .slot, #tab, #esc) {
   color: #f4ead7;
-  font: calc(var(--bt) * 10) / calc(var(--bt) * 10) 'Bracken Cut', monospace;
+  font:
+    calc(var(--bt) * 10) / calc(var(--bt) * 10) 'Bracken Cut',
+    monospace;
   -webkit-font-smoothing: none;
   gap: calc(var(--bt) * 3);
 }
@@ -1439,7 +1624,6 @@ body.touch #touch button.held {
   background: #5b412c;
   box-shadow: var(--pressed);
 }
-/* The cluster */
 #touch :is([data-b='jump'], [data-b='dig'], [data-b='place']) {
   width: var(--big);
   height: var(--big);
@@ -1463,12 +1647,29 @@ body.touch #touch button.held {
 #touch :is([data-b='place'], [data-b='more']) {
   inset-inline-end: calc(var(--sr) + var(--step) * 2);
 }
-/* The hint over the cluster, clear of the hotbar on the top edge */
+/*
+ * On touch the hint sits above the cluster on its side, clear of the top hotbar. It wraps within
+ * the outer half less 100px, which keeps it beside the centred label (at most about 170px wide)
+ */
 body.touch #cue {
   top: auto;
-  bottom: calc(var(--eb) + var(--big) + var(--low) + 10px);
+  bottom: calc(var(--eb) + var(--big) + var(--low) - var(--wall) + var(--g));
+  left: auto;
+  right: var(--er);
+  translate: none;
+  display: block;
+  max-width: calc(50vw - var(--er) - 100px);
+  white-space: normal;
+  text-align: right;
+  text-wrap: balance;
 }
-/* More's panel spreads its slots over the whole layer, each where the script sets it */
+body.touch:has(#touch.lefty) #cue {
+  right: auto;
+  left: var(--el);
+  max-width: calc(50vw - var(--el) - 100px);
+  text-align: left;
+}
+/* Script positions each of More's slots across the full layer */
 #panel {
   position: absolute;
   inset: 0;
@@ -1477,14 +1678,18 @@ body.touch #cue {
 #panel[hidden] {
   display: none;
 }
-/* While the panel is open it stands alone over the world */
+/* Hide the HUD while the panel is open */
 body:has(#panel:not([hidden])) :is(#corner, #sky, #cue, #told, #trail, #label, #hotbar, #crosshair) {
   visibility: hidden;
 }
 #panel .slot {
   position: absolute;
 }
-/* Not tried yet: a glowing pixel in the slot's corner */
+/* Script sets --tile and --fit on the panel when its slots shrink to fit a short screen */
+body.touch #panel .slot {
+  --bt: round(down, calc(1.5px * var(--s) * var(--fit, 1)), var(--dp, 1px));
+}
+/* Untried slots get a glowing corner pixel */
 #panel .slot.untried::after {
   content: '';
   position: absolute;
@@ -1495,7 +1700,7 @@ body:has(#panel:not([hidden])) :is(#corner, #sky, #cue, #told, #trail, #label, #
   background: var(--glow);
   box-shadow: 0 0 0 1px #000;
 }
-/* A slot that does nothing now, dim; its words say why */
+/* Unavailable slots dim; their label explains why */
 #panel .slot.off :is(i[data-i], span) {
   opacity: 0.35;
 }
@@ -1506,20 +1711,22 @@ body.touch #panel .slot.hot {
 body.touch #panel .slot.hot :is(span, i[data-i]) {
   color: #2a2018;
 }
-/* A number between a pair's halves, sunk into the leather */
+/* Value readout between a pair's halves, sunk into the leather */
 body.touch #panel .slot.value {
   background: rgb(36 24 15 / 0.9);
   box-shadow: none;
 }
 #panel b {
   position: absolute;
-  font: calc(var(--bt) * 10) / calc(var(--bt) * 10) 'Bracken Cut', monospace;
+  font:
+    calc(var(--bt) * 10) / calc(var(--bt) * 10) 'Bracken Cut',
+    monospace;
   -webkit-font-smoothing: none;
   color: #f4ead7;
   filter: var(--ink-1);
-  white-space: nowrap;
+  text-wrap: balance;
 }
-/* Bare, for a recording: nothing over the picture, the thumbs' cells unseen where they stand and still taking their thumbs; More and its panel gone */
+/* Bare mode for recordings hides the HUD; touch cells stay invisible but keep taking input */
 #hud.bare > :not(#touch, #turn),
 #hud.bare #touch :is(#stick, #panel, [data-b='more']) {
   display: none;
@@ -1527,12 +1734,11 @@ body.touch #panel .slot.value {
 #hud.bare #touch button {
   opacity: 0;
 }
-/* Above the thumbs' layer, which covers the screen to take the stick and the look */
+/* Above the full-screen touch layer that takes the stick and look input; only their controls take touches */
 body.touch :is(#hotbar, #corner) {
   z-index: 1;
-  pointer-events: auto;
 }
-/* Over everything, and taking every touch, so nothing under it acts until the phone turns */
+/* Rotate prompt blocks all input until the phone turns */
 #turn {
   inset: 0;
   z-index: 30;
@@ -1549,14 +1755,18 @@ body.touch :is(#hotbar, #corner) {
   }
 }
 
-/* The loading screen: Harbour light's cover, its words in Bracken Cut, a texel (--t) a glyph pixel */
+/* Loading cover; one texel (--t) per glyph pixel */
 body.loading #hud {
   visibility: hidden;
 }
 #loading {
-  --outline: 0 calc(var(--t) * -1) #293129, calc(var(--t) * -1) 0 #293129, var(--t) 0 #293129, calc(var(--t) * -1) var(--t) #293129, 0 var(--t) #293129, var(--t) var(--t) #293129;
+  --outline:
+    0 calc(var(--t) * -1) #293129, calc(var(--t) * -1) 0 #293129, var(--t) 0 #293129, calc(var(--t) * -1) var(--t) #293129,
+    0 var(--t) #293129, var(--t) var(--t) #293129;
   --mark: max(var(--dp, 1px), round(down, min(calc(var(--t) * 2), 18vh / 42, 86vw / 137), var(--dp, 1px)));
-  font: calc(var(--t) * 10) / calc(var(--t) * 10) 'Bracken Cut', monospace;
+  font:
+    calc(var(--t) * 10) / calc(var(--t) * 10) 'Bracken Cut',
+    monospace;
   -webkit-font-smoothing: none;
   color: #f1ebd6;
 }
@@ -1568,7 +1778,7 @@ body.loading #hud {
   text-shadow: var(--outline);
   filter: none;
 }
-/* On the cover's axis at its foot, one line as under the book, wrapping only on narrow screens */
+/* Centred at the foot of the cover, wrapping only on narrow screens */
 #loading > .credit {
   left: 0;
   right: 0;
@@ -1587,12 +1797,12 @@ body.loading #hud {
 #loading > .credit a:focus-visible {
   opacity: 1;
 }
-/* Inline on the words' line, whatever the cover does with its art's images */
+/* Keep logos inline regardless of the cover's image styles */
 #loading > .credit img {
   display: inline;
   margin-left: calc(var(--t) * 3);
 }
-/* The name over the island, the pixel wordmark sized on whole device pixels */
+/* Pixel wordmark below the notch, sized on whole device pixels */
 #loading > .name {
   position: absolute;
   top: calc(var(--t) * 10 + round(up, var(--top), var(--t)));
@@ -1608,7 +1818,7 @@ body.loading #hud {
   width: calc(var(--mark) * 137);
   height: calc(var(--mark) * 42);
 }
-/* Why the world loads again, at the top of a cover that comes back after a lost device, under the name */
+/* Reload reason after a lost device, under the wordmark */
 #loading > .again {
   top: calc(var(--t) * 16 + var(--mark) * 42 + round(up, var(--top), var(--t)));
   left: calc(var(--t) * 12 + round(up, var(--left), var(--t)));
@@ -1616,7 +1826,7 @@ body.loading #hud {
   text-align: center;
   white-space: normal;
 }
-/* A key on the stop screen: 22 t, its lip 3 t, pressed 2 t */
+/* Stop-screen key: 22 texels tall with a 3-texel lip, dropping 2 when pressed */
 #halt .press {
   appearance: none;
   position: relative;

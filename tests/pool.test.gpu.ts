@@ -27,7 +27,8 @@ async function tileFaces(shot: Shot, x: number, z: number) {
     for (let k = 0; k < fill; k++) {
       const n = (page * PAGE + k) * 4;
       const [fx, fz, shape, shade] = [words[n]! | 0, words[n + 1]! | 0, words[n + 2]!, words[n + 3]!];
-      if (((shade >>> REGION_AT) & 0xf) === 1 && fx >= x && fx < x + 8 && fz >= z && fz < z + 8) keys.push(`${fx} ${shade >>> HEIGHT_AT} ${fz} ${shape}`);
+      if (((shade >>> REGION_AT) & 0xf) === 1 && fx >= x && fx < x + 8 && fz >= z && fz < z + 8)
+        keys.push(`${fx} ${shade >>> HEIGHT_AT} ${fz} ${shape}`);
     }
   }
   return keys.sort();
@@ -49,7 +50,8 @@ it('lists a tile of more faces than a tile could take before whole, in one pool 
   let top = 0;
   for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) top = Math.max(top, scene.blocks.ground(x + i, z + j));
   // Stone in a three-dimensional checkerboard over the tile: every block alone, six faces each
-  for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) for (let y = top + 2; y < top + 18; y++) if ((i + j + y) % 2 === 0) scene.put(x + i, y, z + j, Kind.stone);
+  for (let i = 0; i < 8; i++)
+    for (let j = 0; j < 8; j++) for (let y = top + 2; y < top + 18; y++) if ((i + j + y) % 2 === 0) scene.put(x + i, y, z + j, Kind.stone);
   await shot.run(30);
   const faces = await tileFaces(shot, x, z);
   const { regions, pool, casters } = scene.faces.capacity;
@@ -91,7 +93,13 @@ it("keeps a tile's last list when the pool cannot hold its new one, reports the 
   expect(short.lost).toBeGreaterThan(0);
   // The tile wanted its new list again with each frame, and took it once the pool had room
   expect(after).not.toEqual(before);
-  const highest = (keys: string[]) => Math.max(...keys.map((key) => key.split(' ').map(Number)).filter(([fx, , fz]) => fx === bx && fz === bz).map(([, fy]) => fy!));
+  const highest = (keys: string[]) =>
+    Math.max(
+      ...keys
+        .map((key) => key.split(' ').map(Number))
+        .filter(([fx, , fz]) => fx === bx && fz === bz)
+        .map(([, fy]) => fy!),
+    );
   expect(highest(after)).toBeGreaterThan(highest(before));
   expect([listed.kept, listed.lost]).toEqual([0, 0]);
 }, 120_000);
@@ -113,7 +121,10 @@ it("opens every page of the rings' tiles in view, though one tile's chain holds 
   // A tile in view, and the chain of its pages
   const tile = Number((await opened())[0]!.split(' ')[0]);
   const tiles = await read(shot, clusters!, 0, clusters!.size);
-  const [fills, next] = [await read(shot, pages!, (1 + POOL_PAGES) * 4, POOL_PAGES * 4), await read(shot, pages!, (1 + 2 * POOL_PAGES) * 4, POOL_PAGES * 4)];
+  const [fills, next] = [
+    await read(shot, pages!, (1 + POOL_PAGES) * 4, POOL_PAGES * 4),
+    await read(shot, pages!, (1 + 2 * POOL_PAGES) * 4, POOL_PAGES * 4),
+  ];
   const WORDS = 16;
   const own: number[] = [];
   for (let page = tiles[tile * WORDS + 11]!, k = 0; k < tiles[tile * WORDS + 3]!; k++, page = next[page]!) own.push(page);
@@ -122,7 +133,8 @@ it("opens every page of the rings' tiles in view, though one tile's chain holds 
   const chain = [...ahead, ...own];
   for (const page of ahead) fills[page] = 0;
   chain.forEach((page, k) => (next[page] = chain[k + 1] ?? 0));
-  for (let other = 0; other < tiles.length / WORDS; other++) if (other !== tile) [tiles[other * WORDS + 3], tiles[other * WORDS + 7]] = [0, 0];
+  for (let other = 0; other < tiles.length / WORDS; other++)
+    if (other !== tile) [tiles[other * WORDS + 3], tiles[other * WORDS + 7]] = [0, 0];
   [tiles[tile * WORDS + 3], tiles[tile * WORDS + 11]] = [POOL_PAGES, chain[0]!];
   root.device.queue.writeBuffer(clusters!, 0, tiles);
   root.device.queue.writeBuffer(pages!, 0, new Int32Array([0]));

@@ -26,13 +26,34 @@ const VIEWS = [
   { name: 'fast', hour: 17.3, at: [3670, -2894] as [number, number], height: 74, yaw: 0.85, pitch: -0.15, fly: true },
   { name: 'fast-still', hour: 17.3, at: [3670, -2894] as [number, number], height: 74, yaw: 0.85, pitch: -0.15 },
   // The world's stands: a grown giant across a lake, and a shore of palms
-  { name: 'jungle-still', hour: 12, at: [2900, 3228] as [number, number], height: 58, yaw: Math.atan2(2900 - 2935, 3228 - 3188), pitch: 0.12 },
+  {
+    name: 'jungle-still',
+    hour: 12,
+    at: [2900, 3228] as [number, number],
+    height: 58,
+    yaw: Math.atan2(2900 - 2935, 3228 - 3188),
+    pitch: 0.12,
+  },
   { name: 'jungle-46', hour: 12, at: [2905, 3223] as [number, number], lift: 14, yaw: Math.atan2(2905 - 2935, 3223 - 3188), pitch: 0.05 },
-  { name: 'shore-still', hour: 12, at: [3440, 2640] as [number, number], height: 50, yaw: Math.atan2(3440 - 3420, 2640 - 2580), pitch: 0.05 },
+  {
+    name: 'shore-still',
+    hour: 12,
+    at: [3440, 2640] as [number, number],
+    height: 50,
+    yaw: Math.atan2(3440 - 3420, 2640 - 2580),
+    pitch: 0.05,
+  },
   // A wood's edge where oaks stand among firs, at eye height
   { name: 'edge-still', hour: 12, at: [3585, -2670] as [number, number], lift: 0, yaw: Math.atan2(3585 - 3526, -2670 + 2674), pitch: 0.05 },
   // Inside a wood of giants at eye height, towards the afternoon sun through its air
-  { name: 'wood-still', hour: 15.5, at: [3643, -2894] as [number, number], lift: 0, yaw: Math.atan2(-towards(15.5).x, -towards(15.5).z), pitch: 0.08 },
+  {
+    name: 'wood-still',
+    hour: 15.5,
+    at: [3643, -2894] as [number, number],
+    lift: 0,
+    yaw: Math.atan2(-towards(15.5).x, -towards(15.5).z),
+    pitch: 0.08,
+  },
 ];
 /** The height a flight holds, over the tallest crowns on its way. */
 const FLIGHT = 330;
@@ -76,21 +97,23 @@ function observeGc() {
       // Deliver the last sample's GC notification before reading the trace
       await setImmediate();
       entries.push(...observer.takeRecords());
-      return entries.filter((entry) => entry.startTime >= from && entry.startTime < until).map((entry) => {
-        const { kind, flags } = (entry as PerformanceEntry & { detail: { kind: number; flags: number } }).detail;
-        const end = entry.startTime + entry.duration;
-        const frame = frames.findIndex(({ began, completed }) => entry.startTime < completed && end > began);
-        const phase = frame < 0 ? null : entry.startTime >= frames[frame]!.recorded ? 'queue' : 'record';
-        return {
-          kind: GC_KIND[kind] ?? `unknown-${kind}`,
-          flags,
-          began: entry.startTime,
-          duration: entry.duration,
-          frame: frame < 0 ? null : frame,
-          sample: frame >= firstSample ? frame - firstSample : null,
-          phase,
-        };
-      });
+      return entries
+        .filter((entry) => entry.startTime >= from && entry.startTime < until)
+        .map((entry) => {
+          const { kind, flags } = (entry as PerformanceEntry & { detail: { kind: number; flags: number } }).detail;
+          const end = entry.startTime + entry.duration;
+          const frame = frames.findIndex(({ began, completed }) => entry.startTime < completed && end > began);
+          const phase = frame < 0 ? null : entry.startTime >= frames[frame]!.recorded ? 'queue' : 'record';
+          return {
+            kind: GC_KIND[kind] ?? `unknown-${kind}`,
+            flags,
+            began: entry.startTime,
+            duration: entry.duration,
+            frame: frame < 0 ? null : frame,
+            sample: frame >= firstSample ? frame - firstSample : null,
+            phase,
+          };
+        });
     },
   };
 }
@@ -120,15 +143,18 @@ it('records frame and queue-completion wall time', async () => {
   const label = process.env.LABEL ?? 'unlabelled';
   const ledger = new URL('../../shots/benchcost.txt', import.meta.url);
   const out = outputPath('benchcost.txt');
-  appendFileSync(out, [
-    '',
-    `${new Date().toISOString()} ${revision} ${label}`,
-    `Dawn on ${process.platform}/${process.arch}, ${info?.description || info?.device || 'adapter unreported'}`,
-    `Output ${shot.surface.width}x${shot.surface.height}, ${treeBench ? 'tree bench' : 'world'}, preset ${preset ?? 'default'}, omitted ${without?.join(',') || 'none'}`,
-    `Fixed 1/60 s step, 120 warmup frames after placement, ${SAMPLES} sampled frames`,
-    ...(pacedDawn ? ['Dawn callbacks paced on a 1 ms Node timer'] : []),
-    '',
-  ].join('\n'));
+  appendFileSync(
+    out,
+    [
+      '',
+      `${new Date().toISOString()} ${revision} ${label}`,
+      `Dawn on ${process.platform}/${process.arch}, ${info?.description || info?.device || 'adapter unreported'}`,
+      `Output ${shot.surface.width}x${shot.surface.height}, ${treeBench ? 'tree bench' : 'world'}, preset ${preset ?? 'default'}, omitted ${without?.join(',') || 'none'}`,
+      `Fixed 1/60 s step, 120 warmup frames after placement, ${SAMPLES} sampled frames`,
+      ...(pacedDawn ? ['Dawn callbacks paced on a 1 ms Node timer'] : []),
+      '',
+    ].join('\n'),
+  );
   const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
   for (const view of views) {
     await place(shot, { ...view, wait: 3 });
@@ -169,9 +195,10 @@ it('records frame and queue-completion wall time', async () => {
     appendFileSync(ledger, `${label} ${view.name}: ${record}, gpu ${queued} (${spread}, eye ${eye}${speed})\n`);
 
     const { width, height } = shot.scene.screen.regions.depth;
-    appendFileSync(out,
+    appendFileSync(
+      out,
       `${view.name}: draw ${width}x${height}, hour ${shot.scene.day.hour.toFixed(2)}, eye ${eye}, yaw ${player.yaw.toFixed(2)}, pitch ${player.pitch.toFixed(2)}${speed}\n` +
-      `  ${record}, queue-completion wall time ${queued} (${spread})\n`,
+        `  ${record}, queue-completion wall time ${queued} (${spread})\n`,
     );
     if (gc) {
       const frames = gc.frames.slice(firstSample);
@@ -185,19 +212,42 @@ it('records frame and queue-completion wall time', async () => {
       const longFrames = frames.flatMap(({ began, recorded, completed }, sample) => {
         if (completed - began <= LONG_FRAME) return [];
         const collections = events.filter((event) => event.sample === sample);
-        return [{
-          sample,
-          frame: firstSample + sample,
-          recordMs: recorded - began,
-          queueMs: completed - recorded,
-          frameMs: completed - began,
-          majorGc: collections.some((event) => event.kind === 'major'),
-          collections,
-        }];
+        return [
+          {
+            sample,
+            frame: firstSample + sample,
+            recordMs: recorded - began,
+            queueMs: completed - recorded,
+            frameMs: completed - began,
+            majorGc: collections.some((event) => event.kind === 'major'),
+            collections,
+          },
+        ];
       });
-      writeFileSync(outputPath(`bench-gc/${label}-${view.name}.json`), JSON.stringify({
-        revision, label, view: view.name, preset, force, firstSample, max, p99, longFrames, gcCounts, memory, pacedDawn, dawnPolls, events, frames,
-      }, null, 2));
+      writeFileSync(
+        outputPath(`bench-gc/${label}-${view.name}.json`),
+        JSON.stringify(
+          {
+            revision,
+            label,
+            view: view.name,
+            preset,
+            force,
+            firstSample,
+            max,
+            p99,
+            longFrames,
+            gcCounts,
+            memory,
+            pacedDawn,
+            dawnPolls,
+            events,
+            frames,
+          },
+          null,
+          2,
+        ),
+      );
       eventsFrom = until;
     }
     if ('fly' in view) {

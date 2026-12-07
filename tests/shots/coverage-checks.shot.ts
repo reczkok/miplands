@@ -71,7 +71,8 @@ async function smoke() {
   const shot = await stage(W, H, { ...QUALITY.medium, aim: false, seeded: true });
   const { scene, root } = shot;
   const { player, blocks, terrain, screen } = scene;
-  const groundAt = (x: number, z: number) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0));
+  const groundAt = (x: number, z: number) =>
+    blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0);
   const pin = (eye: readonly number[]) => player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]), eye[2]!);
   const half = Math.atan(Math.tan(FOV / 2) * (W / H));
   const lookAt = (target: readonly number[], aside: number) => {
@@ -179,7 +180,9 @@ function blurredChange(a: Uint8Array, b: Uint8Array, width: number, height: numb
   for (let y = 0; y + 8 <= height; y += 8) {
     for (let x = 0; x + 8 <= width; x += 8) {
       let delta = 0;
-      for (let yy = y; yy < y + 8; yy++) for (let xx = x; xx < x + 8; xx++) for (let c = 0; c < 3; c++) delta += a[(yy * width + xx) * 4 + c]! - b[(yy * width + xx) * 4 + c]!;
+      for (let yy = y; yy < y + 8; yy++)
+        for (let xx = x; xx < x + 8; xx++)
+          for (let c = 0; c < 3; c++) delta += a[(yy * width + xx) * 4 + c]! - b[(yy * width + xx) * 4 + c]!;
       delta = Math.abs(delta) / 192;
       if (delta > 4) count++;
       sum += delta;
@@ -219,7 +222,11 @@ function diffPicture(a: Uint8Array, b: Uint8Array) {
  */
 async function falls() {
   const [W, H] = [1280, 720];
-  const shot = await stage(W, H, process.env.PLAIN ? { upscale: 1, smooth: false, seeded: true } : { ...QUALITY.high, aim: false, seeded: true });
+  const shot = await stage(
+    W,
+    H,
+    process.env.PLAIN ? { upscale: 1, smooth: false, seeded: true } : { ...QUALITY.high, aim: false, seeded: true },
+  );
   const { scene, root } = shot;
   const { player, blocks, screen, fluid } = scene;
   scene.day.hour = 12;
@@ -258,8 +265,17 @@ async function falls() {
   else {
     blocks.place(cells, {
       after: () => {
-        for (const [px, pz, y] of [[x + 10, z + 4.5, f + 7], [x + 15, z + 7.5, f + 9], [x + 3, z + 11, undefined]] as const) {
-          const stream = fluid.stream(px, pz, { water: Number(process.env.WATER ?? 2), reach: Number(process.env.REACH ?? 0.5), seconds: 1e6, ...(y === undefined ? {} : { y }) });
+        for (const [px, pz, y] of [
+          [x + 10, z + 4.5, f + 7],
+          [x + 15, z + 7.5, f + 9],
+          [x + 3, z + 11, undefined],
+        ] as const) {
+          const stream = fluid.stream(px, pz, {
+            water: Number(process.env.WATER ?? 2),
+            reach: Number(process.env.REACH ?? 0.5),
+            seconds: 1e6,
+            ...(y === undefined ? {} : { y }),
+          });
           if (stream) poured.push(stream);
         }
       },
@@ -270,12 +286,23 @@ async function falls() {
     player.velocity.fill(0);
     player.position.splice(0, 3, x + 12, f + 20, z + 4);
     await shot.run(30);
-    if (n % 8 === 0) timeline.push({ n, poured: poured.map((pour) => pour.state), awake: fluid.awakeCount, pooled: fluid.pooled.awake, wet: blocks.wet(x + 10, f + 6, z + 4) });
+    if (n % 8 === 0)
+      timeline.push({
+        n,
+        poured: poured.map((pour) => pour.state),
+        awake: fluid.awakeCount,
+        pooled: fluid.pooled.awake,
+        wet: blocks.wet(x + 10, f + 6, z + 4),
+      });
   }
   const eye = [x + 12, f + 2.5, z + 0.2];
   const numbers: Record<string, unknown> = { floor: f, corner: [x, z] };
   const lit = root.unwrap(screen.textures.lit);
-  for (const [name, pitch, aside, back] of [['feet', -0.45, 0, 0], ['back', -0.22, 0.1, 3], ['above', -1.2, 0, 0]] as const) {
+  for (const [name, pitch, aside, back] of [
+    ['feet', -0.45, 0, 0],
+    ['back', -0.22, 0.1, 3],
+    ['above', -1.2, 0, 0],
+  ] as const) {
     const at = name === 'above' ? [x + 12, f + 18, z - 2] : [eye[0]!, eye[1]!, eye[2]! - back];
     for (let n = 0; n < 30; n++) {
       player.velocity.fill(0);
@@ -304,7 +331,15 @@ async function froxels() {
   root.device.createTexture = (descriptor) => {
     const texture = createTexture(descriptor);
     const size = descriptor.size as number[];
-    if (descriptor.dimension === '3d' && descriptor.format === 'rgba16float' && size[0] === 160 && size[1] === 90 && size[2] === 152 && (descriptor.usage & GPUTextureUsage.STORAGE_BINDING)) volume = texture;
+    if (
+      descriptor.dimension === '3d' &&
+      descriptor.format === 'rgba16float' &&
+      size[0] === 160 &&
+      size[1] === 90 &&
+      size[2] === 152 &&
+      descriptor.usage & GPUTextureUsage.STORAGE_BINDING
+    )
+      volume = texture;
     return texture;
   };
   const surface = offscreenSurface(root, { width: W, height: H, format: 'rgba8unorm' });
@@ -433,7 +468,7 @@ async function dither() {
       const mins = await halvesOf(root, root.unwrap(textures.probeMin!));
       let neither = 0;
       for (let i = 0; i < w * h; i++) {
-        if (mins[i * 4]! > 0 && mins[i * 4 + 1]! === 0 && mins[i * 4 + 2]! < mins[i * 4]!) {
+        if (mins[i * 4]! > 0 && mins[i * 4 + 1] === 0 && mins[i * 4 + 2]! < mins[i * 4]!) {
           times[i]!++;
           neither++;
         }
@@ -479,11 +514,21 @@ async function dither() {
   save(`dither-${TAG}-final`, W, H, final);
   save(`dither-${TAG}-hdr-crop`, 128, 96, crop(picture, w, best.x, best.y, 128, 96));
   save(`dither-${TAG}-marked-crop`, 128, 96, crop(marked, w, best.x, best.y, 128, 96));
-  const [fx, fy, fw, fh] = [Math.round((best.x * W) / w), Math.round((best.y * H) / h), Math.round((128 * W) / w), Math.round((96 * H) / h)];
+  const [fx, fy, fw, fh] = [
+    Math.round((best.x * W) / w),
+    Math.round((best.y * H) / h),
+    Math.round((128 * W) / w),
+    Math.round((96 * H) / h),
+  ];
   save(`dither-${TAG}-final-crop`, fw, fh, crop(final, W, fx, fy, fw, fh));
   note({
     region: [w, h],
-    running: { perFrame: running.perFrame, ever, persistent: persistent.length, persistentSky: persistent.filter((i) => depths[i] === 0).length },
+    running: {
+      perFrame: running.perFrame,
+      ever,
+      persistent: persistent.length,
+      persistentSky: persistent.filter((i) => depths[i] === 0).length,
+    },
     frozen: { perFrame: frozen.perFrame },
     window: best,
   });

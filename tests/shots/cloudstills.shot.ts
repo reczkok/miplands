@@ -30,7 +30,10 @@ it('shoots the clouds 1:1', async () => {
   try {
     shot.scene.freezeHour();
     for (const look of PLACES.filter(({ name }) => !only || only.includes(name))) {
-      for (const [hour, label] of [[GOLDEN, 'golden'], [NOON, 'noon']] as const) {
+      for (const [hour, label] of [
+        [GOLDEN, 'golden'],
+        [NOON, 'noon'],
+      ] as const) {
         await place(shot, { ...look, hour });
         await shot.run(30);
         savePng(`${out}/${look.name}-${label}`, 2560, 1440, await shot.pixels());

@@ -13,7 +13,10 @@ const lake: stiltsOf.Shore = {
   revision: () => 0,
   readings: () => 0,
 };
-const seeded = (seed = 7) => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const seeded =
+  (seed = 7) =>
+  () =>
+    (seed = (seed * 16807) % 2147483647) / 2147483647;
 const depth = (x: number, z: number) => LEVEL - lake.landAt(x, z)!;
 const projection = mat4.perspectiveReverseZ(Math.PI / 3, 1, 0.15, 40000);
 const viewFrom = (eye: number[], toward: number[], up = [0, 1, 0]) => mat4.multiply(projection, mat4.lookAt(eye, toward, up));
@@ -61,7 +64,7 @@ describe('the stilts', () => {
     let raised: { x: number; z: number } | undefined;
     const shore: stiltsOf.Shore = {
       ...lake,
-      landAt: (x, z) => raised && Math.hypot(x - raised.x, z - raised.z) <= 3 ? SEA + 1 : lake.landAt(x, z),
+      landAt: (x, z) => (raised && Math.hypot(x - raised.x, z - raised.z) <= 3 ? SEA + 1 : lake.landAt(x, z)),
     };
     const { Wader, update, runner, shown, stilts } = populated(eye, shore);
     const i = stilts.findIndex((_, n) => shown(n));
@@ -132,7 +135,7 @@ describe('the stilts', () => {
     expect(members()).toHaveLength(0);
 
     // The center misses the side of the view, but the spawn bounds still overlap it.
-    const edge = viewFrom(far, [far[0]! + 1, far[1]!, far[2]! + Math.tan(34 * Math.PI / 180)]);
+    const edge = viewFrom(far, [far[0]! + 1, far[1]!, far[2]! + Math.tan((34 * Math.PI) / 180)]);
     stilts.update(1 / 60, far, edge);
     expect(members()).toHaveLength(0);
 

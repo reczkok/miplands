@@ -9,57 +9,41 @@ import { type Cache } from './cache.ts';
 import { type Asked, ASK, NOT_ASKED } from './gen.ts';
 import { baseOf, BASE_SHIFT, COLUMNS, type Context, EDITED, fieldsOf, GENERATED, POND_SHIFT, SHUT } from './schema.ts';
 
-/** Tiles of derived columns the GPU keeps: 4 MiB. */
+/** 4096 tiles hold 4 MiB of column words */
 export const POOL = 4096;
-/** Tiles derived in a frame at most. */
 const DERIVES = 256;
-/** A tile's bricks up to the columns' ceiling. */
 const STACK = Math.ceil(CEILING / SIDE);
-/**
- * A tile to derive into `slot` of the pool, as version `version` of its edits: its opening's first
- * word in the cache or `SHUT`, the top of its highest brick with a rule, whether the slot was just
- * given to it, and its bricks' entries as a table holds them.
- */
-const DeriveJob = d.struct({ tile: d.vec2i, slot: d.u32, opening: d.u32, top: d.u32, fresh: d.u32, version: d.u32, bricks: d.arrayOf(d.vec2u, STACK) });
+/** opening is a cache offset or SHUT. fresh marks a slot newly assigned to this tile */
+const DeriveJob = d.struct({
+  tile: d.vec2i,
+  slot: d.u32,
+  opening: d.u32,
+  top: d.u32,
+  fresh: d.u32,
+  version: d.u32,
+  bricks: d.arrayOf(d.vec2u, STACK),
+});
 const JOB = fieldsOf(DeriveJob);
 const JOB_WORDS = d.sizeOf(DeriveJob) / 4;
-/** Columns of the land around a tile that shaping reads. */
+
+/** One neighbour on each side for slope shaping */
 const AROUND = SIDE + 2;
-/** The steps of `derive`'s loop over its region's columns, a thread's every `COLUMNS`th. */
 const REGION_STEPS = Math.ceil((AROUND * AROUND) / COLUMNS);
-/**
- * The generated columns a derive job asks for: its region's, then the five of each of the 36
- * groves' trunks round its tile, as `besideAt` places them, up to the generator's next multiple of 64.
- */
+/** Round the tile plus its border and five samples for each of 36 grove trunks to 64 lanes */
 const ASKED = 512;
-/** A generated cell and its neighbours: its column and still water, and their columns by x then z. */
 const Around = d.struct({ made: d.vec2u, beside: d.vec4u });
 
-/**
- * A tile's slot in the pool, which of its edits its columns there were derived from, and whether
- * no derive of it has gone to the GPU since the slot was given, so it may hold another tile's.
- */
+/** A fresh slot can still contain another tile's columns */
 interface Pooled {
   slot: number;
   edits: number;
   fresh: boolean;
 }
 
-/**
- * The pool of derived columns and the kernel that derives them. A touched tile's columns are
- * derived once a change, into a slot of the pool: the land's column generated and shaped as the
- * volume takes it, the tile's opening and its bricks' rules over it, and the top of the highest
- * cell left that is not a tree the land grew. A tile dropped from the pool is derived again when a
- * map needs it. The pool's slots are handed out round the clock, past those read this frame.
- */
+/** Each edited tile retains its derived columns until its edits change or the slot is reused */
 export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Context, cache: Cache, pooled: number) {
   const pool = root.createBuffer(d.arrayOf(d.u32, pooled * (COLUMNS * 2 + 1) + GENERATED * 2)).$usage('storage');
-  /**
-   * From here on the pool holds each derived column's run list, or 0 where it is its ground alone,
-   * then each slot's version, `SHUT` while its runs found no room, then the columns the generator's
-   * last pass gave, a packed column and its still water's top each, which every kernel bound to the
-   * pool reads.
-   */
+  /** Run-list handles follow the column words in the same buffer */
   const LISTS = pooled * COLUMNS;
   const VERSIONS = 2 * LISTS;
   const GENERATED_AT = VERSIONS + pooled;
@@ -67,24 +51,22 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
   const derived = pool.as('mutable');
   const deriving = jobs.as('readonly');
 
-  /** The `at`th column of the generator's last pass, as `generating` gave it. */
   const generated = (at: number) => {
     'use gpu';
     return d.vec2u(derived.$[GENERATED_AT + at * 2], derived.$[GENERATED_AT + at * 2 + 1]);
   };
-  /** Gives the generator's `at`th column, its packed column and its still water's top. */
   const generating = (at: number, made: d.v2u) => {
     'use gpu';
     derived.$[GENERATED_AT + at * 2] = made.x;
     derived.$[GENERATED_AT + at * 2 + 1] = made.y;
   };
-  /** The `n`th cell of a cell's neighbourhood: its neighbours by x then z, then the cell itself. */
+  /** The `n`th cell of a cell's neighbourhood: its neighbours by x then z, then the cell itself */
   const besideAt = (cell: d.v2i, n: number) => {
     'use gpu';
     const side = d.i32(n & 1) * 2 - 1;
     return cell + d.vec2i(std.select(0, side, n < 2), std.select(0, side, n === 2 || n === 3));
   };
-  /** `around` with the generated column and still water `found` at its `n`th cell, as `besideAt` places it. */
+  /** `around` with the generated column and still water `found` at its `n`th cell, as `besideAt` places it */
   const takenInto = (around: d.Infer<typeof Around>, n: number, found: d.v2u) => {
     'use gpu';
     const next = Around(around);
@@ -95,7 +77,7 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
     else next.made = d.vec2u(found);
     return next;
   };
-  /** A column at a cell as level 0's map shapes it, from its generated column and its neighbours' by x then z. */
+  /** A column at a cell as level 0's map shapes it, from its generated column and its neighbours' by x then z */
   const shapedFrom = (column: number, beside: d.v4u, cell: d.v2i) => {
     'use gpu';
     const around = d.vec4i(heightOf(beside.x), heightOf(beside.y), heightOf(beside.z), heightOf(beside.w));
@@ -104,26 +86,22 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
     return shapedColumn(column, around, drop, d.vec2f(cell) + 0.5, 1);
   };
 
-  /** A derive job's tile's least column, and whether level 0's base holds the land it reads from there. */
+  /** A derive job's tile's least column, and whether level 0's base holds the land it reads from there */
   const cornerOf = (job: number) => {
     'use gpu';
     return deriving.$[job].tile * SIDE;
   };
   const basedAt = (corner: d.v2i) => {
     'use gpu';
-    // Inside level 0's map the region and the groves' trunks two squares out read its base, shaped
+    // Level 0 supplies the shaped base if it contains the tile and the outermost grove trunks
     return inBase(corner - 24, SIDE + 48);
   };
-  /** The trunk of the `g`th of the 36 groves about the tile from `corner`, six by six. */
   const trunkNear = (corner: d.v2i, g: number) => {
     'use gpu';
     const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
-    return trunkOf((groves + d.vec2i(d.i32(g % 6), d.i32(std.intdiv(g, 6)))) * GROVE);
+    return trunkOf((groves + d.vec2i(g % 6, std.intdiv(g, 6))) * GROVE);
   };
-  /**
-   * The generated columns a derive job reads, unless level 0's base holds them: its region's, and
-   * where a brick's rule reads the trees, the trunks of its groves and their neighbours.
-   */
+  /** Ask the generator only for columns outside the usable base region */
   const asked: Asked = {
     jobs: DERIVES,
     per: ASKED,
@@ -140,10 +118,10 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
 
   const region = tgpu.workgroupVar(d.arrayOf(d.u32, AROUND * AROUND));
   const stills = tgpu.workgroupVar(d.arrayOf(d.u32, COLUMNS));
-  /** The groves within two squares of a tile's, six by six, each in its slot by its square modulo six. */
+
+  /** Six by six grove squares cover the tile and the trunks within two squares of its border */
   const trunks = tgpu.workgroupVar(d.arrayOf(d.vec2i, 36));
   const unders = tgpu.workgroupVar(d.arrayOf(d.u32, 36));
-  /** A grove's slot in `trunks` and `unders`, from its square. */
   const groveSlot = (square: d.v2i) => {
     'use gpu';
     const at = ((square % 6) + 6) % 6;
@@ -154,29 +132,33 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
     const slot = groveSlot(square);
     return recipes.treeAt(trunks.$[slot], unders.$[slot]);
   });
-  /** Set where a column of the tile being derived found no block for its runs. */
+  /** Shared refusal flag makes allocation failure apply to the whole tile */
   const refused = tgpu.workgroupVar(d.atomic(d.u32));
 
-  /**
-   * Walks a derived column down from its highest brick or its ground to the bottom, through its
-   * opening and its bricks' rules over the ground, and finds its runs: a brick of no rule is all
-   * air over the ground and over the opening and all ground under both, and is passed whole. Writes
-   * the runs into `block`, `count` of them from the lowest up, unless it is 0; returns how many
-   * there are, the highest's top and kind, and the lowest's bottom.
-   */
-  const walk = (job: number, local: d.v2u, cell: d.v2i, ground: number, surface: number, open: number, near: d.v4i, block: number, count: number) => {
+  // Walk down through bricks and their openings, skipping uniform intervals. Count runs or
+  // write them bottom-first into block. Return count, highest top and kind, and lowest bottom
+  const walk = (
+    job: number,
+    local: d.v2u,
+    cell: d.v2i,
+    ground: number,
+    surface: number,
+    open: number,
+    near: d.v4i,
+    block: number,
+    count: number,
+  ) => {
     'use gpu';
     let found = d.u32(0);
     let top = d.i32(0);
     let kind = d.u32(Kind.stone);
     let bottom = d.i32(0);
-    // The run being walked down through: its top, its top's kind and its lowest cell's kind so far
+    // Track each solid run's top and endpoint materials while descending
     let from = d.i32(-1);
     let fromKind = d.u32(0);
     let lowKind = d.u32(0);
     for (let y = std.max(ground, d.i32(deriving.$[job].top)) - 1; y >= -1; y--) {
-      // From `y` down to `low` the cells are all solid or all air, of `upper` kind at the top and
-      // `lower` at the bottom; under the bottom, air ends the last run
+      // The interval from low through y is entirely solid or entirely air
       let low = y;
       let solid = false;
       let upper = d.u32(0);
@@ -201,7 +183,6 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
           else if (tellsTrees(rule)) {
             for (let n = 0; n < 4; n++) {
               const grove = groveSlot(near.xy + d.vec2i(n & 1, n >> 1) * near.zw);
-              // A grove's tree that a world oak stands for grows nothing of its own
               if (!recipes.replaces(unders.$[grove])) was = grownFrom(was, cell, y, trunks.$[grove], unders.$[grove]);
             }
             const grown = recipeKindsAt(d.vec3i(cell.x, y, cell.y)).x;
@@ -232,16 +213,10 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       }
       y = low;
     }
-    return d.vec4i(d.i32(found), top, d.i32(kind), bottom);
+    return d.vec4i(found, top, kind, bottom);
   };
 
-  /**
-   * Derives a tile's columns into its slot of the pool, a workgroup to a tile and a thread to a
-   * column: the land generated and shaped around the tile and the trees of the 36 groves that
-   * reach it, then each column walked down from its highest brick or its ground, through its
-   * opening and its bricks' rules, to the first cell that is solid and not a tree the land grew.
-   * A column keeps its height and kind there, its ground as generated, and whether they differ.
-   */
+  /** One workgroup per tile and one lane per column */
   const derive = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
@@ -250,14 +225,13 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       'use gpu';
       const job = wid.x;
       const corner = cornerOf(job);
-      // Only a brick's rule reads the trees: a tile of no bricks passes every brick whole
+      // Only tiles with brick rules need to evaluate trees
       const grows = lid < 36 && deriving.$[job].top !== 0;
       const based = basedAt(corner);
       const groves = std.bitShiftRight(corner, d.vec2u(3)) - 2;
-      const square = groves + d.vec2i(d.i32(lid % 6), d.i32(std.intdiv(lid, 6)));
+      const square = groves + d.vec2i(lid % 6, std.intdiv(lid, 6));
       const trunk = trunkOf(square * GROVE);
-      // The region's columns, a thread's every `COLUMNS`th, then a grove's trunk and its neighbours,
-      // as the generator's pass gave them where the base does not hold them
+      // Use one call site for the tile neighbourhood and grove samples to limit shader inlining
       let around = Around();
       for (let step = d.u32(0); step < REGION_STEPS + 5; step++) {
         const i = lid + step * COLUMNS;
@@ -277,7 +251,6 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       if (grows) {
         const slot = groveSlot(square);
         trunks.$[slot] = d.vec2i(trunk);
-        // A grove's tree that gives way to a recipe's grows nothing
         let under = around.made.x;
         if (!based) under = shapedFrom(around.made.x, around.beside, trunk);
         if (recipes.clears(trunk)) under = under & ((d.u32(1) << TREE_SHIFT) - 1);
@@ -288,18 +261,19 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       const cell = corner + d.vec2i(local);
       const at = (local.y + 1) * AROUND + local.x + 1;
       let column = region.$[at];
-      if (!based) column = shapedFrom(column, d.vec4u(region.$[at - 1], region.$[at + 1], region.$[at - AROUND], region.$[at + AROUND]), cell);
+      if (!based)
+        column = shapedFrom(column, d.vec4u(region.$[at - 1], region.$[at + 1], region.$[at - AROUND], region.$[at + AROUND]), cell);
       const ground = heightOf(column);
       const surface = kindOf(column);
       const still = stills.$[lid];
-      const pond = std.select(d.u32(0), still - d.u32(ground), still > d.u32(ground) && still !== SEA);
-      const near = grovesNear(corner + d.vec2i(d.i32(local.x & 12), d.i32(local.y)));
+      const pond = std.select(0, still - d.u32(ground), still > d.u32(ground) && still !== SEA);
+      const near = grovesNear(corner + d.vec2i(local.x & 12, local.y));
       const opening = deriving.$[job].opening;
       let open = d.i32(CEILING);
       if (opening !== SHUT) open = d.i32(cache.openFrom(opening, local.x + SIDE * local.y));
       const slot = deriving.$[job].slot * COLUMNS + lid;
-      // The column is walked twice from one call, as phone compilers inline each call: first to
-      // count its runs, then, once the workgroup knows they all found room, to write them
+
+      // Use the same walk twice, first to size the list and then to write it. Separate call sites duplicate the shader
       let counted = d.vec4i();
       let block = d.u32(0);
       for (let pass = 0; pass < 2; pass++) {
@@ -323,13 +297,13 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       }
       const top = counted.y;
       const kind = d.u32(counted.z);
+
       // A column that is its ground alone, as generated and shaped, is unchanged; one that is a single
       // stretch from the bottom keeps no list, its word saying all of it
       const changed = !(counted.x === 1 && counted.w === 0 && top === ground && kind === surface);
-      // A tile whose runs do not all find room keeps what its slot held, or in a slot just given to
-      // it, which holds another tile's, takes its land as generated
+      // Publish only if every column found room. A fresh slot cannot reuse the previous tile's results
       const available = std.atomicLoad(refused.$) === 0;
-      if (lid === 0) derived.$[VERSIONS + deriving.$[job].slot] = std.select(d.u32(SHUT), deriving.$[job].version, available);
+      if (lid === 0) derived.$[VERSIONS + deriving.$[job].slot] = std.select(SHUT, deriving.$[job].version, available);
       if (!available) {
         store.give(block);
         if (deriving.$[job].fresh !== 0) {
@@ -339,7 +313,8 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
         }
         return;
       }
-      derived.$[slot] = std.select(d.u32(0), d.u32(EDITED), changed) | (pond << POND_SHIFT) | (d.u32(ground) << BASE_SHIFT) | (kind << KIND_SHIFT) | d.u32(top);
+      derived.$[slot] =
+        std.select(d.u32(0), EDITED, changed) | (pond << POND_SHIFT) | (d.u32(ground) << BASE_SHIFT) | (kind << KIND_SHIFT) | d.u32(top);
     }),
   });
 
@@ -362,19 +337,17 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
     return d.f32(bed);
   };
 
-  /** Each tile's slot, the tile in each slot, the frame each slot was last read in, and the slot to look at next for one to take. */
   const slots = new Map<number, Pooled>();
   const owners = Array.from({ length: pooled }, (): number | undefined => undefined);
   const read = new Int32Array(pooled).fill(-1);
   let hand = 0;
   let frame = 0;
-  /** The tiles to derive this frame, and the words of their jobs. */
   const queued: [key: number, tile: Tile | undefined, slot: number][] = [];
   const jobWords = new Uint32Array(DERIVES * JOB_WORDS);
   let count = 0;
   let total = 0;
 
-  /** Writes the derive job `n` for `tile` into `slot`, copying in its bricks; false if the cache is full. */
+  /** Returns false if this job's bricks do not fit in the cache */
   function enter(n: number, key: number, tile: Tile | undefined, slot: number) {
     const at = n * JOB_WORDS;
     const [bx, bz] = placeOf(key);
@@ -403,14 +376,13 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
     generating,
     asked,
 
-    /** Starts a frame's derives. */
     begin() {
       frame++;
       queued.length = 0;
       count = 0;
     },
 
-    /** A slot holding `tile`'s columns as they now are, deriving them into one first if needed: -1 when the frame has no slot or job left. */
+    /** A slot holding `tile`'s columns as they now are, deriving them into one first if needed: -1 when the frame has no slot or job left */
     slotOf(key: number, tile: Tile | undefined) {
       let entry = slots.get(key);
       const edits = tile?.edits ?? 0;
@@ -434,16 +406,14 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       return entry.slot;
     },
 
-    /** Writes the frame's jobs, copying in their bricks; false if the cache is full. */
     enter: () => queued.every(([key, tile, slot], n) => enter(n, key, tile, slot)),
 
-    /** Drops the frame's jobs, whose tiles derive again when next needed. */
+    /** Dropped tiles are derived again on demand */
     drop() {
       for (const [key] of queued) slots.get(key)!.edits = -1;
       queued.length = 0;
     },
 
-    /** Uploads the frame's jobs. */
     write() {
       count = queued.length;
       total += count;
@@ -451,13 +421,11 @@ export function create(root: TgpuRoot, { store, recipes, landAt, inBase }: Conte
       for (const [key] of queued) slots.get(key)!.fresh = false;
     },
 
-    /** Derives the tile at `key` again when next needed. */
     invalidate(key: number) {
       const entry = slots.get(key);
       if (entry) entry.edits = -1;
     },
 
-    /** The tiles derived this frame, and in all. */
     get count() {
       return count;
     },

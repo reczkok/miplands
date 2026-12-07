@@ -59,7 +59,8 @@ function routeOf() {
   const shown = (plan: { x0: number; z0: number; width: number; classes: Uint8Array }) => {
     const columns = new Set<string>();
     plan.classes.forEach((kind, n) => {
-      if (kind === padOf.Class.cut || kind === padOf.Class.fill) columns.add(`${plan.x0 + (n % plan.width)},${plan.z0 + Math.floor(n / plan.width)}`);
+      if (kind === padOf.Class.cut || kind === padOf.Class.fill)
+        columns.add(`${plan.x0 + (n % plan.width)},${plan.z0 + Math.floor(n / plan.width)}`);
     });
     return columns;
   };
@@ -136,7 +137,12 @@ it('grades oblique routes whose treads join face to face, each a jump at most fr
     const seen = new Set([`${ax},${az}`]);
     const queue: (readonly [number, number])[] = [[ax, az]];
     for (const [x, z] of queue) {
-      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+      for (const [dx, dz] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const) {
         const [nx, nz] = [x + dx, z + dz];
         if (!inside(nx, nz) || seen.has(`${nx},${nz}`) || Math.abs(topOf(nx, nz) - topOf(x, z)) > padOf.LEAP) continue;
         seen.add(`${nx},${nz}`);
@@ -198,7 +204,8 @@ it('levels the bed from the shore and from under the water, resized, as the pad 
 it('levels the floor under a deck and leaves the deck, and asks for ground at its underside', () => {
   const { blocks, brushes, look, down, laid } = routeOf();
   brushes.choose('level');
-  const deck = () => Array.from({ length: 9 * 9 * 2 }, (_, n) => blocks.get(96 + (n % 9), 60 + Math.floor(n / 81), 26 + (Math.floor(n / 9) % 9)));
+  const deck = () =>
+    Array.from({ length: 9 * 9 * 2 }, (_, n) => blocks.get(96 + (n % 9), 60 + Math.floor(n / 81), 26 + (Math.floor(n / 9) % 9)));
   const before = deck();
   // Looking up at the deck's underside from its floor: no level to take
   look([100.5, 40, 30.5], [100, 60, 30]);
@@ -282,7 +289,10 @@ it('sizes Level and Grade a stop at a time by wheel, trackpad and keys alike', (
     const fling = wheeled(Array.from({ length: 90 }, (_, n) => [n * 16, 80 * 0.96 ** n] as const));
     expect(fling.at(-1)).toBe(keyed(-1, 4).at(-1));
     // A reversal turns back a stop as soon as it moves a quarter step
-    const turned = wheeled([...Array.from({ length: 30 }, (_, n) => [n * 16, -4] as const), ...Array.from({ length: 10 }, (_, n) => [(30 + n) * 16, 4] as const)]);
+    const turned = wheeled([
+      ...Array.from({ length: 30 }, (_, n) => [n * 16, -4] as const),
+      ...Array.from({ length: 10 }, (_, n) => [(30 + n) * 16, 4] as const),
+    ]);
     expect(turned).toEqual([...up.slice(0, 3), up[1]]);
   }
 });

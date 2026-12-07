@@ -17,7 +17,10 @@ it('keeps the far land still at every factor', async () => {
   for (const name of ['vista', 'glide']) {
     let first = 0;
     for (const factor of [1, UPSCALE]) {
-      const { shot, step, mask } = await settled(VIEWS.find((view) => view.name === name)!, factor);
+      const { shot, step, mask } = await settled(
+        VIEWS.find((view) => view.name === name)!,
+        factor,
+      );
       const rest = await restOf(() => shot.pixels(), step, mask);
       shot.destroy();
       if (factor === 1) first = rest;

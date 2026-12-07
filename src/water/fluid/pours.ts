@@ -1,11 +1,9 @@
-import { d } from 'typegpu';
 import { SIDE, tileKey } from '../../world/bricks.ts';
 import { SKY } from '../pools.ts';
 import { POURS } from './schema.ts';
 import type { State } from './state.ts';
 import type { Tiles } from './tiles.ts';
 
-/** What a pour pours, where and for how long, as `pour` reads it. */
 export interface PourOptions {
   seconds: number;
   reach?: number;
@@ -17,7 +15,6 @@ export interface PourOptions {
 
 export type Grant = { kind: 'granted' } | { kind: 'blocked'; reason: 'window capacity' | 'queued' | 'bed pending' } | { kind: 'ended' };
 
-/** A pour the CPU keeps running for a while. */
 export interface Running {
   at: [number, number];
   reach: number;
@@ -29,30 +26,28 @@ export interface Running {
   ended?: () => unknown;
 }
 
-/** The least and the most tile, by x then z, of the columns a pour reaches. */
+/** Inclusive tile bounds in x, z order */
 export const spanOf = ({ at, reach }: Running) =>
-  [Math.ceil(at[0] - reach), Math.ceil(at[1] - reach), Math.floor(at[0] + reach), Math.floor(at[1] + reach)].map((column) => Math.floor(column / SIDE)) as [
-    number,
-    number,
-    number,
-    number,
-  ];
+  [Math.ceil(at[0] - reach), Math.ceil(at[1] - reach), Math.floor(at[0] + reach), Math.floor(at[1] + reach)].map((column) =>
+    Math.floor(column / SIDE),
+  ) as [number, number, number, number];
 
-/** Calls `each` with every tile a pour of water reaches. */
 export const sourcedTiles = (pour: Running, each: (bx: number, bz: number) => unknown) => {
   if (pour.water === 0) return;
   const [x0, z0, x1, z1] = spanOf(pour);
   for (let bz = z0; bz <= z1; bz++) for (let bx = x0; bx <= x1; bx++) each(bx, bz);
 };
 
-/** The pours running, and their share of the steps each frame sent to the GPU. */
 export function create(state: State, tiles: Tiles) {
   const { pours } = state;
   const { leases, live } = state.terrain.water;
   const { inWindow, claimFor, wake, lakeAt } = tiles;
   const running: Running[] = [];
   const pouring: Running[] = [];
-  const upload = { count: 0, items: Array.from({ length: POURS }, () => ({ at: d.vec2i(), reach: 0, water: 0, y: 0, top: 0 })) };
+  const upload = {
+    count: 0,
+    items: Array.from({ length: POURS }, () => ({ at: [0, 0] as [number, number], reach: 0, water: 0, y: 0, top: 0 })),
+  };
 
   const grantOf = (pour: Running): Grant => {
     if (pour.left <= 0) return { kind: 'ended' };
@@ -78,7 +73,6 @@ export function create(state: State, tiles: Tiles) {
     if (running.length >= POURS) return undefined;
     const { seconds, reach = 0.5, water = 0, y = SKY / 2, top = 0, ended } = options;
     const pour: Running = { at: [Math.floor(x), Math.floor(z)], reach, water, top, left: seconds, share: 1, y, ended };
-    // Whoever steps a column pours on it: the window's tiles take slots, the tiles past it wake
     const source = () => {
       sourcedTiles(pour, (bx, bz) => {
         claimFor(bx, bz);
@@ -144,8 +138,8 @@ export function create(state: State, tiles: Tiles) {
       for (let n = 0; n < POURS; n++) {
         const pour = pouring[n];
         const item = upload.items[n]!;
-        item.at.x = pour?.at[0] ?? 0;
-        item.at.y = pour?.at[1] ?? 0;
+        item.at[0] = pour?.at[0] ?? 0;
+        item.at[1] = pour?.at[1] ?? 0;
         item.reach = pour?.reach ?? 0;
         item.water = pour ? pour.water * pour.share : 0;
         item.y = pour?.y ?? 0;

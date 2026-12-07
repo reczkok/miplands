@@ -57,7 +57,16 @@ const FRAMES = process.env.FRAMES?.split('-').map(Number);
 let stillOf = '';
 
 type Shot = Awaited<ReturnType<typeof stage>>;
-type Sample = { record: number; queue: number; passes?: GpuCommand[]; own?: number[]; gpu?: number; began: number; ended: number; major: boolean };
+type Sample = {
+  record: number;
+  queue: number;
+  passes?: GpuCommand[];
+  own?: number[];
+  gpu?: number;
+  began: number;
+  ended: number;
+  major: boolean;
+};
 
 const sortedOf = (xs: number[]) => [...xs].sort((a, b) => a - b);
 const at = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * q) - 1))]!;
@@ -236,7 +245,10 @@ it('records the reconstruction benches at each world scale', async () => {
   const clouds = process.env.CLOUDS !== '0';
   const out = process.env.OUT ?? new URL('../../shots/generated/ledger/', import.meta.url).pathname;
   mkdirSync(out, { recursive: true });
-  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: new URL('../..', import.meta.url), encoding: 'utf8' }).trim();
+  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: new URL('../..', import.meta.url),
+    encoding: 'utf8',
+  }).trim();
   useDawnGlobals();
   const timer = passTimer();
   labelPasses();
@@ -253,7 +265,18 @@ it('records the reconstruction benches at each world scale', async () => {
   let reactive = 0;
   let sharpen = 0;
   let upscale: number | undefined;
-  const make = () => stage(2560, 1440, { ...QUALITY[preset], ...(upscale ? { upscale } : {}), share: 1, world: world / 100, reactive, sharpen, clouds, seeded: process.env.SEEDED === '1', frameTiming: (began, recorded, completed) => (timing = { record: recorded - began, queue: completed - recorded }) });
+  const make = () =>
+    stage(2560, 1440, {
+      ...QUALITY[preset],
+      ...(upscale ? { upscale } : {}),
+      share: 1,
+      world: world / 100,
+      reactive,
+      sharpen,
+      clouds,
+      seeded: process.env.SEEDED === '1',
+      frameTiming: (began, recorded, completed) => (timing = { record: recorded - began, queue: completed - recorded }),
+    });
 
   async function sample(shot: Shot, frames: number, move?: (n: number) => void, dt = 1 / 60) {
     // SHORT=1 runs a quarter of each bench's frames, to check the benches run
@@ -314,7 +337,21 @@ it('records the reconstruction benches at each world scale', async () => {
     const line = `${label} w${run} ${revision} ${preset}${clouds ? '' : ' no-clouds'} ${bench}: gpu ${fixed(at(s, 0.5))}/${fixed(at(s, 0.95))}/${fixed(at(s, 0.99))}/${fixed(s.at(-1)!)}, queue ${fixed(at(q, 0.5))}/${fixed(at(q, 0.95))}/${fixed(q.at(-1)!)}, record ${fixed(at(r, 0.5))}/${fixed(at(r, 0.95))} (median/p95/p99/max; ${samples.length} frames, ${samples.filter((x) => x.major).length} in a major GC${note})\n`;
     appendFileSync(`${out}/ledger.txt`, line);
     process.stderr.write(line);
-    writeFileSync(`${out}/${label}-w${run}-${preset}${clouds ? '' : '-noclouds'}-${bench}.json`, JSON.stringify({ label, revision, preset, clouds, bench, gpu, queue: samples.map((x) => x.queue), record: samples.map((x) => x.record), major: samples.map((x) => x.major), passes }));
+    writeFileSync(
+      `${out}/${label}-w${run}-${preset}${clouds ? '' : '-noclouds'}-${bench}.json`,
+      JSON.stringify({
+        label,
+        revision,
+        preset,
+        clouds,
+        bench,
+        gpu,
+        queue: samples.map((x) => x.queue),
+        record: samples.map((x) => x.record),
+        major: samples.map((x) => x.major),
+        passes,
+      }),
+    );
   }
 
   /** A straight flight at `path.speed`, `path.lift` over the land ahead. */
@@ -350,7 +387,15 @@ it('records the reconstruction benches at each world scale', async () => {
   async function dive(shot: Shot) {
     const { player } = shot.scene;
     const ground = (x: number, z: number) => shot.scene.terrain.heightAt(x, z) ?? 0;
-    const { at: [x0, z0], height, down, on, level, lift, seconds } = DIVE;
+    const {
+      at: [x0, z0],
+      height,
+      down,
+      on,
+      level,
+      lift,
+      seconds,
+    } = DIVE;
     const yaw = Math.PI;
     await place(shot, { name: 'dive', hour: 16.5, at: [x0, z0], lift: height, yaw, pitch: -1.1 });
     let [x, eye, z] = player.eye;
@@ -391,106 +436,130 @@ it('records the reconstruction benches at each world scale', async () => {
     await shot.run(120);
     return shot;
   };
-  for (const bench of benches) for (const w of worlds) {
-    run = w;
-    world = Number.parseFloat(w);
-    const tuned = w.split('@').slice(1);
-    reactive = Number(tuned.find((t) => t.startsWith('r'))?.slice(1) ?? 0);
-    sharpen = Number(tuned.find((t) => t.startsWith('s'))?.slice(1) ?? 0);
-    upscale = Number(tuned.find((t) => t.startsWith('u'))?.slice(1)) || undefined;
-    // FRESH=1 makes each run its own scene, so the scales' frames show the same moments
-    if (process.env.FRESH === '1') {
-      shot?.destroy();
-      shot = undefined;
-    }
-    shot?.scene.setWorld(world / 100);
-    benchNow = bench;
-    stillOf = `${out}/${label}-w${w}-${preset}${clouds ? '' : '-noclouds'}-${bench}`;
-    if (bench === 'spawn') {
-      const s = shot ?? (await fresh());
-      await place(s, { name: 'spawn', hour: 16.5, wait: 3 });
-      await s.run(60);
-      const held = await sample(s, HELD);
-      report(bench, held);
-      // PARTS=1 times the main pass again without each of its parts
-      if (process.env.PARTS === '1') {
-        const mainOf = (taken: Sample[]) => taken.reduce((sum, x) => sum + x.passes!.reduce((own, pass, n) => own + ((pass.label ?? '').endsWith(' main') ? x.own![n]! : 0), 0), 0) / taken.length;
-        const rows = [`${label} ${revision} ${preset}${clouds ? '' : ' no-clouds'} spawn main ${mainOf(held).toFixed(3)}; without`];
-        for (const part of s.scene.parts) {
-          s.scene.omitPart(part);
-          await s.run(30);
-          rows.push(`${part} ${mainOf(await sample(s, 90)).toFixed(3)}`);
-        }
-        s.scene.omitPart();
-        appendFileSync(`${out}/ledger.txt`, `${rows.join(', ')}\n`);
-        process.stderr.write(`${rows.join(', ')}\n`);
+  for (const bench of benches)
+    for (const w of worlds) {
+      run = w;
+      world = Number.parseFloat(w);
+      const tuned = w.split('@').slice(1);
+      reactive = Number(tuned.find((t) => t.startsWith('r'))?.slice(1) ?? 0);
+      sharpen = Number(tuned.find((t) => t.startsWith('s'))?.slice(1) ?? 0);
+      upscale = Number(tuned.find((t) => t.startsWith('u'))?.slice(1)) || undefined;
+      // FRESH=1 makes each run its own scene, so the scales' frames show the same moments
+      if (process.env.FRESH === '1') {
+        shot?.destroy();
+        shot = undefined;
       }
-    } else if (bench === 'cruise' || bench === 'top') {
-      const s = shot ?? (await fresh());
-      report(bench, await fly(s, bench === 'cruise' ? CRUISE : TOP));
-    } else if (bench === 'glide') {
-      const s = shot ?? (await fresh());
-      await place(s, VIEWS.find((view) => view.name === 'glide')!);
-      report(bench, await sample(s, GLIDE.seconds * 60, () => s.scene.player.turn(GLIDE.turn, 0)));
-    } else if (bench === 'grove') {
-      const s = shot ?? (await fresh());
-      await place(s, { name: 'grove', hour: 14, at: GROVE.at, lift: GROVE.lift, yaw: GROVE.yaw, pitch: GROVE.pitch });
-      const eye = [...s.scene.player.eye];
-      const [rx, rz] = [Math.cos(GROVE.yaw), -Math.sin(GROVE.yaw)];
-      report(bench, await sample(s, GROVE.seconds * 60, (n) => {
-        const t = (n / 60) * GROVE.speed;
-        pin(s, [eye[0]! + rx * t, eye[1]!, eye[2]! + rz * t]);
-        s.scene.player.face(GROVE.yaw, GROVE.pitch);
-      }));
-    } else if (bench === 'dive') {
-      report(bench, await dive(shot ?? (await fresh())));
-    } else if (bench === 'charge') {
-      const s = shot ?? (await fresh());
-      s.scene.freezeHour();
-      const [bx, , bz] = SPAWN.position.map(Math.floor) as [number, number, number];
-      const [fx, , fz] = facing(SPAWN.yaw, 0);
-      await place(s, { name: 'charge', hour: 16.5, at: [bx - fx! * CHARGE.away, bz - fz! * CHARGE.away], lift: CHARGE.lift, yaw: SPAWN.yaw, pitch: 0 });
-      const ground = landOf(s, bx, bz);
-      const eye = s.scene.player.eye;
-      const { before, after } = await charge(s, eye, [bx + 0.5, ground + 1, bz + 0.5], [bx + 0.5, ground + CHARGE.looks / 8, bz + 0.5], CHARGE.seconds);
-      const median = at(sortedOf(before.map((x) => x.gpu!)), 0.5);
-      report(bench, after, `, calm before ${median.toFixed(2)}`);
-      s.scene.freezeHour();
-    } else if (bench === 'lake') {
-      const s = await fresh();
-      await place(s, { name: 'lake', hour: 12, at: [TARN.at[0], TARN.at[1]], height: TARN.surface + 30, yaw: 0, pitch: -0.3 });
-      s.scene.freezeHour();
-      const { at: bank, out } = breachOf(s);
-      const y = landOf(s, bank[0], bank[1]);
-      const eye = [bank[0] + out[0] * 26 - out[1] * 18, TARN.surface + 14, bank[1] + out[1] * 26 + out[0] * 18];
-      await standAt(s, eye, [bank[0], TARN.surface, bank[1]]);
-      const before = await sample(s, BEFORE, () => pin(s, eye));
-      s.scene.blast([Math.floor(bank[0]) + 0.5, y, Math.floor(bank[1]) + 0.5], 8);
-      const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
-      report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
-      s.destroy();
-      shot = undefined;
-    } else if (bench === 'sea') {
-      const s = await fresh();
-      const [hx, , hz] = SPAWN.position;
-      const ahead = facing(SPAWN.yaw, 0);
-      const way = [ahead[0]!, ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!)) as [number, number];
-      await place(s, { name: 'sea', hour: 12, at: [hx, hz], height: 70, yaw: 0, pitch: -0.3 });
-      s.scene.freezeHour();
-      const groundAt = (along: number) => s.scene.blocks.ground(Math.floor(hx + way[0] * along), Math.floor(hz + way[1] * along));
-      let shore = 0;
-      while (shore < 200 && groundAt(shore) >= SEA) shore++;
-      const spot = [hx + way[0] * (shore + 8), hz + way[1] * (shore + 8)] as const;
-      const y = landOf(s, spot[0], spot[1]);
-      const eye = [spot[0] - way[0] * 24 - way[1] * 6, SEA + 12, spot[1] - way[1] * 24 + way[0] * 6];
-      await standAt(s, eye, [spot[0] + way[0] * 60, SEA, spot[1] + way[1] * 60]);
-      const before = await sample(s, BEFORE, () => pin(s, eye));
-      s.scene.blocks.stamp(blastsOf.crater([Math.floor(spot[0]) + 0.5, y, Math.floor(spot[1]) + 0.5], 48, 1, blastsOf.HEAVY));
-      const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
-      report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
-      s.destroy();
-      shot = undefined;
+      shot?.scene.setWorld(world / 100);
+      benchNow = bench;
+      stillOf = `${out}/${label}-w${w}-${preset}${clouds ? '' : '-noclouds'}-${bench}`;
+      if (bench === 'spawn') {
+        const s = shot ?? (await fresh());
+        await place(s, { name: 'spawn', hour: 16.5, wait: 3 });
+        await s.run(60);
+        const held = await sample(s, HELD);
+        report(bench, held);
+        // PARTS=1 times the main pass again without each of its parts
+        if (process.env.PARTS === '1') {
+          const mainOf = (taken: Sample[]) =>
+            taken.reduce(
+              (sum, x) => sum + x.passes!.reduce((own, pass, n) => own + ((pass.label ?? '').endsWith(' main') ? x.own![n]! : 0), 0),
+              0,
+            ) / taken.length;
+          const rows = [`${label} ${revision} ${preset}${clouds ? '' : ' no-clouds'} spawn main ${mainOf(held).toFixed(3)}; without`];
+          for (const part of s.scene.parts) {
+            s.scene.omitPart(part);
+            await s.run(30);
+            rows.push(`${part} ${mainOf(await sample(s, 90)).toFixed(3)}`);
+          }
+          s.scene.omitPart();
+          appendFileSync(`${out}/ledger.txt`, `${rows.join(', ')}\n`);
+          process.stderr.write(`${rows.join(', ')}\n`);
+        }
+      } else if (bench === 'cruise' || bench === 'top') {
+        const s = shot ?? (await fresh());
+        report(bench, await fly(s, bench === 'cruise' ? CRUISE : TOP));
+      } else if (bench === 'glide') {
+        const s = shot ?? (await fresh());
+        await place(
+          s,
+          VIEWS.find((view) => view.name === 'glide')!,
+        );
+        report(bench, await sample(s, GLIDE.seconds * 60, () => s.scene.player.turn(GLIDE.turn, 0)));
+      } else if (bench === 'grove') {
+        const s = shot ?? (await fresh());
+        await place(s, { name: 'grove', hour: 14, at: GROVE.at, lift: GROVE.lift, yaw: GROVE.yaw, pitch: GROVE.pitch });
+        const eye = [...s.scene.player.eye];
+        const [rx, rz] = [Math.cos(GROVE.yaw), -Math.sin(GROVE.yaw)];
+        report(
+          bench,
+          await sample(s, GROVE.seconds * 60, (n) => {
+            const t = (n / 60) * GROVE.speed;
+            pin(s, [eye[0]! + rx * t, eye[1]!, eye[2]! + rz * t]);
+            s.scene.player.face(GROVE.yaw, GROVE.pitch);
+          }),
+        );
+      } else if (bench === 'dive') {
+        report(bench, await dive(shot ?? (await fresh())));
+      } else if (bench === 'charge') {
+        const s = shot ?? (await fresh());
+        s.scene.freezeHour();
+        const [bx, , bz] = SPAWN.position.map(Math.floor) as [number, number, number];
+        const [fx, , fz] = facing(SPAWN.yaw, 0);
+        await place(s, {
+          name: 'charge',
+          hour: 16.5,
+          at: [bx - fx! * CHARGE.away, bz - fz! * CHARGE.away],
+          lift: CHARGE.lift,
+          yaw: SPAWN.yaw,
+          pitch: 0,
+        });
+        const ground = landOf(s, bx, bz);
+        const eye = s.scene.player.eye;
+        const { before, after } = await charge(
+          s,
+          eye,
+          [bx + 0.5, ground + 1, bz + 0.5],
+          [bx + 0.5, ground + CHARGE.looks / 8, bz + 0.5],
+          CHARGE.seconds,
+        );
+        const median = at(sortedOf(before.map((x) => x.gpu!)), 0.5);
+        report(bench, after, `, calm before ${median.toFixed(2)}`);
+        s.scene.freezeHour();
+      } else if (bench === 'lake') {
+        const s = await fresh();
+        await place(s, { name: 'lake', hour: 12, at: [TARN.at[0], TARN.at[1]], height: TARN.surface + 30, yaw: 0, pitch: -0.3 });
+        s.scene.freezeHour();
+        const { at: bank, out } = breachOf(s);
+        const y = landOf(s, bank[0], bank[1]);
+        const eye = [bank[0] + out[0] * 26 - out[1] * 18, TARN.surface + 14, bank[1] + out[1] * 26 + out[0] * 18];
+        await standAt(s, eye, [bank[0], TARN.surface, bank[1]]);
+        const before = await sample(s, BEFORE, () => pin(s, eye));
+        s.scene.blast([Math.floor(bank[0]) + 0.5, y, Math.floor(bank[1]) + 0.5], 8);
+        const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
+        report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
+        s.destroy();
+        shot = undefined;
+      } else if (bench === 'sea') {
+        const s = await fresh();
+        const [hx, , hz] = SPAWN.position;
+        const ahead = facing(SPAWN.yaw, 0);
+        const way = [ahead[0]!, ahead[2]!].map((v) => v / Math.hypot(ahead[0]!, ahead[2]!)) as [number, number];
+        await place(s, { name: 'sea', hour: 12, at: [hx, hz], height: 70, yaw: 0, pitch: -0.3 });
+        s.scene.freezeHour();
+        const groundAt = (along: number) => s.scene.blocks.ground(Math.floor(hx + way[0] * along), Math.floor(hz + way[1] * along));
+        let shore = 0;
+        while (shore < 200 && groundAt(shore) >= SEA) shore++;
+        const spot = [hx + way[0] * (shore + 8), hz + way[1] * (shore + 8)] as const;
+        const y = landOf(s, spot[0], spot[1]);
+        const eye = [spot[0] - way[0] * 24 - way[1] * 6, SEA + 12, spot[1] - way[1] * 24 + way[0] * 6];
+        await standAt(s, eye, [spot[0] + way[0] * 60, SEA, spot[1] + way[1] * 60]);
+        const before = await sample(s, BEFORE, () => pin(s, eye));
+        s.scene.blocks.stamp(blastsOf.crater([Math.floor(spot[0]) + 0.5, y, Math.floor(spot[1]) + 0.5], 48, 1, blastsOf.HEAVY));
+        const after = await sample(s, EVENT_SECONDS * 60, () => pin(s, eye));
+        report(bench, after, `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}`);
+        s.destroy();
+        shot = undefined;
+      }
     }
-  }
   shot?.destroy();
 }, 3_600_000);

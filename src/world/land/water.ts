@@ -25,14 +25,14 @@ export const openCellOf = (tile: d.v2i, n: number) => {
  * cell, 0 for a tile left dry.
  */
 export const SETTLED = 0x80000000;
-export const SETTLED_PLANE = 0x40000000;
+const SETTLED_PLANE = 0x40000000;
 const SETTLED_STEPS = 1024;
 /** How deep a tile's settled water must stand over a column's ground to wet it. */
 const SETTLED_DRY = 0.02;
 /** The still top of a tile's water settled at `level`, drawn as a plane or not. */
 export const settledTop = (level: number, plane: boolean) => {
   'use gpu';
-  return d.u32(SETTLED) | std.select(d.u32(0), d.u32(SETTLED_PLANE), plane) | d.u32(std.max(level, 0) * SETTLED_STEPS + 0.5);
+  return d.u32(SETTLED) | std.select(d.u32(0), SETTLED_PLANE, plane) | d.u32(std.max(level, 0) * SETTLED_STEPS + 0.5);
 };
 
 /**
@@ -64,7 +64,7 @@ export const waterWord = (kind: number, surface: number) => {
 export const stillWord = (top: number, ground: number) => {
   'use gpu';
   if (top === 0 || ((top & SETTLED) !== 0 && stillOf(top) < ground + SETTLED_DRY)) return d.u32(0);
-  return waterWord(std.select(d.u32(Water.pool), d.u32(Water.sea), top === SEA || (top & SETTLED_PLANE) !== 0), stillOf(top));
+  return waterWord(std.select(d.u32(Water.pool), Water.sea, top === SEA || (top & SETTLED_PLANE) !== 0), stillOf(top));
 };
 /** Whether a water word holds water. */
 export const wetOf = (word: number) => {

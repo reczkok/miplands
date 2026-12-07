@@ -1,4 +1,4 @@
-/** The HUD's pixel icons, each drawn on a 10 by 10 grid, `#` filled, and the book's mouse buttons on their own. */
+// In each bitmap, # fills a pixel and o highlights a pressed button
 const ICONS: Record<string, string> = {
   dig: `
 ..######..
@@ -429,7 +429,6 @@ const ICONS: Record<string, string> = {
 ..#.###...
 .#........
 #.........`,
-  // The book's mouse buttons, 7 by 9, the one pressed in `o`
   'mouse-l': `
 .oo###.
 ooo#..#
@@ -452,10 +451,6 @@ ooo####
 .#####.`,
 };
 
-/**
- * An icon as an SVG in `currentColor` on its own grid, `--w` and `--h` its cells, its pixels crisp
- * at any whole scale; an `o` cell is the part pressed, in `--lit`.
- */
 export function icon(name: string) {
   const rows = ICONS[name]!.trim().split('\n');
   let path = '';
@@ -471,7 +466,6 @@ export function icon(name: string) {
   return `<svg viewBox="0 0 ${w} ${h}" style="--w: ${w}; --h: ${h}" shape-rendering="crispEdges" aria-hidden="true"><path d="${path}" fill="currentColor"/>${pressed}</svg>`;
 }
 
-/** Draws every `<i data-i="name">` under `root` as its icon. */
 export function paint(root: ParentNode) {
   for (const element of root.querySelectorAll<HTMLElement>('i[data-i]')) element.innerHTML = icon(element.dataset.i!);
 }

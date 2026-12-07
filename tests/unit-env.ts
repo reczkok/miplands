@@ -4,4 +4,7 @@ const asked = new URLSearchParams(
 );
 Object.assign(globalThis, { location: { search: `?dev&${asked}` } });
 
-export {};
+// VITE_PHONE=1 runs the suite as a phone: a coarse pointer on a narrow screen, which is how `PHONE` detects one
+if (process.env.VITE_PHONE) {
+  Object.assign(globalThis, { matchMedia: () => ({ matches: true }), screen: { width: 390, height: 844 } });
+}

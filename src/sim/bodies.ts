@@ -9,23 +9,20 @@ const UP: V = [0, 1, 0];
 const ALONG_X: V = [1, 0, 0];
 const DOWN: V = [0, -1, 0.001];
 
-/** Terracotta over the body, against the teal shallows, its saddle and tail darker, the head pale bone, the legs and bill near black. */
 const CLAY: V = [0.4, 0.15, 0.07];
 const SADDLE: V = [0.1, 0.05, 0.03];
 const HEAD: V = [0.66, 0.6, 0.5];
 const SHANK: V = [0.04, 0.035, 0.03];
 
-/** A thigh's and a shin's length, a neck's two halves, and how thick a leg and a neck are up close. */
 const THIGH = 2;
 const SHIN = 2.05;
 const NECK = 1.25;
 const LEG = 0.11;
 const THROAT = 0.17;
-/** From this far a stilt's legs and neck thicken with distance, so it keeps its outline, by at most this much. */
+/** Thicken distant legs and necks so they remain visible */
 const THICKEN = 80;
 const THICKEST = 4;
 
-/** A ring on the water: how long it lasts and how fast it spreads, in cells a second. */
 const RING = { life: 2.4, spread: 1.1, most: 192 };
 
 function vector(out: V, x: number, y: number, z: number) {
@@ -44,10 +41,6 @@ const unit = (a: V, magnitude = length(a)) => {
 };
 const dot = (a: V, b: V) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
-/**
- * Creates the stilts' bodies: fifteen blocks for each, posed from what its stilt does, its legs
- * reaching from the hips to where its feet stand, and the rings its feet and bill leave on the water.
- */
 export function create(root: TgpuRoot, stilts: Stilts) {
   const box = meshes.box();
   const torus = meshes.torus({ radius: 0.5, tube: 0.035, ringSegments: 40, tubeSegments: 6 });
@@ -102,7 +95,6 @@ export function create(root: TgpuRoot, stilts: Stilts) {
     scale.set(id, x, y, z);
   }
 
-  /** A joint between bones of lengths `a` and `b`: a knee or the crook of a neck. */
   function joint(root: V, tip: V, a: number, b: number, bend: V, out: V) {
     add(tip, root, -1, jointAlong);
     const reach = length(jointAlong);
@@ -114,7 +106,6 @@ export function create(root: TgpuRoot, stilts: Stilts) {
     add(add(root, jointAlong, x, out), jointSide, h, out);
   }
 
-  /** Writes one block from `from` to `to`, `width` thick. */
   function bone(id: Part, from: V, to: V, width: number) {
     add(to, from, -1, boneMid);
     const reach = length(boneMid);
@@ -131,7 +122,6 @@ export function create(root: TgpuRoot, stilts: Stilts) {
     const thick = Math.min(THICKEST, Math.max(1, far / THICKEN));
     const { dip, alarm, fold } = stilt;
 
-    // The hips ride high over the bed, stretch up in alarm, sink as the head goes down and fold onto the water at night
     let hips = stilt.bed + HIP + alarm * 0.25 - dip * 0.45;
     hips += (stilt.water + 0.45 - hips) * fold;
     vector(middle, stilt.x, hips + 0.2, stilt.z);
@@ -143,7 +133,6 @@ export function create(root: TgpuRoot, stilts: Stilts) {
     quat.rotateZ(tilt, 0.5, spin);
     write(ids[2]!, add(add(middle, fwd, -0.85, point), UP, 0.22, point), spin, 0.5, 0.12, 0.24);
 
-    // The neck from the shoulders to the head: raised, raised high in alarm, down to the water, tucked back for the night
     const facing = stilt.heading + stilt.look * 0.6;
     vector(bill, Math.cos(facing), 0, Math.sin(facing));
     add(add(middle, fwd, 0.68, shoulders), UP, 0.18, shoulders);
@@ -163,7 +152,6 @@ export function create(root: TgpuRoot, stilts: Stilts) {
     write(ids[5]!, add(head, bill, 0.12, point), spin, 0.52 * broad, 0.3 * broad, 0.27 * broad);
     write(ids[6]!, add(head, bill, 0.62, point), spin, 0.62, 0.07 * thick, 0.07 * thick);
 
-    // Each leg from its hip to its foot, the knee bent back
     unit(add(fwd, UP, -0.25 - fold, bend));
     vector(bend, -bend[0], -bend[1], -bend[2]);
     for (let n = 0; n < FEET.length; n++) {
@@ -179,10 +167,8 @@ export function create(root: TgpuRoot, stilts: Stilts) {
 
   return {
     renderer: set.renderer(),
-    /** The rings on the water, blended over the water's surface. */
     rings: ringSet.renderer({ blend: 'translucent' }),
 
-    /** Starts a ring spreading on the water at a point. */
     ripple(x: number, y: number, z: number, size: number) {
       const ring = rings[nextRing]!;
       nextRing = (nextRing + 1) % RING.most;
@@ -191,7 +177,6 @@ export function create(root: TgpuRoot, stilts: Stilts) {
       ring.size = size;
     },
 
-    /** Poses each stilt and spreads the rings, the eye at `eye`. */
     update(dt: number, eye: readonly number[]) {
       for (let i = 0; i < count; i++) {
         const stilt = stilts.stilts[i]!;

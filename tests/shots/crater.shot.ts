@@ -19,7 +19,8 @@ it('lays a big crater as its cells', async () => {
     await shot.run(1);
   }
   const before = new Map<number, number>();
-  for (let dz = -REACH; dz <= REACH; dz++) for (let dx = -REACH; dx <= REACH; dx++) before.set(dz * 1000 + dx, scene.blocks.ground(x + dx, z + dz));
+  for (let dz = -REACH; dz <= REACH; dz++)
+    for (let dx = -REACH; dx <= REACH; dx++) before.set(dz * 1000 + dx, scene.blocks.ground(x + dx, z + dz));
   pin([x, ground + 45, z]);
   player.face(player.yaw, -Math.PI / 2 + 0.01);
   scene.use('big');

@@ -92,7 +92,8 @@ function tilesAbout(shot: Shot, count: number) {
   const tiles: [number, number][] = [];
   for (let r = 6; tiles.length < count; r++) {
     for (let tz = cz - r; tz <= cz + r; tz++) {
-      for (let tx = cx - r; tx <= cx + r; tx++) if (Math.max(Math.abs(tx - cx), Math.abs(tz - cz)) === r && tiles.length < count) tiles.push([tx, tz]);
+      for (let tx = cx - r; tx <= cx + r; tx++)
+        if (Math.max(Math.abs(tx - cx), Math.abs(tz - cz)) === r && tiles.length < count) tiles.push([tx, tz]);
     }
   }
   return tiles;
@@ -107,15 +108,27 @@ it('gives back the slots of tiles woken over still water, and wakes nothing in a
   for (let tz = pz - 5; tz <= pz + 5; tz++) for (let tx = px - 5; tx <= px + 5; tx++) scene.fluid.wake(tx, tz);
   await shot.run(120);
   const woken = scene.fluid.pooled;
-  expect([woken.woken - was.woken, woken.slept - was.slept, woken.released - was.released, woken.awake], 'tiles woken at rest sleep in two seconds and give every slot back').toEqual([121, 121, 121, 0]);
+  expect(
+    [woken.woken - was.woken, woken.slept - was.slept, woken.released - was.released, woken.awake],
+    'tiles woken at rest sleep in two seconds and give every slot back',
+  ).toEqual([121, 121, 121, 0]);
   const spot = [...scene.player.position];
-  for (const [dx, dz] of [[0, 0], [400, 0], [400, 400], [0, 400], [0, 0]] as const) {
+  for (const [dx, dz] of [
+    [0, 0],
+    [400, 0],
+    [400, 400],
+    [0, 400],
+    [0, 0],
+  ] as const) {
     scene.player.position.splice(0, 3, spot[0]! + dx, spot[1]!, spot[2]! + dz);
     await shot.run(180);
   }
   const flown = scene.fluid.pooled;
   expect(flown.claimed).toBeGreaterThan(woken.claimed);
-  expect([scene.terrain.water.leases.size, flown.woken - woken.woken, flown.awake], 'every still-water hand-off returns its slot and wakes nothing').toEqual([0, 0, 0]);
+  expect(
+    [scene.terrain.water.leases.size, flown.woken - woken.woken, flown.awake],
+    'every still-water hand-off returns its slot and wakes nothing',
+  ).toEqual([0, 0, 0]);
   shot.destroy();
 }, 300_000);
 
@@ -144,16 +157,31 @@ it('fills a crater past the window as the window fills it', async () => {
   // The sea runs back in within seconds, from the window as from the tiles past it: within a cell
   // of its level by 15 s and level with it by 30 s, the window's crater 0.07 over the far one at
   // 15 s, measured
-  for (const fill of [beside, away]) expect([Math.abs(fill[0]! - LEVEL) < 1, Math.abs(fill[1]! - LEVEL) < 0.05], `${fill} against the sea's ${LEVEL}`).toEqual([true, true]);
-  for (const [n, most] of [0.15, 0.05].entries()) expect(Math.abs(away[n]! - beside[n]!), `at ${[15, 30][n]} s, ${away[n]} away against ${beside[n]} beside`).toBeLessThan(most);
+  for (const fill of [beside, away])
+    expect([Math.abs(fill[0]! - LEVEL) < 1, Math.abs(fill[1]! - LEVEL) < 0.05], `${fill} against the sea's ${LEVEL}`).toEqual([true, true]);
+  for (const [n, most] of [0.15, 0.05].entries())
+    expect(Math.abs(away[n]! - beside[n]!), `at ${[15, 30][n]} s, ${away[n]} away against ${beside[n]} beside`).toBeLessThan(most);
 }, 600_000);
 
 /** A box of cells along a row: `from` to `to` steps along `d` from `origin`, three wide across it, `y0` up to `y1`. */
-function row(origin: readonly [number, number], d: readonly [number, number], from: number, to: number, y0: number, y1: number, kind: number, mode: number): Shape {
+function row(
+  origin: readonly [number, number],
+  d: readonly [number, number],
+  from: number,
+  to: number,
+  y0: number,
+  y1: number,
+  kind: number,
+  mode: number,
+): Shape {
   const [ax, az] = [origin[0] + d[0] * from, origin[1] + d[1] * from];
   const [bx, bz] = [origin[0] + d[0] * (to - 1), origin[1] + d[1] * (to - 1)];
   const min = [Math.min(ax, bx) - Math.abs(d[1]), y0, Math.min(az, bz) - Math.abs(d[0])] as [number, number, number];
-  const size = [Math.abs(bx - ax) + 1 + 2 * Math.abs(d[1]), y1 - y0, Math.abs(bz - az) + 1 + 2 * Math.abs(d[0])] as [number, number, number];
+  const size = [Math.abs(bx - ax) + 1 + 2 * Math.abs(d[1]), y1 - y0, Math.abs(bz - az) + 1 + 2 * Math.abs(d[0])] as [
+    number,
+    number,
+    number,
+  ];
   const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32)).fill(0xffffffff);
   return { min, size, kind, mode, bits };
 }
@@ -210,7 +238,9 @@ it('carries a breach along a trench through sleeping far tiles, and a wall acros
   expect(Math.min(...open.over), `each trench tile fills: ${open.over.map((w) => w.toFixed(2))}`).toBeGreaterThan(5);
   const walled = await trench(true);
   expect(walled.over[0], 'the tile before the wall fills').toBeGreaterThan(open.over[0]!);
-  expect(Math.max(...walled.over.slice(1).map(Math.abs)), `nothing crosses the wall: ${walled.over.map((w) => w.toFixed(3))}`).toBeLessThan(0.01);
+  expect(Math.max(...walled.over.slice(1).map(Math.abs)), `nothing crosses the wall: ${walled.over.map((w) => w.toFixed(3))}`).toBeLessThan(
+    0.01,
+  );
 }, 600_000);
 
 it('serves the waiting tiles nearest first, and a spring left behind while the list is full waits, owing nothing, then delivers its volume even after 30 seconds unserved', async () => {
@@ -246,9 +276,14 @@ it('serves the waiting tiles nearest first, and a spring left behind while the l
   let order: string[] = [];
   for (let n = 0; n < 600 && order.length < waiting.length; n++) {
     await shot.run(1);
-    order = scene.fluid.awakeSlots().map(([tx, tz]) => `${tx},${tz}`).filter((key) => keys.has(key));
+    order = scene.fluid
+      .awakeSlots()
+      .map(([tx, tz]) => `${tx},${tz}`)
+      .filter((key) => keys.has(key));
   }
-  expect(order, 'the queue serves nearest first').toEqual(waiting.map(([tx, tz]) => `${tx},${tz}`).sort((a, b) => Number(a.split(',')[0]) - Number(b.split(',')[0])));
+  expect(order, 'the queue serves nearest first').toEqual(
+    waiting.map(([tx, tz]) => `${tx},${tz}`).sort((a, b) => Number(a.split(',')[0]) - Number(b.split(',')[0])),
+  );
   await shot.run(60 * 60);
   expect(scene.fluid.pooled.awake, 'all sleep once the spring is done').toBe(0);
   const delivered = await ledger(shot, PLAIN, 200);
@@ -392,7 +427,10 @@ async function release(from: number) {
 it('holds the flows across the tiles the window leaves while they wait for their beds, and moves no water across them', async () => {
   // Poured past the edge the water runs into the window across the tiles past them; poured in the
   // window, out of it across the window's columns
-  for (const [from, flow] of [[12, 'past'], [-20, 'window']] as const) {
+  for (const [from, flow] of [
+    [12, 'past'],
+    [-20, 'window'],
+  ] as const) {
     const { dries, before, waits, stepped } = await release(from);
     expect(before[flow], `${flow}: the water runs towards the tiles left`).toBeGreaterThan(1);
     waits.forEach((wait, n) => {
@@ -404,10 +442,16 @@ it('holds the flows across the tiles the window leaves while they wait for their
     // frame's flow across the faces being some 8 cells
     [before, ...waits, ...stepped].slice(1).forEach((frame, n, frames) => {
       const lost = (n ? frames[n - 1]! : before).water - frame.water;
-      expect(Math.abs(lost + dries), `${flow}: the crater's water ${n} frames after the move, ${lost} lost against ${-dries} drying`).toBeLessThan(0.05);
+      expect(
+        Math.abs(lost + dries),
+        `${flow}: the crater's water ${n} frames after the move, ${lost} lost against ${-dries} drying`,
+      ).toBeLessThan(0.05);
     });
     expect(stepped[0]!.stepping.some(Boolean), `${flow}: they step once their beds are in`).toBe(true);
     // Deep water answers the head built while they waited as hard as it is deep: 0.23, measured
-    expect(Math.abs(stepped[0]![flow] / before[flow] - 1), `${flow}: the flow towards them as they step, ${stepped[0]![flow]} against ${before[flow]}`).toBeLessThan(0.3);
+    expect(
+      Math.abs(stepped[0]![flow] / before[flow] - 1),
+      `${flow}: the flow towards them as they step, ${stepped[0]![flow]} against ${before[flow]}`,
+    ).toBeLessThan(0.3);
   }
 }, 600_000);

@@ -1,15 +1,13 @@
 {
   "name": "miplands",
   "version": "0.1.0",
-  "description": "A WebGPU voxel sandbox built with TypeGPU and @typegpu/kit.",
-  "license": "MIT",
   "private": true,
+  "description": "A WebGPU voxel sandbox built with TypeGPU and @typegpu/kit.",
+  "homepage": "https://miplands.vercel.app",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/reczkok/miplands.git"
-  },
-  "engines": {
-    "node": ">=22.12"
   },
   "type": "module",
   "scripts": {
@@ -19,7 +17,11 @@
     "test": "vitest run --project unit --project gpu",
     "test:unit": "vitest run --project unit",
     "shots": "vitest run --project shots tests/shots/gallery.shot.ts",
-    "test:visual": "vitest run --project visual"
+    "test:visual": "vitest run --project visual",
+    "lint": "oxlint -c oxlint.config.ts --max-warnings=0",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "fix": "oxlint -c oxlint.config.ts --fix && oxfmt"
   },
   "dependencies": {
     "@typegpu/kit": "^0.1.3",
@@ -31,11 +33,16 @@
     "@types/node": "^26.6.6",
     "@types/pngjs": "^6.0.5",
     "@webgpu/types": "^0.1.74",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
     "pngjs": "^7.0.0",
     "typescript": "npm:tsover@6.0.2",
     "unplugin-typegpu": "0.12.9",
     "vite": "8.3.6",
     "vitest": "^5.1.0",
     "webgpu": "^0.6.2"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }

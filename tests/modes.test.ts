@@ -11,7 +11,10 @@ describe('the transition table', () => {
           for (const falling of [false, true]) {
             const key = { mode, class: klass, input, falling };
             const rows = ROWS.filter((row) => matches(row, key));
-            expect(rows.map((row) => row.name), JSON.stringify(key)).toHaveLength(1);
+            expect(
+              rows.map((row) => row.name),
+              JSON.stringify(key),
+            ).toHaveLength(1);
             expect(transition(key)).toBe(rows[0]);
             used.add(rows[0]!.name);
           }
@@ -58,12 +61,7 @@ describe('the rows that change what the body does', () => {
   it('G4: wings diving into water carry half their course in', () => {
     // A lake from y 0 up to 20, its floor at 0
     const surface = (y: number) => (y >= 0 && y < 20 ? 20 : undefined);
-    const player = glider(
-      { solid: (_x, y) => y < 0, water: (_x, y) => surface(y) ?? null },
-      [0.5, 21, 0.5],
-      [50, -10, 0],
-      -0.5,
-    );
+    const player = glider({ solid: (_x, y) => y < 0, water: (_x, y) => surface(y) ?? null }, [0.5, 21, 0.5], [50, -10, 0], -0.5);
     let entered: number | undefined;
     for (let n = 0; n < 120; n++) {
       player.update(1 / 60);

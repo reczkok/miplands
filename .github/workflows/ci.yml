@@ -16,5 +16,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
       - run: npm run test:unit
+      - name: Phone shader and frame checks
+        run: npx vitest run --project unit tests/shaders.test.ts tests/frames.test.ts
+        env:
+          VITE_PHONE: '1'
       - run: npm run build

@@ -23,7 +23,9 @@ it('films a stilt wading, folding and fleeing', async () => {
   for (let n = 0; n < 600 && stilts.homes().length === 0; n++) await shot.run(1);
   await shot.run(120);
   const [sx, , sz] = player.position;
-  const i = stilts.stilts.map((s, n) => [n, stilts.shown(n) ? Math.hypot(s.x - sx!, s.z - sz!) : Infinity] as const).sort((a, b) => a[1] - b[1])[0]![0];
+  const i = stilts.stilts
+    .map((s, n) => [n, stilts.shown(n) ? Math.hypot(s.x - sx!, s.z - sz!) : Infinity] as const)
+    .sort((a, b) => a[1] - b[1])[0]![0];
   const stilt = stilts.stilts[i]!;
   const notes: string[] = [];
   const aim = [stilt.x, stilt.bed + 3, stilt.z];
@@ -53,7 +55,9 @@ it('films a stilt wading, folding and fleeing', async () => {
       }
       frames.push(crop);
       const feet = stilt.feet.map((foot) => `${(foot.y - stilt.bed).toFixed(2)}${foot.t < 1 ? '^' : ''}`).join(' ');
-      notes.push(`${part.name} ${f - (total - FRAMES)} state ${stilts.runner.state(i)} ${stilt.pace} x ${stilt.x.toFixed(3)} z ${stilt.z.toFixed(3)} heading ${stilt.heading.toFixed(3)} bed ${stilt.bed.toFixed(3)} water ${stilt.water.toFixed(3)} fold ${stilt.fold.toFixed(2)} feet ${feet}`);
+      notes.push(
+        `${part.name} ${f - (total - FRAMES)} state ${stilts.runner.state(i)} ${stilt.pace} x ${stilt.x.toFixed(3)} z ${stilt.z.toFixed(3)} heading ${stilt.heading.toFixed(3)} bed ${stilt.bed.toFixed(3)} water ${stilt.water.toFixed(3)} fold ${stilt.fold.toFixed(2)} feet ${feet}`,
+      );
     }
     // Eight frames in a row, and every fourth frame of the whole
     const sheet = (picked: Uint8Array[], columns: number) => {
@@ -61,12 +65,19 @@ it('films a stilt wading, folding and fleeing', async () => {
       const out = new Uint8Array(columns * CROP * rows * CROP * 4);
       picked.forEach((crop, n) => {
         const [cx, cy] = [n % columns, Math.floor(n / columns)];
-        for (let y = 0; y < CROP; y++) out.set(crop.subarray(y * CROP * 4, (y + 1) * CROP * 4), ((cy * CROP + y) * columns * CROP + cx * CROP) * 4);
+        for (let y = 0; y < CROP; y++)
+          out.set(crop.subarray(y * CROP * 4, (y + 1) * CROP * 4), ((cy * CROP + y) * columns * CROP + cx * CROP) * 4);
       });
       return [columns * CROP, rows * CROP, out] as const;
     };
     savePng(`stilts-${tag}-${part.name}-run`, ...sheet(frames.slice(0, 8), 8));
-    savePng(`stilts-${tag}-${part.name}-sheet`, ...sheet(frames.filter((_, n) => n % 4 === 0), 6));
+    savePng(
+      `stilts-${tag}-${part.name}-sheet`,
+      ...sheet(
+        frames.filter((_, n) => n % 4 === 0),
+        6,
+      ),
+    );
     from = Math.atan2(player.position[2]! - stilt.z, player.position[0]! - stilt.x);
   }
   writeFileSync(outputPath(`stilts-${tag}.txt`), `${notes.join('\n')}\n`);

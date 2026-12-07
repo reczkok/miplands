@@ -12,8 +12,11 @@ async function deckScene(cleanup: (f: () => void) => void) {
   const [x, z] = [4104, -2040];
   scene.holdAt([x, 246, z]);
   await shot.run(22);
-  const ground = Math.max(...Array.from({ length: 64 }, (_, n) => blocks.ground(x - 4 + n % 8, z - 4 + Math.floor(n / 8))));
-  const deck = (y: number) => blocks.stamp([{ min: [x - 4, y, z - 4], size: [8, 1, 8], bits: new Uint32Array(2).fill(0xffffffff), kind: Kind.stone, mode: Mode.all }]);
+  const ground = Math.max(...Array.from({ length: 64 }, (_, n) => blocks.ground(x - 4 + (n % 8), z - 4 + Math.floor(n / 8))));
+  const deck = (y: number) =>
+    blocks.stamp([
+      { min: [x - 4, y, z - 4], size: [8, 1, 8], bits: new Uint32Array(2).fill(0xffffffff), kind: Kind.stone, mode: Mode.all },
+    ]);
   const column = async () => {
     const cells = await fluid.cells.read();
     const cell = cells.columns[(z & (VOLUME - 1)) * VOLUME + (x & (VOLUME - 1))]!;
@@ -26,7 +29,7 @@ async function deckScene(cleanup: (f: () => void) => void) {
     const slot = terrain.claimedOf(Math.floor(x / SIDE), Math.floor(z / SIDE));
     const lane = (z & (SIDE - 1)) * SIDE + (x & (SIDE - 1));
     const shelves = [];
-    for (let k = 0;; k++) {
+    for (let k = 0; ; k++) {
       const at = recordIn(data.words, slot, lane, k);
       if (at === undefined) break;
       shelves.push({ floor: data.words[at]! & 0x7fff, water: words[at + 1]! });
@@ -103,10 +106,15 @@ it('keeps a paid edit live while its replacement bed waits to be encoded', async
     held = true;
     return undefined;
   };
-  onTestFinished(() => { water.prepareBed = prepare; });
+  onTestFinished(() => {
+    water.prepareBed = prepare;
+  });
 
   deck(y + 8);
-  for (let n = 0; n < 30 && !held; n++) await shot.run(1);
+  for (let n = 0; n < 30; n++) {
+    if (held) break;
+    await shot.run(1);
+  }
   expect(held).toBe(true);
   expect(scene.blocks.get(x, y + 8, z)).toBe(Kind.stone);
   expect(water.live.has(key), 'a paid revision keeps its tile open during bed scheduling').toBe(true);

@@ -1,5 +1,4 @@
 import type { lighting, table } from '@typegpu/kit';
-import { d } from 'typegpu';
 import * as blastsOf from '../effects/blasts.ts';
 import type { Effects } from '../effects/effects.ts';
 import type { Motes } from '../effects/motes.ts';
@@ -17,20 +16,10 @@ import { GROVE } from '../world/land.ts';
 import type { Sources } from '../world/sources.ts';
 import * as treesOf from '../world/trees.ts';
 
-/** A blast's flash: its light at the start, how long it fades, and how many may shine at once. */
 const FLASH = { intensity: 160, fades: 0.55, most: 2 };
-/** How many active burning charges may cast live pulsing fuse firelight at once. */
 const FUSE_LIGHTS = 2;
-/** Seconds a big nuke crater smolders with rising embers after detonation. */
 const SMOLDER = 18;
-/**
- * The big charge: its crater's radius; its fireball's light and how long it shines, fading as the
- * plume's heat; its blast's scale, which its mushroom stands in; how bright its burst lights all
- * around, as suns, and how fast that fades; how long the picture stays white and fades, how white
- * it turns it at most, never so white that the burst hides, and how far off it does; how far out it
- * burns the land; how hard its front shoves a player within two radii; and the milliseconds a frame
- * its crater takes to shape and carve.
- */
+
 const BIG = {
   radius: 48,
   scale: 230,
@@ -47,57 +36,38 @@ const BIG = {
   shaping: 1,
   carving: 4,
 };
-/**
- * Big charges live at once, from the throw until the fireball's light goes out. Each holds a lamp
- * while it glows: with the 16 lamp blocks and the small flashes, the lamps' 24 rows hold.
- */
+// Big charges share the 24 lamp slots with placed lamps and small flashes
 const BIG_MOST = 2;
-/** How far, in cells, the view shakes at most, and how fast a shake dies. */
+
 const SHAKE = { reach: 0.35, dies: 5 };
-/** Where, in radii from a burst, the cells lie whose kinds its chips show. */
-const BITTEN = [[0, -0.2, 0], [0, -0.5, 0], [0.4, -0.2, 0], [-0.4, -0.2, 0], [0, -0.2, 0.4], [0, -0.2, -0.4]] as const;
-/** A spring the player opens: water a second on each column it wells from, how far from the cell, and for how long. */
+// Sample debris materials in units of blast radius
+const BITTEN = [
+  [0, -0.2, 0],
+  [0, -0.5, 0],
+  [0.4, -0.2, 0],
+  [-0.4, -0.2, 0],
+  [0, -0.2, 0.4],
+  [0, -0.2, -0.4],
+] as const;
+
 const SPRING = { rate: 6, reach: 1, seconds: 20 };
-/** The most spring and drain blocks that stand at once. */
 const WELLS = { most: 8 };
-/**
- * The motes where falls land, full from water churned this hard, within this far of the eye; a
- * plunge from ground `plunge[0]` cells over the water's surface within `round` cells starts to
- * throw more, and fully from `plunge[1]`.
- */
+
+// Scale waterfall spray by churn and the drop above the surface
 const SPRAY = { full: 3, near: 90, plunge: [3, 8], round: 2 } as const;
-/**
- * The milliseconds a frame gives the shapes waiting to go in, so a large crater takes a few frames,
- * not one long one; a held brush stroke gets a big charge's share, so its ticks keep up.
- */
+
+// CPU milliseconds per frame. Held brushes use the larger carving budget to keep up with input
 const STAMPING = 1.5;
-/** How far from a cell taken away a land tree's trunk may stand, across, and so the cell be its trunk's or its ground. */
+
 const CUT_REACH = 4;
-/**
- * A cut tree crumbles over `lasts` seconds, longer by that again for each `cells` cells, a cell at
- * a time in from the farthest, so what holds it up goes last, the cut itself: each leaf cell sheds
- * `leaves` leaves, each wood cell throws `chips` chips, those of at most `most` cells over the whole tree.
- */
+// Crumble from the farthest cells inward so the cut supports the last cells to fall
 const CRUMBLE = { lasts: 0.5, cells: 4000, leaves: 2, chips: 3, most: 150 } as const;
-/** Every cell of a brick. */
+
 const WHOLE = Uint16Array.from({ length: SIDE ** 3 }, (_, cell) => cell);
 const CALM = [0, 0, 0] as const;
 
-/**
- * Whether a change of the bricks can take cells away that hold a tree up: a rule that turns some
- * kind to air, or rules set cell by cell. Openings take wood away with the rest. A crumble's sweep
- * takes only cells no standing tree grows, so it holds none up.
- */
-function takesAway(delta: Delta) {
-  if (delta.opened || delta.by < 0 || delta.cause === 'sweep') return false;
-  if (delta.op === undefined) return true;
-  const lut = lutOf(delta.op);
-  return lut.some((to, from) => from !== Kind.air && to === Kind.air);
-}
-
 type Vec = [number, number, number];
 
-/** Where the player aims: the cell the eye lands on and the side it meets, if it found one. */
 export interface Aim {
   readonly found: boolean;
   readonly x: number;
@@ -108,14 +78,9 @@ export interface Aim {
   readonly nz: number;
 }
 
-/** The verbs on the world a player aims or throws, which `command` resolves. */
 export type Verb = 'dig' | 'place' | 'throw' | 'set' | 'big' | 'spring';
 
-/**
- * A player's command on the world with its target resolved, as the session records it and a
- * replay applies it: a cell, a charge's flight, a brush's tick, or the stroke's
- * end and its history. A spring no key opens now; recordings of it still replay.
- */
+// Commands store resolved targets for replay. Older recordings can contain a spring command
 export type Command =
   | { readonly command: 'dig' | 'set' | 'spring'; readonly cell: Vec }
   | { readonly command: 'place'; readonly cell: Vec; readonly kind: number }
@@ -124,25 +89,6 @@ export type Command =
   | { readonly command: 'tick'; readonly tick: brushesOf.Tick }
   | { readonly command: 'lift' | 'undo' | 'redo' };
 
-/** What the player hears when the land refuses an edit: it is not ready yet, or the water has no room. */
-export function refusalsOf(tell: (words: string) => void, edits: { readonly ready: boolean }) {
-  return {
-    /** Whether the player may not change the land yet, telling them so. */
-    refused() {
-      // Until laying compiles an edit would reach the volume alone, under the maps' land as it was
-      if (edits.ready) return false;
-      tell('The land is still getting ready');
-      return true;
-    },
-    /** Tells the player an edit waits for the water store to free room, or that the water refused it whole. */
-    answered(answer: blocksOf.Unadmitted) {
-      if (answer.kind === 'waiting') tell('Waiting for water room');
-      else if (answer.reason === 'window-spaces') tell('The water store is full: the land takes no more changes');
-    },
-  };
-}
-
-/** What the world's actions reach: the land and what lives on it, the lights, the player and their brushes. */
 export interface World {
   readonly blocks: blocksOf.Blocks;
   readonly terrain: terrainOf.Terrain;
@@ -155,59 +101,73 @@ export interface World {
   readonly sheet: ReturnType<typeof sheetOf.create>;
   readonly player: playerOf.Player;
   readonly brushes: ReturnType<typeof brushesOf.create>;
-  /** The frame's eye, which the scene writes in place. */
   readonly eye: readonly number[];
-  /** How white a big burst turns the picture. */
   readonly whiteout: { write(white: number): void };
   solid(x: number, y: number, z: number): boolean;
-  /** Sheds a crumbling tree's leaves, where falling leaves are drawn. */
   shed(x: number, y: number, z: number, kind: number, count: number): void;
   tell(words: string): void;
   refused(): boolean;
   answered(answer: blocksOf.Unadmitted): void;
 }
 
-/**
- * The player's verbs on the world and what the world does in answer: charges and their blasts,
- * big charges' craters shaped while they fall and their bursts, trees cut and crumbling or felled,
- * and the spray where falls land.
- */
+export function refusalsOf(tell: (words: string) => void, edits: { readonly ready: boolean }) {
+  return {
+    refused() {
+      // Before the edit pipeline compiles, only the near volume would reflect the edit
+      if (edits.ready) return false;
+      tell('The land is still getting ready');
+      return true;
+    },
+    answered(answer: blocksOf.Unadmitted) {
+      if (answer.kind === 'waiting') tell('Waiting for water room');
+      else if (answer.reason === 'window-spaces') tell('The water store is full: the land takes no more changes');
+    },
+  };
+}
+
+// Crumble sweeps exclude cells shared with standing trees and cannot undermine another tree
+function takesAway(delta: Delta) {
+  if (delta.opened || delta.by < 0 || delta.cause === 'sweep') return false;
+  if (delta.op === undefined) return true;
+  const lut = lutOf(delta.op);
+  return lut.some((to, from) => from !== Kind.air && to === Kind.air);
+}
+
 export function create(world: World) {
   const { blocks, terrain, trees, fluid, effects, motes, sources, lamps, sheet, player, brushes, eye } = world;
   let selected: number = Kind.soil;
-  /** The blasts' flashes still fading, live burning fuse lights, smoldering nuke craters, and how hard the view shakes. */
   const flashes: { row: table.RowId<typeof lighting.PointLight>; left: number; fades: number; intensity: number; heat?: boolean }[] = [];
   const fuseLights = new Map<blastsOf.Charge, table.RowId<typeof lighting.PointLight>>();
   const craters: { at: readonly number[]; left: number; since: number }[] = [];
   let shake = 0;
   let blasted = 0;
-  /** Big charges' craters being shaped while they fall, by charge, and whether one is carving. */
+
+  const foreseen = new WeakMap<blastsOf.Charge, { x: number; z: number }>();
   const shaping = new Map<blastsOf.Charge, { steps: Generator<void, blocksOf.Shape[]>; shapes?: blocksOf.Shape[] }>();
   let carving = 0;
-  /** Big charges' bursts: where, how long ago, and whether their shock front has reached the eye. */
   const bursts: { at: readonly number[]; age: number; reached: boolean; white: number; flash: number }[] = [];
-  /** The big blasts' footprints burnt into the land, oldest first. */
   const burns: terrainOf.Burn[] = [];
-  const shining = { blast: d.vec4f(), front: d.vec4f() };
+  const shining: Record<'blast' | 'front', [number, number, number, number]> = { blast: [0, 0, 0, 0], front: [0, 0, 0, 0] };
   let whitened = 0;
-  /** How hard a big burst's ring shakes the view. */
   let quake = 0;
-  /** The sweeps for the land trees edits cut where they took cells away, a step at a time. */
+
   const sweeps: Generator<void, void>[] = [];
-  /** The bricks edits took cells away from that the volume did not hold when they were swept, swept again once it does. */
+  // Retry off-volume bricks when streaming brings them into the CPU mirror
   const unheld = new Map<number, readonly [bx: number, by: number, bz: number]>();
-  /** The cut trees crumbling: their cells in the order they go, their standing tree record, and the trunk's column, felled once they are gone. */
-  const crumbles: { cells: blocksOf.Cell[]; tree: treesOf.LandTree; trunk: readonly [number, number]; gone: number; age: number; owed: number }[] = [];
-  /** The trunks' columns of the trees cut this session, which crumble once. */
+  const crumbles: {
+    cells: blocksOf.Cell[];
+    tree: treesOf.LandTree;
+    trunk: readonly [number, number];
+    gone: number;
+    age: number;
+    owed: number;
+  }[] = [];
   const crumbling = new Set<string>();
   let adopted = 0;
-  /** The burn each quiet big charge was last foreseen to leave, which the terrain generates ahead of it. */
-  const foreseen = new WeakMap<blastsOf.Charge, { x: number; z: number }>();
-  /** The cells the world changed since its changes last went to the blocks, by cause. */
+
   const changing = new Map<'sweep', blocksOf.Cell[]>();
-  /** The cells `put` set since they last went to the blocks. */
   const putting: blocksOf.Cell[] = [];
-  // Out of the volume a charge lands on the land's height
+
   const blasts = blastsOf.create(
     { solid: world.solid },
     (charge) => {
@@ -224,22 +184,25 @@ export function create(world: World) {
     },
   );
 
-  /**
-   * A blast at a point: the crater it carves and the rock it scorches, the chips, dust and
-   * sparks it throws, a flash, a shake of the view and a shove for a player near it.
-   */
   function explode(at: readonly number[], radius: number) {
-    // The chips show what the blast takes: the cells around and under the burst
     const kinds = new Set<number>();
     for (const [dx, dy, dz] of BITTEN) {
       const kind = blocks.get(Math.floor(at[0]! + dx * radius), Math.floor(at[1]! + dy * radius), Math.floor(at[2]! + dz * radius));
       if (kind !== Kind.air) kinds.add(kind);
     }
-    blocks.stamp(blastsOf.crater(at, radius, ++blasted), undefined, { source: { cause: 'charge', edit: 0, stroke: 0 }, told: world.answered });
+    blocks.stamp(blastsOf.crater(at, radius, ++blasted), undefined, {
+      source: { cause: 'charge', edit: 0, stroke: 0 },
+      told: world.answered,
+    });
     blasts.trigger(at, radius);
     effects.blast(at, radius, [...kinds]);
     if (flashes.length < FLASH.most) {
-      const row = lamps.add({ position: [at[0]!, at[1]! + 1, at[2]!], color: [1, 0.72, 0.34], intensity: FLASH.intensity, range: radius * 6 });
+      const row = lamps.add({
+        position: [at[0]!, at[1]! + 1, at[2]!],
+        color: [1, 0.72, 0.34],
+        intensity: FLASH.intensity,
+        range: radius * 6,
+      });
       flashes.push({ row, left: FLASH.fades, fades: FLASH.fades, intensity: FLASH.intensity });
     }
     const away = Math.hypot(player.position[0]! - at[0]!, player.eye[1] - at[1]!, player.position[2]! - at[2]!);
@@ -252,16 +215,10 @@ export function create(world: World) {
     }
   }
 
-  /** Starts shaping a big charge's crater while it falls, on the cell it will rest in. */
   function prepare(charge: blastsOf.Charge) {
     shaping.set(charge, { steps: blastsOf.crater([0.5, 0.5, 0.5], BIG.radius, ++blasted, blastsOf.HEAVY) });
   }
 
-  /**
-   * A big charge bursting at a point: the picture flashes pale, a fireball grows and rises as a
-   * mushroom, a ring of dust races out over the land and the crater goes in under it all, shaped
-   * on the cell the charge rests in.
-   */
   function burstBig(charge: Readonly<blastsOf.Charge>, look = { plume: true, burns: true, flash: 1 }) {
     const cell = charge.position.map(Math.floor);
     const prepared = shaping.get(charge)!;
@@ -290,6 +247,7 @@ export function create(world: World) {
         },
       },
     );
+
     const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
     blasts.trigger(centre, BIG.radius);
     if (look.plume) {
@@ -302,17 +260,19 @@ export function create(world: World) {
       if (burns.length > terrainOf.BLASTS) burns.shift();
       terrain.burn(burns);
     }
+
     const away = Math.hypot(eye[0]! - centre[0]!, eye[1]! - centre[1]!, eye[2]! - centre[2]!);
     const white = BIG.whitest * Math.min(1, Math.max(0, 1 - (away - BIG.near) / (BIG.near * 5)));
     bursts.push({ at: centre, age: 0, reached: false, white, flash: look.flash });
-    const row = lamps.add({ position: [centre[0]!, centre[1]! + BIG.radius * 0.8, centre[2]!], color: [1, 0.72, 0.45], intensity: BIG.light, range: BIG.radius * 8 });
+    const row = lamps.add({
+      position: [centre[0]!, centre[1]! + BIG.radius * 0.8, centre[2]!],
+      color: [1, 0.72, 0.45],
+      intensity: BIG.light,
+      range: BIG.radius * 8,
+    });
     flashes.push({ row, left: BIG.glows, fades: BIG.glows, intensity: BIG.light, heat: true });
   }
 
-  /**
-   * Moves big bursts on by `dt`: the white fading, the ring of dust racing out over the land, and
-   * the view shaken and the player shoved as it passes the eye.
-   */
   function spreadBursts(dt: number) {
     let white = 0;
     let lit = false;
@@ -322,7 +282,7 @@ export function create(world: World) {
       const { age, at } = burst;
       const fading = age < BIG.white ? 1 : Math.max(0, 1 - (age - BIG.white) / BIG.whitens);
       white = Math.max(white, burst.white * fading * fading * (3 - 2 * fading));
-      // The newest burst lights the land and the sheet with an atmospheric thermal double-peak, and its shock front runs out
+
       const front = shockOf(age);
       if (!lit && front < SHOCKS) {
         lit = true;
@@ -330,11 +290,18 @@ export function create(world: World) {
         const secondEase = Math.min(1, Math.max(0, (age - 0.14) / (BIG.flashes * 1.4)));
         const secondPeak = age < 0.14 ? 0.24 : (1 - secondEase * secondEase * (3 - 2 * secondEase)) * 1.22;
         const flash = BIG.flash * burst.flash * (Math.max(firstPeak * 1.35, secondPeak) + 0.18 * heatOf(age));
-        shining.blast = d.vec4f(at[0]!, at[1]! + BIG.scale * 0.45, at[2]!, flash);
-        shining.front = d.vec4f(at[0]!, at[2]!, front, shockStrength(front, BIG.scale));
+        const { blast: shone, front: shock } = shining;
+        shone[0] = at[0]!;
+        shone[1] = at[1]! + BIG.scale * 0.45;
+        shone[2] = at[2]!;
+        shone[3] = flash;
+        shock[0] = at[0]!;
+        shock[1] = at[2]!;
+        shock[2] = front;
+        shock[3] = shockStrength(front, BIG.scale);
         sheet.setBlast(shining);
       }
-      // The front shakes the view and shoves the player as it passes
+
       const off = Math.hypot(eye[0]! - at[0]!, eye[2]! - at[2]!);
       if (!burst.reached && front >= off) {
         burst.reached = true;
@@ -348,15 +315,15 @@ export function create(world: World) {
       }
       if (front >= SHOCKS) bursts.splice(n, 1);
     }
-    if (!lit && shining.blast.w + shining.front.w > 0) {
-      shining.blast = d.vec4f();
-      shining.front = d.vec4f();
+
+    if (!lit && shining.blast[3] + shining.front[3] > 0) {
+      shining.blast.fill(0);
+      shining.front.fill(0);
       sheet.setBlast(shining);
     }
     if (white !== whitened) world.whiteout.write((whitened = white));
   }
 
-  /** Fades the blasts' flashes by `dt`, cooling small flashes toward deep ember red and putting out those gone dark. */
   function fadeFlashes(dt: number) {
     for (let n = flashes.length - 1; n >= 0; n--) {
       const flash = flashes[n]!;
@@ -375,11 +342,7 @@ export function create(world: World) {
     }
   }
 
-  /**
-   * Finds the land trees edits cut where they took cells away, a brick a step: those of the grove
-   * squares within `CUT_REACH` of a cell taken away where the land grows a tree. A brick the volume
-   * does not hold waits in `unheld` until it does, and is then swept whole.
-   */
+  // Scan one changed brick at a time for unsupported trunks
   function* sweep(removals: Iterable<Delta | readonly [bx: number, by: number, bz: number]>) {
     const squares = new Map<string, readonly [number, number]>();
     for (const removal of removals) {
@@ -404,29 +367,31 @@ export function create(world: World) {
     if (squares.size > 0) cut([...squares.values()]).catch(() => {});
   }
 
-  /**
-   * Crumbles the land trees of the grove squares `squares` that no longer stand, from where they
-   * were cut up: every cell of theirs there that still holds what they grew, but those a tree
-   * still standing grows too. What stays under the cut is set as it is, so felling the tree keeps it.
-   */
+  // Keep cells shared with standing trees and preserve the stump below the cut
   async function cut(squares: readonly (readonly [number, number])[]) {
     const keyOf = ({ trunk }: { trunk: readonly [number, number] }) => `${trunk[0]},${trunk[1]}`;
     const fallen: { tree: treesOf.LandTree; at: number }[] = [];
-    for (const tree of await trees.grow((await trees.ask(squares)).filter((found) => !crumbling.has(keyOf(found))), blocks.get)) {
-      const at = tree && !crumbling.has(keyOf(tree)) && blocks.holds(tree.foot[0], tree.foot[2]) ? treesOf.cutOf(tree, blocks.get) : undefined;
+    for (const tree of await trees.grow(
+      (await trees.ask(squares)).filter((found) => !crumbling.has(keyOf(found))),
+      blocks.get,
+    )) {
+      const at =
+        tree && !crumbling.has(keyOf(tree)) && blocks.holds(tree.foot[0], tree.foot[2]) ? treesOf.cutOf(tree, blocks.get) : undefined;
       if (at === undefined) continue;
       crumbling.add(keyOf(tree!));
       fallen.push({ tree: tree!, at });
     }
     if (fallen.length === 0) return;
-    // The trees whose cells may share a fallen tree's stand within twice a stamp's reach of its square
+
     const ring = new Map<string, readonly [number, number]>();
     for (const { tree } of fallen) {
       const [sx, sz] = tree.trunk.map((v) => Math.floor(v / GROVE)) as [number, number];
       for (let dz = -4; dz <= 4; dz++) for (let dx = -4; dx <= 4; dx++) ring.set(`${sx + dx},${sz + dz}`, [sx + dx, sz + dz]);
     }
     const near = (await trees.ask([...ring.values()])).filter((found) => !crumbling.has(keyOf(found)));
-    const standing = (await trees.grow(near, blocks.get)).filter((tree) => tree !== undefined && (!blocks.holds(tree.foot[0], tree.foot[2]) || treesOf.cutOf(tree, blocks.get) === undefined)) as treesOf.LandTree[];
+    const standing = (await trees.grow(near, blocks.get)).filter(
+      (tree) => tree !== undefined && (!blocks.holds(tree.foot[0], tree.foot[2]) || treesOf.cutOf(tree, blocks.get) === undefined),
+    ) as treesOf.LandTree[];
     for (const { tree, at } of fallen) {
       const others = standing.filter((other) => treesOf.meet(tree, other));
       const [cx, cy, cz] = [tree.trunk[0], tree.foot[1] + at, tree.trunk[1]];
@@ -437,27 +402,22 @@ export function create(world: World) {
         if (y >= cy) cells.push([x, y, z, kind]);
         else put(x, y, z, kind, 'sweep');
       }
+
       const far = ([x, y, z]: blocksOf.Cell) => (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2;
       cells.sort((a, b) => far(b) - far(a));
       crumbles.push({ cells, tree, trunk: tree.trunk, gone: 0, age: 0, owed: 0 });
-      // Dust where it was cut, off the first ground below
       let below = cy - 1;
       while (below > cy - 8 && blocks.get(cx, below, cz) === Kind.air) below--;
       const ground = blocks.get(cx, below, cz);
-      motes.landed([cx + 0.5, below + 1, cz + 0.5], 12, ground === Kind.air ? cells.at(-1)?.[3] ?? Kind.wood : ground);
+      motes.landed([cx + 0.5, below + 1, cz + 0.5], 12, ground === Kind.air ? (cells.at(-1)?.[3] ?? Kind.wood) : ground);
     }
   }
 
-  /**
-   * Takes away the cells of the crumbling trees due by now, through the world's edits as a sweep,
-   * each throwing its leaves or chips, and gives the trunks of the trees whose cells are all gone,
-   * to fell. A cell something else took or set since stays as it is.
-   */
   function crumble(dt: number) {
     const felled: (readonly [number, number])[] = [];
     for (let n = crumbles.length - 1; n >= 0; n--) {
       const piece = crumbles[n]!;
-      // Stop crumbling if an undo restored the trunk or ground under the foot
+      // An undo can restore support while the tree is crumbling
       if (blocks.holds(piece.tree.foot[0], piece.tree.foot[2]) && treesOf.cutOf(piece.tree, blocks.get) === undefined) {
         crumbles.splice(n, 1);
         crumbling.delete(`${piece.trunk[0]},${piece.trunk[1]}`);
@@ -486,7 +446,6 @@ export function create(world: World) {
     return felled;
   }
 
-  /** Shapes the craters of big charges still falling, for as long as `budget` milliseconds. */
   function shapeAhead(budget: number) {
     const began = performance.now();
     for (const prepared of shaping.values()) {
@@ -497,13 +456,11 @@ export function create(world: World) {
     }
   }
 
-  /** The burn a big charge bursting at `at` leaves, round the middle of its cell. */
   function burnAt(at: readonly number[]) {
     const [x, z] = [Math.floor(at[0]!) + 0.5, Math.floor(at[2]!) + 0.5];
     return { x, z, reach: BIG.burns, seed: (x * 0.0131 + z * 0.0217) % 1 };
   }
 
-  /** Has the terrain generate the burn a quiet big charge will leave, again whenever its landing moves to another cell. */
   function foresee(charge: blastsOf.Charge) {
     const landing = blasts.landing(charge);
     if (!landing) return;
@@ -514,10 +471,6 @@ export function create(world: World) {
     terrain.prepare(burn);
   }
 
-  /**
-   * Whether a big charge's fuse has gone quiet: for the last second before it bursts, resting or
-   * falling to a landing fast enough to burst it.
-   */
   function quietens(charge: blastsOf.Charge) {
     if (charge.resting) return charge.fuse < 0.85;
     const [x, y, z] = charge.position as [number, number, number];
@@ -528,7 +481,6 @@ export function create(world: World) {
     return landing < 0.85 && Math.hypot(charge.velocity[0]!, rise - blastsOf.GRAVITY * landing, charge.velocity[2]!) > blastsOf.IMPACT;
   }
 
-  /** The way on the ground away from the rock standing round a cell at a height, such as a fall's cliff; any way if none. */
   function awayFrom(x: number, y: number, z: number): [number, number] {
     let [ax, az] = [0, 0];
     for (let dz = -2; dz <= 2; dz++) {
@@ -542,17 +494,13 @@ export function create(world: World) {
     return [Math.cos(turn), Math.sin(turn)];
   }
 
-  /**
-   * The motes the player's feet kick up, from what the body told: dust off the ground it lands on
-   * or jumps from, a splash and a ring where it meets water, and a slide's trail while it slides.
-   * Nothing is kicked up in flight.
-   */
   function kickUp(dt: number) {
     let told = false;
     for (const event of player.events) {
       if (event.from === 'fly' && event.to === 'fly') continue;
       if (event.told === 'enteredWater') motes.splash(event.at, event.speed);
-      else if (event.told === 'landed') motes.landed(event.at, event.from === 'glide' ? Math.max(event.speed, event.slide) : event.speed, blocks.get(...event.cell));
+      else if (event.told === 'landed')
+        motes.landed(event.at, event.from === 'glide' ? Math.max(event.speed, event.slide) : event.speed, blocks.get(...event.cell));
       else if (event.told === 'tookOff' && event.cause === 'jump') motes.tookOff(event.at, blocks.get(...event.cell));
       else continue;
       told = true;
@@ -563,25 +511,17 @@ export function create(world: World) {
     motes.slid(position, slide, blocks.get(x, blocks.ground(x, z) - 1, z), slide * dt);
   }
 
-  /** Puts a kind in a cell the player aims at, once the water admits it, as `cause`. */
   function edit(x: number, y: number, z: number, kind: number, cause: 'place' | 'dig') {
     blocks.place([[x, y, z, kind]], { source: { cause, edit: 0, stroke: 0 }, told: world.answered });
   }
 
-  /**
-   * Sets a cell as the world does, by `cause`: a cut tree swept. It goes in with the frame's
-   * other cells of its cause, as one edit, once the water admits it.
-   */
+  // Batch world edits by cause so the water solver admits them together
   function put(x: number, y: number, z: number, kind: number, cause: 'sweep') {
     let cells = changing.get(cause);
     if (!cells) changing.set(cause, (cells = []));
     cells.push([x, y, z, kind]);
   }
 
-  /**
-   * The command a verb gives at an aim, the player's unless a recording's, with its target
-   * resolved; or nothing, when the land refuses it, telling the player why.
-   */
   function command(verb: Verb, aim: Aim = player.aim, power?: number): Command | undefined {
     if (world.refused()) return;
     const at: Vec = [...player.eye];
@@ -603,7 +543,8 @@ export function create(world: World) {
         return;
       case 'place':
         if (side[1] >= CEILING) return void world.tell('Too high to build');
-        if (welling(selected) && sources.counts.wells >= WELLS.most) return void world.tell(`${WELLS.most} springs and drains at most: dig one up first`);
+        if (welling(selected) && sources.counts.wells >= WELLS.most)
+          return void world.tell(`${WELLS.most} springs and drains at most: dig one up first`);
         if (player.overlaps(...side)) return;
         return { command: 'place', cell: side, kind: selected };
       case 'set':
@@ -612,10 +553,7 @@ export function create(world: World) {
     }
   }
 
-  /**
-   * Does a command as it was resolved, from the player now or from a recording, which it never
-   * aims again; says whether it was accepted, which an undo or redo with no stroke is not.
-   */
+  // Replay uses the recorded target even if the player now aims elsewhere
   function apply(done: Command): boolean {
     switch (done.command) {
       case 'dig': {
@@ -656,47 +594,38 @@ export function create(world: World) {
   return {
     command,
     apply,
-    /** Does a verb where the player aims now, and gives the command it was, or nothing when refused. */
     use(verb: Verb, power?: number): Command | undefined {
       const done = command(verb, player.aim, power);
       if (done) apply(done);
       return done;
     },
-    /** Blasts a crater at a point at once, as a charge bursting there does. */
     blast: explode,
-    /** Sets a big charge off at once on the cell at a point, as one landing there does, as a shot from afar asks. */
     setOffBig(at: readonly number[]) {
       const charge = { position: [...at], velocity: [0, 0, 0], fuse: 0, resting: true, radius: BIG.radius, big: true, bounces: 0 };
       prepare(charge);
       burstBig(charge);
     },
-    /** Places a kind in a cell, with the frame's other cells put, as one edit once the water admits it. */
     put(x: number, y: number, z: number, kind: number) {
       putting.push([x, y, z, kind]);
     },
     get selected() {
       return selected;
     },
-    /** Chooses the kind that `place` puts down. */
     select(kind: number) {
       selected = kind;
     },
-    /** The charges on their way or burning, and the big bursts spreading. */
     charges: blasts.burning,
     bursts: bursts as readonly { readonly age: number }[],
-    /** The work still going on, as short words for a record. */
+
     get busy() {
       return `blasts ${blasted}, carving ${carving}, stamping ${blocks.working ? 'on' : 'off'}, bursts ${bursts.length}, water awake ${fluid.pooled.awake}`;
     },
 
-    /**
-     * Moves what blasts and bursts on by `dt`: once the blocks are `ready`, the motes the player
-     * kicks up and the charges with their fizz and shells, then the bursts and the flashes.
-     */
     update(dt: number, ready: boolean) {
       if (ready) {
         kickUp(dt);
         blasts.update(dt);
+
         for (const charge of blasts.burning) {
           const hotWindow = charge.big ? 3.2 : 1.1;
           const urgency = charge.big && !charge.resting ? 0.15 : Math.min(1, Math.max(0, 1 - charge.fuse / hotWindow));
@@ -706,9 +635,15 @@ export function create(world: World) {
             if (!quietens(charge)) effects.fizz(charge.position, true, urgency, !charge.resting);
             else foresee(charge);
           }
+
           let lit = fuseLights.get(charge);
           if (lit === undefined && fuseLights.size < FUSE_LIGHTS) {
-            lit = lamps.add({ position: [charge.position[0]!, charge.position[1]! + 0.4, charge.position[2]!], color: [1, 0.52, 0.14], intensity: 3, range: charge.big ? 14 : 8 });
+            lit = lamps.add({
+              position: [charge.position[0]!, charge.position[1]! + 0.4, charge.position[2]!],
+              color: [1, 0.52, 0.14],
+              intensity: 3,
+              range: charge.big ? 14 : 8,
+            });
             fuseLights.set(charge, lit);
           }
           if (lit !== undefined) {
@@ -721,6 +656,7 @@ export function create(world: World) {
             });
           }
         }
+
         for (let n = craters.length - 1; n >= 0; n--) {
           const crater = craters[n]!;
           crater.left -= dt;
@@ -732,26 +668,25 @@ export function create(world: World) {
           if (crater.left <= 0) craters.splice(n, 1);
         }
       }
+
       spreadBursts(dt);
       fadeFlashes(dt);
     },
 
-    /** Hears the bricks' changes, sweeping for the trees they cut where they took cells away. */
     took(deltas: readonly Delta[]) {
       const removals = deltas.filter(takesAway);
       if (removals.length > 0) sweeps.push(sweep(removals));
     },
 
-    /** Lets the shakes die by `dt` and throws `eye` by them at the time `t`: a blast's jolt and a big burst's ring. */
     shake(at: number[], t: number, dt: number) {
       shake *= Math.exp(-SHAKE.dies * dt);
       quake *= Math.exp(-SHAKE.dies * 0.6 * dt);
       const jolt = shake * shake * SHAKE.reach;
       const rocked = quake * quake * SHAKE.reach * 2.5;
-      for (let n = 0; n < 3; n++) at[n] = at[n]! + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
+      for (let n = 0; n < 3; n++)
+        at[n] = at[n]! + jolt * Math.sin(t * (47 + n * 13) + n * 2.1) + rocked * Math.sin(t * (41 + n * 11) + n * 1.3);
     },
 
-    /** Throws spray where falls land near the eye over `played` seconds. */
     spray(played: number) {
       for (const { x, z, churn, surface } of fluid.churning()) {
         if (Math.hypot(x - eye[0]!, z - eye[2]!) > SPRAY.near) continue;
@@ -767,12 +702,6 @@ export function create(world: World) {
       }
     },
 
-    /**
-     * Puts the world's changes in: the crumbling trees' cells due over `played` seconds, the
-     * frame's cells by cause, felling a crumbled tree once its last sweep goes in, then gives the
-     * blocks' shapes `dt` seconds' share of the frame, sweeps for cut trees and shapes the falling
-     * charges' craters with what is left.
-     */
     work(dt: number, played: number) {
       const felled = crumble(played);
       const fell = () => {
@@ -780,7 +709,7 @@ export function create(world: World) {
       };
       let felling = felled.length > 0;
       for (const [cause, cells] of changing) {
-        // The trunks fell only once their last cells are taken away
+        // Fell the trunk only after its final sweep commits
         const after = cause === 'sweep' && felling ? fell : undefined;
         if (after) felling = false;
         blocks.place(cells, { source: { cause, edit: 0, stroke: 0 }, ...(after && { after }) });
@@ -788,8 +717,9 @@ export function create(world: World) {
       changing.clear();
       if (felling) fell();
       if (putting.length > 0) blocks.place(putting.splice(0), { source: { cause: 'place', edit: 0, stroke: 0 }, told: world.answered });
+
       blocks.work(Math.min(8, Math.max(carving > 0 || brushes.stroking ? BIG.carving : STAMPING, dt * 100)));
-      // A volume that moved may hold bricks edits took cells away from past it, whose trees are swept then
+
       if (blocks.adopted !== adopted) {
         adopted = blocks.adopted;
         if (unheld.size > 0) {
@@ -798,9 +728,12 @@ export function create(world: World) {
           sweeps.push(sweep(bricks));
         }
       }
+
       if (!blocks.working && sweeps.length) {
         const began = performance.now();
-        while (sweeps.length && performance.now() - began < STAMPING) if (sweeps[0]!.next().done) sweeps.shift();
+        while (sweeps.length && performance.now() - began < STAMPING) {
+          if (sweeps[0]!.next().done) sweeps.shift();
+        }
       }
       if (!blocks.working && shaping.size) shapeAhead(BIG.shaping);
     },

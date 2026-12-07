@@ -10,25 +10,22 @@ import * as mushroomOf from './mushroom.ts';
 import * as plumeOf from './plume.ts';
 import * as puffsOf from './puffs.ts';
 
-/** Fireflies born a second at night, each living about `LIFE` seconds. */
+/** Fireflies per second at night and their lifetime in seconds */
 const SWARM = 16;
 const LIFE = 7;
-/** Lamps whose warm air shows as rising sparks, and the sparks each sheds a second. */
+/** Lamps with rising sparks, and sparks per lamp per second */
 const WARMED = 16;
 const MOTES = 3.2;
 const MOTE_LIFE = 0.68;
 /**
- * A streak's half width as seen from its distance, in radians: about half a pixel to two of a
- * picture 1,440 tall. Within `NEARING` cells of the eye it fades out, before the near plane cuts it.
+ * Streak half width in radians, about half a pixel to two at 1440 px tall. Streaks fade within
+ * `NEARING` cells of the eye before the near plane can cut them
  */
 const THIN = 0.00035;
 const THICK = 0.0011;
 const NEARING = [1.8, 5.2] as const;
 
-/**
- * A thin streak along a particle's velocity, as long as a tenth of a second of it: a ribbon
- * turned about its line to face the eye, `size` wide within `THIN` and `THICK`.
- */
+/** Eye-facing ribbon along about a tenth of a second of velocity */
 const streak = (particle: particles.Particle, corner: d.v2f) => {
   'use gpu';
   const along = particle.velocity * 0.11;
@@ -40,34 +37,30 @@ const streak = (particle: particles.Particle, corner: d.v2f) => {
   return particle.position + along * corner.y + side * corner.x;
 };
 
-/** Faint air, brightest along a streak's middle, fading out as it nears the eye. */
 const air = (particle: particles.Particle, local: d.v2f) => {
   'use gpu';
-  const life = std.sin((particle.age / particle.life) * 3.1416);
+  const life = std.sin((particle.age / particle.life) * Math.PI);
   const edge = (1 - local.x * local.x) * (1 - local.y * local.y);
   const near = std.smoothstep(NEARING[0], NEARING[1], std.distance(particle.position, cameras.current.$.position));
   return d.vec4f(particle.color.xyz * (edge * life * near * particle.color.w), 0);
 };
 
-/** A square chip of a block, lit as the block was. */
 const chip = (particle: particles.Particle, _local: d.v2f) => {
   'use gpu';
   return d.vec4f(particle.color.xyz * shading.incoming(particle.position) * 0.3, 1);
 };
 
-/** A point of light that swells and fades over its life, pulsing. */
 const glint = (particle: particles.Particle, local: d.v2f) => {
   'use gpu';
-  const life = std.sin((particle.age / particle.life) * 3.1416);
+  const life = std.sin((particle.age / particle.life) * Math.PI);
   const pulse = 0.55 + 0.45 * std.sin(particle.age * 4 + particle.seed * 40);
   return particles.glowingDisc(particle, local) * (life * pulse);
 };
 
-/** The seconds the rush of air past the eye lasts, a caught wisp's burst of it and its wake's motes. */
+/** Seconds for a caught wisp's wind burst and its wake */
 const WIND_LIFE = 0.4;
 const WAKE_LIFE = 0.45;
 
-/** Glints wander: a slow noise turns each one's course. */
 const wander = (particle: particles.Particle, dt: number, _slot: number) => {
   'use gpu';
   const next = particles.Particle(particle);
@@ -81,10 +74,6 @@ const wander = (particle: particles.Particle, dt: number, _slot: number) => {
   return next;
 };
 
-/**
- * Creates the small moving things: chips that fly from a dug block, sparks,
- * and fireflies around the player at night.
- */
 export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes) {
   const sim = clock.fixedStep({ step: 1 / 60 });
   const chips = particles.create(root, view, {
@@ -103,27 +92,27 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     shade: glint,
     settings: { gravity: [0, 0, 0], drag: 1.6 },
   });
-  /** What blasts and big charges add, which `later` compiles after the first frames. */
+  /** Blast and big-charge systems that `later` compiles after the first frames */
   const heavy = row('heavy');
   const plumes = plumeOf.create(root, boxes, heavy);
   const mushroom = mushroomOf.create(root, boxes, heavy);
   const puffs = puffsOf.create(root, boxes, heavy);
-  /** The seconds the effects have run, until when a big charge's are about, and the rush of air. */
+
   let clockTime = 0;
   let heavyUntil = -1;
   let windUntil = -1;
-  /** Whether the rush of air has listed its particles once, which the overlay draws from then on. */
+  /** The overlay draws the wind's list from its first step on, so it must step once */
   let windListed = false;
   /**
-   * Until when, in the steps' simulated time, chips and glints may hold a particle, so an idle
-   * frame steps neither; and whether they have listed theirs once, empty at first.
+   * Sim time until which chips and glints may still hold a particle, so idle frames skip stepping
+   * them; `listed` forces one step to write their initially empty lists
    */
   let chipsUntil = -1;
   let glintsUntil = -1;
   let listed = false;
-  /** Whether any lamp sheds warm air, its motes streaming into the glints. */
   let warming = false;
-  // The rush of air past the eye as a caught wisp surges is an overlay on the finished picture, never hidden
+
+  // Wind draws as an overlay on the finished picture, so the world never hides it
   const winds = particles.create(root, view, {
     label: 'wind',
     capacity: 512,
@@ -132,12 +121,12 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     shade: air,
     settings: { gravity: [0, 0, 0], drag: 0 },
   });
-  // The first frames step chips and glints alone; the heavy row adds blasts' dust and the rush of
-  // air. Each steps only while it may hold a particle
+  // Before the heavy row is ready only chips and glints step, and each system steps only while it may hold a particle
   const ordinary = [chips, glints];
   const stepped: particles.Particles[] = [];
   const owned = [plumes, mushroom, puffs, ...ordinary, winds];
-  // Warm air over torches: crisp glowing sparks peeling off each live deformed flame tip
+
+  // Sparks peeling off each live torch flame tip
   const warmth = Array.from({ length: WARMED }, () => {
     const at: [number, number, number] = [0, 0, 0];
     const motes = glints.stream(0, {
@@ -151,7 +140,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
     });
     return { at, motes };
   });
-  // A caught wisp's surge leaves a subtle brief wake of light at the periphery
   const wakeAt: [number, number, number] = [0, 0, 0];
   const wakeSpeed: [number, number, number] = [0, 0, 0];
   const wake = winds.stream(0, {
@@ -174,32 +162,28 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
   });
 
   return {
-    /** What the world hides: chips, sparks, motes and fireflies. */
+    /** Drawn inside the world, which can hide them */
     drawings: [chips.drawing, glints.drawing],
     get heavy() {
       return heavy.ready && (clockTime <= heavyUntil || puffs.active);
     },
-    /** Volumetric 3D voxel blast clouds for small charges, drawn inside `aloft`. */
+    /** Small charges' voxel blast clouds, drawn inside `aloft` */
     dust: puffs.renderer,
-    /** Crisp 3D voxel base-surge collar and shockwave cubes for big charges, drawn inside `aloft`. */
+    /** Big charges' base surge and shockwave cubes, drawn inside `aloft` */
     plumes: plumes.renderer,
-    /** A big charge's mushroom, heaped from cloud's cubes, drawn with the clouds. */
+    /** Drawn with the clouds */
     mushroom,
-    /** Whether a big charge's plume shows this frame. */
     get plumy() {
       return plumes.shown;
     },
-    /** The air rushing past the eye, drawn over the finished picture once `heavy` is ready, while `windy` says it is about. */
+    /** Drawn over the finished picture while `windy` */
     overlay: winds.drawing,
-    /**
-     * Whether the rush of air past the eye may show: for as long as its particles step, half again
-     * their longest life after the last burst or wake, so no frame draws an empty overlay.
-     */
+    /** True while wind particles step, 1.5 lifetimes past the last burst or wake, so no frame draws an empty overlay */
     get windy() {
       return heavy.ready && clockTime <= windUntil;
     },
 
-    /** Updates warm rising sparks in place at these live flame tip positions, up to `WARMED` of them. */
+    /** Moves the spark streams in place onto up to `WARMED` flame tips */
     warm(flames: readonly (readonly [number, number, number])[], count = flames.length) {
       const active = Math.min(count, WARMED);
       warming = active > 0;
@@ -217,14 +201,11 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       }
     },
 
-    /**
-     * A wisp caught by a body moving along `course`: an aurora burst (shifting warmer gold as
-     * `chain` climbs) and a rush of air past the eye.
-     */
+    /** Aurora burst that warms towards gold as `chain` climbs, plus a rush of wind past the eye */
     caught(at: readonly number[], eye: readonly number[], course: readonly number[], chain = 1) {
       const warm = Math.min(1, Math.max(0, (chain - 1) / 3));
       glintsUntil = Math.max(glintsUntil, outlived(sim, 1.05));
-      // Warm luminous star-heart core flash
+      // Core flash
       glints.burst({
         count: 45,
         position: [at[0]!, at[1]!, at[2]!],
@@ -233,7 +214,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
         size: 0.24 + warm * 0.06,
         life: 0.55,
       });
-      // Outer aurora / golden-ribbon halo burst
+      // Outer halo
       glints.burst({
         count: 130 + Math.min(60, (chain - 1) * 20),
         position: [at[0]!, at[1]!, at[2]!],
@@ -258,16 +239,15 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       });
     },
 
-    /** A burst of glowing sparks at a point. */
-    burst(at: readonly number[], options: { count: number; scatter: number; color: [number, number, number, number]; size: number; life: number }) {
+    burst(
+      at: readonly number[],
+      options: { count: number; scatter: number; color: [number, number, number, number]; size: number; life: number },
+    ) {
       glintsUntil = Math.max(glintsUntil, outlived(sim, options.life));
       glints.burst({ ...options, position: [at[0]!, at[1]!, at[2]!] });
     },
 
-    /**
-     * Streams cold light past an eye moving at `velocity`, while `surge` is left of a caught wisp's
-     * boost: the motes start just ahead and fall behind it.
-     */
+    /** Streams cold motes from just ahead of the eye while a caught wisp's `surge` lasts */
     trail(eye: readonly number[], velocity: readonly number[], surge: number) {
       wake.rate = surge > 0.12 ? Math.min(70, surge * 55) : 0;
       if (wake.rate > 0) windUntil = Math.max(windUntil, clockTime + WAKE_LIFE * 1.5);
@@ -277,7 +257,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       }
     },
 
-    /** Throws chips of a kind from the cell it was dug out of. */
     chip(x: number, y: number, z: number, kind: number) {
       const color = COLORS[kind]!;
       chipsUntil = Math.max(chipsUntil, outlived(sim, 0.75));
@@ -293,7 +272,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       });
     },
 
-    /** Subtle settling puff when a block is placed, with warm embers on lamps and water sparkles on springs/drains. */
+    /** Settling puff, or embers for lamps and sparkles for springs and drains */
     placed(x: number, y: number, z: number, kind: number) {
       if (kind === Kind.lamp) {
         glintsUntil = Math.max(glintsUntil, outlived(sim, 0.7));
@@ -337,26 +316,38 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       });
     },
 
-    /**
-     * A blast at a point: incandescent fireball flash, fiery arcing embers, terrain chips flung
-     * out in their colours, layered charcoal smoke and warm earthen dust, and a burst of sparks.
-     */
     blast(at: readonly number[], radius: number, kinds: readonly number[]) {
       const position: [number, number, number] = [at[0]!, at[1]!, at[2]!];
       chipsUntil = Math.max(chipsUntil, outlived(sim, 2.2));
       glintsUntil = Math.max(glintsUntil, outlived(sim, 1.0));
       for (const kind of kinds) {
         const color = COLORS[kind]!;
-        chips.burst({ count: 24, position, area: [radius * 0.4, radius * 0.3, radius * 0.4], velocity: [0, 9.5, 0], scatter: 13.5, color: [color.x, color.y, color.z, 1], size: 0.2, life: 2.2 });
+        chips.burst({
+          count: 24,
+          position,
+          area: [radius * 0.4, radius * 0.3, radius * 0.4],
+          velocity: [0, 9.5, 0],
+          scatter: 13.5,
+          color: [color.x, color.y, color.z, 1],
+          size: 0.2,
+          life: 2.2,
+        });
       }
-      // Volumetric 3D voxel blast cloud (matching Miplands' clouds & mushroom)
       if (heavy.ready) puffs.burst(position, radius);
-      // Crisp fiery core flash + fast streaking embers & sparks
-      glints.burst({ count: 18, position: [position[0], position[1] + 0.35, position[2]], area: [radius * 0.25, radius * 0.22, radius * 0.25], scatter: 5.5, color: [4.2, 1.7, 0.32, 1], size: 0.34, life: 0.24 });
+      // Core flash, then streaking embers
+      glints.burst({
+        count: 18,
+        position: [position[0], position[1] + 0.35, position[2]],
+        area: [radius * 0.25, radius * 0.22, radius * 0.25],
+        scatter: 5.5,
+        color: [4.2, 1.7, 0.32, 1],
+        size: 0.34,
+        life: 0.24,
+      });
       glints.burst({ count: 110, position, velocity: [0, 6.5, 0], scatter: 16.5, color: [3.8, 1.45, 0.26, 1], size: 0.16, life: 1.05 });
     },
 
-    /** A fuse burning at a point: sparks intensify and whiten with `urgency`, and falling big charges trail smoke. */
+    /** Sparks intensify and whiten with `urgency`; falling big charges trail smoke */
     fizz(at: readonly number[], big = false, urgency = 0, trailing = false) {
       glintsUntil = Math.max(glintsUntil, outlived(sim, big ? 0.5 : 0.35));
       if (big) {
@@ -394,7 +385,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       }
     },
 
-    /** Crisp iron-clink spark burst when a thrown bomb bounces off rock or terrain. */
     bounce(at: readonly number[]) {
       glintsUntil = Math.max(glintsUntil, outlived(sim, 0.35));
       glints.burst({
@@ -408,7 +398,6 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       });
     },
 
-    /** Slow rising magma embers drifting up out of a scorched crater bowl. */
     embers(at: readonly number[], radius: number) {
       glintsUntil = Math.max(glintsUntil, outlived(sim, 3.2));
       glints.burst({
@@ -423,7 +412,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       });
     },
 
-    /** Subtle sunlit rising motes inside a daytime thermal updraft so gliders can spot lift in the sky. */
+    /** Sunlit motes that show gliders where a thermal rises */
     thermal(at: readonly [number, number, number], rise: number) {
       glintsUntil = Math.max(glintsUntil, outlived(sim, 3.4));
       glints.burst({
@@ -438,31 +427,26 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       });
     },
 
-    /**
-     * The fireball and mushroom of a big charge's burst at a point, of its blast's `scale`, and its
-     * ring of dust, as wide as its crater's `radius`, over land whose height `heightAt` gives.
-     */
+    /** Big charge fireball, mushroom and a dust ring as wide as the crater `radius` */
     plume(at: readonly number[], scale: number, radius: number, heightAt: (x: number, z: number) => number | undefined) {
       heavyUntil = Math.max(heavyUntil, clockTime + Math.max(mushroomOf.lastsOf(scale), plumeOf.lastsOf()) + 1);
       plumes.burst(at, scale, radius, heightAt);
       mushroom.burst(at, scale);
     },
 
-    /**
-     * Steps the particles by the frame's time, with fireflies around a point while it is night,
-     * and heaps a big charge's mushroom as seen from `eye`.
-     */
+    /** Fireflies gather around `at` at night; `eye` drives mushroom and puff culling */
     record(frame: Frame, at: readonly number[], eye: readonly number[], night: boolean) {
-      around.splice(0, 3, at[0]!, at[1]! + 1.8, at[2]!);
+      around[0] = at[0]!;
+      around[1] = at[1]! + 1.8;
+      around[2] = at[2]!;
       flies.rate = night ? SWARM : 0;
       clockTime += frame.dt;
       const since = sim.time;
       const steps = sim.update(frame.dt);
-      // Fireflies and lamps' motes stream while they are about, and what this frame's steps owe
-      // spawns at the next
+      // Streams spawn at the next frame's steps, so keep glints stepping while they emit
       if (night || warming) glintsUntil = Math.max(glintsUntil, outlived(sim, night ? LIFE : MOTE_LIFE));
-      // Refilled in place, so a frame makes no list. Each system steps while one of its particles
-      // may be alive, until a frame's steps carry them all past their lives and list it empty
+      // Refilled in place to keep steady frames allocation-free. A system steps until its last
+      // particle has outlived its life and its list is written empty
       const systems = stepped;
       systems.length = 0;
       if (!listed || since < chipsUntil) systems.push(chips);
@@ -486,14 +470,10 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, boxes: Boxes)
       mushroom.record(frame, eye);
     },
 
-    /** Compiles what the first frames show: chips and glints. */
+    /** Compiles chips and glints for the first frames */
     initAsync: () => Promise.all(ordinary.map((system) => system.initAsync())),
-    /**
-     * Compiles big charges' bodies and plumes, the blasts' voxel smoke and the rush of air, with `also`,
-     * which draws them: until it has, they are left out.
-     */
+    /** Compiles the heavy systems with `also`, which draws them; they stay off until it finishes */
     later: (also: readonly pipelines.Warmable[]) => heavy.start(() => pipelines.compile([plumes, mushroom, puffs, winds, ...also])),
-    /** The effects' row: what blasts, caught wisps and big charges add. */
     rows: { heavy },
 
     destroy() {

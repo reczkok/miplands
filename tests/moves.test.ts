@@ -107,7 +107,10 @@ describe('running water', () => {
     run(carried, 1);
     expect(carried.position[0] - x).toBeCloseTo(4, 0);
 
-    for (const [sprint, way] of [[false, 1], [true, -1]] as const) {
+    for (const [sprint, way] of [
+      [false, 1],
+      [true, -1],
+    ] as const) {
       const swimmer = floater([5, 0, 0]);
       swimmer.face(Math.PI / 2, 0);
       swimmer.keys.add('KeyW');

@@ -83,7 +83,7 @@ const shapeOf = (q: d.v2f, country: number, character: d.v3f, spacing: number) =
   // before it crests, so arêtes run up to pyramidal peaks
   let ridge = d.f32(0);
   let weight = d.f32(1);
-  let amplitude = d.f32(0.5);
+  let amplitude = 0.5;
   let scale = d.vec2f(3200, 1400);
   let point = std.copy(r);
   for (let octave = 0; octave < 3; octave++) {
@@ -92,7 +92,7 @@ const shapeOf = (q: d.v2f, country: number, character: d.v3f, spacing: number) =
     ridge += sharp * amplitude * kept(scale.y, spacing);
     weight = std.saturate(sharp * 1.6);
     amplitude *= 0.5;
-    scale = d.vec2f(scale.y * 1.1, scale.y * 0.5);
+    scale = d.vec2f(1.1, 0.5) * scale.y;
     point = std.copy(q);
   }
   const hills = foot * (1 - core) * (perlin.sample(q / 700 + 3.9) * 0.5 + 0.5) * RANGES.hills;
@@ -112,7 +112,11 @@ const shapeOf = (q: d.v2f, country: number, character: d.v3f, spacing: number) =
   const low = std.mix(VALLEYS.low, VALLEYS.deep, core);
   const mainFloor = d.f32(VALLEYS.main[0]);
   const tributaryFloor = d.f32(VALLEYS.tributary[0]);
-  rise = std.mix(rise, std.min(rise, low + VALLEYS.hangs * (0.4 + core)), carved(tributary, tributaryFloor, d.f32(VALLEYS.tributary[1])) * core);
+  rise = std.mix(
+    rise,
+    std.min(rise, low + VALLEYS.hangs * (0.4 + core)),
+    carved(tributary, tributaryFloor, d.f32(VALLEYS.tributary[1])) * core,
+  );
   rise = std.mix(rise, std.min(rise, low), carved(main, mainFloor, d.f32(VALLEYS.main[1])) * foot);
   const floor = std.max(carved(main, mainFloor, mainFloor * 1.5) * foot, carved(tributary, tributaryFloor, tributaryFloor * 1.5) * core);
   return Range({ core, foot, rise, floor });
@@ -166,8 +170,8 @@ export const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
       base = range.rise;
       continue;
     }
-    const at = std.select(q + d.vec2f(std.select(d.f32(0), d.f32(FALL), n === 2), std.select(d.f32(0), d.f32(FALL), n === 3)), q, n < 2);
-    const shaped = shapeOf(at, low.z, character, std.select(d.f32(1), spacing, n === 0));
+    const at = std.select(q + d.vec2f(std.select(d.f32(0), FALL, n === 2), std.select(d.f32(0), FALL, n === 3)), q, n < 2);
+    const shaped = shapeOf(at, low.z, character, std.select(1, spacing, n === 0));
     if (n === 0) {
       range = Range(shaped);
       if (range.foot < 1e-3) break;
@@ -179,7 +183,9 @@ export const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
   let slope = d.vec2f(east - base, north - base) / FALL;
   // Gullies cut slopes, not flats: valley floors, table tops and the lowland stay calm
   const reach =
-    std.smoothstep(0.02, 0.25, range.foot) * (1 - range.floor) * std.smoothstep(0.03, 0.3, std.length(slope)) *
+    std.smoothstep(0.02, 0.25, range.foot) *
+    (1 - range.floor) *
+    std.smoothstep(0.03, 0.3, std.length(slope)) *
     (1 + 0.35 * character.x - 0.6 * character.y);
   let rugged = d.f32(0);
   let wavelength = d.f32(GULLIES.longest);
@@ -191,8 +197,9 @@ export const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
     const gully = gulliesAt(q, wavelength, d.vec2f(-fall.y, fall.x));
     // Each octave weighs less where the land is already steep, so slopes never stack into walls;
     // the finest weigh much less, so steep walls stay solid and spurs end in broad horns
-    const damped = std.select(d.f32(GULLIES.damped), d.f32(GULLIES.walls), octave >= 2);
-    const relief = (wavelength * GULLIES.relief * reach * std.smoothstep(0.1, 0.5, std.length(flow))) / (1 + damped * std.dot(slope, slope));
+    const damped = std.select(d.f32(GULLIES.damped), GULLIES.walls, octave >= 2);
+    const relief =
+      (wavelength * GULLIES.relief * reach * std.smoothstep(0.1, 0.5, std.length(flow))) / (1 + damped * std.dot(slope, slope));
     rugged += gully.x * relief * kept(wavelength, spacing);
     slope += gully.yz * relief;
     flow += gully.yz * relief * GULLIES.branch;
@@ -204,7 +211,10 @@ export const rangeOf = (at: d.v2f, low: d.v3f, spacing: number) => {
   const height = low.x + rise;
   const bare = std.smoothstep(ALPINE.treeline - 60, ALPINE.treeline + 80, height);
   const steep = std.length(slope);
-  const banded = std.max(bare * std.smoothstep(0.3, 0.9, steep) * 0.6, std.smoothstep(0.8, 1.6, steep)) * std.smoothstep(0.05, 0.3, range.foot) * kept(STRATA.band * 2, spacing);
+  const banded =
+    std.max(bare * std.smoothstep(0.3, 0.9, steep) * 0.6, std.smoothstep(0.8, 1.6, steep)) *
+    std.smoothstep(0.05, 0.3, range.foot) *
+    kept(STRATA.band * 2, spacing);
   const tread = stratumOf(height, q);
   const stepped = std.floor(tread) + std.smoothstep(0.78, 0.96, std.fract(tread));
   rise += (stepped - tread) * STRATA.band * banded;

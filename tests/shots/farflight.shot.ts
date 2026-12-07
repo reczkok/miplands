@@ -65,7 +65,8 @@ it('films a low flight across the far bands', async () => {
         savePng(`${OUT}/crop-${name}`, CROP[2], CROP[3], crop);
         if (before) {
           let sum = 0;
-          for (let i = 0; i < crop.length; i += 4) sum += Math.abs(crop[i]! - before[i]!) + Math.abs(crop[i + 1]! - before[i + 1]!) + Math.abs(crop[i + 2]! - before[i + 2]!);
+          for (let i = 0; i < crop.length; i += 4)
+            sum += Math.abs(crop[i]! - before[i]!) + Math.abs(crop[i + 1]! - before[i + 1]!) + Math.abs(crop[i + 2]! - before[i + 2]!);
           const [fx, , fz] = player.position;
           changes.push(`${name} at ${fx!.toFixed(0)},${fz!.toFixed(0)}: ${(sum / (crop.length / 4) / 3).toFixed(2)}`);
         }

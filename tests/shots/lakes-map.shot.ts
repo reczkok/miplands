@@ -62,7 +62,8 @@ it('maps the lakes', async () => {
     for (let i = 0; i < T * 16; i++) openTile[row * T + i] = got[i]!;
   }
   const tileOf = (i: number) => {
-    const x = i % N, z = (i - x) / N;
+    const x = i % N,
+      z = (i - x) / N;
     const [wx, wz] = [CX - HALF + x * STEP, CZ - HALF + z * STEP];
     return (Math.floor(wz / 16) - Math.floor((CZ - HALF) / 16)) * T + (Math.floor(wx / 16) - Math.floor((CX - HALF) / 16));
   };
@@ -81,7 +82,12 @@ it('maps the lakes', async () => {
       count++;
       const x = at % N;
       const z = (at - x) / N;
-      for (const [nx, nz] of [[x + 1, z], [x - 1, z], [x, z + 1], [x, z - 1]] as const) {
+      for (const [nx, nz] of [
+        [x + 1, z],
+        [x - 1, z],
+        [x, z + 1],
+        [x, z - 1],
+      ] as const) {
         if (nx < 0 || nz < 0 || nx >= N || nz >= N) continue;
         const n = nz * N + nx;
         if (still[n] === SEA && label[n]! < 0) {
@@ -98,15 +104,23 @@ it('maps the lakes', async () => {
   const lines: string[] = [`step ${STEP}, half ${HALF}, centre ${CX},${CZ}`];
   const centroid = (id: number) => {
     let [sx, sz, c, x0, x1, z0, z1] = [0, 0, 0, 1e9, -1e9, 1e9, -1e9];
-    for (let i = 0; i < N * N; i++) if (label[i] === id) {
-      const x = i % N, z = (i - x) / N;
-      sx += x; sz += z; c++;
-      x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z);
-    }
+    for (let i = 0; i < N * N; i++)
+      if (label[i] === id) {
+        const x = i % N,
+          z = (i - x) / N;
+        sx += x;
+        sz += z;
+        c++;
+        x0 = Math.min(x0, x);
+        x1 = Math.max(x1, x);
+        z0 = Math.min(z0, z);
+        z1 = Math.max(z1, z);
+      }
     const w = (v: number, o: number) => o - HALF + v * STEP;
     return `centre ${w(sx / c, CX).toFixed(0)},${w(sz / c, CZ).toFixed(0)} box x ${w(x0, CX)}..${w(x1, CX)} z ${w(z0, CZ)}..${w(z1, CZ)}`;
   };
-  for (const [s, id] of order.slice(0, 40)) lines.push(`lake ${id}: ${s * STEP * STEP} columns (${((s * STEP * STEP) / 256).toFixed(0)} tiles) ${centroid(id)}`);
+  for (const [s, id] of order.slice(0, 40))
+    lines.push(`lake ${id}: ${s * STEP * STEP} columns (${((s * STEP * STEP) / 256).toFixed(0)} tiles) ${centroid(id)}`);
   for (const [s, id] of order) {
     if (s * STEP * STEP < 2000) break;
     const c = centroid(id);
@@ -118,7 +132,15 @@ it('maps the lakes', async () => {
     const fin = list.filter(([, id]) => !endless[id]).sort((a, b) => b[0] - a[0]);
     const end = list.filter(([, id]) => endless[id]).sort((a, b) => a[0] - b[0]);
     const sum = (l: (readonly [number, number])[]) => l.reduce((a, [s]) => a + s, 0);
-    lines.push(`game rule: endless ${end.length} lakes ${(sum(end) / 1e6).toFixed(1)}M columns, smallest ${end.slice(0, 4).map(([s]) => s).join(',')}; finite ${fin.length} lakes ${(sum(fin) / 1e6).toFixed(1)}M columns, largest ${fin.slice(0, 6).map(([s]) => s).join(',')}`);
+    lines.push(
+      `game rule: endless ${end.length} lakes ${(sum(end) / 1e6).toFixed(1)}M columns, smallest ${end
+        .slice(0, 4)
+        .map(([s]) => s)
+        .join(',')}; finite ${fin.length} lakes ${(sum(fin) / 1e6).toFixed(1)}M columns, largest ${fin
+        .slice(0, 6)
+        .map(([s]) => s)
+        .join(',')}`,
+    );
   }
   const spawnLabel = label[(HALF / STEP) * N + HALF / STEP];
   lines.push(`spawn label ${spawnLabel}`);
@@ -130,19 +152,38 @@ it('maps the lakes', async () => {
   const openOf: Record<number, Uint8Array> = {};
   for (const R of [128, 192, 256, 384, 512]) {
     const K = 12;
-    const ring = Array.from({ length: K }, (_, k) => [Math.round((R * Math.cos((k * 2 * Math.PI) / K)) / STEP), Math.round((R * Math.sin((k * 2 * Math.PI) / K)) / STEP)] as const);
+    const ring = Array.from(
+      { length: K },
+      (_, k) =>
+        [Math.round((R * Math.cos((k * 2 * Math.PI) / K)) / STEP), Math.round((R * Math.sin((k * 2 * Math.PI) / K)) / STEP)] as const,
+    );
     const open = new Uint8Array(sizes.length);
     for (let i = 0; i < N * N; i++) {
       if (still[i] !== SEA || open[label[i]!]) continue;
-      const x = i % N, z = (i - x) / N;
+      const x = i % N,
+        z = (i - x) / N;
       if ((x * STEP) % 16 !== 0 || (z * STEP) % 16 !== 0) continue;
       if (ring.every(([dx, dz]) => wetAt(x + dx, z + dz))) open[label[i]!] = 1;
     }
     openOf[R] = open;
-    const finite = sizes.map((s, id) => [s * STEP * STEP, id] as const).filter(([, id]) => !open[id]).sort((a, b) => b[0] - a[0]);
-    const endless = sizes.map((s, id) => [s * STEP * STEP, id] as const).filter(([, id]) => open[id]).sort((a, b) => a[0] - b[0]);
+    const finite = sizes
+      .map((s, id) => [s * STEP * STEP, id] as const)
+      .filter(([, id]) => !open[id])
+      .sort((a, b) => b[0] - a[0]);
+    const endless = sizes
+      .map((s, id) => [s * STEP * STEP, id] as const)
+      .filter(([, id]) => open[id])
+      .sort((a, b) => a[0] - b[0]);
     const area = (list: (readonly [number, number])[]) => list.reduce((a, [s]) => a + s, 0);
-    lines.push(`R ${R}: endless ${endless.length} lakes, ${(area(endless) / 1e6).toFixed(1)}M columns, smallest ${endless.slice(0, 3).map(([s]) => s).join(',')}; finite ${finite.length}, ${(area(finite) / 1e6).toFixed(1)}M columns, largest ${finite.slice(0, 5).map(([s]) => s).join(',')}; spawn lake 337 ${open[337] ? 'endless' : 'finite'}`);
+    lines.push(
+      `R ${R}: endless ${endless.length} lakes, ${(area(endless) / 1e6).toFixed(1)}M columns, smallest ${endless
+        .slice(0, 3)
+        .map(([s]) => s)
+        .join(',')}; finite ${finite.length}, ${(area(finite) / 1e6).toFixed(1)}M columns, largest ${finite
+        .slice(0, 5)
+        .map(([s]) => s)
+        .join(',')}; spawn lake 337 ${open[337] ? 'endless' : 'finite'}`,
+    );
   }
   writeFileSync(outputPath('lakes/sizes.txt'), lines.join('\n'));
   const pixels = new Uint8Array(N * N * 4);
@@ -150,7 +191,8 @@ it('maps the lakes', async () => {
     const h = height[i]!;
     const up = Math.min(Math.max(h - SEA, 0), 400) / 400;
     let rgb = [70 + 120 * up, 110 + 90 * up, 60 + 100 * up];
-    if (still[i] === SEA) rgb = endless[label[i]!] ? (openTile[tileOf(i)] ? [5, 20, 90] : [20, 50, 150]) : [90, 190, 255]; else if (still[i]! > 0) rgb = [240, 120, 200];
+    if (still[i] === SEA) rgb = endless[label[i]!] ? (openTile[tileOf(i)] ? [5, 20, 90] : [20, 50, 150]) : [90, 190, 255];
+    else if (still[i]! > 0) rgb = [240, 120, 200];
     pixels.set([...rgb, 255], i * 4);
   }
   savePng('lakes/map', N, N, pixels);

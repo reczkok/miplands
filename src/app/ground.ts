@@ -8,17 +8,13 @@ import { CEILING, kindInWord, STOREYS, VOLUME } from '../world/cells.ts';
 import { heightOf, kindOf } from '../world/land.ts';
 import { bottomOf, topOf } from '../world/runs.ts';
 
-/**
- * The land as the brushes' ghost reads it on the GPU: the volume and, past it, level 0's map, then
- * coarser ones, as the blocks and `landAt` do; the water the ghost pours into; and the basins the
- * fill searches.
- */
+// Match CPU brush queries by sampling the volume first, then the clipmaps
 export function create(terrain: terrainOf.Terrain, fluid: Fluid, blocks: Blocks): ghostOf.Ground {
   const volumeRead = terrain.volume.as('readonly');
   const mapsRead = terrain.maps.as('readonly');
   const basinCorner = () => {
     'use gpu';
-    return d.vec2i(terrain.where.$.levels[0].xy);
+    return terrain.where.$.levels[0].xy;
   };
   const basinFloor = (xz: d.v2i, y: number) => {
     'use gpu';
@@ -29,14 +25,14 @@ export function create(terrain: terrainOf.Terrain, fluid: Fluid, blocks: Blocks)
     if (std.all(std.ge(row, d.vec2i())) && std.all(std.lt(row, d.vec2i(VOLUME))) && cy >= 0 && cy < STOREYS) {
       const at = d.u32(row.x + VOLUME * (row.y + VOLUME * cy));
       const kind = kindInWord(volumeRead.$.voxels[at >>> 2], at & 3);
-      return std.select(d.i32(-1), d.i32(0), openToWater(kind));
+      return std.select(d.i32(-1), 0, openToWater(kind));
     }
     const local = xz - basinCorner();
     const at = d.u32(local.y * terrainOf.SPAN + local.x);
     const block = mapsRead.$[terrainOf.HANDLES + at];
     if (block === 0) {
       const top = heightOf(mapsRead.$[at]);
-      return std.select(d.i32(-1), top, y >= top);
+      return std.select(-1, top, y >= top);
     }
     let floor = d.i32(0);
     const count = mapsRead.$[block] & 0xffff;
@@ -52,7 +48,7 @@ export function create(terrain: terrainOf.Terrain, fluid: Fluid, blocks: Blocks)
     origin: () => {
       'use gpu';
       const origin = volumeRead.$.origin;
-      return d.vec3i(origin.x, origin.z, origin.y);
+      return origin.xzy;
     },
     voxel: (local) => {
       'use gpu';
@@ -63,16 +59,17 @@ export function create(terrain: terrainOf.Terrain, fluid: Fluid, blocks: Blocks)
       'use gpu';
       for (let level = d.u32(0); level < terrainOf.LEVELS; level++) {
         const cell = std.bitShiftRight(xz - terrain.where.$.levels[level].xy, d.vec2u(level));
-        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(terrainOf.SPAN)))) return heightOf(mapsRead.$[(level * terrainOf.SPAN + d.u32(cell.y)) * terrainOf.SPAN + d.u32(cell.x)]);
+        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(terrainOf.SPAN))))
+          return heightOf(mapsRead.$[(level * terrainOf.SPAN + d.u32(cell.y)) * terrainOf.SPAN + d.u32(cell.x)]);
       }
       return d.i32(ghostOf.NONE);
     },
-    // The kind of the land's top from level 2 out, as `terrain.surfaceAt` reads it
     surface: (xz) => {
       'use gpu';
       for (let level = d.u32(2); level < terrainOf.LEVELS; level++) {
         const cell = std.bitShiftRight(xz - terrain.where.$.levels[level].xy, d.vec2u(level));
-        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(terrainOf.SPAN)))) return d.i32(kindOf(mapsRead.$[(level * terrainOf.SPAN + d.u32(cell.y)) * terrainOf.SPAN + d.u32(cell.x)]));
+        if (std.all(std.ge(cell, d.vec2i())) && std.all(std.lt(cell, d.vec2i(terrainOf.SPAN))))
+          return d.i32(kindOf(mapsRead.$[(level * terrainOf.SPAN + d.u32(cell.y)) * terrainOf.SPAN + d.u32(cell.x)]));
       }
       return d.i32(-1);
     },

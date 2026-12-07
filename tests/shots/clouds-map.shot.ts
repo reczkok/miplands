@@ -31,7 +31,9 @@ it('maps the cloud field', async () => {
       out.set([Math.min(255, grey + (floor - 2) * 30), grey, Math.min(255, grey - (floor - 2) * 30), 255], at * 4);
     }
     savePng(`clouds-field/map${TAG}`, size, size, out);
-    process.stderr.write(`\n${((filled / masks.length) * 100).toFixed(1)}% of columns hold cloud, ${shot.scene.banks!.count} cubes face the air\n`);
+    process.stderr.write(
+      `\n${((filled / masks.length) * 100).toFixed(1)}% of columns hold cloud, ${shot.scene.banks!.count} cubes face the air\n`,
+    );
   } finally {
     shot.destroy();
   }

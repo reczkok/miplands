@@ -62,7 +62,8 @@ async function cracksIn(shot: Shot, drawn: { view: Float32Array; projection: Flo
       const [nx, ny] = [((x + 0.5) / width) * 2 - 1, 1 - ((y + 0.5) / height) * 2];
       const w = inverse[3]! * nx + inverse[7]! * ny + inverse[11]! * depth + inverse[15]!;
       let sum = 0;
-      for (let c = 0; c < 3; c++) sum += ((inverse[c]! * nx + inverse[4 + c]! * ny + inverse[8 + c]! * depth + inverse[12 + c]!) / w - eye[12 + c]!) ** 2;
+      for (let c = 0; c < 3; c++)
+        sum += ((inverse[c]! * nx + inverse[4 + c]! * ny + inverse[8 + c]! * depth + inverse[12 + c]!) / w - eye[12 + c]!) ** 2;
       distances[y * width + x] = Math.sqrt(sum);
     }
   }
@@ -71,7 +72,13 @@ async function cracksIn(shot: Shot, drawn: { view: Float32Array; projection: Flo
   for (let y = 2; y < height - 2; y++) {
     for (let x = 2; x < width - 2; x++) {
       const at = y * width + x;
-      const [d, l, r, u, b] = [at, at - 1, at + 1, at - width, at + width].map((i) => distances[i]!) as [number, number, number, number, number];
+      const [d, l, r, u, b] = [at, at - 1, at + 1, at - width, at + width].map((i) => distances[i]!) as [
+        number,
+        number,
+        number,
+        number,
+        number,
+      ];
       const [r2, b2] = [distances[at + 2]!, distances[at + 2 * width]!];
       if (past(d, l, r) || past(d, u, b) || (past(d, l, r2) && past(r, l, r2)) || (past(d, u, b2) && past(b, u, b2))) count++;
     }

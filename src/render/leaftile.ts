@@ -1,8 +1,7 @@
 import ink from '../../art/bracken/props/ink.json';
 
-/** Texels along a stored leaf tile's side, so it rides as a layer of the blocks' patterns. */
 const TILE = 128;
-/** Density at which the two-block crown spray’s holes begin to close. */
+/** Density at which the two-block crown spray's holes begin to close */
 export const CROWN_CLOSING_TEXELS = 16;
 
 // The reserved crown layer carries four independent paintings. A crown spray spans two
@@ -25,14 +24,13 @@ export function brackenPropTile() {
   return pixels;
 }
 
-/** Pack the flower's silhouette, petal folds and eye in the foliage atlas for upload. */
 export function flowerInk(picture: Uint8Array, side: number) {
   const pixels = picture.slice();
   const steps = [0, 84, 137, 105, 151, 188, 226, 255];
   for (let y = 0; y < side; y++) {
-    const row = ink.flower[Math.floor(y * ink.flower.length / side)]!;
+    const row = ink.flower[Math.floor((y * ink.flower.length) / side)]!;
     for (let x = 0; x < side; x++) {
-      pixels[(y * side + x) * 4 + 3] = steps[Number(row[Math.floor(x * row.length / side)])]!;
+      pixels[(y * side + x) * 4 + 3] = steps[Number(row[Math.floor((x * row.length) / side)])]!;
     }
   }
   return pixels;

@@ -35,8 +35,24 @@ const SUNRISE = Math.atan2(-RISEN.x, -RISEN.z);
 const MOON = towards(HOURS[3]);
 
 const VIEWED: View[] = [
-  { name: 'woods-golden', hour: GOLDEN, at: [-20, -4004], lift: 1, yaw: Math.atan2(-SUN.x, -SUN.z), pitch: Math.asin(SUN.y) * 0.7, wait: 0.5 },
-  { name: 'woods-night', hour: HOURS[3], at: [-20, -4004], lift: 1, yaw: Math.atan2(-MOON.x, -MOON.z), pitch: Math.min(Math.asin(MOON.y) * 0.7, 0.5), wait: 0.5 },
+  {
+    name: 'woods-golden',
+    hour: GOLDEN,
+    at: [-20, -4004],
+    lift: 1,
+    yaw: Math.atan2(-SUN.x, -SUN.z),
+    pitch: Math.asin(SUN.y) * 0.7,
+    wait: 0.5,
+  },
+  {
+    name: 'woods-night',
+    hour: HOURS[3],
+    at: [-20, -4004],
+    lift: 1,
+    yaw: Math.atan2(-MOON.x, -MOON.z),
+    pitch: Math.min(Math.asin(MOON.y) * 0.7, 0.5),
+    wait: 0.5,
+  },
   ...VIEWS.filter(({ name }) => ['vista', 'valley-shadow'].includes(name)),
   { name: 'water-dawn', hour: DAWN + 0.6, at: OUTSIDE, height: SEA + 6, yaw: SPAWN.yaw, pitch: -0.3 },
   { name: 'water-day', hour: 13, at: OUTSIDE, height: SEA + 4, yaw: SPAWN.yaw, pitch: -0.4 },
@@ -85,14 +101,17 @@ async function cost(shot: Shot, timer: ReturnType<typeof passTimer>, name: strin
     await shot.timed();
     if (n >= 60) sampled.push(timer.frame);
   }
-  for (let n = 0; n < 200 && timer.all.some((pass) => pass.timestamps === 'written' && pass.end === undefined); n++) await new Promise((done) => setTimeout(done, 10));
+  for (let n = 0; n < 200 && timer.all.some((pass) => pass.timestamps === 'written' && pass.end === undefined); n++)
+    await new Promise((done) => setTimeout(done, 10));
   const ms = (pass: GpuCommand) => (pass.end !== undefined && pass.start !== undefined ? Number(pass.end - pass.start) / 1e6 : 0);
   const median = (xs: number[]) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
   const gpu = sampled.map((frame) => {
     const timed = frame.filter((pass) => pass.start !== undefined && pass.end !== undefined);
     return timed.length ? Number(timed.at(-1)!.end! - timed[0]!.start!) / 1e6 : 0;
   });
-  const filled = sampled.map((frame) => frame.filter((pass) => (pass.label ?? pass.pipelines.join(' ')).includes('fillAir')).reduce((sum, pass) => sum + ms(pass), 0));
+  const filled = sampled.map((frame) =>
+    frame.filter((pass) => (pass.label ?? pass.pipelines.join(' ')).includes('fillAir')).reduce((sum, pass) => sum + ms(pass), 0),
+  );
   let busy = 0;
   for (let round = 0; round < 3; round++) busy += (await shot.busy(120)) / 3;
   return `${name}: gpu span ${median(gpu).toFixed(3)} ms, fill ${median(filled).toFixed(3)} ms (medians of ${frames}), busy frame ${busy.toFixed(3)} ms`;

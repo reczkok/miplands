@@ -19,7 +19,9 @@ function contents(blocks: Blocks) {
     const [bx, bz] = placeOf(key);
     if (tile.open) held.set(`${bx},${bz} open`, tile.open.join());
     tile.bricks.forEach((_, by) => {
-      const rules = Array.from({ length: CELLS }, (_, i) => blocks.bricks.ruleAt(bx * SIDE + (i % SIDE), by * SIDE + (i >> 8), bz * SIDE + ((i >> 4) % SIDE)));
+      const rules = Array.from({ length: CELLS }, (_, i) =>
+        blocks.bricks.ruleAt(bx * SIDE + (i % SIDE), by * SIDE + (i >> 8), bz * SIDE + ((i >> 4) % SIDE)),
+      );
       held.set(`${bx},${by},${bz}`, rules.join());
     });
   }
@@ -35,9 +37,19 @@ function scene() {
   const blocks = worldBlocks();
   const brushes = brushesOf.create(root, landOf(blocks));
   // A top well inside its brick, so a stroke over it and the ground under it share bricks
-  const target = Array.from({ length: 40 }, (_, n) => faceNear(landOf(blocks), 2, 50 + n, 30)).find(({ y }) => y % SIDE > 3 && y % SIDE < 12)!;
+  const target = Array.from({ length: 40 }, (_, n) => faceNear(landOf(blocks), 2, 50 + n, 30)).find(
+    ({ y }) => y % SIDE > 3 && y % SIDE < 12,
+  )!;
   // Level fills a pad two cells over the target's top
-  const tick = (brush: string, inverse: boolean): brushesOf.Tick => ({ brush, target, radius: 5, strength: 1, inverse, kind: Kind.stone, ...(brush === 'level' ? { level: target.y + 3 } : {}) });
+  const tick = (brush: string, inverse: boolean): brushesOf.Tick => ({
+    brush,
+    target,
+    radius: 5,
+    strength: 1,
+    inverse,
+    kind: Kind.stone,
+    ...(brush === 'level' ? { level: target.y + 3 } : {}),
+  });
   const apply = (each: brushesOf.Tick) => {
     brushes.apply(each);
     blocks.work();
@@ -95,7 +107,8 @@ it('lands a heap the cells a pad wrote took in on the land the pad’s undo puts
 it('keeps a charge laid between two ticks of a stroke through its undo, and redo leaves the land as before the undo', () => {
   const { root, blocks, brushes, target, tick, apply, without } = scene();
   apply(tick('sphere', false));
-  for (const charged of [blocks, without]) charged.stamp(blastsOf.crater([target.x + 2.5, target.y + 1, target.z + 0.5], 4, 9), undefined, { source: CHARGE });
+  for (const charged of [blocks, without])
+    charged.stamp(blastsOf.crater([target.x + 2.5, target.y + 1, target.z + 0.5], 4, 9), undefined, { source: CHARGE });
   blocks.work();
   without.work();
   apply(tick('sphere', false));

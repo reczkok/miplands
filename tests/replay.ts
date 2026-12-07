@@ -13,7 +13,10 @@ export interface Driver {
 /** The recorded frames, each as its fields by name. */
 export function rowsOf(session: Session): Row[] {
   const width = session.fields.length;
-  return Array.from({ length: session.frames }, (_, n) => Object.fromEntries(session.fields.map((field, k) => [field, session.path[n * width + k]!])) as Row);
+  return Array.from(
+    { length: session.frames },
+    (_, n) => Object.fromEntries(session.fields.map((field, k) => [field, session.path[n * width + k]!])) as Row,
+  );
 }
 
 /** Puts the view and the player where a record was made. */
@@ -36,7 +39,14 @@ function standOn(scene: Scene, row: Row) {
 }
 
 /** The verbs of the acts on the world older files hold, resolved at the aim they were done at. */
-const VERBS: Partial<Record<Aimed, Verb>> = { dig: 'dig', place: 'place', throwCharge: 'throw', setCharge: 'set', throwBig: 'big', spring: 'spring' };
+const VERBS: Partial<Record<Aimed, Verb>> = {
+  dig: 'dig',
+  place: 'place',
+  throwCharge: 'throw',
+  setCharge: 'set',
+  throwBig: 'big',
+  spring: 'spring',
+};
 
 /** The command an older file's act on the world gave, from its recorded aim and tick; nothing for an act, or one the land refuses. */
 function commandOf(scene: Scene, done: Done): Command | undefined {
@@ -84,7 +94,13 @@ function perform(scene: Scene, done: Done | Given) {
  * `each` sees each recorded frame once it ran, with its seconds since the recording began, and
  * `ticks` each frame run before the recording, with its seconds. It stops at `until` seconds, if given.
  */
-export async function replay(driver: Driver, session: Session, each?: (row: Row, seconds: number, index: number) => Promise<void> | void, ticks?: (seconds: number) => Promise<void> | void, until = Infinity) {
+export async function replay(
+  driver: Driver,
+  session: Session,
+  each?: (row: Row, seconds: number, index: number) => Promise<void> | void,
+  ticks?: (seconds: number) => Promise<void> | void,
+  until = Infinity,
+) {
   const { scene } = driver;
   const rows = rowsOf(session);
   const acts = [...session.acts].sort((a, b) => a.time - b.time);

@@ -79,7 +79,9 @@ it('shoots the cloud field', async () => {
           }
           await shot.busy(60);
           const ms = await shot.busy(240);
-          process.stderr.write(`\n${name}: frame ${clouds ? 'with' : 'without'} clouds: ${ms.toFixed(3)} ms${clouds ? `, ${shot.scene.banks!.count} cubes, ${shot.scene.banks!.farCount.join('/')} far columns` : ''}\n`);
+          process.stderr.write(
+            `\n${name}: frame ${clouds ? 'with' : 'without'} clouds: ${ms.toFixed(3)} ms${clouds ? `, ${shot.scene.banks!.count} cubes, ${shot.scene.banks!.farCount.join('/')} far columns` : ''}\n`,
+          );
         } finally {
           shot.destroy();
         }
@@ -116,16 +118,25 @@ it('shoots the cloud field', async () => {
           const open = (x: number, z: number) => {
             const height = groundAt(x, z);
             if (height < SEA || fluid.waterAt(Math.floor(x), Math.floor(z))) return false;
-            for (let dz = -8; dz <= 8; dz += 4) for (let dx = -8; dx <= 8; dx += 4) if (Math.abs(groundAt(x + dx, z + dz) - height) > 2) return false;
+            for (let dz = -8; dz <= 8; dz += 4)
+              for (let dx = -8; dx <= 8; dx += 4) if (Math.abs(groundAt(x + dx, z + dz) - height) > 2) return false;
             return true;
           };
           await place(shot, { ...look, hour: GOLDEN });
-          const side = Array.from({ length: 25 }, (_, n) => (n % 2 ? 1 : -1) * Math.ceil(n / 2) * 12).find((step) => open(sx - fz * step, sz + fx * step)) ?? 0;
+          const side =
+            Array.from({ length: 25 }, (_, n) => (n % 2 ? 1 : -1) * Math.ceil(n / 2) * 12).find((step) =>
+              open(sx - fz * step, sz + fx * step),
+            ) ?? 0;
           look = { ...look, at: [sx - fz * side, sz + fx * side] };
         }
-        process.stderr.write(`\n${chosen.name}: a heap ${Math.hypot(found.x - chosen.near[0], found.z - chosen.near[1]).toFixed(0)} cells from the old one, scored ${found.score}${clear(found) ? '' : ', no clear air'}\n`);
+        process.stderr.write(
+          `\n${chosen.name}: a heap ${Math.hypot(found.x - chosen.near[0], found.z - chosen.near[1]).toFixed(0)} cells from the old one, scored ${found.score}${clear(found) ? '' : ', no clear air'}\n`,
+        );
       } else look = chosen;
-      for (const [hour, label] of [[GOLDEN, 'golden'], [NOON, 'noon']] as const) {
+      for (const [hour, label] of [
+        [GOLDEN, 'golden'],
+        [NOON, 'noon'],
+      ] as const) {
         await place(shot, { ...look, hour });
         savePng(`${DIR}/${look.name}-${label}${TAG}`, WIDTH / 2, HEIGHT / 2, halved(await shot.pixels()));
         process.stderr.write(`\n${look.name}-${label}: ${shot.scene.banks!.count} cubes face the air\n`);

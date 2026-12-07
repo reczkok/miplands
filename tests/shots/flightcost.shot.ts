@@ -29,22 +29,62 @@ const CRUISE = { from: [3700, -2600], towards: [2600, -6200], speed: 250, second
 const DIVE = { at: [3900, -3300], height: 900, down: 250, on: 120, level: 200, lift: 30, seconds: 7 } as const;
 const HELD = [
   { name: 'fast-still', hour: 17.3, at: [3670, -2894] as [number, number], height: 74, yaw: 0.85, pitch: -0.15 },
-  { name: 'jungle-still', hour: 12, at: [2900, 3228] as [number, number], height: 58, yaw: Math.atan2(2900 - 2935, 3228 - 3188), pitch: 0.12 },
-  { name: 'shore-still', hour: 12, at: [3440, 2640] as [number, number], height: 50, yaw: Math.atan2(3440 - 3420, 2640 - 2580), pitch: 0.05 },
-  { name: 'wood-still', hour: 15.5, at: [3643, -2894] as [number, number], lift: 0, yaw: Math.atan2(-towards(15.5).x, -towards(15.5).z), pitch: 0.08 },
+  {
+    name: 'jungle-still',
+    hour: 12,
+    at: [2900, 3228] as [number, number],
+    height: 58,
+    yaw: Math.atan2(2900 - 2935, 3228 - 3188),
+    pitch: 0.12,
+  },
+  {
+    name: 'shore-still',
+    hour: 12,
+    at: [3440, 2640] as [number, number],
+    height: 50,
+    yaw: Math.atan2(3440 - 3420, 2640 - 2580),
+    pitch: 0.05,
+  },
+  {
+    name: 'wood-still',
+    hour: 15.5,
+    at: [3643, -2894] as [number, number],
+    lift: 0,
+    yaw: Math.atan2(-towards(15.5).x, -towards(15.5).z),
+    pitch: 0.08,
+  },
 ];
 /** The cruise's eye held still at two of its seconds, to tell the cost of moving from that of the view. */
-const CRUISE_HELD = (process.env.HELD_AT ?? '5,18').split(',').map(Number).map((second) => {
-  const { from, towards: to, speed, lift, pitch } = CRUISE;
-  const length = Math.hypot(to[0] - from[0], to[1] - from[1]);
-  const [dx, dz] = [(to[0] - from[0]) / length, (to[1] - from[1]) / length];
-  return { name: `cruise-${second}`, hour: 16.5, at: [from[0] + dx * speed * second, from[1] + dz * speed * second] as [number, number], lift, yaw: Math.atan2(-dx, -dz), pitch };
-});
+const CRUISE_HELD = (process.env.HELD_AT ?? '5,18')
+  .split(',')
+  .map(Number)
+  .map((second) => {
+    const { from, towards: to, speed, lift, pitch } = CRUISE;
+    const length = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    const [dx, dz] = [(to[0] - from[0]) / length, (to[1] - from[1]) / length];
+    return {
+      name: `cruise-${second}`,
+      hour: 16.5,
+      at: [from[0] + dx * speed * second, from[1] + dz * speed * second] as [number, number],
+      lift,
+      yaw: Math.atan2(-dx, -dz),
+      pitch,
+    };
+  });
 const HELD_SAMPLES = 180;
 /** Frames run along a path before it is sampled, so streaming has caught up with the start. */
 const RUN_UP = 60;
 
-type Sample = { began: number; ended: number; record: number; queue: number; gpu?: number; passes?: GpuCommand[]; own?: number[]; major: boolean };
+type Sample = {
+  began: number;
+  ended: number;
+  record: number;
+  queue: number;
+  gpu?: number;
+  passes?: GpuCommand[];
+  own?: number[];
+  major: boolean;
+};
 
 const sortedOf = (xs: number[]) => [...xs].sort((a, b) => a - b);
 const at = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * q) - 1)]!;
@@ -140,9 +180,14 @@ it('records frame cost along flights and held views', async () => {
   const shot = await stage(2560, 1440, { ...quality, seeded: false });
   const { scene } = shot;
   const { player } = scene;
-  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: new URL('../..', import.meta.url), encoding: 'utf8' }).trim();
+  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: new URL('../..', import.meta.url),
+    encoding: 'utf8',
+  }).trim();
   const ledger = new URL('../../shots/benchcost.txt', import.meta.url);
-  const detail: string[] = [`${new Date().toISOString()} ${revision} ${label} ${preset} water ${WATER}× view ${VIEW}×${timer ? ', every pass timed' : ''}`];
+  const detail: string[] = [
+    `${new Date().toISOString()} ${revision} ${label} ${preset} water ${WATER}× view ${VIEW}×${timer ? ', every pass timed' : ''}`,
+  ];
   const ground = (x: number, z: number) => scene.terrain.heightAt(x, z) ?? 0;
   const eyeAt = (x: number, eye: number, z: number) => player.position.splice(0, 3, x, eye - player.eyeHeight, z);
 
@@ -178,7 +223,8 @@ it('records frame cost along flights and held views', async () => {
 
   function report(name: string, samples: Sample[], extra = '') {
     const gpu = samples.flatMap((s) => (s.gpu === undefined ? [] : [s.gpu]));
-    const line = `${label} ${preset} ${name}: record ${spread(samples.map((s) => s.record))}, queue ${spread(samples.map((s) => s.queue))}` +
+    const line =
+      `${label} ${preset} ${name}: record ${spread(samples.map((s) => s.record))}, queue ${spread(samples.map((s) => s.queue))}` +
       `${gpu.length ? `, gpu ${spread(gpu)}` : ''} (median/p90/p95/p99/max ms, ${samples.length} frames, ${minors} minor GCs, ${samples.filter((s) => s.major).length} frames with a major one${extra})\n`;
     if (process.env.LEDGER === '1') appendFileSync(ledger, line);
     detail.push('', line.trim());
@@ -191,32 +237,58 @@ it('records frame cost along flights and held views', async () => {
         byPass.set(nameOf(pass), times);
       });
     });
-    const rows = [...byPass].map(([pass, times]) => ({ pass, mean: times.reduce((a, b) => a + b, 0) / times.length, p99: at(sortedOf(times), 0.99), max: Math.max(...times), times }));
+    const rows = [...byPass].map(([pass, times]) => ({
+      pass,
+      mean: times.reduce((a, b) => a + b, 0) / times.length,
+      p99: at(sortedOf(times), 0.99),
+      max: Math.max(...times),
+      times,
+    }));
     rows.sort((a, b) => b.mean - a.mean);
     detail.push('  passes by mean ms a frame (p99, max):');
-    for (const row of rows.slice(0, 30)) detail.push(`    ${row.mean.toFixed(3).padStart(7)} (${row.p99.toFixed(2)}, ${row.max.toFixed(2)})  ${row.pass}`);
+    for (const row of rows.slice(0, 30))
+      detail.push(`    ${row.mean.toFixed(3).padStart(7)} (${row.p99.toFixed(2)}, ${row.max.toFixed(2)})  ${row.pass}`);
     const median = at(sortedOf(gpu), 0.5);
-    const slowest = samples.map((s, frame) => ({ frame, s })).filter(({ s }) => s.gpu !== undefined).sort((a, b) => b.s.gpu! - a.s.gpu!).slice(0, 8);
+    const slowest = samples
+      .map((s, frame) => ({ frame, s }))
+      .filter(({ s }) => s.gpu !== undefined)
+      .sort((a, b) => b.s.gpu! - a.s.gpu!)
+      .slice(0, 8);
     detail.push(`  slowest frames by gpu, against the median ${median.toFixed(2)}; the passes most over their own mean:`);
     for (const { frame, s } of slowest) {
-      const over = rows.map((row) => ({ pass: row.pass, over: row.times[frame]! - row.mean })).sort((a, b) => b.over - a.over).slice(0, 4);
-      detail.push(`    frame ${frame}: gpu ${s.gpu!.toFixed(2)}, record ${s.record.toFixed(2)}: ${over.map(({ pass, over }) => `${pass} +${over.toFixed(2)}`).join(', ')}`);
+      const over = rows
+        .map((row) => ({ pass: row.pass, over: row.times[frame]! - row.mean }))
+        .sort((a, b) => b.over - a.over)
+        .slice(0, 4);
+      detail.push(
+        `    frame ${frame}: gpu ${s.gpu!.toFixed(2)}, record ${s.record.toFixed(2)}: ${over.map(({ pass, over }) => `${pass} +${over.toFixed(2)}`).join(', ')}`,
+      );
     }
     if (samples.length >= 300) {
       detail.push('  each second: gpu median, then its three costliest passes by mean');
       for (let from = 0; from + 60 <= samples.length; from += 60) {
         const second = sortedOf(gpu.slice(from, from + 60));
-        const top = rows.map((row) => ({ pass: row.pass, mean: row.times.slice(from, from + 60).reduce((a, b) => a + b, 0) / 60 })).sort((a, b) => b.mean - a.mean).slice(0, 3);
-        detail.push(`    ${from / 60}: ${at(second, 0.5).toFixed(2)}; ${top.map(({ pass, mean }) => `${pass} ${mean.toFixed(2)}`).join(', ')}`);
+        const top = rows
+          .map((row) => ({ pass: row.pass, mean: row.times.slice(from, from + 60).reduce((a, b) => a + b, 0) / 60 }))
+          .sort((a, b) => b.mean - a.mean)
+          .slice(0, 3);
+        detail.push(
+          `    ${from / 60}: ${at(second, 0.5).toFixed(2)}; ${top.map(({ pass, mean }) => `${pass} ${mean.toFixed(2)}`).join(', ')}`,
+        );
       }
     }
-    const records = samples.map((s, frame) => ({ frame, record: s.record })).sort((a, b) => b.record - a.record).slice(0, 5);
+    const records = samples
+      .map((s, frame) => ({ frame, record: s.record }))
+      .sort((a, b) => b.record - a.record)
+      .slice(0, 5);
     detail.push(`  slowest records: ${records.map(({ frame, record }) => `frame ${frame} ${record.toFixed(2)}`).join(', ')}`);
   }
 
   /** The main pass's mean own time, then again with each of its parts left out, against `samples` of the whole. */
   async function omitting(samples: Sample[]) {
-    const mainOf = (taken: Sample[]) => taken.reduce((sum, s) => sum + s.passes!.reduce((own, pass, n) => own + (nameOf(pass) === 'main' ? s.own![n]! : 0), 0), 0) / taken.length;
+    const mainOf = (taken: Sample[]) =>
+      taken.reduce((sum, s) => sum + s.passes!.reduce((own, pass, n) => own + (nameOf(pass) === 'main' ? s.own![n]! : 0), 0), 0) /
+      taken.length;
     const whole = mainOf(samples);
     const rows = [`  main ${whole.toFixed(2)} ms a frame; without each part:`];
     for (const part of scene.parts) {
@@ -277,7 +349,10 @@ it('records frame cost along flights and held views', async () => {
         const mainEach = (taken: Sample[]) =>
           Array.from({ length: seconds }, (_, second) => {
             const slice = taken.slice(second * 60, second * 60 + 60);
-            return (slice.reduce((sum, s) => sum + s.passes!.reduce((own, pass, n) => own + (nameOf(pass) === 'main' ? s.own![n]! : 0), 0), 0) / slice.length).toFixed(2);
+            return (
+              slice.reduce((sum, s) => sum + s.passes!.reduce((own, pass, n) => own + (nameOf(pass) === 'main' ? s.own![n]! : 0), 0), 0) /
+              slice.length
+            ).toFixed(2);
           }).join(' ');
         detail.push(`  main each second: ${mainEach(samples)}`);
         for (const part of scene.parts) {
@@ -289,7 +364,15 @@ it('records frame cost along flights and held views', async () => {
       continue;
     }
     if (name === 'dive') {
-      const { at: [x0, z0], height, down, on, level, lift, seconds } = DIVE;
+      const {
+        at: [x0, z0],
+        height,
+        down,
+        on,
+        level,
+        lift,
+        seconds,
+      } = DIVE;
       const yaw = Math.PI;
       await place(shot, { name, hour: 16.5, at: [x0, z0], lift: height, yaw, pitch: -1.1 });
       let [x, eye, z] = player.eye;

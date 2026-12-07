@@ -21,12 +21,6 @@ import {
   SPIRE_SIZES,
 } from './species.ts';
 
-/**
- * The template library: every recipe built once into its bounds, crown, clearing and stamp, then
- * into the rows of the table the GPU reads, a template at a time so a page can take a frame between.
- */
-
-/** A template as the CPU builds it: its recipe, its bounds, crown and clearing, and its stamp. */
 interface Shaped {
   built: Built;
   low: V3;
@@ -36,7 +30,6 @@ interface Shaped {
   stamp: Uint32Array;
 }
 
-/** Bounds, crown, clearing and stamp of a built recipe. */
 const templateOf = (built: Built): Shaped => {
   const low: V3 = [Infinity, Infinity, Infinity];
   const high: V3 = [-Infinity, -Infinity, -Infinity];
@@ -55,12 +48,11 @@ const templateOf = (built: Built): Shaped => {
     crownHigh = Math.max(crownHigh, Math.ceil(cluster.centre[1] + cluster.half[1]));
   }
   const clear = Math.max(-low[0], high[0], -low[2], high[2]) + 3;
-  // The cells as `kindIn` reads them, x fastest, then z, then y: wood over leaves, a leaf held
-  // whole over one the dents may take
+
+  // Stamp order is x, z, y. Wood takes precedence over leaves, and solid leaves over dentable ones
   const size = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
   const codes = new Uint8Array(size[0]! * size[1]! * size[2]!);
   const fill = (a: V3, b: V3, code: number) => {
-    // The cells whose middles lie strictly inside the box
     const first = a.map(firstInside);
     const end = b.map(endInside);
     for (let y = Math.max(first[1]!, low[1]); y < Math.min(end[1]!, high[1]); y++) {
@@ -87,11 +79,18 @@ const templateOf = (built: Built): Shaped => {
       fill(a, b, DENTED);
     }
   }
-  // Wood keeps the leaves round it: a blob's outer cells beside wood take no dents, and a limb's
-  // end that reaches its crown grows leaves on its open sides, so no tip pokes out of its mass
+
+  // Protect leaves touching wood from dents and cover exposed limb tips inside the crown
   const cellAt = (x: number, y: number, z: number) =>
     x < 0 || y < 0 || z < 0 || x >= size[0]! || y >= size[1]! || z >= size[2]! ? -1 : x + size[0]! * (z + size[2]! * y);
-  const SIDES = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+  const SIDES = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ] as const;
   const leafCode = (code: number) => code === LEAFY || code === DENTED;
   const covered: number[] = [];
   for (let y = 0; y < size[1]!; y++) {
@@ -124,10 +123,7 @@ const templateOf = (built: Built): Shaped => {
   return { built, low, high, crown: [crownLow, crownHigh], clear, stamp };
 };
 
-/**
- * The template library: the bench's trees by row index, then the world's oaks, canopy trees,
- * giants and palms. `OAKS` is the first world template.
- */
+/** Template order determines the family offsets used by the GPU */
 export const libraryOf = (planted: readonly Planted[]) => {
   const templates = planted.slice(0, MAX_TREES).map((tree) => templateOf(grow(tree)));
   const OAKS = templates.length;
@@ -135,8 +131,14 @@ export const libraryOf = (planted: readonly Planted[]) => {
     for (let n = 0; n < OAK_SEEDS; n++) templates.push(templateOf(oak(0x5a0 + bucket * 0x101 + n * 0x9e3, size, 0)));
   }
   for (const [bucket, size] of GIANT_SIZES.entries()) {
-    // The canopy's small trees under the giants in all their forms, then the giants
-    for (let n = 0; n < GIANT_SEEDS; n++) templates.push(templateOf(size < 0.7 ? canopy(0x7b1 + bucket * 0x10 + n * 0x131, size / 0.4, CANOPY_FORMS[n]!) : giant(0x7b1 + bucket * 0x10 + n * 0x131, size)));
+    for (let n = 0; n < GIANT_SEEDS; n++)
+      templates.push(
+        templateOf(
+          size < 0.7
+            ? canopy(0x7b1 + bucket * 0x10 + n * 0x131, size / 0.4, CANOPY_FORMS[n]!)
+            : giant(0x7b1 + bucket * 0x10 + n * 0x131, size),
+        ),
+      );
   }
   for (const [bucket, lean] of PALM_LEANS.entries()) {
     for (let n = 0; n < PALM_SEEDS; n++) templates.push(templateOf(palm(0x3c5 + bucket * 0x17 + n * 0x2b9, 0, lean)));
@@ -148,19 +150,16 @@ export const libraryOf = (planted: readonly Planted[]) => {
   return { templates, OAKS };
 };
 
-/**
- * The template library's rows as the table holds them, built a template at a time: it yields the
- * share built after each, so a page can take a frame between, and returns the rows.
- */
+/** Yield progress after each complete template so baking can span frames */
 export function* rowsOf(planted: readonly Planted[] = []) {
   const { templates, OAKS } = libraryOf(planted);
   const templateRows: d.Infer<typeof Template>[] = [];
-  const runRows: d.Infer<typeof Run>[] = [];
-  const clusterRows: d.Infer<typeof Cluster>[] = [];
+  // Run and cluster rows are only uploaded, so they share the builder's tuples
+  const runRows: d.InferInput<typeof Run>[] = [];
+  const clusterRows: d.InferInput<typeof Cluster>[] = [];
   const stamps: number[] = [];
   for (const [id, template] of templates.entries()) {
     const { built, low, high, crown, stamp } = template;
-    // A bench template's runs name its tree, which the twigs read
     const tree = id < OAKS ? id : 0;
     const { runs, boxed, rings: baked, far } = rowOf(built, id >= OAKS);
     const firsts: number[] = [];
@@ -170,7 +169,8 @@ export function* rowsOf(planted: readonly Planted[] = []) {
       next += wood.length;
     }
     const rings = baked.map((wood, ring) => d.vec2u(firsts[ring]!, wood.length));
-    // The row packs each count of far boxes in a byte
+
+    // Each far-box count must fit in one byte
     const most = Math.max(far.near.length, far.farthest.length);
     if (most > 0xff) throw new Error(`Template ${id} has ${most} far boxes in one view, past the 255 its row's byte counts.`);
     templateRows.push({
@@ -185,8 +185,9 @@ export function* rowsOf(planted: readonly Planted[] = []) {
       rings,
       far: d.vec2u(clusterRows.length + built.clusters.length, far.near.length | (far.farthest.length << 8)),
     });
-    for (const run of [...runs, ...baked.flat()]) runRows.push({ low: d.vec3f(...run.low), high: d.vec3f(...run.high), radius: run.radius, tree, kind: run.kind });
-    for (const cluster of [...built.clusters, ...far.near, ...far.farthest]) clusterRows.push({ centre: d.vec3f(...cluster.centre), half: d.vec3f(...cluster.half), box: cluster.box ? 1 : 0, kind: cluster.kind });
+    for (const { low, high, radius, kind } of [...runs, ...baked.flat()]) runRows.push({ low, high, radius, tree, kind });
+    for (const { centre, half, box, kind } of [...built.clusters, ...far.near, ...far.farthest])
+      clusterRows.push({ centre, half, box: box ? 1 : 0, kind });
     for (const word of stamp) stamps.push(word);
     yield (id + 1) / templates.length;
   }
@@ -194,7 +195,6 @@ export function* rowsOf(planted: readonly Planted[] = []) {
 }
 export type Library = ReturnType<typeof rowsOf> extends Generator<unknown, infer Rows> ? Rows : never;
 
-/** Builds the library's rows at once. */
 export const rowsNow = (planted: readonly Planted[]) => {
   const rows = rowsOf(planted);
   let step = rows.next();
@@ -202,18 +202,16 @@ export const rowsNow = (planted: readonly Planted[]) => {
   return step.value;
 };
 
-/** Lets the page run its waiting tasks, without the 4 ms a nested `setTimeout` waits each time. */
+/** MessageChannel yields without the minimum delay of nested timers */
 const gap = () =>
   new Promise<void>((resume) => {
     const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => resume();
+    port1.addEventListener('message', () => resume());
+    port1.start();
     port2.postMessage(0);
   });
 
-/**
- * Builds the library's rows, giving the page a frame whenever `budget` milliseconds have gone and
- * telling `onProgress` the share built.
- */
+/** Yield to the page after budget milliseconds, between templates */
 export async function bake(planted: readonly Planted[] = [], onProgress?: (share: number) => void, budget = 8) {
   const rows = rowsOf(planted);
   let since = performance.now();

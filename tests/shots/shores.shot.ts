@@ -110,8 +110,11 @@ async function build(shot: Shot, kind: string) {
           for (let z = pz - 20; z < pz + 20; z++) {
             for (let x = px - 20; x < px + 20; x++) {
               const top = scene.blocks.holds(x, z) ? scene.blocks.ground(x, z) : 0;
-              if (top <= 0) missed++;
-              for (let y = top - 10; y <= top + 12 && top > 0; y++) {
+              if (top <= 0) {
+                missed++;
+                continue;
+              }
+              for (let y = top - 10; y <= top + 12; y++) {
                 if (scene.blocks.get(x, y, z) === 0) continue;
                 scene.put(x, y, z, 0);
                 dug++;
@@ -125,7 +128,8 @@ async function build(shot: Shot, kind: string) {
     return {
       target,
       back,
-      act: async () => scene.blocks.stamp(blastsOf.crater([shore![0], await groundAt(shot, shore![0], shore![1]), shore![1]], 48, 1, blastsOf.HEAVY)),
+      act: async () =>
+        scene.blocks.stamp(blastsOf.crater([shore![0], await groundAt(shot, shore![0], shore![1]), shore![1]], 48, 1, blastsOf.HEAVY)),
     };
   }
   await place(shot, { name: 'tarn', hour: 12, at: [TARN.at[0], TARN.at[1]], height: TARN.surface + 30, yaw: 0, pitch: -0.3 });
@@ -139,7 +143,11 @@ async function build(shot: Shot, kind: string) {
 }
 
 /** The eye `distance` back from `target` along `back`, a quarter of that up. */
-const eyeAt = (target: readonly number[], back: readonly number[], distance: number) => [target[0]! + back[0]! * distance, target[1]! + Math.max(12, distance * LIFT), target[2]! + back[1]! * distance];
+const eyeAt = (target: readonly number[], back: readonly number[], distance: number) => [
+  target[0]! + back[0]! * distance,
+  target[1]! + Math.max(12, distance * LIFT),
+  target[2]! + back[1]! * distance,
+];
 
 /** Level 0's map words about the eye as they are: its water kind and surface, and its land's height, by world column. */
 async function referenceOf(scene: Scene) {
@@ -383,7 +391,10 @@ async function one(kind: string, distance: number) {
     const origin = scene.terrain.origins[level]!;
     const words = Array.from({ length: 31 }, (_, k) => {
       const r = (k - 10) * 2;
-      const [cx, cz] = [Math.floor((target[0]! + back[0]! * r - origin.x) / side), Math.floor((target[2]! + back[1]! * r - origin.y) / side)];
+      const [cx, cz] = [
+        Math.floor((target[0]! + back[0]! * r - origin.x) / side),
+        Math.floor((target[2]! + back[1]! * r - origin.y) / side),
+      ];
       if (cx < 0 || cz < 0 || cx >= SPAN || cz >= SPAN) return '?';
       const at = (level * SPAN + cz) * SPAN + cx;
       const water = maps[WATERS + at]!;
@@ -403,7 +414,8 @@ async function one(kind: string, distance: number) {
     savePng(`${DIR}/${name}-${mode}-wet-crop`, CROP[0], CROP[1], crop(b.judged.marks, px, py));
     const mask = b.judged.mask;
     const noise = changeOf(b.pixels, again[mode]!.pixels, undefined, mask);
-    const judged = (j: typeof b.judged) => `wet ${j.wet}/${j.judged} false-wet ${j.falseWet} false-dry ${j.falseDry} lost ${j.lost} high ${j.high}, within ${CLOSE}: false-wet ${j.nearWet} lost ${j.nearLost}`;
+    const judged = (j: typeof b.judged) =>
+      `wet ${j.wet}/${j.judged} false-wet ${j.falseWet} false-dry ${j.falseDry} lost ${j.lost} high ${j.high}, within ${CLOSE}: false-wet ${j.nearWet} lost ${j.nearLost}`;
     let line = `${name} ${mode}: ${judged(b.judged)}; about the bank, repeat changes ${(noise.share * 100).toFixed(2)}%`;
     if (a) {
       const marks = new Uint8Array(b.pixels.length);
@@ -417,7 +429,9 @@ async function one(kind: string, distance: number) {
     }
     note(line);
   }
-  note(`${name}: target ${target.map((v) => v.toFixed(1)).join(',')} at px ${px.toFixed(0)},${py.toFixed(0)}; ${scene.doing().streaming}; lost ${(await scene.sea.runs()).lost}; ${JSON.stringify(scene.stats().faces ?? {})}`);
+  note(
+    `${name}: target ${target.map((v) => v.toFixed(1)).join(',')} at px ${px.toFixed(0)},${py.toFixed(0)}; ${scene.doing().streaming}; lost ${(await scene.sea.runs()).lost}; ${JSON.stringify(scene.stats().faces ?? {})}`,
+  );
   shot.destroy();
 }
 

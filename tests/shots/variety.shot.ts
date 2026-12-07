@@ -29,7 +29,9 @@ it('counts the ground kinds round the views', async () => {
           counts.set(kind, (counts.get(kind) ?? 0) + 1);
         }
       }
-      const shares = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([kind, n]) => `${NAMES[kind] ?? kind} ${((n / 96 / 96) * 100).toFixed(1)}%`);
+      const shares = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([kind, n]) => `${NAMES[kind] ?? kind} ${((n / 96 / 96) * 100).toFixed(1)}%`);
       lines.push(`${name}: ${shares.join(', ')}`);
     } finally {
       shot.destroy();
@@ -74,7 +76,8 @@ it('flies low across the far bands', async () => {
     for (let n = 0; n < seconds * 60; n++) {
       move(n / 60);
       await shot.run(1);
-      if (n % every === 0) savePng(`${dir}/${String(n / every).padStart(4, '0')}`, width, height, await pixelsOf(shot.root, shot.surface.texture));
+      if (n % every === 0)
+        savePng(`${dir}/${String(n / every).padStart(4, '0')}`, width, height, await pixelsOf(shot.root, shot.surface.texture));
     }
   } finally {
     shot.destroy();

@@ -28,7 +28,9 @@ it('samples in each screen pass only what a pass before it wrote, and binds the 
   /** Per sampled target, whether the part binds the screen's texture of that name now. */
   const bound = () =>
     screenPasses.flatMap(({ name, reads }) =>
-      reads.flatMap(({ part, from }) => Object.entries(from).map(([key, target]) => `${name} ${key}: ${part.resources[key] === screen.textures[target]}`)),
+      reads.flatMap(({ part, from }) =>
+        Object.entries(from).map(([key, target]) => `${name} ${key}: ${part.resources[key] === screen.textures[target]}`),
+      ),
     );
   loop.run(0);
   const current = bound();

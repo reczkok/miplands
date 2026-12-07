@@ -56,7 +56,15 @@ it('replays the commands a session accepted to the bricks they left, twice', asy
   const at = (verb: Verb, dx: number, dz: number) => scene.command(verb, topOf(scene, px + dx, pz + dz));
   const tick = (dx: number, dz: number): Tick => {
     const { x, y, z } = topOf(scene, px + dx, pz + dz);
-    return { brush: 'level', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone, level: y + 3 };
+    return {
+      brush: 'level',
+      target: { x, y, z, nx: 0, ny: 1, nz: 0 },
+      radius: 3,
+      strength: 1,
+      inverse: false,
+      kind: Kind.stone,
+      level: y + 3,
+    };
   };
   await give(at('dig', 6, 0));
   await give(at('place', 8, 0));

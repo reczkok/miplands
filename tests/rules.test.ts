@@ -9,8 +9,7 @@ import { mound } from './mound.ts';
 /** A field of soil under `floor` with `walls` on it and a sea up to `sea`, open to edits. */
 function field(floor = 10, walls = (_x: number, _y: number, _z: number) => false, sea = 0) {
   const edits = new Map<string, number>();
-  const get = (x: number, y: number, z: number) =>
-    edits.get(`${x},${y},${z}`) ?? (y < floor || walls(x, y, z) ? Kind.soil : Kind.air);
+  const get = (x: number, y: number, z: number) => edits.get(`${x},${y},${z}`) ?? (y < floor || walls(x, y, z) ? Kind.soil : Kind.air);
   return {
     get,
     set: (x: number, y: number, z: number, kind: number) => void edits.set(`${x},${y},${z}`, kind),
@@ -99,7 +98,12 @@ describe('the wings', () => {
 
   it('lie flat, so they thread a gap one cell high', () => {
     // A wall across the way at z = -8, open only in the cell row y = 50; the eye at its middle
-    const player = standing(field(10, (_x, y, z) => z === -8 && y !== 50), 0.5, 50.5 - 1.6, 0.5);
+    const player = standing(
+      field(10, (_x, y, z) => z === -8 && y !== 50),
+      0.5,
+      50.5 - 1.6,
+      0.5,
+    );
     player.face(0, 0);
     player.openWings([0, 0, -24]);
     fly(player, 0.6);
@@ -168,7 +172,12 @@ describe('the player', () => {
   });
 
   it('stops at a wall and slides along it', () => {
-    const player = standing(field(10, (x) => x >= 5), 2.5, 10, 0.5);
+    const player = standing(
+      field(10, (x) => x >= 5),
+      2.5,
+      10,
+      0.5,
+    );
     player.face(-Math.PI / 4, 0); // towards +x and -z
     player.keys.add('KeyW');
     for (let n = 0; n < 20; n++) player.update(0.1);
@@ -272,7 +281,8 @@ describe('the blocks', () => {
     const land = () => new Uint8Array(layer * STOREYS).fill(Kind.bedrock, 0, layer * BEDROCK).fill(Kind.soil, layer * BEDROCK, layer * 8);
     const bare = () => {
       let count = 0;
-      for (let z = 0; z < VOLUME; z++) for (let x = 0; x < VOLUME; x++) for (let y = -1; y < BEDROCK; y++) if (blocks.get(x, y, z) !== Kind.bedrock) count++;
+      for (let z = 0; z < VOLUME; z++)
+        for (let x = 0; x < VOLUME; x++) for (let y = -1; y < BEDROCK; y++) if (blocks.get(x, y, z) !== Kind.bedrock) count++;
       return count;
     };
     const blocks = blocksOf.create();
@@ -321,7 +331,12 @@ describe('a rule', () => {
     };
     const at = [64.5, SEA + 4, 64.5];
     const [heap] = [mound([64.5, SEA + 2.5, 64.5], 5, Kind.sand)];
-    const edits = [...shaped(blastsOf.crater(at, 6, 1)), heap!, { ...heap!, kind: Kind.ash, mode: Mode.coat }, ...shaped(blastsOf.crater(at, 4, 2))];
+    const edits = [
+      ...shaped(blastsOf.crater(at, 6, 1)),
+      heap!,
+      { ...heap!, kind: Kind.ash, mode: Mode.coat },
+      ...shaped(blastsOf.crater(at, 4, 2)),
+    ];
     // The four edits pressed into the land in order, a cell at a time
     const pressed = land();
     for (const shape of edits) {
@@ -337,7 +352,9 @@ describe('a rule', () => {
     const bytes = blocks.bricks.sizes().bytes;
     const differing = () => {
       let count = 0;
-      for (let y = 0; y < STOREYS; y++) for (let z = 0; z < VOLUME; z++) for (let x = 0; x < VOLUME; x++) if (blocks.get(x, y, z) !== pressed[x + VOLUME * (z + VOLUME * y)]) count++;
+      for (let y = 0; y < STOREYS; y++)
+        for (let z = 0; z < VOLUME; z++)
+          for (let x = 0; x < VOLUME; x++) if (blocks.get(x, y, z) !== pressed[x + VOLUME * (z + VOLUME * y)]) count++;
       return count;
     };
     expect(differing()).toBe(0);

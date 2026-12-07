@@ -7,7 +7,8 @@ import { landed } from './shoot.ts';
 async function waterIn(scene: Scene, x0: number, z0: number, x1: number, z1: number) {
   const cells = (await scene.fluid.cells.read()).columns;
   let sum = 0;
-  for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) sum += cells[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!.water;
+  for (let z = z0; z < z1; z++)
+    for (let x = x0; x < x1; x++) sum += cells[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!.water;
   return sum;
 }
 
@@ -19,7 +20,8 @@ it('keeps a spring pouring while the player is far, and a drain empties the pit'
   const ground = scene.blocks.ground(x, z);
   expect(ground).toBeGreaterThan(SEA + 2);
   const floor = ground - 6;
-  for (let y = floor; y < ground + 4; y++) for (let dz = 0; dz < 8; dz++) for (let dx = 0; dx < 8; dx++) scene.put(x + dx, y, z + dz, Kind.air);
+  for (let y = floor; y < ground + 4; y++)
+    for (let dz = 0; dz < 8; dz++) for (let dx = 0; dx < 8; dx++) scene.put(x + dx, y, z + dz, Kind.air);
   scene.put(x + 4, floor, z + 4, Kind.spring);
   await shot.run(60 * 10);
   expect(scene.wells).toEqual({ standing: 1, pouring: 1 });

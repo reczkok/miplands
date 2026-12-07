@@ -19,7 +19,14 @@ import * as terrainOf from '../../src/terrain/terrain.ts';
 const OUT = process.env.OUT ?? 'shots/sameworld';
 
 /** Corners of the tiles, in cells: by spawn, a few kilometres out and far off. */
-const ORIGINS = [[0, 0], [4096, -2048], [-30_000, 17_000], [120_000, -250_000], [-700_000, 400_000], [1_500_000, 1_100_000]] as const;
+const ORIGINS = [
+  [0, 0],
+  [4096, -2048],
+  [-30_000, 17_000],
+  [120_000, -250_000],
+  [-700_000, 400_000],
+  [1_500_000, 1_100_000],
+] as const;
 const TILE = 64;
 const LEVELS = terrainOf.LEVELS;
 /** Words a cell writes: its column, look, still water, which way is downhill, its trunk and turn. */
@@ -48,7 +55,10 @@ it('dumps the columns of every level near and far off', async () => {
   const regions = ORIGINS.length * LEVELS * 2;
   const cells = regions * TILE * TILE;
   const out = root.createBuffer(d.arrayOf(d.u32, cells * WORDS)).$usage('storage');
-  const origins = root.createUniform(d.arrayOf(d.vec4i, ORIGINS.length), ORIGINS.map(([x, z]) => d.vec4i(x, z, 0, 0)));
+  const origins = root.createUniform(
+    d.arrayOf(d.vec4i, ORIGINS.length),
+    ORIGINS.map(([x, z]) => d.vec4i(x, z, 0, 0)),
+  );
   const written = out.as('mutable');
   const pipeline = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { thread: d.builtin.globalInvocationId } })(({ thread }) => {
@@ -115,7 +125,13 @@ it('dumps a terrain as it fills, scrolls, takes a crater and burns', async () =>
   };
   const lines: string[] = [];
   const dump = async (name: string) => {
-    for (const [part, buffer] of Object.entries({ maps: terrain.maps, looks: terrain.looks, stills: terrain.stills, beds: terrain.beds, volume: terrain.volume })) {
+    for (const [part, buffer] of Object.entries({
+      maps: terrain.maps,
+      looks: terrain.looks,
+      stills: terrain.stills,
+      beds: terrain.beds,
+      volume: terrain.volume,
+    })) {
       lines.push(save(`${name}-${part}`, await wordsOf(root, buffer as unknown as TgpuBuffer<never>)));
     }
   };
@@ -137,8 +153,8 @@ it('dumps a terrain as it fills, scrolls, takes a crater and burns', async () =>
   terrain.burn([{ x: eye[0]! + 20.5, z: eye[2]! + 0.5, reach: 430, seed: 0.37 }]);
   await settle();
   await dump('burnt');
-  eye[0]! = -30_000;
-  eye[2]! = 17_000;
+  eye[0] = -30_000;
+  eye[2] = 17_000;
   await settle();
   await dump('far');
   writeFileSync(`${OUT}/terrain.txt`, `${lines.join('\n')}\n`);

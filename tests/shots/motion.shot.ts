@@ -136,7 +136,13 @@ it('measures the far land in motion', async () => {
     let flicker = 0;
     let steps = 0;
     for (let frame = 0; frame < GLIDE[1]; frame++) {
-      player.position.splice(0, 3, player.position[0]! + dx * GLIDE[0], player.position[1]! + dy * GLIDE[0], player.position[2]! + dz * GLIDE[0]);
+      player.position.splice(
+        0,
+        3,
+        player.position[0]! + dx * GLIDE[0],
+        player.position[1]! + dy * GLIDE[0],
+        player.position[2]! + dz * GLIDE[0],
+      );
       await step(1);
       pictures.push(await shot.pixels());
       if (pictures.length < 3) continue;

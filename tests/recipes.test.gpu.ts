@@ -71,4 +71,3 @@ it('keeps a recipe tree and its cleared grove through edits beside it and a refi
   expect(count(shot, oak, [Kind.oakBark])).toEqual(before);
   shot.destroy();
 }, 240_000);
-

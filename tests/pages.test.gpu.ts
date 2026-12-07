@@ -19,7 +19,10 @@ it('hands each page of the pool to one tile, and loses none, when every ring lis
       for (let k = 0, page = first; k < paged; k++, page = pool.next[page]!) held[page]!++;
     }
     expect(pool.cut).toBe(-1);
-    return { wrong: held.flatMap((times, page) => (times === 1 ? [] : [`${page}×${times}`])), wanting: tiles.filter(({ wanting }) => wanting).length };
+    return {
+      wrong: held.flatMap((times, page) => (times === 1 ? [] : [`${page}×${times}`])),
+      wanting: tiles.filter(({ wanting }) => wanting).length,
+    };
   };
   expect((await misplaced([])).wrong).toEqual([]);
 

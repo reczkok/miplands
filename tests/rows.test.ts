@@ -11,7 +11,10 @@ async function failingScene(failing: string) {
   const device = root.device as GPUDevice;
   for (const name of ['createComputePipelineAsync', 'createRenderPipelineAsync'] as const) {
     const create = (device[name] as (descriptor: GPUPipelineDescriptorBase) => Promise<unknown>).bind(device);
-    Object.assign(device, { [name]: (descriptor: GPUPipelineDescriptorBase) => (descriptor.label === failing ? Promise.reject(new Error(`${failing} failed`)) : create(descriptor)) });
+    Object.assign(device, {
+      [name]: (descriptor: GPUPipelineDescriptorBase) =>
+        descriptor.label === failing ? Promise.reject(new Error(`${failing} failed`)) : create(descriptor),
+    });
   }
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
   const tell = vi.fn();

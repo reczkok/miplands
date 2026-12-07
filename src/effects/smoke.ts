@@ -1,82 +1,42 @@
 import { bindings, cameras, particles, passes, pipelines, sorter } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
 
-/**
- * The depth of what smoke is drawn over. Smoke draws in a pass of its own with no depth target,
- * reading this instead: a puff fades out as what lies behind it nears and is gone behind it, so no
- * card cuts a line where it meets the land or the sea.
- */
+/** Scene depth for smoke, which has no depth target and fades out near geometry so no card cuts a hard line */
 export const behind = bindings.layout({ depth: { texture: d.textureDepth2d() } });
 
-/**
- * How far in front of what lies behind it a puff `size` wide fades out: 0.4 of its size, but no
- * more than 4 cells, so a big puff fades where it meets the land rather than thinning in front of
- * everything near it.
- */
+/** Capped at 4 cells so a big puff fades where it meets the land instead of thinning in front of everything */
 export const reachOf = (size: number) => {
   'use gpu';
   return std.clamp(size * 0.4, 1e-3, 4);
 };
 
-/** How much of a puff `distance` along the view shows at the pixel `at`, fading out over `reach` before what lies behind it. */
-export const softAt = (at: d.v2f, distance: number, reach: number) => {
+const softAt = (at: d.v2f, distance: number, reach: number) => {
   'use gpu';
   const held = std.textureLoad(behind.$.depth, d.vec2i(at), 0);
   return std.saturate((cameras.distanceOf(cameras.current.$, held) - distance) / reach);
 };
 
-/** How many of the scene's pixels along each side a pixel of reduced smoke, as a big charge's plume draws, covers. */
+/** Downscale factor per side for reduced smoke, used by big charge plumes */
 export const REDUCE = 4;
-const SPREAD = Array.from({ length: REDUCE }, (_, n) => n);
-/**
- * Smoke drawn at `REDUCE` times less resolution, and the depth it was drawn over: of the scene's
- * pixels each of its pixels covers, the nearest, which smoke's `behind` reads in its place.
- */
+
+/** `nearest` holds the nearest scene depth under each reduced pixel and stands in for `behind` */
 export const reduced = bindings.layout({
   puffs: { texture: d.texture2d(d.f32) },
   nearest: { texture: d.textureDepth2d() },
 });
-/** How far a reduced pixel's depth may lie from a pixel's own, as a share of its distance, for the pixel to take its smoke. */
+/** Depth match tolerance as a fraction of the pixel's own distance */
 const MATCH = 0.03;
-/** The distance a depth stands for, held finite where nothing was drawn. */
+/** Clamped so empty sky stays finite */
 const distanceAt = (depth: number) => {
   'use gpu';
   return std.min(cameras.distanceOf(cameras.current.$, depth), 1e7);
 };
-const Nearest = d.struct({ depth: d.f32 });
 const Seen = d.struct({ color: d.vec4f });
 
 /**
- * Writes the nearest of the scene's depths under each pixel of a reduced depth target, read
- * through `behind`: the greatest, as the scene's depth is reversed. Its taps stay on the scene's
- * pixels drawn for the region this pass draws, which a world drawn at a share of the screen leaves
- * short of the depth texture's edge.
- */
-export const reduction = passes.drawing({
-  ...passes.fullScreen,
-  label: 'smoke depth',
-  pixelOf: (corner: d.Infer<typeof passes.fullScreen.Vertex>) => {
-    'use gpu';
-    const last = std.min(d.vec2i(std.textureDimensions(behind.$.depth)), d.vec2i(passes.viewport.$.size * REDUCE)) - 1;
-    const from = d.vec2i(corner.position.xy) * REDUCE;
-    let nearest = d.f32(0);
-    for (const y of tgpu.unroll(SPREAD)) {
-      for (const x of tgpu.unroll(SPREAD)) nearest = std.max(nearest, std.textureLoad(behind.$.depth, std.min(from + d.vec2i(x, y), last), 0));
-    }
-    return Nearest({ depth: nearest });
-  },
-  depthOf: (pixel: d.Infer<typeof Nearest>) => {
-    'use gpu';
-    return pixel.depth;
-  },
-  draw: (pass) => pass.draw(3),
-});
-
-/**
- * Lays the reduced smoke over the picture: each pixel takes the four reduced pixels round it, weighed by how near they lie and how closely their depth matches its own, so
- * smoke stays off what stands in front of it; where none matches, the closest in depth. Its taps
- * stay on the reduced pixels drawn for the region this pass draws, which a world drawn at a share
- * of the screen leaves short of the reduced textures' edge.
+ * Depth-aware upsample: weighs the four nearest reduced pixels by bilinear distance and depth match so
+ * smoke stays off foreground edges, falling back to the closest depth when none match. Taps clamp to
+ * the drawn viewport, which falls short of the texture edge when the world renders at a fraction of the screen
  */
 export const composite = passes.drawing({
   ...passes.fullScreen,
@@ -114,22 +74,24 @@ export const composite = passes.drawing({
   draw: (pass) => pass.draw(3),
 });
 
-/** The farthest puff the sort orders, in cells, keyed in 2^16 steps. */
+/** Sort range in cells, keyed in 2^16 steps */
 const FARTHEST = 4096;
-const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1, -1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1, 1)]);
-/** Off the screen, where a slot with no puff puts its corners. */
+const CORNERS = tgpu.const(d.arrayOf(d.vec2f, 4), [d.vec2f(-1), d.vec2f(1, -1), d.vec2f(-1, 1), d.vec2f(1)]);
 const NOWHERE = d.vec4f(0, 0, 2, 1);
-/** A puff's corner: `color` is the whole puff's, worked out once at its corners rather than at every pixel. */
+/** `color` is computed once per corner for the whole puff, not per pixel */
 const Corner = d.struct({ position: d.vec4f, local: d.vec2f, distance: d.f32, reach: d.f32, color: d.vec4f });
 
 /**
- * Draws the puffs of a particle system far to near, soft against what lies behind them. The kit's
- * particles draw in the order their slots fill, so the dust of bursts that overlap would pop in
- * front of one another as the eye moves; `record` sorts every slot by its distance each frame.
- * `tint` colours a whole puff premultiplied, as at its middle, once at each corner: every pixel
- * only fades it towards the puff's edge, as `particles.softDisc` does.
+ * Draws a particle system's puffs far to near with soft depth fades. Kit particles draw in slot order,
+ * which makes overlapping bursts pop as the eye moves, so `record` sorts every slot by distance each
+ * frame. `tint` returns the puff's premultiplied centre colour; pixels only fade it towards the edge
  */
-export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: particles.Particles, tint: (particle: particles.Particle) => d.v4f) {
+export function sorted(
+  root: TgpuRoot,
+  view: cameras.CustomCamera,
+  system: particles.Particles,
+  tint: (particle: particles.Particle) => d.v4f,
+) {
   const capacity = system.capacity;
   const keys = root.createBuffer(d.arrayOf(d.f32, capacity)).$usage('storage');
   const order = root.createBuffer(d.arrayOf(d.u32, capacity)).$usage('storage');
@@ -137,7 +99,7 @@ export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: parti
   const ordering = order.as('mutable');
   const ordered = order.as('readonly');
   const sort = sorter.create(root, keys, { values: order, direction: 'descending', range: [0, FARTHEST], keyBits: 16 });
-  /** The slot's puff where the drawing places it this frame. */
+
   const puffAt = (slot: number) => {
     'use gpu';
     const puff = particles.Particle(system.particle(slot));
@@ -153,7 +115,7 @@ export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: parti
         if (id.x >= capacity) return;
         ordering.$[id.x] = id.x;
         // An empty slot keys nearest, so it sorts last
-        keyed.$[id.x] = std.select(d.f32(0), std.distance(system.drawnAt(id.x), cameras.current.$.position), system.alive(id.x));
+        keyed.$[id.x] = std.select(0, std.distance(system.drawnAt(id.x), cameras.current.$.position), system.alive(id.x));
       }),
     });
 
@@ -181,7 +143,7 @@ export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: parti
       },
       pixelOf: (corner: d.Infer<typeof Corner>) => {
         'use gpu';
-        // Past its round edge a puff shows nothing, so the corners of its card read no depth
+        // Discard outside the disc so the card's corners skip the depth read
         const across = std.dot(corner.local, corner.local);
         if (across >= 1) {
           std.discard();
@@ -201,7 +163,7 @@ export function sorted(root: TgpuRoot, view: cameras.CustomCamera, system: parti
       draw: (pass) => pass.draw(4, capacity),
     }),
 
-    /** Orders the puffs far to near for this frame's drawing, after the system's steps. */
+    /** Record after the system's steps */
     record(pass: TgpuComputePass) {
       key.with(pass).dispatchWorkgroups(Math.ceil(capacity / 64));
       sort.sort(pass);

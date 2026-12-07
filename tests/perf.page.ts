@@ -17,7 +17,14 @@ const [AHEAD_X, , AHEAD_Z] = facing(SPAWN.yaw, 0);
 
 export const VIEWS: (View & { fly?: boolean })[] = [
   ...TIMED,
-  { name: 'lake', hour: 16, at: [SPAWN.position[0] + AHEAD_X * 60, SPAWN.position[2] + AHEAD_Z * 60], height: SEA + 12, yaw: SPAWN.yaw, pitch: -0.1 },
+  {
+    name: 'lake',
+    hour: 16,
+    at: [SPAWN.position[0] + AHEAD_X * 60, SPAWN.position[2] + AHEAD_Z * 60],
+    height: SEA + 12,
+    yaw: SPAWN.yaw,
+    pitch: -0.1,
+  },
   { name: 'fast', hour: 17.3, at: [3670, -2894], lift: 30, yaw: 0.85, pitch: -0.15, fly: true },
   { name: 'fast-still', hour: 17.3, at: [3670, -2894], lift: 30, yaw: 0.85, pitch: -0.15 },
 ];
@@ -48,7 +55,9 @@ export async function bench(scene: Scene, debug: GpuDebug, options: { names?: re
         continue;
       }
       const { gpu, cpu, wall } = measured;
-      lines.push(`${view.name} r${round}: gpu ${gpu.median.toFixed(2)} (p10 ${gpu.low.toFixed(2)}, p90 ${gpu.high.toFixed(2)}, max ${gpu.max.toFixed(2)}) cpu ${cpu.toFixed(2)} wall ${wall.toFixed(2)}${view.fly ? ` speed ${speed.toFixed(0)}` : ''}`);
+      lines.push(
+        `${view.name} r${round}: gpu ${gpu.median.toFixed(2)} (p10 ${gpu.low.toFixed(2)}, p90 ${gpu.high.toFixed(2)}, max ${gpu.max.toFixed(2)}) cpu ${cpu.toFixed(2)} wall ${wall.toFixed(2)}${view.fly ? ` speed ${speed.toFixed(0)}` : ''}`,
+      );
       lines.push(`  ${measured.parts.map(({ name, ms, calls }) => `${name} ${ms.toFixed(2)}${calls > 1 ? `x${calls}` : ''}`).join('; ')}`);
     }
   }

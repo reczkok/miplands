@@ -38,7 +38,10 @@ async function* route(shot: Shot, only?: string) {
   player.position.splice(0, 3, x0, 100, z0);
   for (let n = 0; n < 150 && !(scene.blocks.ready && scene.blocks.ground(3851, -2736) > 0); n++) await shot.run(1);
   await shot.run(30, 1 / 30);
-  for (const [name, lift, pitch] of [['low', 30, -0.2], ['high', 600, -0.45]] as const) {
+  for (const [name, lift, pitch] of [
+    ['low', 30, -0.2],
+    ['high', 600, -0.45],
+  ] as const) {
     if (only && only !== name) continue;
     // Out 3,200 cells along x and back at 8 a frame: past every level's step
     for (let n = 0; n <= 800; n++) {
@@ -90,7 +93,7 @@ async function missingIn(shot: Shot) {
         const dy = f[1] + r[1] * s + u[1] * v;
         if (dy < 0 && (height / -dy) * Math.hypot(f[0] + r[0] * s + u[0] * v, f[2] + r[2] * s + u[2] * v) < WITHIN) missing[i] |= HOLE;
       }
-      if (mins[i * 4]! > 0 && mins[i * 4 + 1]! === 0) {
+      if (mins[i * 4]! > 0 && mins[i * 4 + 1] === 0) {
         if (mins[i * 4 + 2]! < mins[i * 4]!) missing[i] |= NEITHER;
         else if (depths[i] === 0) missing[i] |= TREE_SKY;
       }
@@ -139,7 +142,11 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
     }
     const sums = await halvesOf(shot.root, shot.root.unwrap(textures.probeSum!));
     for (let i = 0; i < w * h; i++) {
-      if ((sums[i * 4]! > 0 ? 1 : 0) + (sums[i * 4 + 1]! > 0 ? 1 : 0) + (sums[i * 4 + 2]! > 0 ? 1 : 0) + (sums[i * 4 + 3]! > 0 ? 1 : 0) >= 2) both++;
+      if (
+        (sums[i * 4]! > 0 ? 1 : 0) + (sums[i * 4 + 1]! > 0 ? 1 : 0) + (sums[i * 4 + 2]! > 0 ? 1 : 0) + (sums[i * 4 + 3]! > 0 ? 1 : 0) >=
+        2
+      )
+        both++;
     }
     tally.neither = [tally.neither[0]! + neither, Math.max(tally.neither[1]!, neither)];
     tally.both = [tally.both[0]! + both, Math.max(tally.both[1]!, both)];
@@ -147,7 +154,18 @@ it('keeps land and one level per pixel through a flight, an ascent and a descent
 
   for await (const { name } of route(shot, process.env.ROUTE)) await check(name);
   shot.destroy();
-  if (HOLES) writeFileSync(outputPath(`${HOLES}/holes.txt`), [...Object.entries(seen).map(([name, tally]) => `${name}: holes ${tally.holes}, tree-sky ${tally.treeSky}, neither ${tally.neither.join('/')}, both ${tally.both.join('/')}`), '', ...listed].join('\n'));
+  if (HOLES)
+    writeFileSync(
+      outputPath(`${HOLES}/holes.txt`),
+      [
+        ...Object.entries(seen).map(
+          ([name, tally]) =>
+            `${name}: holes ${tally.holes}, tree-sky ${tally.treeSky}, neither ${tally.neither.join('/')}, both ${tally.both.join('/')}`,
+        ),
+        '',
+        ...listed,
+      ].join('\n'),
+    );
   for (const [name, limit] of Object.entries(LIMITS)) {
     const tally = seen[name]!;
     // The within-level cracks are documented in DESIGN.md#testing
@@ -197,10 +215,16 @@ it('finds the causes of each pixel of missing land on the flight, from four capt
       if (causes.length > 1) tally.two++;
       tally.pixels++;
     }
-    if (empty.some((i) => captures[3]!.missing[i] !== 0)) tally.lost += scene.stats().capacity.faces.regions.reduce((sum, region) => sum + region.lost, 0);
+    if (empty.some((i) => captures[3]!.missing[i] !== 0))
+      tally.lost += scene.stats().capacity.faces.regions.reduce((sum, region) => sum + region.lost, 0);
   }
   shot.destroy();
-  writeFileSync(outputPath(`coverage/causes${process.env.ROUTE ? `-${process.env.ROUTE}` : ''}.txt`), Object.entries(found).map(([name, tally]) => `${name}: ${JSON.stringify(tally)}`).join('\n') + '\n');
+  writeFileSync(
+    outputPath(`coverage/causes${process.env.ROUTE ? `-${process.env.ROUTE}` : ''}.txt`),
+    Object.entries(found)
+      .map(([name, tally]) => `${name}: ${JSON.stringify(tally)}`)
+      .join('\n') + '\n',
+  );
   // Every level drawn whole keeps every pixel the frame missed: no land is missing, only culled or split
   for (const [name, tally] of Object.entries(found)) expect({ name, geometry: tally.geometry }).toEqual({ name, geometry: 0 });
 }, 3_600_000);

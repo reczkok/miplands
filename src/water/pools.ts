@@ -1,15 +1,3 @@
-/**
- * The water's pools: one storage buffer holding the awake tiles' depths, each slot's interval
- * records in pages, the settled tiles and the lakes, with the CPU's books over it.
- *
- * - `pools/schema.ts`: the layout, its sizes and small shared helpers.
- * - `pools/settled.ts`: the settled tiles' lookups on the GPU.
- * - `pools/bound.ts`: how many records a tile's layout can need, from its bricks on the CPU.
- * - `pools/store.ts`: the page heap and the interval records on the GPU, and slot release.
- * - `pools/leases.ts`: each tile's slot and awake index, and their directory on the GPU.
- * - `pools/ledger.ts`: the record pages promised to tiles, and edit admission against them.
- * - `pools/residency.ts`: the window, and the beds and departures the GPU confirms.
- */
 import { readback } from '@typegpu/kit';
 import { d, type TgpuRoot } from 'typegpu';
 import { SIDE } from '../world/bricks.ts';
@@ -20,9 +8,34 @@ import { AWAKE, COLUMNS, FREE, PoolData, RECORD_PAGES } from './pools/schema.ts'
 import { pagesOver, recordsOver, releaserOver } from './pools/store.ts';
 
 export {
-  AWAKE, BED_DEFERRED, BED_PUBLISHED, BED_REPORTS, DEPARTED, DEPARTED_PAGES_SHIFT, LAKE_MASKS, MASKS_AT, MEMBERS_AT, openToWater, packFloors,
-  PAGE_RECORDS, POOLS, RECORD, RECORD_PAGES, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf,
-  settledKeyOf, SIDES_SHIFT, SKY, TileWater, WINDOW_PAGES, WINDOW_SPACES, WINDOW_TILES,
+  AWAKE,
+  BED_DEFERRED,
+  BED_PUBLISHED,
+  BED_REPORTS,
+  DEPARTED,
+  DEPARTED_PAGES_SHIFT,
+  LAKE_MASKS,
+  MASKS_AT,
+  MEMBERS_AT,
+  openToWater,
+  packFloors,
+  PAGE_RECORDS,
+  POOLS,
+  RECORD,
+  RECORD_PAGES,
+  RESTS,
+  SETTLE,
+  SETTLED_ENTRIES,
+  SETTLED_PROBES,
+  SETTLED_SIDE,
+  settledEntryOf,
+  settledKeyOf,
+  SIDES_SHIFT,
+  SKY,
+  TileWater,
+  WINDOW_PAGES,
+  WINDOW_SPACES,
+  WINDOW_TILES,
 } from './pools/schema.ts';
 export { intervalBound } from './pools/bound.ts';
 export { createPageLedger } from './pools/ledger.ts';
@@ -34,6 +47,7 @@ export function create(root: TgpuRoot) {
   const pools = root.createBuffer(PoolData).$usage('storage');
   const pool = pools.as('mutable');
   const raw = root.unwrap(pools);
+
   root.device.queue.writeBuffer(raw, d.memoryLayoutOf(PoolData, (data) => data.heap.free).offset, new Int32Array([RECORD_PAGES]));
   root.device.queue.writeBuffer(raw, d.memoryLayoutOf(PoolData, (data) => data.heap.cut).offset, new Int32Array([-1]));
   const firstFree = d.memoryLayoutOf(PoolData, (data) => data.words).offset + FREE * 4;
@@ -41,7 +55,6 @@ export function create(root: TgpuRoot) {
   root.device.queue.writeBuffer(raw, firstFree, pages);
   const records = recordsOver(pool, pagesOver(root, pool));
 
-  // The readbacks' staging buffers are made here, in this order
   const statuses = readback.create(root, pools, {
     bytes: true,
     offset: d.memoryLayoutOf(PoolData, (data) => data.status).offset,
@@ -65,10 +78,18 @@ export function create(root: TgpuRoot) {
   const rims = root.createBuffer(d.arrayOf(d.vec2f, AWAKE * 4 * SIDE)).$usage('storage');
   const seas = root.createBuffer(d.arrayOf(d.u32, AWAKE)).$usage('storage');
   return {
-    pools, beds, rims, seas, records, leases, leaseAt, uploadLeases,
+    pools,
+    beds,
+    rims,
+    seas,
+    records,
+    leases,
+    leaseAt,
+    uploadLeases,
     release: releaser.release,
     recordReleased: residency.recordReleased,
-    admissions, pageLedger,
+    admissions,
+    pageLedger,
     prepareBed: residency.prepareBed,
     receiveBeds: residency.receiveBeds,
     live: residency.live,
@@ -77,10 +98,18 @@ export function create(root: TgpuRoot) {
     sliceVersion: residency.sliceVersion,
     groundOnly: residency.groundOnly,
     publishedLayout: residency.publishedLayout,
-    get layoutEpoch() { return residency.layoutEpoch; },
-    get passiveArrivals() { return residency.passiveArrivals; },
-    get heldBeds() { return residency.heldBeds; },
-    get hasRetired() { return residency.hasRetired; },
+    get layoutEpoch() {
+      return residency.layoutEpoch;
+    },
+    get passiveArrivals() {
+      return residency.passiveArrivals;
+    },
+    get heldBeds() {
+      return residency.heldBeds;
+    },
+    get hasRetired() {
+      return residency.hasRetired;
+    },
     takeBeds: residency.takeBeds,
     creditRecycled: residency.creditRecycled,
     bedReceipts: residency.bedReceipts,

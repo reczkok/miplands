@@ -17,12 +17,17 @@ async function halves(shot: Shot, texture: GPUTexture) {
   const stride = Math.ceil((width * 8) / 256) * 256;
   const buffer = device.createBuffer({ size: stride * height * depth, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const encoder = device.createCommandEncoder();
-  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: stride, rowsPerImage: height }, { width, height, depthOrArrayLayers: depth });
+  encoder.copyTextureToBuffer(
+    { texture },
+    { buffer, bytesPerRow: stride, rowsPerImage: height },
+    { width, height, depthOrArrayLayers: depth },
+  );
   device.queue.submit([encoder.finish()]);
   await buffer.mapAsync(GPUMapMode.READ);
   const words = new Uint16Array(buffer.getMappedRange());
   const values = new Float32Array(width * height * depth * 4);
-  for (let row = 0; row < height * depth; row++) for (let x = 0; x < width * 4; x++) values[row * width * 4 + x] = half(words[row * (stride / 2) + x]!);
+  for (let row = 0; row < height * depth; row++)
+    for (let x = 0; x < width * 4; x++) values[row * width * 4 + x] = half(words[row * (stride / 2) + x]!);
   buffer.destroy();
   return values;
 }

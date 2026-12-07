@@ -60,7 +60,8 @@ it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
     // A bowl round the pit, narrowing in steps to its floor
     for (let y = ground - 1; y >= bottom; y--) {
       const r = 7 + (y - bottom) * 0.5;
-      for (let dz = -Math.ceil(r); dz <= r; dz++) for (let dx = -Math.ceil(r); dx <= r; dx++) if (dx * dx + dz * dz < r * r) scene.put(x + 4 + dx, y, z + 4 + dz, Kind.air);
+      for (let dz = -Math.ceil(r); dz <= r; dz++)
+        for (let dx = -Math.ceil(r); dx <= r; dx++) if (dx * dx + dz * dz < r * r) scene.put(x + 4 + dx, y, z + 4 + dz, Kind.air);
       await shot.run(1);
     }
     eyeAt([x + 4, ground + 30, z + 34], [x + 4, bottom, z + 4]);
@@ -73,7 +74,9 @@ it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
 
     // A crater dug into the seabed off the coast, the sea let in over its floor, seen from in it
     const seas: [number, number][] = [];
-    for (let dz = -3072; dz <= 3072; dz += 128) for (let dx = -3072; dx <= 3072; dx += 128) if (Math.hypot(dx, dz) > 256 && terrain.heightAt(x + dx, z + dz) === SEA) seas.push([x + dx, z + dz]);
+    for (let dz = -3072; dz <= 3072; dz += 128)
+      for (let dx = -3072; dx <= 3072; dx += 128)
+        if (Math.hypot(dx, dz) > 256 && terrain.heightAt(x + dx, z + dz) === SEA) seas.push([x + dx, z + dz]);
     seas.sort((a, b) => Math.hypot(a[0] - x, a[1] - z) - Math.hypot(b[0] - x, b[1] - z));
     for (const [bx, bz] of seas.slice(0, 8)) {
       await place(shot, { name: 'seabed', hour: 12, at: [bx, bz], lift: 4, pitch: -0.3 });
@@ -102,7 +105,6 @@ it('digs to the bottom of the world', { timeout: 900_000 }, async () => {
     eyeAt([sx + 1.5, deepest + 2.5, sz + 1.5], [sx + 1.5, deepest, sz + 1.6]);
     await shot.run(40);
     await shot.shoot(`bedrock/${TAG}-shaft`);
-
   } finally {
     writeFileSync(outputPath(`bedrock/${TAG}.txt`), log.join('\n'));
     shot.destroy();

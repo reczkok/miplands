@@ -9,10 +9,9 @@ function brackenAtlas({ faces, families }: Manifest) {
   const tiles: string[] = [];
   const ranges = new Map<string, number>();
   const widths: number[] = [];
-  // The baker visits each named face once and keeps its interchangeable drawings together.
   for (const name of new Set(Object.values(faces).flat())) {
     const group = families[name] ?? [name];
-    if (!group?.length || group.length > 4) throw new Error(`Bad Bracken face family: ${name}`);
+    if (!group.length || group.length > 4) throw new Error(`Bad Bracken face family: ${name}`);
     ranges.set(name, tiles.length);
     widths[tiles.length] = group.length;
     tiles.push(...group);
@@ -29,7 +28,7 @@ function brackenAtlas({ faces, families }: Manifest) {
 const atlas = brackenAtlas(manifest);
 export const { tiles: brackenTiles, slots: brackenFaces, widths: brackenWidths } = atlas;
 
-// Broadleaf faces take their relief from the crown. Their own alpha is free for the flower.
+// Broadleaf relief comes from the crown, leaving its alpha channel free for flowers
 export const flowerLayer = brackenFaces[Kind.leaf]![0];
 
 // The PNG holds two opaque 32 by 32 squares per face. Decode once at load, preserving the

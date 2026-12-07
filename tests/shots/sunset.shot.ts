@@ -76,8 +76,17 @@ it('runs the day through sunset', async () => {
       const count = WIDTH * HEIGHT;
       const mean = change / (count * 3);
       const hour = scene.day.hour;
-      for (const snap of SNAPS) if (hour >= snap && hour - snap < (EVERY * 24) / DAY / 60) save(`${name}-at-${snap.toFixed(2)}.png`, pixels);
-      lines.push([hour.toFixed(4), scene.day.towards.y.toFixed(4), scene.day.night.toFixed(3), ...sum.map((s) => (s / count).toFixed(2)), mean.toFixed(3)].join(','));
+      for (const snap of SNAPS)
+        if (hour >= snap && hour - snap < (EVERY * 24) / DAY / 60) save(`${name}-at-${snap.toFixed(2)}.png`, pixels);
+      lines.push(
+        [
+          hour.toFixed(4),
+          scene.day.towards.y.toFixed(4),
+          scene.day.night.toFixed(3),
+          ...sum.map((s) => (s / count).toFixed(2)),
+          mean.toFixed(3),
+        ].join(','),
+      );
       if (last) {
         changes.push({ change: mean, hour, before: last, after: pixels });
         changes.sort((a, b) => b.change - a.change);

@@ -78,10 +78,16 @@ it('drains a lake', async () => {
     if (!fluid.lake) return;
     const found = fluid.lake;
     const missing = [...members.keys()].filter((key) => !found.member(key)).length;
-    log(`found the lake ${since} frames after the carve, in ${fluid.found.ms.toFixed(0)} ms: ${found.members.size} tiles (${missing} of the probe's ${members.size} missing), ${found.owned.size} owned, head ${found.head.toFixed(4)}`);
+    log(
+      `found the lake ${since} frames after the carve, in ${fluid.found.ms.toFixed(0)} ms: ${found.members.size} tiles (${missing} of the probe's ${members.size} missing), ${found.owned.size} owned, head ${found.head.toFixed(4)}`,
+    );
     since = -1;
   };
-  for (let n = 0; n < 600 && !(blocks.ready && blocks.holds(hx - RADIUS - 4, hz - RADIUS - 4) && blocks.holds(hx + RADIUS + 4, hz + RADIUS + 4)); n++) {
+  for (
+    let n = 0;
+    n < 600 && !(blocks.ready && blocks.holds(hx - RADIUS - 4, hz - RADIUS - 4) && blocks.holds(hx + RADIUS + 4, hz + RADIUS + 4));
+    n++
+  ) {
     hold();
     await shot.run(1);
   }
@@ -124,7 +130,13 @@ it('drains a lake', async () => {
     encoder.copyBufferToBuffer(root.unwrap(fluid.cells), SPACES_AT, spaced, 0, spaceBytes);
     encoder.copyBufferToBuffer(root.unwrap(terrain.pools), WORDS_AT, worded, 0, WORDS);
     device.queue.submit([encoder.finish()]);
-    await Promise.all([staging.mapAsync(GPUMapMode.READ), pooled.mapAsync(GPUMapMode.READ), records.mapAsync(GPUMapMode.READ), spaced.mapAsync(GPUMapMode.READ), worded.mapAsync(GPUMapMode.READ)]);
+    await Promise.all([
+      staging.mapAsync(GPUMapMode.READ),
+      pooled.mapAsync(GPUMapMode.READ),
+      records.mapAsync(GPUMapMode.READ),
+      spaced.mapAsync(GPUMapMode.READ),
+      worded.mapAsync(GPUMapMode.READ),
+    ]);
     // The water in the records of the square's slots past the window: their columns' other spaces
     let slotRecords = 0;
     const floors = new Map<number, number>();
@@ -142,7 +154,8 @@ it('drains a lake', async () => {
             for (let k = 0; k < ((entry >>> 12) & 0x3f); k++) {
               const record = block + 1 + 256 + ((entry & 0xfff) + k) * 12;
               slotRecords += values[record + 1]!;
-              if (values[record + 1]! > 0.01) floors.set(words[record]! & 0xffff, (floors.get(words[record]! & 0xffff) ?? 0) + values[record + 1]!);
+              if (values[record + 1]! > 0.01)
+                floors.set(words[record]! & 0xffff, (floors.get(words[record]! & 0xffff) ?? 0) + values[record + 1]!);
             }
           }
         }
@@ -154,7 +167,8 @@ it('drains a lake', async () => {
     const recordLevels = new Float32Array(recordWords.buffer);
     const recorded = new Map<number, { level: number; plane: boolean }>();
     for (let n = 0; n < SETTLED_ENTRIES; n++) {
-      if (recordWords[n * 5] !== 0) recorded.set(recordWords[n * 5]!, { level: recordLevels[n * 5 + 1]!, plane: (recordWords[n * 5 + 3]! & SETTLES.plane) !== 0 });
+      if (recordWords[n * 5] !== 0)
+        recorded.set(recordWords[n * 5]!, { level: recordLevels[n * 5 + 1]!, plane: (recordWords[n * 5 + 3]! & SETTLES.plane) !== 0 });
     }
     records.unmap();
     const all = new Float32Array(staging.getMappedRange());
@@ -199,7 +213,14 @@ it('drains a lake', async () => {
         const record = slot >= 0 ? undefined : recorded.get(settledKeyOf(bx, bz) >>> 0);
         for (let n = 0; n < 256; n++) {
           const i = (bz * 16 + (n >> 4) - corner[1]) * SPAN + bx * 16 + (n & 15) - corner[0];
-          const water = slot >= 0 ? depths[slot * 256 + n]! : record ? Math.max(Math.fround(record.level - height[i]!), 0) : still[i]! > 0 ? Math.max(Math.fround(Math.fround(still[i]! - Math.fround(DRAFT)) - height[i]!), 0) : 0;
+          const water =
+            slot >= 0
+              ? depths[slot * 256 + n]!
+              : record
+                ? Math.max(Math.fround(record.level - height[i]!), 0)
+                : still[i]! > 0
+                  ? Math.max(Math.fround(Math.fround(still[i]! - Math.fround(DRAFT)) - height[i]!), 0)
+                  : 0;
           ledger += water;
           into(bx, bz, water, n);
         }
@@ -211,12 +232,19 @@ it('drains a lake', async () => {
       const at = n * (stride / 4);
       const [x, z] = [ints[at]!, ints[at + 1]!];
       const i = (z - corner[1]) * SPAN + x - corner[0];
-      if (!inWindow(x, z) || i < 0 || i >= SPAN * SPAN || !lake[i] || Math.hypot(x - hx, z - hz) < RADIUS + 8 || all[at + 2]! <= 0.01) continue;
+      if (!inWindow(x, z) || i < 0 || i >= SPAN * SPAN || !lake[i] || Math.hypot(x - hx, z - hz) < RADIUS + 8 || all[at + 2]! <= 0.01)
+        continue;
       near += height[i]! + all[at + 2]!;
       nearCount++;
     }
     // The lake's columns past the window: a slot's water, or the generator's
-    const bands = [[0, 64], [64, 128], [128, 256], [256, 512], [512, 1e9]].map(([from, to]) => ({ from, to, sum: 0, count: 0 }));
+    const bands = [
+      [0, 64],
+      [64, 128],
+      [128, 256],
+      [256, 512],
+      [512, 1e9],
+    ].map(([from, to]) => ({ from, to, sum: 0, count: 0 }));
     let [slotted, untouched, settledColumns, planeColumns] = [0, 0, 0, 0];
     const perTile = new Map<number, { min: number; max: number; wet: number; off: number }>();
     for (let i = 0; i < SPAN * SPAN; i++) {
@@ -225,7 +253,12 @@ it('drains a lake', async () => {
       if (inWindow(x, z)) continue;
       const slot = terrain.poolOf(Math.floor(x / 16), Math.floor(z / 16));
       const record = slot >= 0 ? undefined : recorded.get(settledKeyOf(Math.floor(x / 16), Math.floor(z / 16)) >>> 0);
-      const depth = slot >= 0 ? depths[slot * 256 + (z & 15) * 16 + (x & 15)]! : record ? Math.max(record.level - height[i]!, 0) : SEA - DRAFT - height[i]!;
+      const depth =
+        slot >= 0
+          ? depths[slot * 256 + (z & 15) * 16 + (x & 15)]!
+          : record
+            ? Math.max(record.level - height[i]!, 0)
+            : SEA - DRAFT - height[i]!;
       if (record) {
         settledColumns++;
         if (record.plane) planeColumns++;
@@ -253,12 +286,36 @@ it('drains a lake', async () => {
     pooled.unmap();
     const spreads = [...perTile.values()].filter((t) => t.off > 0 && t.wet > 0).map((t) => t.max - t.min);
     const tilesLine = `drained tiles ${spreads.length}: spread <=0.05 ${spreads.filter((v) => v <= 0.05).length}, <=0.25 ${spreads.filter((v) => v <= 0.25).length}, <=1 ${spreads.filter((v) => v <= 1).length}, >1 ${spreads.filter((v) => v > 1).length}; max ${Math.max(0, ...spreads).toFixed(2)}`;
-    return { floors, byTile, edges, slotRecords, tilesLine, total, windowed, ledger, spacesIn, near: near / Math.max(nearCount, 1), bands: bands.filter(({ count }) => count > 0).map(({ from, sum, count }) => `${from}+:${(sum / count).toFixed(3)}`).join(' '), slotted: Math.round(slotted / 256), untouched: Math.round(untouched / 256), settled: Math.round(settledColumns / 256), plane: Math.round(planeColumns / 256), records: recorded.size };
+    return {
+      floors,
+      byTile,
+      edges,
+      slotRecords,
+      tilesLine,
+      total,
+      windowed,
+      ledger,
+      spacesIn,
+      near: near / Math.max(nearCount, 1),
+      bands: bands
+        .filter(({ count }) => count > 0)
+        .map(({ from, sum, count }) => `${from}+:${(sum / count).toFixed(3)}`)
+        .join(' '),
+      slotted: Math.round(slotted / 256),
+      untouched: Math.round(untouched / 256),
+      settled: Math.round(settledColumns / 256),
+      plane: Math.round(planeColumns / 256),
+      records: recorded.size,
+    };
   };
   const status = (t: number, m: Awaited<ReturnType<typeof measure>>, was?: number) => {
     const p = fluid.pooled;
-    const lakeLine = fluid.lake ? ` | reservoir ${fluid.lake.owned.size} tiles head ${fluid.lake.head.toFixed(4)} drawn ${fluid.lake.drawn.toFixed(4)} water ${fluid.lake.water.toFixed(1)} faces ${fluid.lake.ledger.faces.toFixed(1)} joined ${fluid.lake.ledger.joined.toFixed(1)} left ${fluid.lake.ledger.left.toFixed(1)} rejoined ${fluid.lake.ledger.rejoined.toFixed(1)} | joins ${p.joined}` : '';
-    log(`${t.toFixed(1)}s ledger ${m.ledger.toFixed(1)}${ledger0 === undefined ? '' : ` (${(m.ledger - ledger0).toFixed(1)})`} spaces ${m.spacesIn.toFixed(1)} records ${m.slotRecords.toFixed(1)} near ${m.near.toFixed(4)} total ${m.total.toFixed(1)}${was === undefined ? '' : ` (${(m.total - was).toFixed(1)})`} window ${m.windowed.toFixed(1)} level ${m.bands} | lake tiles slotted ${m.slotted} settled ${m.settled} (plane ${m.plane}, records ${m.records}) untouched ${m.untouched} | awake ${p.awake} stepping ${p.stepping} waiting ${p.waiting} woken ${p.woken} slept ${p.slept} refused ${p.refused} released ${p.released} settled ${p.settled} high ${fluid.awakeCount}${lakeLine}`);
+    const lakeLine = fluid.lake
+      ? ` | reservoir ${fluid.lake.owned.size} tiles head ${fluid.lake.head.toFixed(4)} drawn ${fluid.lake.drawn.toFixed(4)} water ${fluid.lake.water.toFixed(1)} faces ${fluid.lake.ledger.faces.toFixed(1)} joined ${fluid.lake.ledger.joined.toFixed(1)} left ${fluid.lake.ledger.left.toFixed(1)} rejoined ${fluid.lake.ledger.rejoined.toFixed(1)} | joins ${p.joined}`
+      : '';
+    log(
+      `${t.toFixed(1)}s ledger ${m.ledger.toFixed(1)}${ledger0 === undefined ? '' : ` (${(m.ledger - ledger0).toFixed(1)})`} spaces ${m.spacesIn.toFixed(1)} records ${m.slotRecords.toFixed(1)} near ${m.near.toFixed(4)} total ${m.total.toFixed(1)}${was === undefined ? '' : ` (${(m.total - was).toFixed(1)})`} window ${m.windowed.toFixed(1)} level ${m.bands} | lake tiles slotted ${m.slotted} settled ${m.settled} (plane ${m.plane}, records ${m.records}) untouched ${m.untouched} | awake ${p.awake} stepping ${p.stepping} waiting ${p.waiting} woken ${p.woken} slept ${p.slept} refused ${p.refused} released ${p.released} settled ${p.settled} high ${fluid.awakeCount}${lakeLine}`,
+    );
   };
   let ledger0: number | undefined;
   // DUMP, a list of seconds, writes the lake's surface then from above: the window's columns from the
@@ -303,7 +360,10 @@ it('drains a lake', async () => {
       let [count, higher, lower, sum] = [0, 0, 0, 0];
       for (let i = 0; i < SPAN * SPAN; i++) {
         if (!lake[i] || kinds[i] !== 1) continue;
-        const [cx, cz] = [Math.floor((corner[0] + (i % SPAN) - at.x) / 2 ** level), Math.floor((corner[1] + Math.floor(i / SPAN) - at.y) / 2 ** level)];
+        const [cx, cz] = [
+          Math.floor((corner[0] + (i % SPAN) - at.x) / 2 ** level),
+          Math.floor((corner[1] + Math.floor(i / SPAN) - at.y) / 2 ** level),
+        ];
         if (cx < 0 || cz < 0 || cx >= MAP || cz >= MAP) continue;
         const word = waters[(level * MAP + cz) * MAP + cx]!;
         if ((word & 3) !== 1) continue;
@@ -324,9 +384,19 @@ it('drains a lake', async () => {
         const i = z * SPAN + x;
         const o = ((z - z0) * w + (x - x0)) * 3;
         const v = Number.isNaN(surface[i]!) ? 0 : Math.max(0, Math.min(255, ((surface[i]! - LOW) / (HIGH - LOW)) * 255));
-        const tint = [[0, 0, 0], [1, 1, 1], [1, 0.6, 0.6], [0.6, 0.75, 1]][kinds[i]!]!;
-        pixels.set(tint.map((c) => Math.round(v * c)), o);
-        const edge = (x === window[0]! - 1 || x === window[0]! + VOLUME) && z >= window[1]! - 1 && z <= window[1]! + VOLUME || (z === window[1]! - 1 || z === window[1]! + VOLUME) && x >= window[0]! - 1 && x <= window[0]! + VOLUME;
+        const tint = [
+          [0, 0, 0],
+          [1, 1, 1],
+          [1, 0.6, 0.6],
+          [0.6, 0.75, 1],
+        ][kinds[i]!]!;
+        pixels.set(
+          tint.map((c) => Math.round(v * c)),
+          o,
+        );
+        const edge =
+          ((x === window[0]! - 1 || x === window[0]! + VOLUME) && z >= window[1]! - 1 && z <= window[1]! + VOLUME) ||
+          ((z === window[1]! - 1 || z === window[1]! + VOLUME) && x >= window[0]! - 1 && x <= window[0]! + VOLUME);
         if (edge) pixels.set([255, 255, 0], o);
       }
     }
@@ -350,7 +420,9 @@ it('drains a lake', async () => {
         if (still[i]! > 0) generated += Math.max(Math.fround(Math.fround(still[i]! - Math.fround(DRAFT)) - height[i]!), 0);
       }
     }
-    log(`reservoir: ${members.size} member tiles, ${started.owned.size} owned, head ${started.head.toFixed(4)}, water ${started.water.toFixed(1)}, the generator's there ${generated.toFixed(1)}`);
+    log(
+      `reservoir: ${members.size} member tiles, ${started.owned.size} owned, head ${started.head.toFixed(4)}, water ${started.water.toFixed(1)}, the generator's there ${generated.toFixed(1)}`,
+    );
   }
   const before = await measure();
   ledger0 = before.ledger;
@@ -364,19 +436,37 @@ it('drains a lake', async () => {
   };
   const was = grounds(RADIUS + 2);
   // The cells under the lake's level the carve may open, solid or not before it
-  const box = [hx - RADIUS - 2, Math.max(hy - RADIUS - 2, 0), hz - RADIUS - 2, hx + RADIUS + 2, Math.ceil(SEA - DRAFT), hz + RADIUS + 2] as const;
+  const box = [
+    hx - RADIUS - 2,
+    Math.max(hy - RADIUS - 2, 0),
+    hz - RADIUS - 2,
+    hx + RADIUS + 2,
+    Math.ceil(SEA - DRAFT),
+    hz + RADIUS + 2,
+  ] as const;
   const solidBefore: boolean[] = [];
-  for (let y = box[1]; y <= box[4]; y++) for (let z = box[2]; z <= box[5]; z++) for (let x = box[0]; x <= box[3]; x++) solidBefore.push(blocks.solid(x, y, z));
-  const tick: Tick = { brush: 'sphere', target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
+  for (let y = box[1]; y <= box[4]; y++)
+    for (let z = box[2]; z <= box[5]; z++) for (let x = box[0]; x <= box[3]; x++) solidBefore.push(blocks.solid(x, y, z));
+  const tick: Tick = {
+    brush: 'sphere',
+    target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 },
+    radius: RADIUS,
+    strength: 0.5,
+    inverse: true,
+    kind: Kind.soil,
+  };
   // The water poured: the rate on each column within reach for its seconds
   let poured = 0;
   if (POUR.length > 0) {
     const [rate, seconds, reach] = POUR as [number, number, number];
     let reached = 0;
-    for (let z = -Math.ceil(reach); z <= Math.ceil(reach); z++) for (let x = -Math.ceil(reach); x <= Math.ceil(reach); x++) if (x * x + z * z <= reach * reach) reached++;
+    for (let z = -Math.ceil(reach); z <= Math.ceil(reach); z++)
+      for (let x = -Math.ceil(reach); x <= Math.ceil(reach); x++) if (x * x + z * z <= reach * reach) reached++;
     poured = rate * seconds * reached;
     fluid.pour(hx + 0.5, hz + 0.5, { water: rate, seconds, reach });
-    log(`pour at ${hx},${hz} (${lake[(hz - corner[1]) * SPAN + hx - corner[0]] ? 'on the lake' : 'off the lake'}): ${rate} a second on ${reached} columns for ${seconds} s, ${poured.toFixed(1)} cells`);
+    log(
+      `pour at ${hx},${hz} (${lake[(hz - corner[1]) * SPAN + hx - corner[0]] ? 'on the lake' : 'off the lake'}): ${rate} a second on ${reached} columns for ${seconds} s, ${poured.toFixed(1)} cells`,
+    );
   } else {
     scene.brushes.apply(tick);
     scene.brushes.lift();
@@ -392,12 +482,16 @@ it('drains a lake', async () => {
     carved += Math.max(was[n]! - g, 0);
     under += Math.max(Math.min(was[n]!, SEA - DRAFT) - g, 0);
   });
-  log(`carve at ${hx},${hy},${hz} radius ${RADIUS}: ${carved} cells of ground, ${under.toFixed(0)} under the lake's level; spread over the lake ${(under / area).toFixed(3)} cells`);
+  log(
+    `carve at ${hx},${hy},${hz} radius ${RADIUS}: ${carved} cells of ground, ${under.toFixed(0)} under the lake's level; spread over the lake ${(under / area).toFixed(3)} cells`,
+  );
   // The level the lake's water reaches over the lake and the cells the carve opened, by their storage curve
   {
     const opened: number[] = [];
     let n = 0;
-    for (let y = box[1]; y <= box[4]; y++) for (let z = box[2]; z <= box[5]; z++) for (let x = box[0]; x <= box[3]; x++) if (solidBefore[n++] && !blocks.solid(x, y, z)) opened.push(y);
+    for (let y = box[1]; y <= box[4]; y++)
+      for (let z = box[2]; z <= box[5]; z++)
+        for (let x = box[0]; x <= box[3]; x++) if (solidBefore[n++] && !blocks.solid(x, y, z)) opened.push(y);
     let initial = 0;
     for (let i = 0; i < SPAN * SPAN; i++) if (lake[i]) initial += Math.max(SEA - DRAFT - height[i]!, 0);
     const storage = (level: number) => {
@@ -413,7 +507,9 @@ it('drains a lake', async () => {
       if (storage(mid) < initial + poured) lo = mid;
       else hi = mid;
     }
-    log(`predicted level ${lo.toFixed(4)}, a drop of ${(SEA - DRAFT - lo).toFixed(4)} (gate ±${(Math.abs(SEA - DRAFT - lo) / 100).toFixed(4)})`);
+    log(
+      `predicted level ${lo.toFixed(4)}, a drop of ${(SEA - DRAFT - lo).toFixed(4)} (gate ±${(Math.abs(SEA - DRAFT - lo) / 100).toFixed(4)})`,
+    );
   }
   let seconds = 2;
   for (let t = 2; t <= AFTER; t += EVERY) {
@@ -454,30 +550,51 @@ it('drains a lake', async () => {
           if (stepping.has(key)) [readyLoss, ready] = [readyLoss + change, ready + 1];
           else [waitingLoss, waiting] = [waitingLoss + change, waiting + 1];
         }
-        log(`  away frame ${n}: records ${(m.slotRecords - walked.slotRecords).toFixed(1)} (${m.slotRecords.toFixed(0)}), stepping ${ready} tiles ${readyLoss.toFixed(1)}, not stepping ${waiting} tiles ${waitingLoss.toFixed(1)}; ledger ${(m.ledger - walked.ledger).toFixed(1)}, reservoir ${((fluid.lake?.water ?? 0) - walkedWater).toFixed(1)} faces ${((fluid.lake?.ledger.faces ?? 0) - walkedFaces).toFixed(1)} head ${fluid.lake?.head.toFixed(4)}`);
+        log(
+          `  away frame ${n}: records ${(m.slotRecords - walked.slotRecords).toFixed(1)} (${m.slotRecords.toFixed(0)}), stepping ${ready} tiles ${readyLoss.toFixed(1)}, not stepping ${waiting} tiles ${waitingLoss.toFixed(1)}; ledger ${(m.ledger - walked.ledger).toFixed(1)}, reservoir ${((fluid.lake?.water ?? 0) - walkedWater).toFixed(1)} faces ${((fluid.lake?.ledger.faces ?? 0) - walkedFaces).toFixed(1)} head ${fluid.lake?.head.toFixed(4)}`,
+        );
       }
       if (process.env.WALKTILES && [0, 1, 2, 3, 5, 10, 30, 60].includes(n)) {
         const m = await measure();
-        log(`  away frame ${n}: ledger ${(m.ledger - walked.ledger).toFixed(1)}, tiles' edge columns ${(m.edges - walked.edges).toFixed(1)} since the walk began, awake ${fluid.pooled.awake}, window at ${terrain.origins[0]!.x},${terrain.origins[0]!.y}`);
+        log(
+          `  away frame ${n}: ledger ${(m.ledger - walked.ledger).toFixed(1)}, tiles' edge columns ${(m.edges - walked.edges).toFixed(1)} since the walk began, awake ${fluid.pooled.awake}, window at ${terrain.origins[0]!.x},${terrain.origins[0]!.y}`,
+        );
       }
     }
     if (process.env.WALKTILES) {
       const m = await measure();
-      log(`  record floors with water: ${[...m.floors].sort((a, b) => a[0] - b[0]).map(([y, w]) => `${y}:${w.toFixed(0)}`).join(' ')}; volume floor ${terrain.floor}`);
+      log(
+        `  record floors with water: ${[...m.floors]
+          .sort((a, b) => a[0] - b[0])
+          .map(([y, w]) => `${y}:${w.toFixed(0)}`)
+          .join(' ')}; volume floor ${terrain.floor}`,
+      );
     }
     log(`away: awake ${fluid.pooled.awake}, released ${fluid.pooled.released}`);
     const away = await measure();
     status(AFTER + 10 + walk * 20, away, before.total);
     if (process.env.WALKTILES) {
-      const changes = [...new Set([...walked.byTile.keys(), ...away.byTile.keys()])].map((key) => [key, (away.byTile.get(key) ?? 0) - (walked.byTile.get(key) ?? 0)] as const);
+      const changes = [...new Set([...walked.byTile.keys(), ...away.byTile.keys()])].map(
+        (key) => [key, (away.byTile.get(key) ?? 0) - (walked.byTile.get(key) ?? 0)] as const,
+      );
       changes.sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
       const where = (key: number) => {
         const [bx, bz] = placeOf(key);
         const slot = terrain.poolOf(bx, bz);
         return `${bx},${bz} ${slot >= 0 ? `slot ${slot}` : fluid.lake?.owns(key) ? 'reservoir' : 'record'}`;
       };
-      log(`walk out by tile: ${changes.length} tiles, sum ${changes.reduce((sum, [, v]) => sum + v, 0).toFixed(1)}, losing ${changes.filter(([, v]) => v < -0.5).length} sum ${changes.filter(([, v]) => v < 0).reduce((sum, [, v]) => sum + v, 0).toFixed(1)}, gaining ${changes.filter(([, v]) => v > 0.5).length}`);
-      log(`  most: ${changes.slice(0, 16).map(([key, v]) => `${where(key)} ${v.toFixed(1)} (was ${(walked.byTile.get(key) ?? 0).toFixed(0)})`).join('; ')}`);
+      log(
+        `walk out by tile: ${changes.length} tiles, sum ${changes.reduce((sum, [, v]) => sum + v, 0).toFixed(1)}, losing ${changes.filter(([, v]) => v < -0.5).length} sum ${changes
+          .filter(([, v]) => v < 0)
+          .reduce((sum, [, v]) => sum + v, 0)
+          .toFixed(1)}, gaining ${changes.filter(([, v]) => v > 0.5).length}`,
+      );
+      log(
+        `  most: ${changes
+          .slice(0, 16)
+          .map(([key, v]) => `${where(key)} ${v.toFixed(1)} (was ${(walked.byTile.get(key) ?? 0).toFixed(0)})`)
+          .join('; ')}`,
+      );
     }
     if (STILLS) {
       eye.splice(0, 3, hx + 300, SEA + 120, hz);
@@ -515,7 +632,10 @@ it('drains a lake', async () => {
     const cells = new Set<number>();
     for (let i = 0; i < SPAN * SPAN; i++) {
       if (!lake[i]) continue;
-      const [cx, cz] = [Math.floor((corner[0] + (i % SPAN) - origin.x) / 2 ** level), Math.floor((corner[1] + Math.floor(i / SPAN) - origin.y) / 2 ** level)];
+      const [cx, cz] = [
+        Math.floor((corner[0] + (i % SPAN) - origin.x) / 2 ** level),
+        Math.floor((corner[1] + Math.floor(i / SPAN) - origin.y) / 2 ** level),
+      ];
       if (cx >= 0 && cz >= 0 && cx < MAP && cz < MAP) cells.add((level * MAP + cz) * MAP + cx);
     }
     let [planes, pools, sum] = [0, 0, 0];

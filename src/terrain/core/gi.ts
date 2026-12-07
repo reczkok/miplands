@@ -6,11 +6,10 @@ import { glassy, Kind, leafy, STOREYS, VOLUME } from '../../world/cells.ts';
 import { COLORS } from '../../world/land.ts';
 import { MARGIN, type Where } from './layout.ts';
 
-/**
- * Multi-bounce coloured voxel GI: two ping-ponged `128³` `rgba16float` fields locked to the
- * editable volume (`rgb` = linear radiance, `a` = air mask), advanced by a 7-point Jacobi solver.
- */
+// Multi-bounce voxel GI: two ping-ponged `128³` `rgba16float` fields locked to the editable volume
+// (`rgb` linear radiance, `a` air mask), advanced by a 7-point Jacobi solver
 
+/** Energy kept per solver step */
 const KEPT = 1 - 1 / 384;
 const WALL = 0.985;
 const DARK = 0.9;
@@ -23,6 +22,7 @@ const LAMP_BOOST = 0.72;
 const LEAF = 0.86;
 const MAGMA_EMIT = d.vec3f(1.0, 0.22, 0.02).mul(4.0);
 
+// Closed-form steady state of the stencil beside a lit wall, used to normalise injected light
 const FALL = (7 / KEPT - 5 - Math.sqrt((7 / KEPT - 5) ** 2 - 4)) / 2;
 const INJECT = (KEPT / 7) * PLANE * (7 / KEPT - 5 - WALL - FALL);
 
@@ -55,7 +55,7 @@ const WAYS = tgpu.const(d.arrayOf(d.vec3i, 6), [
   d.vec3i(0, 0, -1),
 ]);
 
-/** Per-dispatch volume shift, `flags` (bit 0: fresh reset, bit 1: stained glass present), and active stain tint. */
+/** `flags` bit 0 resets history, bit 1 means stained glass is present */
 const Step = d.struct({ slide: d.vec3i, flags: d.u32, stain: d.vec4f });
 
 const spreadLayout = tgpu.bindGroupLayout({
@@ -71,14 +71,11 @@ const airy = (kind: number) => {
 
 export interface FieldInputs {
   readonly where: TgpuUniform<typeof Where>;
-  /** Allocates full `128³` ping-pong fields when true, or `1×1×1` placeholders on phones/lean mode. */
+  /** `false` allocates `1×1×1` placeholders for phones and lean mode */
   readonly allocated: boolean;
 }
 
-/**
- * Allocates the two ping-ponged radiance 3D textures and provides the zero-leak `bounceAt` reader
- * bound into the volume terrain fragment shader (identical shader layout whether GI is on or off).
- */
+/** The shader layout is identical whether GI is allocated or not */
 export function createFields(root: TgpuRoot, { where, allocated }: FieldInputs) {
   const size: [number, number, number] = allocated ? [VOLUME, VOLUME, STOREYS] : [1, 1, 1];
   const make = () => root.createTexture({ size, dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
@@ -89,19 +86,19 @@ export function createFields(root: TgpuRoot, { where, allocated }: FieldInputs) 
   const fieldAt = (cell: d.v3i, from: number) => {
     'use gpu';
     if (cell.x < 0 || cell.x >= VOLUME || cell.y < 0 || cell.y >= STOREYS || cell.z < 0 || cell.z >= VOLUME) return d.vec4f();
-    const texel = d.vec3i(cell.x, cell.z, cell.y);
+    const texel = cell.xzy;
     if (from === 1) return std.textureLoad(odd.$, texel, 0);
     return std.textureLoad(even.$, texel, 0);
   };
 
   /**
-   * Reads smooth multi-bounce irradiance strictly from the in-plane air layer touching a face at
-   * `at` with axis-aligned outward normal `facing`, weighting the 4 in-plane texels by their air
-   * flag and blocking diagonal corner bleed across touching solid edges.
+   * Bilinear read from the air layer in front of an axis-aligned face. Texels are weighted by their
+   * air mask, and the diagonal only counts when an edge neighbour is air, so light never leaks
+   * through touching corners
    */
   const bounceAt = (at: d.v3f, facing: d.v3f, from: number) => {
     'use gpu';
-    const origin = d.vec3f(d.f32(where.$.levels[0].x + MARGIN), d.f32(where.$.floor), d.f32(where.$.levels[0].y + MARGIN));
+    const origin = d.vec3f(where.$.levels[0].x + MARGIN, where.$.floor, where.$.levels[0].y + MARGIN);
     const point = at + facing * 0.5 - origin;
     const cell = d.vec3i(std.floor(point));
     const off = point - std.floor(point) - 0.5;
@@ -109,8 +106,8 @@ export function createFields(root: TgpuRoot, { where, allocated }: FieldInputs) 
     const along = std.select(d.vec3i(0, 0, 1), d.vec3i(0, 1, 0), std.abs(facing.z) > 0.5);
     const u = std.dot(off, d.vec3f(across));
     const v = std.dot(off, d.vec3f(along));
-    const aside = across * std.select(d.i32(-1), d.i32(1), u >= 0);
-    const ahead = along * std.select(d.i32(-1), d.i32(1), v >= 0);
+    const aside = across * std.select(d.i32(-1), 1, u >= 0);
+    const ahead = along * std.select(d.i32(-1), 1, v >= 0);
     const a = fieldAt(cell, from);
     const b = fieldAt(cell + aside, from);
     const c = fieldAt(cell + ahead, from);
@@ -153,30 +150,27 @@ export interface SolverInputs {
   readonly pointSun: (position: d.v3f) => number;
 }
 
-/**
- * Creates the lazily-compiled 7-point Jacobi multi-bounce voxel GI compute solver.
- * Dispatches 1 steady step/frame (up to 6 while converging after start, scroll, edit, or hour jump).
- */
+/** One step per frame, up to six while converging after a start, scroll, edit or hour jump */
 export function createSolver(
   root: TgpuRoot,
   { fields, where, origins, floorOf, voxelAt, clearTo, clearTintTo, roofs, view, light, weather, lamps, pointSun }: SolverInputs,
 ) {
   const roofIn = roofs.as('readonly');
   const weatherIn = weather.as('uniform');
-  const defaultStain = d.vec4f(...STAIN_PRESETS[0].rgb, STAIN_PRESETS[0].prism);
-  const movedStep = root.createBuffer(Step, { slide: d.vec3i(), flags: 1, stain: d.vec4f(defaultStain) }).$usage('uniform');
-  const stillStep = root.createBuffer(Step, { slide: d.vec3i(), flags: 0, stain: d.vec4f(defaultStain) }).$usage('uniform');
+  // Both steps share one stain
+  const stain: [number, number, number, number] = [...STAIN_PRESETS[0].rgb, STAIN_PRESETS[0].prism];
+  const stepData = { slide: [0, 0, 0] as [number, number, number], flags: 1, stain };
+  const stillData = { slide: [0, 0, 0] as const, flags: 0, stain };
+  const movedStep = root.createBuffer(Step, stepData).$usage('uniform');
+  const stillStep = root.createBuffer(Step, stillData).$usage('uniform');
 
-  const views = [
-    fields.textures[0].createView(d.texture3d(d.f32)),
-    fields.textures[1].createView(d.texture3d(d.f32)),
-  ] as const;
+  const views = [fields.textures[0].createView(d.texture3d(d.f32)), fields.textures[1].createView(d.texture3d(d.f32))] as const;
   const writes = [
     fields.textures[0].createView(d.textureStorage3d('rgba16float', 'write-only')),
     fields.textures[1].createView(d.textureStorage3d('rgba16float', 'write-only')),
   ] as const;
 
-  // `groups[target][0]` slides history on the frame's first step; `groups[target][1]` steps in place
+  // `groups[target][0]` slides history on the frame's first step, `groups[target][1]` steps in place
   const groups = [
     [
       root.createBindGroup(spreadLayout, { step: movedStep, last: views[1], next: writes[0] }),
@@ -191,7 +185,7 @@ export function createSolver(
   const lastAt = (cell: d.v3i) => {
     'use gpu';
     const from = std.clamp(cell + spreadLayout.$.step.slide, d.vec3i(), d.vec3i(VOLUME - 1, STOREYS - 1, VOLUME - 1));
-    return std.textureLoad(spreadLayout.$.last, d.vec3i(from.x, from.z, from.y), 0).xyz;
+    return std.textureLoad(spreadLayout.$.last, from.xzy, 0).xyz;
   };
 
   const spread = root
@@ -201,7 +195,7 @@ export function createSolver(
       compute: tgpu.computeFn({ workgroupSize: [4, 4, 4], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
         'use gpu';
         if (id.x >= VOLUME || id.y >= VOLUME || id.z >= STOREYS) return;
-        const cell = d.vec3i(d.i32(id.x), d.i32(id.z), d.i32(id.y));
+        const cell = d.vec3i(id.xzy);
         const kind = voxelAt(cell);
         if (!airy(kind)) {
           std.textureStore(spreadLayout.$.next, id, d.vec4f());
@@ -212,8 +206,8 @@ export function createSolver(
         const fresh = (flags & 1) !== 0;
         const hasStained = (flags & 2) !== 0;
         const stainCfg = spreadLayout.$.step.stain;
-        let here = lastAt(cell);
-        if (fresh) here = d.vec3f();
+        let here = d.vec3f();
+        if (!fresh) here = lastAt(cell);
         let sum = d.vec3f(here);
 
         const cellOver = roofIn.$[d.u32(cell.z) * VOLUME + d.u32(cell.x)];
@@ -228,7 +222,7 @@ export function createSolver(
         let sunned = d.vec3f();
         let skied = d.vec3f();
         let magmaEmit = d.vec3f();
-        // Pack 6 neighbour solid kinds (5 bits each = 30 bits) into one u32 instead of a 6×vec3f array
+        // Six 5-bit neighbour kinds in one u32 instead of a 6 × vec3f array
         let wallKinds = d.u32(0);
 
         for (let k = 0; k < 6; k++) {
@@ -249,7 +243,7 @@ export function createSolver(
             if (cellHung) {
               const bOver = roofIn.$[d.u32(beside.z) * VOLUME + d.u32(beside.x)];
               if (where.$.floor + beside.y >= bOver.x) {
-                const leafAtten = std.select(d.f32(1), d.f32(0.55), where.$.floor + beside.y < bOver.y);
+                const leafAtten = std.select(1, 0.55, where.$.floor + beside.y < bOver.y);
                 if (hasStained && made === Kind.stained) sum += skyPortal * stainColorAt(originI + beside, stainCfg) * leafAtten;
                 else if (hasStained && kind === Kind.stained) sum += skyPortal * stainColorAt(worldCell, stainCfg) * leafAtten;
                 else sum += skyPortal * leafAtten;
@@ -275,11 +269,11 @@ export function createSolver(
         }
 
         if (wallKinds !== 0) {
-          if (air.sunIntensity > 0 && sunned.x + sunned.y + sunned.z > 0) {
+          if (air.sunIntensity > 0 && std.any(std.gt(sunned, d.vec3f()))) {
             lit += sunned * air.sunColor * (air.sunIntensity * pointSun(middle));
           }
           if (!cellHung) {
-            lit += skied * weatherIn.$.skyUp * std.select(d.f32(1), d.f32(0.5), where.$.floor + cell.y < cellOver.y);
+            lit += skied * weatherIn.$.skyUp * std.select(1, 0.5, where.$.floor + cell.y < cellOver.y);
           }
 
           const count = lamps.gpu.span();
@@ -295,14 +289,15 @@ export function createSolver(
 
             let faced = d.vec3f();
             for (let k = 0; k < 6; k++) {
-              const mk = (wallKinds >>> d.u32(k * 5)) & d.u32(31);
+              const mk = (wallKinds >>> d.u32(k * 5)) & 31;
               if (mk === 0) continue;
-              const faceAt = middle + d.vec3f(WAYS.$[k]) * 0.5;
+              const way = d.vec3f(WAYS.$[k]);
+              const faceAt = middle + way * 0.5;
               const toFace = lamp.position - faceAt;
               const faceDist = std.max(std.length(toFace), 1e-4);
-              faced += EMITS.$[mk] * std.max(-std.dot(d.vec3f(WAYS.$[k]), toFace / faceDist), 0);
+              faced += EMITS.$[mk] * std.max(-std.dot(way, toFace / faceDist), 0);
             }
-            if (faced.x + faced.y + faced.z <= 0) continue;
+            if (!std.any(std.gt(faced, d.vec3f()))) continue;
 
             const span = std.max(far - 0.04, 0);
             const fall = std.min(lamp.intensity * shading.falloff(std.max(far, 0.75), lamp.range), LAMP_MOST);
@@ -325,8 +320,6 @@ export function createSolver(
     });
 
   const at = [Number.NaN, Number.NaN, Number.NaN];
-  const stepData = { slide: d.vec3i(), flags: 0, stain: d.vec4f(defaultStain) };
-  const stillData = { slide: d.vec3i(), flags: 0, stain: d.vec4f(defaultStain) };
   let latest: 0 | 1 = 0;
   let cold = true;
   let warmAt = -1;
@@ -340,14 +333,10 @@ export function createSolver(
       return latest;
     },
     setStain(r: number, g: number, b: number, prism: number) {
-      stepData.stain.x = r;
-      stepData.stain.y = g;
-      stepData.stain.z = b;
-      stepData.stain.w = prism;
-      stillData.stain.x = r;
-      stillData.stain.y = g;
-      stillData.stain.z = b;
-      stillData.stain.w = prism;
+      stain[0] = r;
+      stain[1] = g;
+      stain[2] = b;
+      stain[3] = prism;
       stillStep.write(stillData);
       owed = Math.max(owed, 96);
     },
@@ -380,9 +369,9 @@ export function createSolver(
         owed = Math.max(owed, 96);
       }
 
-      stepData.slide.x = fresh ? 0 : dx;
-      stepData.slide.y = fresh ? 0 : dy;
-      stepData.slide.z = fresh ? 0 : dz;
+      stepData.slide[0] = fresh ? 0 : dx;
+      stepData.slide[1] = fresh ? 0 : dy;
+      stepData.slide[2] = fresh ? 0 : dz;
       stepData.flags = (fresh ? 1 : 0) | stainBit;
       movedStep.write(stepData);
 
@@ -393,7 +382,10 @@ export function createSolver(
       const pass = frame.encoder.beginComputePass();
       for (let n = 0; n < steps; n++) {
         latest = latest === 0 ? 1 : 0;
-        spread.with(groups[latest]![n === 0 ? 0 : 1]!).with(pass).dispatchWorkgroups(VOLUME / 4, VOLUME / 4, STOREYS / 4);
+        spread
+          .with(groups[latest]![n === 0 ? 0 : 1]!)
+          .with(pass)
+          .dispatchWorkgroups(VOLUME / 4, VOLUME / 4, STOREYS / 4);
       }
       pass.end();
       return latest;

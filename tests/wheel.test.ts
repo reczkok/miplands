@@ -21,7 +21,13 @@ function turned(frames: readonly (readonly number[])[], mouse = false) {
 
 it('steps the hotbar a slot a notch, round from either end', () => {
   // A notch down, a quiet frame, another; then up past the first slot to the last
-  expect(turned([[100], [], [100], [], [-100], [], [-100], [], [-100]])).toEqual([Kind.stone, Kind.sand, Kind.stone, Kind.soil, Kind.drain]);
+  expect(turned([[100], [], [100], [], [-100], [], [-100], [], [-100]])).toEqual([
+    Kind.stone,
+    Kind.sand,
+    Kind.stone,
+    Kind.soil,
+    Kind.drain,
+  ]);
 });
 
 it('steps a trackpad fling a few slots, not round the hotbar', () => {
@@ -34,7 +40,12 @@ it('steps a mouse a slot a notch however fast the frames come, a trackpad as bef
   // A notch in every frame, as a quick roll at a low frame rate; two in one frame step twice
   expect(turned([[100], [100], [100], [200]], true)).toEqual([Kind.stone, Kind.sand, Kind.grass, Kind.wood]);
   expect(turned([[100], [100], [100], [200]])).toEqual([Kind.stone]);
-  expect([wheelOf.notchesOf(4.5, -13, 0), wheelOf.notchesOf(40, -120, 0), wheelOf.notchesOf(100, -120, 0), wheelOf.notchesOf(-3, 0, 1)]).toEqual([0, 0, 1, -1]);
+  expect([
+    wheelOf.notchesOf(4.5, -13, 0),
+    wheelOf.notchesOf(40, -120, 0),
+    wheelOf.notchesOf(100, -120, 0),
+    wheelOf.notchesOf(-3, 0, 1),
+  ]).toEqual([0, 0, 1, -1]);
 });
 
 /**
@@ -60,7 +71,15 @@ const stream = (count: number, every: number, delta: (n: number) => number, star
 
 it('sizes a brush a stop a mouse notch, at once, however fast they roll', () => {
   // Chrome's notch: deltaY 100, wheelDeltaY -120; four notches 30 ms apart, then two in one event, which step twice
-  expect(sized([[0, -100, 120], [30, -100, 120], [60, -100, 120], [90, -100, 120], [400, 200, -240]])).toEqual([8, 12, 16, 24, 12]);
+  expect(
+    sized([
+      [0, -100, 120],
+      [30, -100, 120],
+      [60, -100, 120],
+      [90, -100, 120],
+      [400, 200, -240],
+    ]),
+  ).toEqual([8, 12, 16, 24, 12]);
 });
 
 it('sizes a brush several stops on a slow trackpad drag, the first within a few events', () => {

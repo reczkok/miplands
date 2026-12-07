@@ -112,7 +112,8 @@ it('meets the falls down a diagonal stair at their lips', async () => {
                 const m = n ^ k;
                 const low = fluid.columnAt(corner - d.vec2i(m & 1, m >> 1));
                 if (low.x < 0 || low.x + low.y >= high.x + high.y) continue;
-                if (edgeOf(d.vec2f(high.x, high.x + high.y), d.vec2f(low.x, low.x + low.y)).kind === Edge.open) lip = std.max(lip, high.x + high.y);
+                if (edgeOf(d.vec2f(high.x, high.x + high.y), d.vec2f(low.x, low.x + low.y)).kind === Edge.open)
+                  lip = std.max(lip, high.x + high.y);
               }
             }
             const inside = d.vec2f(corner) + (d.vec2f(column) + 0.5 - d.vec2f(corner)) * 0.002;

@@ -102,7 +102,9 @@ it('calls the generator once in each kernel', async () => {
   });
   // Each Perlin sample writes out one lattice gradient, its hashing and its random generator's
   // steps, where `perlin2d.sample` wrote four: a sample more in the ground adds one to each kernel
-  const gradients = Object.fromEntries(Object.keys(copies).map((label) => [label, copiesIn(kernels[label] ?? '', GRADIENT).computeJunctionGradient]));
+  const gradients = Object.fromEntries(
+    Object.keys(copies).map((label) => [label, copiesIn(kernels[label] ?? '', GRADIENT).computeJunctionGradient]),
+  );
   expect(gradients).toEqual({
     gen: 152,
     derive: 18,

@@ -6,23 +6,25 @@ import { pagesFor, RECORD_PAGES, WINDOW_PAGES, WINDOW_SPACES } from './schema.ts
 
 export type PageOwner = 'window' | 'far';
 
-/**
- * The CPU's count of the record pages promised to tiles. The window's tiles may use every page;
- * the rest leave the window's full share free, `WINDOW_PAGES` less what it already holds.
- */
+/** Far tiles must leave the unclaimed portion of the window's page budget available */
 export function createPageLedger() {
   let assigned = 0;
   let window = 0;
   let epoch = 0;
   let peak = 0;
-  const room = (owner: PageOwner) =>
-    Math.max(0, RECORD_PAGES - assigned - (owner === 'far' ? Math.max(0, WINDOW_PAGES - window) : 0));
+  const room = (owner: PageOwner) => Math.max(0, RECORD_PAGES - assigned - (owner === 'far' ? Math.max(0, WINDOW_PAGES - window) : 0));
 
   return {
     room,
-    get assigned() { return assigned; },
-    get epoch() { return epoch; },
-    get peak() { return peak; },
+    get assigned() {
+      return assigned;
+    },
+    get epoch() {
+      return epoch;
+    },
+    get peak() {
+      return peak;
+    },
     reserve(pages: number, owner: PageOwner) {
       if (pages > room(owner)) return undefined;
       assigned += pages;
@@ -31,7 +33,9 @@ export function createPageLedger() {
       peak = Math.max(peak, assigned);
       let held = true;
       return {
-        get pages() { return pages; },
+        get pages() {
+          return pages;
+        },
         grow(extra: number) {
           if (!held || extra > room(owner)) return false;
           pages += extra;
@@ -69,14 +73,9 @@ export function createPageLedger() {
 export type PageLedger = ReturnType<typeof createPageLedger>;
 export type PageCredit = NonNullable<ReturnType<PageLedger['reserve']>>;
 
-/** Pages paid for a tile's layout at an edit's `revision`, sized for its interval `bound`. */
 export type LayoutCredit = { revision: number; bound: number; credit: PageCredit };
 
-/**
- * Admits edits against the window's spaces, the free slots and the record pages: an edit is
- * granted only when every tile it changes can hold both its old and new layout until the new one
- * is laid. `backingBound` is the bound of what a tile's slot holds or is being laid with.
- */
+/** Admit an edit only when every affected tile can retain its current layout until the replacement is ready */
 export function admissionsOver(pageLedger: PageLedger, leases: Leases, backingBound: (key: number) => number) {
   let tileAt: (key: number) => Tile | undefined = () => undefined;
   const cached = new WeakMap<Tile, { edits: number; bound: number }>();
@@ -116,20 +115,29 @@ export function admissionsOver(pageLedger: PageLedger, leases: Leases, backingBo
     };
     for (const [bx, by, bz, brick] of draft.bricks) replace(tileKey(bx, bz)).bricks[by] = brick;
     for (const [bx, bz, open] of draft.openings) replace(tileKey(bx, bz)).open = open;
+
     const bounds = new Map<number, number>();
     for (const [key, tile] of tiles) bounds.set(key, boundFor(key, tile));
-    // Check both images. Once admitted, a live tile keeps its bed while the paid replacement waits.
+
+    // Budget for both layouts while the live bed waits for its replacement
     let spaces = 0;
     for (const key of window) {
-      spaces += Math.max(bounds.get(key) ?? 0, boundOf(key), tentative.get(key)?.bound ?? 0,
-        committed.get(key)?.bound ?? 0, backingBound(key));
+      spaces += Math.max(
+        bounds.get(key) ?? 0,
+        boundOf(key),
+        tentative.get(key)?.bound ?? 0,
+        committed.get(key)?.bound ?? 0,
+        backingBound(key),
+      );
     }
     if (spaces > WINDOW_SPACES) return { kind: 'refused', reason: 'window-spaces' };
+
     const slots = leases.reserveSlots(bounds.keys());
     if (!slots) {
       waiting++;
       return { kind: 'waiting', reason: 'records-room' };
     }
+
     const credits = new Map<number, LayoutCredit>();
     let pages = 0;
     for (const [key, bound] of bounds) {
@@ -143,6 +151,7 @@ export function admissionsOver(pageLedger: PageLedger, leases: Leases, backingBo
       credits.set(key, { revision: draft.revision, bound, credit });
       pages += credit.pages;
     }
+
     for (const [key, row] of credits) tentative.set(key, row);
     let held = true;
     return {
@@ -171,9 +180,14 @@ export function admissionsOver(pageLedger: PageLedger, leases: Leases, backingBo
   }
 
   return {
-    reserveEdit, boundOf,
-    setVoxels(next: KnownVoxels) { base = next; },
-    setLookup(lookup: (key: number) => Tile | undefined) { tileAt = lookup; },
+    reserveEdit,
+    boundOf,
+    setVoxels(next: KnownVoxels) {
+      base = next;
+    },
+    setLookup(lookup: (key: number) => Tile | undefined) {
+      tileAt = lookup;
+    },
     rememberBound(key: number, bound: number) {
       const tile = tileAt(key);
       if (tile) cached.set(tile, { edits: tile.edits, bound });
@@ -196,7 +210,8 @@ export function admissionsOver(pageLedger: PageLedger, leases: Leases, backingBo
     versionOf: (key: number) => tileAt(key)?.edits ?? 0,
     pendingBound: (key: number) => Math.max(committed.get(key)?.bound ?? 0, tentative.get(key)?.bound ?? 0),
     ownsWindow: (key: number) => window.has(key),
-    get waiting() { return waiting; },
+    get waiting() {
+      return waiting;
+    },
   };
 }
-export type Admissions = ReturnType<typeof admissionsOver>;

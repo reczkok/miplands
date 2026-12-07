@@ -57,7 +57,9 @@ it('shows no sky through the land from high over steep woods', async () => {
       }
       savePng(`${name}-holes`, WIDTH, HEIGHT, marked);
       const [px, py, pz] = scene.player.position;
-      lines.push(`view ${i} (${x},${z} lift ${lift} yaw ${yaw} pitch ${pitch}, eye ${px!.toFixed(0)},${py!.toFixed(0)},${pz!.toFixed(0)}): sky pixels per frame ${counts.join(' ')}, worst frame ${worst.frame}`);
+      lines.push(
+        `view ${i} (${x},${z} lift ${lift} yaw ${yaw} pitch ${pitch}, eye ${px!.toFixed(0)},${py!.toFixed(0)},${pz!.toFixed(0)}): sky pixels per frame ${counts.join(' ')}, worst frame ${worst.frame}`,
+      );
     }
   } finally {
     shot.destroy();

@@ -21,12 +21,14 @@ async function fixture() {
 
 it('takes the 2,048 intervals of an eight-deck tile in an empty store', async () => {
   const { root, results, take } = await fixture();
-  root.createComputePipeline({
-    compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
-      'use gpu';
-      results.$[0] = take(d.u32(2048));
-    }),
-  }).dispatchWorkgroups(1);
+  root
+    .createComputePipeline({
+      compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
+        'use gpu';
+        results.$[0] = take(d.u32(2048));
+      }),
+    })
+    .dispatchWorkgroups(1);
   expect((await results.read())[0]).not.toBe(0);
 });
 

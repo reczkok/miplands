@@ -11,11 +11,13 @@ const cellsOf = ({ low, high }: Box) => {
     return first <= last ? [first, last] : [Math.floor((low[k]! + high[k]!) / 2), Math.floor((low[k]! + high[k]!) / 2)];
   });
   const cells: V3[] = [];
-  for (let y = range[1]![0]!; y <= range[1]![1]!; y++) for (let z = range[2]![0]!; z <= range[2]![1]!; z++) for (let x = range[0]![0]!; x <= range[0]![1]!; x++) cells.push([x, y, z]);
+  for (let y = range[1]![0]!; y <= range[1]![1]!; y++)
+    for (let z = range[2]![0]!; z <= range[2]![1]!; z++) for (let x = range[0]![0]!; x <= range[0]![1]!; x++) cells.push([x, y, z]);
   return cells;
 };
 /** Whether wood `box` reaches into one of `mass`'s cells. */
-const enters = (box: Box, mass: Mass) => cellsOf(box).some((cell) => mass.boxes.some(({ low, high }) => cell.every((v, k) => v >= low[k]! && v < high[k]!)));
+const enters = (box: Box, mass: Mass) =>
+  cellsOf(box).some((cell) => mass.boxes.some(({ low, high }) => cell.every((v, k) => v >= low[k]! && v < high[k]!)));
 /** Thin wood as a ring past the finest draws it, a cell across. */
 const celled = ({ low, high }: Box): Box => {
   const narrow = [0, 1, 2].map((k) => high[k]! - low[k]! < 1);
@@ -30,7 +32,7 @@ const celled = ({ low, high }: Box): Box => {
 const floating = (wood: Box[], masses: Mass[], holds: (box: Box, mass: Mass) => boolean) => {
   const held = wood.map((box) => box.low[1] <= 0);
   const chained = masses.map(() => false);
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [n, box] of wood.entries()) {
       if (held[n] || !wood.some((other, m) => held[m] && joined(box, other))) continue;
@@ -39,10 +41,13 @@ const floating = (wood: Box[], masses: Mass[], holds: (box: Box, mass: Mass) => 
     for (const [n, mass] of masses.entries()) {
       if (!mass.chained || chained[n]) continue;
       const reach = (box: Box) => mass.boxes.some((own) => joined(own, box));
-      if (wood.some((box, m) => held[m] && reach(box)) || masses.some((other, m) => chained[m] && other.boxes.some(reach))) chained[n] = grew = true;
+      if (wood.some((box, m) => held[m] && reach(box)) || masses.some((other, m) => chained[m] && other.boxes.some(reach)))
+        chained[n] = grew = true;
     }
   }
-  return masses.flatMap((mass, n) => (mass.chained ? (chained[n] ? [] : [n]) : wood.some((box, m) => held[m] && holds(box, mass)) ? [] : [n]));
+  return masses.flatMap((mass, n) =>
+    mass.chained ? (chained[n] ? [] : [n]) : wood.some((box, m) => held[m] && holds(box, mass)) ? [] : [n],
+  );
 };
 
 /**
@@ -59,7 +64,7 @@ const apart = (wood: Box[], masses: Mass[]) => {
   const touch = (a: Mass, b: Mass, n: number, m: number) =>
     a.boxes.some((x) => b.boxes.some((y) => ((n < wood.length && m < wood.length) || a.chained || b.chained ? joined(x, y) : faced(x, y))));
   const held = pieces.map((piece, n) => n < wood.length && piece.boxes[0]!.low[1] <= 0);
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [n, piece] of pieces.entries()) {
       if (held[n] || !pieces.some((other, m) => held[m] && touch(piece, other, n, m))) continue;
@@ -89,12 +94,22 @@ it('holds every leaf mass up from the ground, on every preset and at every level
           ? ring >= HELD && !palm
             ? []
             : [[`ring ${ring}`, carried[ring]!, ringMasses, enters]]
-          : [[`ring ${ring}`, runs.slice(0, boxed).map((run) => (ring > 0 && run.radius < 8 ? celled(run) : run)), ring === 0 ? near : masses[1]!, enters]],
+          : [
+              [
+                `ring ${ring}`,
+                runs.slice(0, boxed).map((run) => (ring > 0 && run.radius < 8 ? celled(run) : run)),
+                ring === 0 ? near : masses[1]!,
+                enters,
+              ],
+            ],
       ),
     ];
-    for (const [view, wood, viewMasses, holds] of views) for (const n of floating(wood, viewMasses, holds)) loose.push(`template ${id}, ${view}: mass ${n}`);
+    for (const [view, wood, viewMasses, holds] of views)
+      for (const n of floating(wood, viewMasses, holds)) loose.push(`template ${id}, ${view}: mass ${n}`);
     // What the ring draws of it, its wood baked out where its leaves stand, is one piece
-    if (world) for (const [ring, ringMasses] of masses.entries()) for (const n of apart(rings[ring]!, ringMasses)) loose.push(`template ${id}, ring ${ring} as drawn: mass ${n}`);
+    if (world)
+      for (const [ring, ringMasses] of masses.entries())
+        for (const n of apart(rings[ring]!, ringMasses)) loose.push(`template ${id}, ring ${ring} as drawn: mass ${n}`);
   }
   expect(loose).toEqual([]);
 });

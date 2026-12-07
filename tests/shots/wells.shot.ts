@@ -11,7 +11,8 @@ it('shoots a spring and a drain block, dry and pouring', async () => {
   // A spring on a pedestal and a drain set in the ground beside it, a stone ring around the drain
   scene.put(x, ground, z, Kind.stone);
   scene.put(x, ground + 1, z, Kind.spring);
-  for (let dz = -1; dz <= 1; dz++) for (let dx = 2; dx <= 4; dx++) scene.put(x + dx, ground - 1, z + dz, dx === 3 && dz === 0 ? Kind.drain : Kind.stone);
+  for (let dz = -1; dz <= 1; dz++)
+    for (let dx = 2; dx <= 4; dx++) scene.put(x + dx, ground - 1, z + dz, dx === 3 && dz === 0 ? Kind.drain : Kind.stone);
   for (let dz = -1; dz <= 1; dz++) for (let dx = 2; dx <= 4; dx++) scene.put(x + dx, ground, z + dz, Kind.air);
   if (!player.flying) player.toggleFlying();
   player.position.splice(0, 3, x + 1.5, ground + 2, z - 4);

@@ -26,13 +26,46 @@ const RISEN = heading(DAWN + 0.4);
 const WOOD = [-20, -4004] as const;
 
 const LOOKS: (View & { crops: (readonly [number, number])[] })[] = [
-  { name: 'edge-sun', hour: GOLDEN, lift: 1, yaw: SUN.yaw, pitch: SUN.pitch * 0.7, wait: 0.5, crops: [[0.5, 0.4], [0.3, 0.6]] },
+  {
+    name: 'edge-sun',
+    hour: GOLDEN,
+    lift: 1,
+    yaw: SUN.yaw,
+    pitch: SUN.pitch * 0.7,
+    wait: 0.5,
+    crops: [
+      [0.5, 0.4],
+      [0.3, 0.6],
+    ],
+  },
   { name: 'wood-sun', hour: GOLDEN, at: WOOD, lift: 1, yaw: SUN.yaw, pitch: SUN.pitch * 0.7, wait: 0.5, crops: [[0.5, 0.4]] },
   { name: 'dawn-lake', hour: DAWN + 0.4, lift: 28, yaw: RISEN.yaw + 0.5, pitch: -0.15, crops: [[0.5, 0.45]] },
   { name: 'valley-golden', hour: GOLDEN, lift: 120, yaw: 2.6, pitch: -0.3, crops: [[0.5, 0.35]] },
   { name: 'noon-ranges', hour: NOON, at: [3900, -3300], lift: 350, yaw: 2.2, pitch: -0.2, crops: [[0.5, 0.4]] },
-  { name: 'night-woods', hour: NIGHT, at: WOOD, lift: 1, yaw: MOON.yaw, pitch: Math.min(MOON.pitch * 0.7, 0.5), wait: 0.5, crops: [[0.5, 0.3], [0.5, 0.75]] },
-  { name: 'night-open', hour: NIGHT, lift: 28, yaw: SPAWN.yaw + 0.35, pitch: -0.12, crops: [[0.5, 0.15], [0.5, 0.6]] },
+  {
+    name: 'night-woods',
+    hour: NIGHT,
+    at: WOOD,
+    lift: 1,
+    yaw: MOON.yaw,
+    pitch: Math.min(MOON.pitch * 0.7, 0.5),
+    wait: 0.5,
+    crops: [
+      [0.5, 0.3],
+      [0.5, 0.75],
+    ],
+  },
+  {
+    name: 'night-open',
+    hour: NIGHT,
+    lift: 28,
+    yaw: SPAWN.yaw + 0.35,
+    pitch: -0.12,
+    crops: [
+      [0.5, 0.15],
+      [0.5, 0.6],
+    ],
+  },
 ];
 
 function halved(pixels: Uint8Array) {

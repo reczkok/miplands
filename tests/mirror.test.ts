@@ -37,12 +37,9 @@ function setupMirror(failCount: number, onMirrorFailure?: (error: unknown) => vo
     (x, z) => terrain.landAt(x, z),
     (draft) => terrain.water.reserveEdit(draft),
   );
-  terrain = terrainOf.create(
-    root,
-    (editing) => editorOf.create(root, blocks, editing, { onMirrorFailure }),
-    undefined,
-    { onMirrorFailure },
-  );
+  terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing, { onMirrorFailure }), undefined, {
+    onMirrorFailure,
+  });
   const setVoxels = vi.spyOn(terrain.water.admissions, 'setVoxels');
   const loop = frames.create(root, (frame) => {
     terrain.record(frame, 3850.5, 60, -2735.5);
@@ -116,12 +113,9 @@ it('does not fire onInitialError when destroyed before adopting', async () => {
     (x, z) => terrain.landAt(x, z),
     (draft) => terrain.water.reserveEdit(draft),
   );
-  terrain = terrainOf.create(
-    root,
-    (editing) => editorOf.create(root, blocks, editing, { onMirrorFailure: onFailure }),
-    undefined,
-    { onMirrorFailure: onFailure },
-  );
+  terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing, { onMirrorFailure: onFailure }), undefined, {
+    onMirrorFailure: onFailure,
+  });
   const loop = frames.create(root, (frame) => {
     terrain.record(frame, 3850.5, 60, -2735.5);
   });
@@ -159,12 +153,9 @@ it('times out a permanently hung initial mapAsync cleanly within 80 frames', asy
     (x, z) => terrain.landAt(x, z),
     (draft) => terrain.water.reserveEdit(draft),
   );
-  terrain = terrainOf.create(
-    root,
-    (editing) => editorOf.create(root, blocks, editing, { onMirrorFailure: onFailure }),
-    undefined,
-    { onMirrorFailure: onFailure },
-  );
+  terrain = terrainOf.create(root, (editing) => editorOf.create(root, blocks, editing, { onMirrorFailure: onFailure }), undefined, {
+    onMirrorFailure: onFailure,
+  });
   const loop = frames.create(root, (frame) => {
     terrain.record(frame, 3850.5, 60, -2735.5);
   });

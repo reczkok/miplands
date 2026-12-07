@@ -10,12 +10,13 @@ import { landed } from './shoot.ts';
 
 function decks(x: number, y: number, z: number, width: number, depth: number, layers: number): Shape {
   const size = [width, 2 * layers - 1, depth] as const;
-  const bits = new Uint32Array(Math.ceil(size[0] * size[1] * size[2] / 32));
+  const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32));
   for (let layer = 0; layer < layers; layer++) {
-    for (let dz = 0; dz < depth; dz++) for (let dx = 0; dx < width; dx++) {
-      const bit = stampIndex(dx, layer * 2, dz, width, depth);
-      bits[bit >>> 5]! |= 1 << (bit & 31);
-    }
+    for (let dz = 0; dz < depth; dz++)
+      for (let dx = 0; dx < width; dx++) {
+        const bit = stampIndex(dx, layer * 2, dz, width, depth);
+        bits[bit >>> 5]! |= 1 << (bit & 31);
+      }
   }
   return { min: [x, y, z], size, bits, kind: Kind.stone, mode: Mode.all };
 }
@@ -54,8 +55,7 @@ it('keeps deck water while moving after far beds spend their available credit', 
 
   const wetX = 4100;
   const wetZ = -2042;
-  const y = Math.max(...Array.from({ length: 64 }, (_, n) =>
-    blocks.ground(wetX - 4 + (n % 8), wetZ - 4 + Math.floor(n / 8)))) + 4;
+  const y = Math.max(...Array.from({ length: 64 }, (_, n) => blocks.ground(wetX - 4 + (n % 8), wetZ - 4 + Math.floor(n / 8)))) + 4;
   const revision = blocks.bricks.revision;
   blocks.stamp([decks(wetX - 4, y, wetZ - 4, 8, 8, 1)]);
   for (let n = 0; n < 300 && blocks.working; n++) await shot.run(1);
@@ -113,7 +113,10 @@ async function settleEdit(shot: Awaited<ReturnType<typeof landed>>) {
 }
 
 async function faceFromSouth(shot: Awaited<ReturnType<typeof landed>>, x: number, z: number) {
-  const { root, scene: { fluid, terrain } } = shot;
+  const {
+    root,
+    scene: { fluid, terrain },
+  } = shot;
   const south = (Math.floor(z / SIDE) + 1) * SIDE;
   const bx = Math.floor(x / SIDE);
   const bz = south / SIDE;
@@ -209,11 +212,12 @@ it('seals arrivals until slot credit returns from dry game-path departures', asy
   const opening = (x0: number, z0: number, tilesX: number, tilesZ: number): Shape => {
     const width = tilesX * SIDE;
     const depth = tilesZ * SIDE;
-    const bits = new Uint32Array(width * depth / 32);
-    for (let tz = 0; tz < depth; tz += SIDE) for (let tx = 0; tx < width; tx += SIDE) {
-      const at = tz * width + tx;
-      bits[at >>> 5]! |= 1 << (at & 31);
-    }
+    const bits = new Uint32Array((width * depth) / 32);
+    for (let tz = 0; tz < depth; tz += SIDE)
+      for (let tx = 0; tx < width; tx += SIDE) {
+        const at = tz * width + tx;
+        bits[at >>> 5]! |= 1 << (at & 31);
+      }
     return { min: [x0, 0, z0], size: [width, 1, depth], bits, kind: Kind.air, mode: Mode.open };
   };
   const rows = Math.floor(available / VOLUME);
@@ -265,10 +269,7 @@ it('seals arrivals when wet game-path departures still charge the heap', async (
   blocks.stamp(farCreditDecks(farX, z));
   await settleEdit(shot);
   expect(water.pageLedger.room('far')).toBe(0);
-  blocks.stamp([
-    decks(x, y, z, VOLUME, 6 * SIDE, 5),
-    decks(x, y, z + 6 * SIDE, 2 * SIDE, SIDE, 5),
-  ]);
+  blocks.stamp([decks(x, y, z, VOLUME, 6 * SIDE, 5), decks(x, y, z + 6 * SIDE, 2 * SIDE, SIDE, 5)]);
   await settleEdit(shot);
   const top = y + 9;
   const wx = x + 8;

@@ -10,39 +10,24 @@ import type { State } from './state.ts';
 import type { Shown } from './shown.ts';
 
 const NOWHERE = d.vec4f(0, 0, 2, 1);
-/** What the water joins about a corner: the height it meets it at, its depth, churn and drift, and how much of it joins. */
 const Around = d.struct({ top: d.f32, deep: d.f32, churn: d.f32, drift: d.vec2f, wet: d.f32 });
 
-/** The window's water drawn into the waterline: a quad over each column and each other space that holds water. */
 export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) => number) {
   const { held, map, shelfDraws, cornerOf, slotOf, within, mapped } = state;
   const { shownAt, columnAt, shelvesOf, shelfAt, groundUnder } = shown;
 
-  /**
-   * About a corner where four columns meet, the height a quad over a column whose water stands on
-   * `own.x` up to `own.y` meets it at, the mean depth, drift and churn of the water it joins there,
-   * and how much of it it joins, which weighs the corner in the normals of the quads beside it.
-   * Water below an open side in the window counts, so a lip's surface leans toward its fall across
-   * its last cell, as water draws down over a brink; the far water past the window counts only as
-   * far as the side would join, so a far lip does not lean down the whole fall. Water rises to each
-   * column's as the side between them is, by `edgeOf`: wholly to a lower top or up a submerged
-   * side, partly over the hand-over, not at all up an open side, where a fall carries the water
-   * down instead. It rises in turn to what those columns' water rises to, so every quad of one body
-   * of water meets the corner at one height, also where the ground steps under it. Past the
-   * window's edge the far water, as level 0 lays it, joins by the same rule, so the window's edge
-   * meets the far water's tops.
-   */
+  /** Resolve a shared corner from its four columns. Water across an open lip rises only as far as the falling sheet allows */
   const aroundCorner = (corner: d.v2i, own: d.v2f) => {
     'use gpu';
     let top = d.f32(-1e9);
     let sums = d.vec4f();
     let past = d.f32(0);
     let wet = d.f32(0);
-    // Each wet column's ground and top, how high its water raises the corner and how much of it joins
     let grounds = d.vec4f();
     let surfaces = d.vec4f();
     let heights = d.vec4f(-1e9);
     let joined = d.vec4f();
+
     // Each window column's ground and water's top, dry or not, for the lips about the corner
     let floors = d.vec4f();
     let levels = d.vec4f(1e9);
@@ -70,21 +55,20 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
       heights[n] = rise.x;
       joined[n] = rise.y;
     }
-    // A chain through four columns is at most three sides long
+
+    // A four-column corner needs at most three rounds to propagate a height
     for (let link = 0; link < 3; link++) {
       for (let n = 0; n < 4; n++) {
         for (let m = 0; m < 4; m++) {
           if (joined[m] <= 0 || joined[n] >= 1 || surfaces[n] <= surfaces[m]) continue;
           const edge = edgeOf(d.vec2f(grounds[n], surfaces[n]), d.vec2f(grounds[m], surfaces[m]));
-          // As far up as the side lets it, and no further than the column it rises through is joined
           heights[n] = std.max(heights[n], std.mix(heights[m], surfaces[n], joined[m] * edge.joined));
           joined[n] = std.max(joined[n], joined[m] * edge.joined);
         }
       }
     }
-    // The water's depth, churn and drift come from the columns it joins, but water below this one
-    // across an open side, as the pool under a fall, runs apart from it: it shares as far as the
-    // side between them would join, so a lip's corners keep the lip's running water
+
+    // Average drift, depth and churn only over connected water. The pool below an open fall flows independently
     let shares = d.f32(0);
     for (let n = 0; n < 4; n++) {
       if (joined[n] <= 0) continue;
@@ -97,18 +81,14 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
       shares += share;
       wet += joined[n];
     }
-    // Where the corner's four columns are one body of water, the corner lies on the plane through
-    // their tops, at its highest column. Where the tops lie on a plane, as over a lake or a steady
-    // slope, that is the highest top. Down a stair the depth wobbles from row to row, and the
-    // highest top alone would tilt every other triangle; the plane cancels the wobble and keeps
-    // the stair's slope. It holds as far as the corner's least joined side does, and every quad
-    // that meets the corner finds the same plane
+
+    // When all four columns share a water body, preserve a planar slope through their tops
     let body = d.f32(1);
     for (let n = 0; n < 4; n++) {
       if (levels[n] > 1e8 || levels[n] - floors[n] <= WET) body = 0;
     }
     for (let side = 0; side < 4 && body > 0; side++) {
-      // The sides about the corner: across x between columns 0 and 1 and 2 and 3, across z between 0 and 2 and 1 and 3
+      // Column pairs across x are (0, 1) and (2, 3). Across z they are (0, 2) and (1, 3)
       const n = std.select(side - 2, side * 2, side < 2);
       const m = n + std.select(2, 1, side < 2);
       body = std.min(body, edgeOf(d.vec2f(floors[n], levels[n]), d.vec2f(floors[m], levels[m])).joined);
@@ -118,22 +98,14 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
       const plane = (levels.x + levels.y + levels.z + levels.w) * 0.25 + (std.abs(slope.x) + std.abs(slope.y)) * 0.5;
       top = std.mix(top, plane, body);
     }
-    // Where water falls from a column over an open side at this corner, the surface meets the
-    // corner no higher than that lip, as far as the side stands open, so it comes down to the
-    // sheet even where the lip's column also joins deeper water, as down a diagonal stair. The
-    // lips are the corner's own, whichever column's quad asks, so quads that met still meet.
-    // Water running toward an open side churns before it goes over, as hard as it will churn the
-    // water it lands in, as the steps count it: the flux it carries toward the side over the depth
-    // across the side, times how far past `CHURNS.drop` it falls, as far as the side stands open.
-    // A step's spill no higher than that stays clear, as its landing does. The water a quad joins
-    // carries it, so it fades in across the lip's last cell
+
+    // Clip a partly joined corner to the lip so the surface meets the falling sheet
     let lip = d.f32(-1e9);
     let open = d.f32(0);
     let brink = d.f32(0);
     for (let n = 0; n < 4; n++) {
       if (levels[n] - floors[n] <= WET || levels[n] > 1e8) continue;
       const column = corner - d.vec2i(n & 1, n >> 1);
-      // The columns beside it about the corner, along x and along z
       for (let k = 1; k < 3; k++) {
         const m = n ^ k;
         if (levels[m] >= levels[n]) continue;
@@ -141,6 +113,7 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
         if (edge.kind !== Edge.open) continue;
         lip = std.max(lip, levels[n]);
         open = std.max(open, 1 - edge.joined);
+
         // Its drift leaves out what goes over open sides, so the flux comes from its flows
         const lipped = held.$.columns[slotOf(column)];
         const runs = std.max(std.dot(lipped.kept.xz - lipped.kept.yw, d.vec2f(corner - d.vec2i(m & 1, m >> 1) - column)), 0);
@@ -153,14 +126,7 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     return Around({ top, deep: sums.x * mean, churn: sums.y * mean + brink, drift: sums.zw * mean, wet: wet + past });
   };
 
-  /**
-   * Whether the water's quad over a column whose water stands on `own.x` up to `own.y` splits along
-   * the diagonal from its own corner to its far corner rather than the other: where its tips weigh
-   * more on it. A tip is a corner where both of the column's sides about it fall open, and weighs as
-   * far as the less open of them stands open, as the lip cap reads them. Each triangle then rises
-   * from its own lip to the water behind it, as over a straight lip, where along a staircase's lip
-   * one would lie flat on the lip's film and the other carry the whole rise
-   */
+  /** Split through the diagonal with the stronger pair of exposed tips so each triangle slopes down to its lip */
   const splitsAcross = (column: d.v2i, own: d.v2f) => {
     'use gpu';
     // How open the column's sides stand towards lower water: +x, -x, +z and -z
@@ -178,7 +144,6 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
 
   const quads = createQuads(state, shown, foamAbout, { aroundCorner, splitsAcross });
 
-  /** A wave's corner as the eye sees it, with its normal and what the water does there. */
   const cornerWave = (world: d.v3f, normal: d.v3f, deep: number, drift: d.v2f, churn: number) => {
     'use gpu';
     const view = cameras.current.$;
@@ -196,7 +161,6 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     return Wave({ position: NOWHERE, near: d.vec3f(), normal: d.vec3f(0, 1, 0), deep: 0, drift: d.vec2f(), churn: 0 });
   };
 
-  /** The water's surface: a quad over each column that holds water, as `quads` laid it this frame. */
   const waveAt = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const corner = quads.cornerAt(vertexIndex, instanceIndex);
@@ -217,7 +181,7 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     const across = aroundCorner(column + d.vec2i(1, 0), water).top;
     const along = aroundCorner(column + d.vec2i(0, 1), water).top;
     const high = aroundCorner(column + d.vec2i(1, 1), water).top;
-    // The quad's two triangles meet along the diagonal its tips choose, as `splitsAcross` says
+    // Sample the same diagonal used to draw this quad
     const f = xz - d.vec2f(column);
     if (splitsAcross(column, water)) {
       if (f.x >= f.y) return low + (across - low) * f.x + (high - across) * f.y;
@@ -227,14 +191,7 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     return high + (along - high) * (1 - f.x) + (across - high) * (1 - f.y);
   };
 
-  /**
-   * About a corner where four columns meet, the height a quad over the space on `floor` with its
-   * surface at `surface` meets it at, of the water in the spaces open to it, the ground's and the
-   * others', their mean depth and drift, and how much of them it joins. A space is open to it where
-   * its ceiling lies over `floor`, and it joins their water as `aroundCorner` joins the window's,
-   * by the side between them, so water stepping down from space to space meets at the steps
-   * rather than lying flat in each column.
-   */
+  /** A neighbouring interval can join this corner only if its ceiling clears the shelf floor. Apply the same edge rule as ground water */
   const aroundShelf = (corner: d.v2i, floor: number, surface: number) => {
     'use gpu';
     const own = d.vec2f(floor, surface);
@@ -266,7 +223,6 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
     return Around({ top, deep: sums.x * mean, churn: 0, drift: sums.yz * mean, wet });
   };
 
-  /** The water of the spaces over the ground's: a quad over each space that holds water, the last laying's. */
   const shelfWave = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const space = shelfAt(held.$.base + instanceIndex);
@@ -280,21 +236,26 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
       heights += maskOf(side) * std.mix(here.top, there.top, std.min(there.wet, 1));
     }
     const normal = d.vec3f(heights.y - heights.x, 2, heights.w - heights.z);
-    return cornerWave(d.vec3f(d.f32(corner.x), here.top, d.f32(corner.y)), normal, here.deep, here.drift, d.f32(0));
+    return cornerWave(d.vec3f(corner.x, here.top, corner.y), normal, here.deep, here.drift, d.f32(0));
   };
 
   return {
     surfaceAt,
-    /** Lays the quads `water` and `waterDepth` draw, after the foam, into a compute pass. */
     quads,
     /**
      * The water's surface over the window into the waterline the sea reads. The waterline's depth
      * starts at the land's, so the land hides what lies behind it before it shades.
      */
-    water: passes.drawing({ label: 'water', Vertex: Wave, at: waveAt, pixelOf: lineOf, color: waterline, primitive: { cullMode: 'none' }, draw: quads.draw }),
-    /** The water's surface in depth alone, for TAA to follow it and for what flies over it. */
+    water: passes.drawing({
+      label: 'water',
+      Vertex: Wave,
+      at: waveAt,
+      pixelOf: lineOf,
+      color: waterline,
+      primitive: { cullMode: 'none' },
+      draw: quads.draw,
+    }),
     waterDepth: passes.drawing({ label: 'water depth', Vertex: Wave, at: waveAt, primitive: { cullMode: 'none' }, draw: quads.draw }),
-    /** The water in the spaces over the ground's, into the waterline as `water` draws. */
     shelves: passes.drawing({
       label: 'shelves',
       Vertex: Wave,
@@ -304,7 +265,6 @@ export function create(state: State, shown: Shown, foamAbout: (corner: d.v2i) =>
       primitive: { cullMode: 'none' },
       draw: (pass) => pass.drawIndirect(shelfDraws),
     }),
-    /** The same in depth alone. */
     shelvesDepth: passes.drawing({
       label: 'shelves depth',
       Vertex: Wave,

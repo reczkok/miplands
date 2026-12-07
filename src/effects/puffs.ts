@@ -5,32 +5,32 @@ import type { Row } from '../app/rows.ts';
 import type { Boxes } from '../render/boxes.ts';
 import * as listedOf from '../render/clouds/listed.ts';
 
-/**
- * Volumetric voxel blast clouds for small charges: up to `SLOTS` blasts packed into a `64×28×64`
- * `rgba8unorm` volume (`32×28×32` per blast), meshed via `listedOf` and lit by sun-marching the volume.
- */
+// Small charges' voxel blast clouds: up to `SLOTS` blasts share one 64×28×64 atlas volume, a
+// 32×28×32 tile each, drawn through `listedOf` and lit by marching towards the sun
 
 const SLOTS = 4;
 const N = 32;
 const LAYERS = 28;
 const ATLAS_X = N * 2;
 const ATLAS_Z = N * 2;
+/** A tile's middle voxel, the origin of its slot */
+const MIDDLE = d.vec3f(N * 0.5 - 0.5, 4.5, N * 0.5 - 0.5);
 const MOST = 16_384;
 const LIFE = 2.45;
 const SIGMA = 1.35;
-const SMOKE_ASH = d.vec3f(0.42, 0.40, 0.42);
+const SMOKE_ASH = d.vec3f(0.42, 0.4, 0.42);
 const SMOKE_PUFF = d.vec3f(0.68, 0.63, 0.56);
 const WARM_SUN = d.vec3f(1.3, 0.92, 0.56);
 
 // Per-lobe `(dirX, dirZ, spread, riseMul)` and `(radiusMul, riseOffset, delay, fireBias)`, rotated by seed
 const LOBE_COUNT = 7;
 const LOBE_DIR = tgpu.const(d.arrayOf(d.vec4f, LOBE_COUNT), [
-  d.vec4f(0.18, 0.12, 0.10, 1.12),
+  d.vec4f(0.18, 0.12, 0.1, 1.12),
   d.vec4f(0.86, 0.51, 0.42, 0.86),
   d.vec4f(-0.78, 0.62, 0.45, 0.74),
-  d.vec4f(0.32, -0.95, 0.60, 0.46),
+  d.vec4f(0.32, -0.95, 0.6, 0.46),
   d.vec4f(-0.94, -0.34, 0.63, 0.38),
-  d.vec4f(0.74, -0.67, 0.70, 0.24),
+  d.vec4f(0.74, -0.67, 0.7, 0.24),
   d.vec4f(-0.38, 0.92, 0.68, 0.18),
 ]);
 const LOBE_SHAPE = tgpu.const(d.arrayOf(d.vec4f, LOBE_COUNT), [
@@ -39,7 +39,7 @@ const LOBE_SHAPE = tgpu.const(d.arrayOf(d.vec4f, LOBE_COUNT), [
   d.vec4f(0.42, 0.24, 0.07, 0.78),
   d.vec4f(0.39, 0.18, 0.06, 0.62),
   d.vec4f(0.37, 0.16, 0.09, 0.55),
-  d.vec4f(0.33, 0.14, 0.10, 0.38),
+  d.vec4f(0.33, 0.14, 0.1, 0.38),
   d.vec4f(0.31, 0.12, 0.12, 0.34),
 ]);
 
@@ -58,31 +58,29 @@ const State = d.struct({
   slots: d.arrayOf(BlastSlot, SLOTS),
 });
 
-/** Henyey–Greenstein phase lobe matching `clouds/light.ts`. */
+/** Henyey-Greenstein phase, matching `clouds/light.ts` */
 const lobe = (cosine: number, g: number) => {
   'use gpu';
   return (1 - g * g) / std.pow(1 + g * g - 2 * g * cosine, 1.5);
 };
 
-/** Incandescent blast core colour at normalized heat `0..1` (white-gold -> amber -> ember). */
+/** White gold at full heat, cooling through amber to embers */
 const blastFire = (heat: number) => {
   'use gpu';
-  const ember = std.mix(d.vec3f(0.75, 0.14, 0.02), d.vec3f(1.0, 0.50, 0.10), std.smoothstep(0.06, 0.36, heat));
+  const ember = std.mix(d.vec3f(0.75, 0.14, 0.02), d.vec3f(1.0, 0.5, 0.1), std.smoothstep(0.06, 0.36, heat));
   const gold = std.mix(ember, d.vec3f(1.0, 0.82, 0.38), std.smoothstep(0.34, 0.68, heat));
-  const hot = std.mix(gold, d.vec3f(1.0, 0.97, 0.90), std.smoothstep(0.68, 0.95, heat));
-  const g = std.smoothstep(0.10, 0.92, heat);
+  const hot = std.mix(gold, d.vec3f(1.0, 0.97, 0.9), std.smoothstep(0.68, 0.95, heat));
+  const g = std.smoothstep(0.1, 0.92, heat);
   return hot * (g * g * 18 + g * 1.1);
 };
 
-/**
- * Creates the volumetric voxel blast-cloud renderer: `burst` starts one in the next ring slot,
- * `record` fills and gathers exposed surface cubes while any blast is alive, and `renderer` draws
- * them opaque at full resolution inside `aloft`.
- */
+/** Draws opaque at full resolution inside `aloft` */
 export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   const state = root.createUniform(State);
-  /** `x`: density (0/1), `y`: molten core heat (0..1), `z`: dust-skirt share (0=soot crown, 1=earthen dust), `w`: height share in plume. */
-  const volume = root.createTexture({ size: [ATLAS_X, LAYERS, ATLAS_Z], dimension: '3d', format: 'rgba8unorm' }).$usage('storage', 'sampled');
+  /** Occupancy (x), heat (y), soot-to-dust tone (z) and height share in the plume (w) */
+  const volume = root
+    .createTexture({ size: [ATLAS_X, LAYERS, ATLAS_Z], dimension: '3d', format: 'rgba8unorm' })
+    .$usage('storage', 'sampled');
   const volumeOut = volume.createView(d.textureStorage3d('rgba8unorm', 'write-only'));
   const volumeIn = volume.createView(d.texture3d(d.f32));
   const clamped = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
@@ -108,7 +106,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   let empty = false;
   let burstCount = 0;
 
-  /** Evaluates the boiling multi-lobe volumetric blast field `(signedDist, heat, puffTone, heightShare)` for local offset `rel`. */
+  /** Lobed blast field at offset `rel`: signed distance, heat, tone and height share */
   const insideAt = (rel: d.v3f, radius: number, age: number, seed: number) => {
     'use gpu';
     const norm = age / LIFE;
@@ -143,17 +141,17 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
         best = dLobe;
         puffShare = std.saturate(1 - ls.w * 0.85);
       }
-      // Early fireball peeks out dramatically across the inner & lower turbulent lobes
+      // The early fireball shows through the inner, lower lobes
       const hotProx = std.saturate((dLobe + r * 0.28) / std.max(r * 0.78, 0.2));
       fireAccum = std.max(fireAccum, hotProx * ls.w);
     }
 
-    // Bold 3D Perlin cloud billowing + crisp voxel-by-voxel breakup as the puffs drift apart
+    // Billow the surface, then erode cube by cube as the puffs drift apart
     const cloudVal = best + turb * radius * 0.46;
-    const erode = std.pow(std.smoothstep(0.20, 1.0, norm), 1.32) * radius * 1.48 * (0.38 + 0.62 * (boil * 0.5 + 0.5));
+    const erode = std.pow(std.smoothstep(0.2, 1.0, norm), 1.32) * radius * 1.48 * (0.38 + 0.62 * (boil * 0.5 + 0.5));
     const val = cloudVal - erode;
 
-    // Vivid blazing fireball in the first 0.48s crackling through smoke crevices, cooling cleanly to embers by 0.65s
+    // The fireball crackles through smoke crevices for about half a second, then cools to embers
     const fireEnv = (1 - std.smoothstep(0.06, 0.56, age)) * std.smoothstep(0, 0.025, age);
     const crackle = std.smoothstep(-0.28, 0.45, fine + 0.35 * boil);
     const coreRad = std.saturate(1 - std.length(rel - d.vec3f(0, radius * 0.45, 0)) / std.max(radius * 1.15, 0.5));
@@ -164,7 +162,6 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     return d.vec4f(val, heat, toneMix, heightShare);
   };
 
-  /** Fills all active blast tiles in the `64 × 28 × 64` 3D volume. */
   const fill = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [4, 4, 4], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
@@ -174,18 +171,18 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const slotIdx = tileX + tileZ * 2;
       const slot = state.$.slots[slotIdx];
       let out = d.vec4f();
-      // Keep a 1-voxel empty margin per 32×28×32 tile so trilinear sampling never bleeds across slots
+      // Keep a one-voxel empty margin per tile so filtered samples never bleed across slots
       if (slot.live !== 0) {
         const lx = id.x & 31;
         const ly = id.y;
         const lz = id.z & 31;
         if (lx > 0 && lx < N - 1 && ly > 0 && ly < LAYERS - 1 && lz > 0 && lz < N - 1) {
-          const rel = d.vec3f(d.f32(lx) - N * 0.5 + 0.5, d.f32(ly) - 4.5, d.f32(lz) - N * 0.5 + 0.5) * slot.cube;
+          const rel = (d.vec3f(d.vec3u(lx, ly, lz)) - MIDDLE) * slot.cube;
           const f = insideAt(rel, slot.radius, slot.age, slot.seed);
           const edgeXZ = std.max(std.abs(d.f32(lx) - (N - 1) * 0.5), std.abs(d.f32(lz) - (N - 1) * 0.5)) / ((N - 2) * 0.5);
           const edgeY = std.max((d.f32(ly) - (LAYERS - 5)) / 4, (3 - d.f32(ly)) / 2.5);
           const keep = f.x - std.smoothstep(0.74, 0.98, std.max(edgeXZ, edgeY)) * slot.radius * 1.1;
-          if (keep > 0) out = d.vec4f(1, f.y, f.z, f.w);
+          if (keep > 0) out = d.vec4f(1, f.yzw);
         }
       }
       std.textureStore(volumeOut.$, id, out);
@@ -198,7 +195,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     return d.u32(std.textureLoad(volumeIn.$, p, 0).x > 0.5);
   };
 
-  /** Gathers every filled voxel with at least one exposed face into `list`. */
+  /** Lists filled voxels with at least one face open to the air */
   const gather = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [4, 4, 4], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
@@ -214,7 +211,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
         ((occAt(p + d.vec3i(0, 1, 0)) ^ 1) << 5);
       if (faces === 0) return;
       const idx = std.atomicAdd(countedOut.$, 1);
-      // Pack `(ax: 6b, ay: 5b, az: 6b, faces: 6b)` into one u32
+      // Packs x (6 bits), y (5 bits), z (6 bits) and face bits (6 bits)
       if (idx < MOST) listOut.$[idx] = id.x | (id.y << 6) | (id.z << 11) | (faces << 17);
     }),
   });
@@ -233,13 +230,11 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     const az = (packed >>> 11) & 63;
     const slotIdx = (ax >>> 5) + (az >>> 5) * 2;
     const slot = state.$.slots[slotIdx];
-    const lx = d.f32(ax & 31) - N * 0.5 + 0.5;
-    const ly = d.f32(ay) - 4.5;
-    const lz = d.f32(az & 31) - N * 0.5 + 0.5;
-    return d.vec4f(slot.origin + d.vec3f(lx, ly, lz) * slot.cube, slot.cube);
+    const local = d.vec3f(d.vec3u(ax & 31, ay, az & 31)) - MIDDLE;
+    return d.vec4f(slot.origin + local * slot.cube, slot.cube);
   };
 
-  /** Samples the active blast tile smoothly (edge-blended like `mushroom.ts` and `clouds.ts`) clamped inside its tile. */
+  /** Clamped to the slot's tile, blending cubes only near their faces like the clouds */
   const sampleTile = (slotIdx: number, localTexel: d.v3f) => {
     'use gpu';
     const tileX = d.f32((slotIdx & 1) * N);
@@ -260,11 +255,11 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const w = worldOf(listIn.$[i]);
       return listedOf.Placed({ middle: w.xyz, size: d.vec3f(w.w) });
     },
-    floorOf: (i) => {
+    // Tag each box with its slot, for `shade` to read back
+    tagOf: (i) => {
       'use gpu';
       const packed = listIn.$[i];
-      const slotIdx = ((packed & 63) >>> 5) + (((packed >>> 11) & 63) >>> 5) * 2;
-      return d.f32(slotIdx);
+      return ((packed & 63) >>> 5) + (((packed >>> 11) & 63) >>> 5) * 2;
     },
     visible: (i) => {
       'use gpu';
@@ -288,10 +283,10 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     },
     shade: (point) => {
       'use gpu';
-      const slotIdx = d.u32(std.round(listedOf.heap.$.x));
+      const slotIdx = listedOf.tag.$;
       const slot = state.$.slots[slotIdx];
       const invCube = 1 / std.max(slot.cube, 0.05);
-      // Sample center of the voxel behind this face, plus volumetric coordinates in tile space
+      // Tile-space position, sampled half a voxel behind the face
       const rel = (point.position - slot.origin) * invCube;
       const local = rel + d.vec3f(N * 0.5, 4.5, N * 0.5);
       const sample = sampleTile(slotIdx, local - point.normal * 0.45);
@@ -299,10 +294,10 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const sun = shading.towardsSun();
       const share = shading.sunShare(point);
 
-      // 6-step volumetric sun march inside this blast's 3D density volume (exact cloud lighting feel!)
+      // Six-step march towards the sun through this blast's tile
       let sunDepth = d.f32(0);
-      let along = d.f32(0.45);
-      let step = d.f32(0.65);
+      let along = 0.45;
+      let step = 0.65;
       for (let k = 0; k < 6; k++) {
         sunDepth += sampleTile(slotIdx, local + sun * (along + step * 0.5)).x * step;
         along += step;
@@ -310,11 +305,11 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       }
       const toSun = sunDepth * SIGMA;
       const direct = std.exp(-toSun);
-      // Multiple-scattering soft wrap keeps smoke billows luminous instead of harsh concrete shadows
+      // A soft multiple-scattering term keeps billows luminous instead of hard-shadowed
       const through = (direct + 0.34 * std.exp(-toSun * 0.25)) / 1.34;
 
-      // Powder density check (6 taps around surface point): thin outer tufts glow softly while inner crevices deepen
-      const r = d.f32(0.9);
+      // Powder effect from six neighbour taps: thin tufts glow while crevices darken
+      const r = 0.9;
       const around =
         sampleTile(slotIdx, local + d.vec3f(r, 0, 0)).x +
         sampleTile(slotIdx, local - d.vec3f(r, 0, 0)).x +
@@ -324,7 +319,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
         sampleTile(slotIdx, local - d.vec3f(0, 0, r)).x;
       const powder = std.mix(0.76, 1.0, std.smoothstep(1.2, 3.6, around));
 
-      // Henyey–Greenstein forward-scattering sun rim + subtle face orientation modulation
+      // Forward-scattered sun rim with slight face orientation shading
       const cosine = std.dot(std.neg(point.view), sun);
       const phase = std.mix(1, lobe(cosine, 0.52), 0.35);
       const low = std.saturate(1 - sun.y * 1.6);
@@ -333,7 +328,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
 
       const sunlit = air.sunColor * warmth * (air.sunIntensity * share * through * phase * powder * faceSoft * 0.36);
 
-      // Soft sky-filled ambient shade (cool atmospheric blue-slate in shadow, warm ground bounce underneath)
+      // Sky light from above, occluded by smoke overhead, plus ground bounce underneath
       const high = sample.w;
       const skyUp = environment.irradiance(d.vec3f(0, 1, 0));
       const groundDown = environment.irradiance(d.vec3f(0, -1, 0));
@@ -342,9 +337,9 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const groundLit = groundDown * ((1 - high) * 0.38);
       const skyFill = std.mix(1.35, 0.55, through);
 
-      // Unified ash-to-sandstone puff albedo, lightening softly into airy mist as the puffs drift and dissolve
+      // Ash-to-dust albedo that lightens as the puffs age
       const ageLighten = 0.24 * std.smoothstep(0.18, 0.95, slot.age / LIFE);
-      const albedo = std.mix(SMOKE_ASH, SMOKE_PUFF, sample.z) + d.vec3f(ageLighten * 0.42);
+      const albedo = std.mix(SMOKE_ASH, SMOKE_PUFF, sample.z) + ageLighten * 0.42;
       const lit = (sunlit + (skyLit + groundLit) * skyFill) * albedo;
       const glow = blastFire(sample.y);
       const fog = shading.fog.$(point);
@@ -357,7 +352,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   return {
     renderer: cubes.drawing,
 
-    /** Starts a new volumetric voxel blast cloud at `at` scaled to blast `radius`. */
+    /** Replaces the oldest of the `SLOTS` blasts */
     burst(at: readonly number[], radius: number) {
       const s = slots[nextSlot]!;
       s.origin.x = at[0]!;
@@ -384,15 +379,14 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const alive = heavy.ready && anyAlive();
       if (!alive) {
         if (empty) return;
-        root.unwrap(frame.encoder).clearBuffer(root.unwrap(listed));
+        listed.clear(frame.encoder);
         cubes.clear(frame.encoder);
         empty = true;
         return;
       }
       empty = false;
-      state.write({ eye: d.vec3f(eye[0]!, eye[1]!, eye[2]!), pad: 0, slots });
-      const raw = root.unwrap(frame.encoder);
-      raw.clearBuffer(root.unwrap(counted));
+      state.write({ eye: [eye[0]!, eye[1]!, eye[2]!], pad: 0, slots });
+      counted.clear(frame.encoder);
       cubes.clear(frame.encoder);
       const pass = frame.encoder.beginComputePass();
       fill.with(pass).dispatchWorkgroups(ATLAS_X / 4, LAYERS / 4, ATLAS_Z / 4);

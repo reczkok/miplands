@@ -51,7 +51,8 @@ export const lowlandOf = (q: d.v2f, country: d.v4f) => {
   const broad = perlin.sample(q / 2600);
   const sea = plateauAndSeaOf(q).y;
   // Canyon country holds no lakes, forest and volcanic fields few; a lake district holds more
-  const basin = perlin.sample(q / 560 + 37.1) + broad * 0.6 - sea * 0.9 + country.x * 0.7 + country.y * 0.45 + country.w * 0.3 - country.z * 0.12;
+  const basin =
+    perlin.sample(q / 560 + 37.1) + broad * 0.6 - sea * 0.9 + country.x * 0.7 + country.y * 0.45 + country.w * 0.3 - country.z * 0.12;
   const inland = std.smoothstep(-0.36, -0.14, basin);
   const upland = std.smoothstep(-0.2, 0.3, basin);
   const swell = perlin.sample(q / 150 + 5.3) * 0.5 + 0.5;
@@ -62,7 +63,11 @@ export const lowlandOf = (q: d.v2f, country: d.v4f) => {
   const river = carved(std.abs(perlin.sample(q / 2200 + 29.3)), d.f32(HILLS.river[0]), d.f32(HILLS.river[1]));
   const hilly = upland * inland * (1 - sea) * (1 - 0.6 * country.z) * (1 - country.x);
   const hills = (rolling + scarp) * (1 - 0.9 * river) * hilly;
-  return d.vec3f(SEA - 10 + inland * (12 + swell * swell * (6 + upland * 16)) + hills, inland, std.smoothstep(-0.5, 0.05, broad) * (1 - sea) * (1 - 0.85 * country.w));
+  return d.vec3f(
+    SEA - 10 + inland * (12 + swell * swell * (6 + upland * 16)) + hills,
+    inland,
+    std.smoothstep(-0.5, 0.05, broad) * (1 - sea) * (1 - 0.85 * country.w),
+  );
 };
 
 /**

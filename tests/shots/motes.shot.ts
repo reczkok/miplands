@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { it, vi } from "vitest";
-import { Kind, SEA } from "../../src/world/cells.ts";
-import * as motesOf from "../../src/effects/motes.ts";
-import { QUALITY, SPAWN } from "../../src/app/scene.ts";
-import { outputPath, pixelsOf, savePng, stage } from "../shoot.ts";
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { it, vi } from 'vitest';
+import { Kind, SEA } from '../../src/world/cells.ts';
+import * as motesOf from '../../src/effects/motes.ts';
+import { QUALITY, SPAWN } from '../../src/app/scene.ts';
+import { outputPath, pixelsOf, savePng, stage } from '../shoot.ts';
 
 /**
  * Films the motes from the player's eye on dawn.node into shots/generated/motes/: landings,
@@ -12,15 +12,15 @@ import { outputPath, pixelsOf, savePng, stage } from "../shoot.ts";
  * silences them for the matching clip before; `PARTS=landing,falls` picks the parts. `COST=1` times each at its worst view instead, at
  * 2560×1440, to run under a time hold with and without `MOTES=off`.
  */
-const OFF = process.env.MOTES === "off";
-const TAG = OFF ? "before" : "after";
-const PARTS = (process.env.PARTS ?? "landing,falls").split(",");
-const COST = process.env.COST === "1";
+const OFF = process.env.MOTES === 'off';
+const TAG = OFF ? 'before' : 'after';
+const PARTS = (process.env.PARTS ?? 'landing,falls').split(',');
+const COST = process.env.COST === '1';
 
 type V3 = [number, number, number];
 
 if (OFF) {
-  vi.spyOn(motesOf, "create").mockImplementation(() => ({
+  vi.spyOn(motesOf, 'create').mockImplementation(() => ({
     drawings: [],
     landed() {},
     tookOff() {},
@@ -56,7 +56,8 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
     const [dx, dy, dz] = [target[0]! - eye[0], target[1]! - eye[1], target[2]! - eye[2]];
     player.face(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz)));
   };
-  const groundAt = (x: number, z: number) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0));
+  const groundAt = (x: number, z: number) =>
+    blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0);
   const hoverAt = async (eye: readonly number[]) => {
     if (!player.flying) player.toggleFlying();
     const put = () => player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]), eye[2]!);
@@ -88,7 +89,16 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
     for (let r = 0; r <= 200; r += 4) {
       for (let a = 0; a < 64; a++) {
         const [x, z] = [Math.round(sx + Math.cos((a / 64) * Math.PI * 2) * r), Math.round(sz + Math.sin((a / 64) * Math.PI * 2) * r)];
-        if ([[0, 0], [out, 0], [-out, 0], [0, out], [0, -out]].every(([dx, dz]) => deep(x + dx!, z + dz!))) return [x, z];
+        if (
+          [
+            [0, 0],
+            [out, 0],
+            [-out, 0],
+            [0, out],
+            [0, -out],
+          ].every(([dx, dz]) => deep(x + dx!, z + dz!))
+        )
+          return [x, z];
       }
     }
     return undefined;
@@ -120,16 +130,56 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
   await frames(90);
 
   return {
-    shot, scene, player, blocks, day, frames, until, lookAt, groundAt, hoverAt, drop, tap, settle, lake, turf, cliff,
+    shot,
+    scene,
+    player,
+    blocks,
+    day,
+    frames,
+    until,
+    lookAt,
+    groundAt,
+    hoverAt,
+    drop,
+    tap,
+    settle,
+    lake,
+    turf,
+    cliff,
     record(name: string) {
-      recording = spawn("ffmpeg", ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-r", "30", "-i", "-", "-vf", "scale=1280:-2", "-c:v", "libx264", "-crf", "20", "-preset", "slow", "-pix_fmt", "yuv420p", outputPath(`motes/${name}-${TAG}.mp4`)]);
+      recording = spawn('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'rgba',
+        '-s',
+        `${width}x${height}`,
+        '-r',
+        '30',
+        '-i',
+        '-',
+        '-vf',
+        'scale=1280:-2',
+        '-c:v',
+        'libx264',
+        '-crf',
+        '20',
+        '-preset',
+        'slow',
+        '-pix_fmt',
+        'yuv420p',
+        outputPath(`motes/${name}-${TAG}.mp4`),
+      ]);
     },
     async stop() {
       const done = recording;
       recording = undefined;
       if (!done) return;
       done.stdin!.end();
-      await new Promise((resolve) => done.on("close", resolve));
+      await new Promise((resolve) => done.on('close', resolve));
     },
     async still(name: string) {
       savePng(`motes/${name}-${TAG}`, width, height, await pixelsOf(shot.root, shot.surface.texture));
@@ -137,43 +187,43 @@ async function rig(width: number, height: number, frameTiming?: (began: number, 
   };
 }
 
-it.runIf(!COST)("films the motes", { timeout: 1_800_000 }, async () => {
+it.runIf(!COST)('films the motes', { timeout: 1_800_000 }, async () => {
   const r = await rig(1600, 900);
   const { player, blocks, frames, until, lookAt, groundAt, hoverAt, drop, tap, settle, still, record, stop } = r;
   const notes: Record<string, unknown> = {};
   try {
-    if (PARTS.includes("landing")) {
+    if (PARTS.includes('landing')) {
       const [x, z] = r.turf;
       await hoverAt([x + 0.5, groundAt(x, z) + 1.7, z + 0.5]);
       await drop(120);
       player.face(Math.PI * 0.5, -0.42);
       await settle();
       notes.landing = { at: [x, z], kind: blocks.get(x, blocks.ground(x, z) - 1, z) };
-      record("landing");
+      record('landing');
       await frames(15);
       // A hop, then a drop of fifteen cells
-      await tap("Space");
+      await tap('Space');
       await until(() => !player.grounded, 15);
       await until(() => player.grounded, 60);
       await frames(25);
-      await still("landing-hop");
+      await still('landing-hop');
       await hoverAt([x + 0.5, groundAt(x, z) + 16.7, z + 0.5]);
       player.face(Math.PI * 0.5, -0.55);
       await drop(120);
       await frames(4);
-      await still("landing-drop");
+      await still('landing-drop');
       await frames(40);
       // Wings opened in a fall, a glide down to the turf and its slide
       await hoverAt([x - 30.5, groundAt(x - 30, z) + 18, z + 0.5]);
       player.face(-Math.PI * 0.5, -0.3);
       if (player.flying) player.toggleFlying();
       await frames(10);
-      await tap("Space");
+      await tap('Space');
       player.face(-Math.PI * 0.5, -0.6);
       await until(() => player.grounded || player.swimming, 300);
       player.face(-Math.PI * 0.5, -0.35);
       await frames(4);
-      await still("landing-slide");
+      await still('landing-slide');
       await frames(50);
       // A fall into the lake
       const pond = r.lake();
@@ -184,13 +234,13 @@ it.runIf(!COST)("films the motes", { timeout: 1_800_000 }, async () => {
         await drop(120);
         player.face(player.yaw, -0.2);
         await frames(3);
-        await still("landing-splash");
+        await still('landing-splash');
         await frames(45);
       }
       await stop();
     }
 
-    if (PARTS.includes("falls")) {
+    if (PARTS.includes('falls')) {
       const foot = await r.cliff();
       r.day.hour = 16.5;
       notes.falls = { foot };
@@ -198,10 +248,13 @@ it.runIf(!COST)("films the motes", { timeout: 1_800_000 }, async () => {
       await hoverAt([foot[0] + 4, foot[1] + 2, foot[2] + 16]);
       lookAt([foot[0], foot[1] + 5, foot[2]]);
       await settle(60);
-      record("falls");
+      record('falls');
       await frames(150);
-      await still("falls-near");
-      for (const [name, dx, dz] of [["falls-far", 0, 60], ["falls-far-side", 55, 20]] as const) {
+      await still('falls-near');
+      for (const [name, dx, dz] of [
+        ['falls-far', 0, 60],
+        ['falls-far-side', 55, 20],
+      ] as const) {
         await hoverAt([foot[0] + dx, foot[1] + 13, foot[2] + dz]);
         lookAt([foot[0], foot[1] + 7, foot[2]]);
         await settle(30);
@@ -211,7 +264,6 @@ it.runIf(!COST)("films the motes", { timeout: 1_800_000 }, async () => {
       await stop();
       r.day.hour = 9.5;
     }
-
   } finally {
     await stop();
     writeFileSync(outputPath(`motes/notes-${TAG}.json`), JSON.stringify(notes, null, 2));
@@ -219,7 +271,7 @@ it.runIf(!COST)("films the motes", { timeout: 1_800_000 }, async () => {
   }
 });
 
-it.runIf(COST)("costs the motes", { timeout: 1_800_000 }, async () => {
+it.runIf(COST)('costs the motes', { timeout: 1_800_000 }, async () => {
   // Frames timed at 2560×1440: recorded is the CPU's part, completed adds the GPU's
   let times: [number, number][] | undefined;
   const r = await rig(2560, 1440, (began, recorded, completed) => times?.push([recorded - began, completed - began]));
@@ -235,7 +287,12 @@ it.runIf(COST)("costs the motes", { timeout: 1_800_000 }, async () => {
     times = undefined;
     const frame = sorted(all.map((time) => time[1]));
     const cpu = sorted(all.map((time) => time[0]));
-    results[label] = { frame: frame[Math.floor(frame.length / 2)]!, p90: frame[Math.floor(frame.length * 0.9)]!, cpu: cpu[Math.floor(cpu.length / 2)]!, of: all.length };
+    results[label] = {
+      frame: frame[Math.floor(frame.length / 2)]!,
+      p90: frame[Math.floor(frame.length * 0.9)]!,
+      cpu: cpu[Math.floor(cpu.length / 2)]!,
+      of: all.length,
+    };
   };
   try {
     // A drop of fifteen cells onto the turf, six times, timed over the second and a half after each landing
@@ -246,7 +303,7 @@ it.runIf(COST)("costs the motes", { timeout: 1_800_000 }, async () => {
       await drop(120);
       await timed(() => frames(90, 1 / 60));
     }
-    report("landing");
+    report('landing');
     // The falls' mist from the basin's rim, where its puffs fill the view
     const foot = await r.cliff();
     r.day.hour = 16.5;
@@ -254,7 +311,7 @@ it.runIf(COST)("costs the motes", { timeout: 1_800_000 }, async () => {
     lookAt([foot[0], foot[1] + 5, foot[2]]);
     await settle(240);
     await timed(() => frames(300, 1 / 60));
-    report("falls-near");
+    report('falls-near');
   } finally {
     writeFileSync(outputPath(`motes/cost-${TAG}.json`), JSON.stringify(results, null, 2));
     r.shot.destroy();

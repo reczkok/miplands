@@ -5,27 +5,31 @@ import { WET } from '../../water/fluid.ts';
 import { BANKED, GENERATED, type Lake, MOST, outsideOf, SEA_STILL, SURVEYED, SURVEYS } from '../../water/lakes.ts';
 import { heightOf, settledTop, stillWord } from '../../world/land.ts';
 import { SEA } from '../../world/cells.ts';
-import { LAKE_MASKS, MASKS_AT, MEMBERS_AT, RESTS, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, settledEntryOf, settledKeyOf, SIDES_SHIFT, TileWater, WATERS } from '../terrain.ts';
+import {
+  LAKE_MASKS,
+  MASKS_AT,
+  MEMBERS_AT,
+  RESTS,
+  SETTLE,
+  SETTLED_ENTRIES,
+  SETTLED_PROBES,
+  settledEntryOf,
+  settledKeyOf,
+  SIDES_SHIFT,
+  TileWater,
+  WATERS,
+} from '../terrain.ts';
 import { type Pool } from './derive.ts';
 import { ASK, type Asked } from './gen.ts';
 import { COLUMNS, type Context, fieldsOf, mapIndex, onMap, seaBand } from './schema.ts';
 
-/**
- * A tile whose water settled to one level, to keep as its record in entry `entry` and give back
- * slot `slot`; `index` is its last awake index, whose beds hold its ground. Where `lake` is set the
- * tile joins the lake's reservoir: its record holds the lake's drawn `level` and its lake word, as
- * `TileWater.lake`, and the water of its lake's columns is banked.
- */
 const SettleJob = d.struct({ tile: d.vec2i, slot: d.u32, index: d.u32, entry: d.u32, key: d.u32, level: d.f32, lake: d.u32 });
 const SETTLE_JOB = fieldsOf(SettleJob);
 const SETTLE_WORDS = d.sizeOf(SettleJob) / 4;
-/** Tiles settled in a frame at most. */
 const SETTLES = 64;
-/** A tile a lake's reservoir owns, whose record takes `level`, the lake's level as its front draws it there, and its lake word, as `TileWater.lake`, in entry `entry`. */
 const LakeJob = d.struct({ tile: d.vec2i, entry: d.u32, key: d.u32, level: d.f32, sides: d.u32, lake: d.u32 });
 const LAKE_JOB = fieldsOf(LakeJob);
 const LAKE_WORDS = d.sizeOf(LakeJob) / 4;
-/** The most tiles a lake's reservoir owns. */
 const LAKE_TILES = MOST;
 
 interface Queued {
@@ -41,53 +45,36 @@ interface Settling extends Queued {
   entry: number;
 }
 
-/**
- * The records of tiles whose water settled to one level, and of those a lake's reservoir owns at
- * the level it draws, kept in the settled tiles' table for the beds, the window, the lays and the
- * far water to read; and the surveys of the generator's columns a lake finds its extent from.
- */
 export function create(root: TgpuRoot, { where, map, pools, stills, water, beds, settled }: Context, { generated }: Pool) {
   const { leases } = water;
   const settleJobs = root.createBuffer(d.arrayOf(SettleJob, SETTLES)).$usage('storage');
   const settleJob = settleJobs.as('readonly');
   const lakeJobs = root.createBuffer(d.arrayOf(LakeJob, LAKE_TILES)).$usage('storage');
   const lakeJob = lakeJobs.as('readonly');
-  /** The corners of the blocks of generated columns a survey reads this frame, and what it read. */
   const surveyBlocks = root.createUniform(d.arrayOf(d.vec4i, SURVEYS));
+  const surveyWords = new Int32Array(SURVEYS * 4);
   const surveyed = root.createMutable(d.arrayOf(d.u32, SURVEYS * SURVEYED * SURVEYED));
 
-  /** The column of a tile's job a thread takes, by its place in the tile. */
   const placeIn = (tile: d.v2i, lid: number) => {
     'use gpu';
-    return tile * SIDE + d.vec2i(d.i32(lid & (SIDE - 1)), d.i32(lid >>> SIDE_SHIFT));
+    return tile * SIDE + d.vec2i(lid & (SIDE - 1), lid >>> SIDE_SHIFT);
   };
-  /** The cell of level 0's map at `place`, or -1 off the map. */
   const baseCell = (place: d.v2i) => {
     'use gpu';
     const at = place - where.$.levels[0].xy;
     return std.select(-1, d.i32(mapIndex(0, at)), onMap(at));
   };
-  /** Gives a cell of level 0's map the still top `top`. */
   const keepStill = (cell: number, top: number) => {
     'use gpu';
     stills.$[cell] = top;
-    // Level 0's lays write only edited columns, so its words take the record here, as the fill would
+    // Level 0 lays only edited columns. Update the water word here for unedited columns
     map.$[WATERS + cell] = stillWord(top, d.f32(heightOf(map.$[cell])));
   };
 
-  /**
-   * Of a settling tile's wet columns: their surfaces summed in 64ths, how many there are, their
-   * water summed in 64ths, and whether any one's rest stands where a sea-level lake's does; then all its
-   * water in `BANKED.joins` units.
-   */
+  /** Accumulate wet surface heights in units of 1/64 cell */
   const settledSums = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), 5));
-  /**
-   * Keeps the record of a tile whose water settled to one level, a workgroup to a tile: the mean
-   * surface of its wet columns, over the ground its last awake index's beds hold, and the water it
-   * holds. It draws as the sea where its rest, or the record it had, did and it stands within
-   * `LOWERED` under the sea's surface. Level 0's still surfaces take the level, for the beds and
-   * the window to read.
-   */
+  // Record the mean surface over wet columns using their last awake beds. Retain the sea plane
+  // for a lowered lake within LOWERED of sea level. Publish its surface to level 0
   const settle = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
@@ -98,7 +85,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       const depth = pools.$.depths[job.slot * COLUMNS + lid];
       const ground = beds.$[job.index * COLUMNS + lid];
       const place = placeIn(job.tile, lid);
-      // Another body's columns stand at the generator's water, which the lake neither banks nor draws
+      // The lake accounts only for its own water body within a tile
       const other = settled.outsideOf(job.lake, place);
       if (job.lake !== 0 && !other) std.atomicAdd(settledSums.$[4], d.u32(depth * BANKED.joins + 0.5));
       if (depth > WET) {
@@ -111,9 +98,14 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       std.workgroupBarrier();
       const wet = std.atomicLoad(settledSums.$[1]);
       const lake = job.lake !== 0;
-      const level = std.select(std.select(d.f32(0), d.f32(std.atomicLoad(settledSums.$[0])) / 64 / d.f32(std.max(wet, 1)), wet > 0), job.level, lake);
+      const level = std.select(
+        std.select(0, d.f32(std.atomicLoad(settledSums.$[0])) / 64 / d.f32(std.max(wet, 1)), wet > 0),
+        job.level,
+        lake,
+      );
       const had = TileWater(pools.$.settled[job.entry]);
-      const sea = lake || std.atomicLoad(settledSums.$[3]) !== 0 || (had.state !== 0 && had.key === job.key && (had.state & SETTLE.plane) !== 0);
+      const sea =
+        lake || std.atomicLoad(settledSums.$[3]) !== 0 || (had.state !== 0 && had.key === job.key && (had.state & SETTLE.plane) !== 0);
       const plane = (wet > 0 || lake) && sea && seaBand(level);
       std.storageBarrier();
       if (lid === 0) {
@@ -121,7 +113,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
           key: job.key,
           level,
           volume: d.f32(std.atomicLoad(settledSums.$[2])) / 64,
-          state: d.u32(SETTLE.settled) | std.select(d.u32(0), d.u32(SETTLE.plane), plane) | std.select(d.u32(0), d.u32(SETTLE.lake), lake),
+          state: d.u32(SETTLE.settled) | std.select(d.u32(0), SETTLE.plane, plane) | std.select(d.u32(0), SETTLE.lake, lake),
           lake: job.lake,
         });
         if (lake) std.atomicAdd(pools.$.banked[1], std.atomicLoad(settledSums.$[4]));
@@ -131,37 +123,25 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     }),
   });
 
-  /**
-   * Gives the tiles a lake's reservoir owns the levels their jobs give, a workgroup to a tile: their
-   * records, for the beds, the window, the lays and the far water to read.
-   */
+  /** One lane per job writes its tile's settled entry */
   const drawLake = root.createComputePipeline({
     compute: tgpu.computeFn({
-      workgroupSize: [COLUMNS],
-      in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex },
-    })(({ wid, lid }) => {
+      workgroupSize: [1],
+      in: { wid: d.builtin.workgroupId },
+    })(({ wid }) => {
       'use gpu';
       const job = LakeJob(lakeJob.$[wid.x]);
       const level = job.level;
-      const plane = seaBand(level);
-      if (lid === 0) {
-        const had = TileWater(pools.$.settled[job.entry]);
-        pools.$.settled[job.entry] = TileWater({
-          key: job.key,
-          level,
-          volume: std.select(d.f32(0), had.volume, had.state !== 0 && had.key === job.key),
-          state: d.u32(SETTLE.settled | SETTLE.lake) | std.select(d.u32(0), d.u32(SETTLE.plane), plane) | (job.sides << SIDES_SHIFT),
-          lake: job.lake,
-        });
-      }
+      const had = TileWater(pools.$.settled[job.entry]);
+      pools.$.settled[job.entry] = TileWater({
+        key: job.key,
+        level,
+        volume: std.select(0, had.volume, had.state !== 0 && had.key === job.key),
+        state: d.u32(SETTLE.settled | SETTLE.lake) | std.select(d.u32(0), SETTLE.plane, seaBand(level)) | (job.sides << SIDES_SHIFT),
+        lake: job.lake,
+      });
     }),
   });
-  /**
-   * Gives the tiles of `drawLake`'s jobs level 0's still surfaces and water words, a workgroup to a
-   * tile, once every record is written: each column's from the records about it, as `settled.still`
-   * blends them, so the jobs' neighbours meet them at their edges. Another body's columns keep the
-   * generator's water the fill gave them.
-   */
   const drawLakeCells = root.createComputePipeline({
     compute: tgpu.computeFn({
       workgroupSize: [COLUMNS],
@@ -184,41 +164,47 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     per: SURVEYED * SURVEYED,
     at: (job, i) => {
       'use gpu';
-      return d.vec4i(surveyBlocks.$[job].xy + d.vec2i(d.i32(i % SURVEYED), d.i32(std.intdiv(i, SURVEYED))), 1, ASK.unburnt);
+      return d.vec4i(surveyBlocks.$[job].xy + d.vec2i(i % SURVEYED, std.intdiv(i, SURVEYED)), 1, ASK.unburnt);
     },
   };
-  /** Reads the generator's columns over a survey's blocks, as its pass gave them, a workgroup to 64 columns, for a lake to find its extent. */
   const survey = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
       if (id.x >= SURVEYS * SURVEYED * SURVEYED) return;
       const made = generated(id.x);
-      surveyed.$[id.x] = d.u32(heightOf(made.x)) | std.select(d.u32(0), d.u32(SEA_STILL), made.y === SEA);
+      surveyed.$[id.x] = d.u32(heightOf(made.x)) | std.select(d.u32(0), SEA_STILL, made.y === SEA);
     }),
   });
 
-  /** Each settled tile's entry in the pools' records by key, and the entries taken. */
   const entries = new Map<number, number>();
   const taken = new Uint8Array(SETTLED_ENTRIES);
-  /** The tiles to settle at the next upload, and those it uploaded. */
   let settles: Queued[] = [];
   let settling: Settling[] = [];
   const settleWords = new Uint32Array(SETTLES * SETTLE_WORDS);
   const settleLevels = new Float32Array(settleWords.buffer);
-  /** The lake whose reservoir owns tiles, its tiles' jobs and how many the next apply gives the lake's level. */
+
   let lake: Lake | undefined;
   const lakeWords = new Int32Array(LAKE_TILES * LAKE_WORDS);
   const lakeLevels = new Float32Array(lakeWords.buffer);
   let drawing = 0;
-  /** The lake word, as `TileWater.lake`, of each of the active lake's tiles that holds another body's water, and persistent mask slots across lakes. */
+  /** The lake word, as `TileWater.lake`, of each of the active lake's tiles that holds another body's water, and persistent mask slots across lakes */
   const masked = new Map<number, number>();
   const keptMasks = new Map<string, number>();
   let usedMasks = 0;
   const lakeWordOf = (key: number) => masked.get(key) ?? 1;
-  /** Surveys asked for and not yet dispatched, the blocks of the one dispatched this frame, and what reads it back. */
-  const surveys: { blocks: readonly (readonly [number, number])[]; resolve: (columns: Uint32Array) => void; reject: (error: unknown) => void }[] = [];
+
+  /** Surveys asked for and not yet dispatched, the blocks of the one dispatched this frame, and what reads it back */
+  const surveys: {
+    blocks: readonly (readonly [number, number])[];
+    resolve: (columns: Uint32Array) => void;
+    reject: (error: unknown) => void;
+  }[] = [];
   let surveying = 0;
-  const surveyReader = readback.create(root, surveyed.buffer, { bytes: true, staging: 1, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
+  const surveyReader = readback.create(root, surveyed.buffer, {
+    bytes: true,
+    staging: 1,
+    decode: (bytes) => new Uint32Array(bytes.slice(0)),
+  });
 
   const probe = (bx: number, bz: number, busy: (at: number) => boolean) => {
     const start = settledEntryOf(bx, bz);
@@ -229,7 +215,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     return -1;
   };
 
-  /** Whether `(bx, bz)` fits alongside already-queued settles without reserving a slot ahead of dispatch. */
+  /** Whether `(bx, bz)` fits alongside already-queued settles without reserving a slot ahead of dispatch */
   function canFit(bx: number, bz: number, record: number) {
     if (entries.has(record)) return true;
     const pending = new Set<number>();
@@ -242,7 +228,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     return probe(bx, bz, busy) >= 0;
   }
 
-  /** The entry of the tile `bx, bz` in the settled tiles' table, taking one if it has none, or -1 where its probes are full. */
+  /** Allocate a record entry on first use, returning -1 if the table is full */
   function entryFor(bx: number, bz: number) {
     const record = settledKeyOf(bx, bz) >>> 0;
     const entry = entries.get(record);
@@ -254,7 +240,6 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
     return at;
   }
 
-  /** Writes the jobs drawing the lake's tiles at the levels it wants, returning their keys. */
   function drawLakeTiles(drawn: number[]) {
     drawing = 0;
     const wanted = lake?.wanted;
@@ -273,14 +258,13 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       lakeWords[at + LAKE_JOB.sides] = lake.sides(key);
       lakeWords[at + LAKE_JOB.lake] = lakeWordOf(key);
       levels.set(key, level);
-      // A newly owned tile still at the generator's surface already stands at that word on every level's map
+      // Newly owned tiles at the generated surface already have the correct map word
       if (existed || Math.abs(level - GENERATED) >= 1 / 1024) drawn.push(key);
     }
     lake.redrawn(levels);
     if (drawing) root.device.queue.writeBuffer(root.unwrap(lakeJobs), 0, lakeWords, 0, drawing * LAKE_WORDS);
   }
 
-  /** Writes the jobs keeping the records of the tiles queued to settle. */
   function settleTiles() {
     const queued = settles;
     settles = [];
@@ -294,7 +278,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       }
       const at = settling.length * SETTLE_WORDS;
       settling.push({ slot, index, entry, key, bx, bz, lake: joined });
-      // A tile the window took before its record was kept settles as its own water
+      // Recheck ownership because the window can reclaim a tile before settlement
       const joins = joined && !!lake?.owns(tileKey(bx, bz));
       settleWords.set([bx, bz], at + SETTLE_JOB.tile);
       settleWords[at + SETTLE_JOB.slot] = slot;
@@ -312,18 +296,17 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
   return {
     asked,
 
-    /** The blocks of the survey dispatched at the next `record`, which the generator's pass before it generates. */
     get surveying() {
       return surveying;
     },
 
-    /** Whether the tile at `bx, bz` has a record of settled water (committed or queued to settle). */
+    /** Includes both committed and queued records */
     recorded: (bx: number, bz: number) => {
       const key = settledKeyOf(bx, bz) >>> 0;
       return entries.has(key) || settles.some((queued) => queued.key === key);
     },
 
-    /** Queues the tile at `bx, bz`, its water in `slot`, to keep its record; false when the frame's jobs or its probes are full. */
+    /** Queues the tile at `bx, bz`, its water in `slot`, to keep its record; false when the frame's jobs or its probes are full */
     queue(slot: number, index: number, bx: number, bz: number, joins: boolean) {
       const key = settledKeyOf(bx, bz) >>> 0;
       const existing = settles.find((queued) => queued.key === key);
@@ -335,12 +318,11 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       }
       if (settles.length === SETTLES) return false;
       if (!canFit(bx, bz, key)) return false;
-      // The slot stays the tile's until the record is kept, so nothing reads the tile without either
+      // Keep the slot visible until the record can take its place
       settles.push({ slot, index, key, bx, bz, lake: joins && !!lake });
       return true;
     },
 
-    /** Drops the queued settle of the tile at `bx, bz`, woken again before its record was kept. */
     cancel(bx: number, bz: number) {
       if (!settles.length) return;
       settles = settles.filter((queued) => {
@@ -364,7 +346,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       const members = new Uint32Array(SETTLED_ENTRIES);
       for (const [key, heights] of next?.members ?? []) {
         const [bx, bz] = placeOf(key);
-        const tag = (settledKeyOf(bx, bz) >>> 0) || 1;
+        const tag = settledKeyOf(bx, bz) >>> 0 || 1;
         let at = settledEntryOf(bx, bz);
         for (let n = 0; n < SETTLED_PROBES; n++) {
           if (members[at] === 0 || members[at] === tag) {
@@ -393,23 +375,25 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
       }
     },
 
-    survey: (blocks: readonly (readonly [number, number])[]) => new Promise<Uint32Array>((resolve, reject) => surveys.push({ blocks, resolve, reject })),
+    survey: (blocks: readonly (readonly [number, number])[]) =>
+      new Promise<Uint32Array>((resolve, reject) => surveys.push({ blocks, resolve, reject })),
 
     get waiting() {
       return settles.length > 0 || surveys.length > 0 || lake?.wanted !== undefined;
     },
 
-    /**
-     * Writes this frame's survey, the jobs drawing the lake's tiles, then those of the tiles
-     * settling, which may join it; pushes the keys of the tiles drawn into `drawn`.
-     */
     write(drawn: number[]) {
       if (surveys.length && !surveying) {
         const { blocks } = surveys[0]!;
-        surveyBlocks.write(Array.from({ length: SURVEYS }, (_, n) => d.vec4i(blocks[n]?.[0] ?? 0, blocks[n]?.[1] ?? 0, 0, 0)));
+        surveyWords.fill(0);
+        for (let n = 0; n < Math.min(blocks.length, SURVEYS); n++) {
+          surveyWords[n * 4] = blocks[n]![0];
+          surveyWords[n * 4 + 1] = blocks[n]![1];
+        }
+        surveyBlocks.write(surveyWords);
         surveying = blocks.length;
       }
-      // The lake's tiles take its level before those joining it this frame take theirs
+      // Write the lake's current level before assigning levels to tiles joining this frame
       drawLakeTiles(drawn);
       settleTiles();
     },
@@ -428,7 +412,7 @@ export function create(root: TgpuRoot, { where, map, pools, stills, water, beds,
         surveyReader.next().then((columns) => resolve(columns.subarray(0, count)), reject);
         surveying = 0;
       }
-      // A settled tile's record is kept before its slot goes back, which `recordReleased` frees after
+      // Commit each record before handing its slot back to the pool
       if (settling.length) settle.with(pass).dispatchWorkgroups(settling.length);
       for (const { bx, bz } of settling) {
         const key = tileKey(bx, bz);

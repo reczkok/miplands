@@ -22,7 +22,10 @@ function addThenSub(many: number): Machine {
     step: ({ count, cut }) => {
       const start = count;
       if (start + many <= FACES) return { state: { count: count + many, cut }, next: { start } };
-      return { state: { count: count + many, cut }, next: { step: (now) => ({ state: { ...now, count: now.count - many }, next: { start: -1 } }) } };
+      return {
+        state: { count: count + many, cut },
+        next: { step: (now) => ({ state: { ...now, count: now.count - many }, next: { start: -1 } }) },
+      };
     },
   };
 }
@@ -33,7 +36,10 @@ function addThenCut(many: number): Machine {
     step: ({ count, cut }) => {
       const start = count;
       if (start + many <= FACES) return { state: { count: count + many, cut }, next: { start } };
-      return { state: { count: count + many, cut }, next: { step: (now) => ({ state: { ...now, cut: Math.min(now.cut, start) }, next: { start: -1 } }) } };
+      return {
+        state: { count: count + many, cut },
+        next: { step: (now) => ({ state: { ...now, cut: Math.min(now.cut, start) }, next: { start: -1 } }) },
+      };
     },
   };
 }
@@ -49,7 +55,10 @@ function outcomes(machines: readonly Machine[], ahead: number) {
     }
     for (const n of live) {
       const { state: after, next } = (now[n] as { step: Step }).step(state);
-      run(after, now.map((each, at) => (at === n ? next : each)));
+      run(
+        after,
+        now.map((each, at) => (at === n ? next : each)),
+      );
     }
   };
   run({ count: ahead, cut: Infinity }, machines);
@@ -66,7 +75,16 @@ function wrong({ count, starts }: { count: number; starts: number[] }, sizes: re
 }
 
 /** The workgroups' sizes about the list's end, a start already in it before them. */
-const CASES = [[0, 6, 6, 3], [4, 4, 5, 2], [4, 7, 2, 3], [5, 6, 1, 4], [3, 8, 2, 2], [7, 3, 4, 1], [0, 5, 5, 5], [8, 1, 2, 3]] as const;
+const CASES = [
+  [0, 6, 6, 3],
+  [4, 4, 5, 2],
+  [4, 7, 2, 3],
+  [5, 6, 1, 4],
+  [3, 8, 2, 2],
+  [7, 3, 4, 1],
+  [0, 5, 5, 5],
+  [8, 1, 2, 3],
+] as const;
 
 /** Each case's wrong final states under `scheme`, the list holding `ahead` faces before the three. */
 function failures(scheme: (many: number) => Machine) {

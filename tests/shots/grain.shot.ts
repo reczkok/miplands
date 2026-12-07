@@ -1,10 +1,9 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { it } from 'vitest';
 import type { Session } from '../../src/app/session.ts';
-import { SPAWN, UPSCALE } from '../../src/app/scene.ts';
+import { SPAWN, UPSCALE, type Scene } from '../../src/app/scene.ts';
 import { facing } from '../../src/sim/player.ts';
 import { Kind, SEA, VOLUME } from '../../src/world/cells.ts';
-import type { Scene } from '../../src/app/scene.ts';
 import { towards } from '../../src/render/sky.ts';
 import type { View } from '../../src/app/views.ts';
 import { replay, rowsOf } from '../replay.ts';
@@ -87,7 +86,8 @@ function grainOf(crop: Uint8Array, side = CROP) {
 /** Each pixel's change in brightness between two crops, amplified 16 times, in red over the first darkened. */
 function changeMap(a: Uint8Array, change: (at: number) => number) {
   const map = new Uint8Array(a.length);
-  for (let at = 0; at < a.length / 4; at++) map.set([Math.min(255, change(at) * 16), a[at * 4 + 1]! >> 3, a[at * 4 + 2]! >> 3, 255], at * 4);
+  for (let at = 0; at < a.length / 4; at++)
+    map.set([Math.min(255, change(at) * 16), a[at * 4 + 1]! >> 3, a[at * 4 + 2]! >> 3, 255], at * 4);
   return map;
 }
 
@@ -136,7 +136,14 @@ async function costOf(shot: Shot, hold: () => void, name: string) {
  * centred at `spot`, and reads the water under it about `target` each frame: a run where it
  * stood is invalid.
  */
-async function measureHeld(shot: Shot, name: string, hold: () => void, target: readonly [number, number], side: number, spot: readonly [number, number]) {
+async function measureHeld(
+  shot: Shot,
+  name: string,
+  hold: () => void,
+  target: readonly [number, number],
+  side: number,
+  spot: readonly [number, number],
+) {
   const { width: w, height: h } = shot.surface;
   let previous = await waterNear(shot.scene, ...target);
   let [changed, runs, out, still] = [0, 0, 0, 0];
@@ -172,8 +179,18 @@ async function measureHeld(shot: Shot, name: string, hold: () => void, target: r
   }
   const [a, b] = crops as [Uint8Array, Uint8Array];
   savePng(`${OUT}/${name}`, side, side, b);
-  savePng(`${OUT}/${name}-diff16`, side, side, changeMap(a, (at) => Math.abs(luma(b, at * 4) - luma(a, at * 4))));
-  savePng(`${OUT}/${name}-mean16`, side, side, changeMap(b, (at) => mean[at]!));
+  savePng(
+    `${OUT}/${name}-diff16`,
+    side,
+    side,
+    changeMap(a, (at) => Math.abs(luma(b, at * 4) - luma(a, at * 4))),
+  );
+  savePng(
+    `${OUT}/${name}-mean16`,
+    side,
+    side,
+    changeMap(b, (at) => mean[at]!),
+  );
   const flow = `flow under the crop, means of the fastest column: runs ${runs.toFixed(2)}, flows out ${out.toFixed(2)} cells/s; depth moves up to ${changed.toFixed(3)} a frame; still ${still}/${FRAMES} frames`;
   const verdict = still > 0 ? 'INVALID, the water under the crop stood still' : `grain ${grain.toFixed(2)}, shimmer ${shimmer.toFixed(2)}`;
   appendFileSync(outputPath(`${OUT}/grain.txt`), `${name}: ${verdict}; ${flow}\n`);
@@ -192,43 +209,51 @@ function holder(shot: Shot, eye: readonly number[], yaw: number, pitch: number) 
 const SIDE = Number(process.env.SIDE ?? 512);
 const SPOT = (process.env.SPOT ?? '0.5,0.5').split(',').map(Number) as [number, number];
 
-it.skipIf(!process.env.SESSION)('measures the water grain of a recording', async () => {
-  const session = JSON.parse(readFileSync(process.env.SESSION!, 'utf8')) as Session;
-  const last = rowsOf(session).at(-1)!;
-  if (process.env.UNTIL) session.frames = rowsOf(session).filter((row) => row.time - session.start.time <= Number(process.env.UNTIL)).length;
-  const { width, height, devicePixelRatio, upscale } = session.start.state.page;
-  const scale = Number(process.env.SCALE ?? 1);
-  const shot = await stage(Math.round(width * devicePixelRatio * scale), Math.round(height * devicePixelRatio * scale), { upscale, shafts: !process.env.NOSHAFTS });
-  const { scene } = shot;
-  if (process.env.WATER) scene.fluid.steps = Number(process.env.WATER);
-  for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
-  await replay({ scene, run: (dt) => shot.run(1, dt) }, session);
-  if (!!last.flying !== scene.player.flying) scene.player.toggleFlying();
-  scene.freezeHour();
-  if (process.env.NOTAA) scene.toggleSmooth();
-  if (process.env.NOUPSCALE) scene.toggleUpscale();
-  const hold = holder(shot, [last.playerX, last.playerY, last.playerZ], last.playerYaw, last.playerPitch);
-  if (process.env.POUR) {
-    const [ax, , az] = facing(last.playerYaw, 0);
-    const ahead = Number(process.env.AHEAD ?? 3);
-    scene.fluid.pour(last.eyeX + ax * ahead, last.eyeZ + az * ahead, { water: Number(process.env.POUR), reach: 1.5, seconds: 1e6 });
-  }
-  for (let n = 0; n < Number(process.env.WARM ?? 30); n++) {
-    hold();
-    await shot.run(1, 1 / 60);
-  }
-  const name = `${process.env.TAG ?? 'session'}-${LABEL}`;
-  if (process.env.COST) {
-    scene.freezeWater();
-    await costOf(shot, hold, name);
-  } else {
-    // Where the middle of the picture meets the sea's level, under which the gate reads the water
-    const ray = facing(last.playerYaw, last.playerPitch);
-    const along = (last.eyeY - SEA) / Math.max(-ray[1], 1e-3);
-    await measureHeld(shot, name, hold, [last.eyeX + ray[0] * along, last.eyeZ + ray[2] * along], SIDE, SPOT);
-  }
-  shot.destroy();
-}, 3_600_000);
+it.skipIf(!process.env.SESSION)(
+  'measures the water grain of a recording',
+  async () => {
+    const session = JSON.parse(readFileSync(process.env.SESSION!, 'utf8')) as Session;
+    const last = rowsOf(session).at(-1)!;
+    if (process.env.UNTIL)
+      session.frames = rowsOf(session).filter((row) => row.time - session.start.time <= Number(process.env.UNTIL)).length;
+    const { width, height, devicePixelRatio, upscale } = session.start.state.page;
+    const scale = Number(process.env.SCALE ?? 1);
+    const shot = await stage(Math.round(width * devicePixelRatio * scale), Math.round(height * devicePixelRatio * scale), {
+      upscale,
+      shafts: !process.env.NOSHAFTS,
+    });
+    const { scene } = shot;
+    if (process.env.WATER) scene.fluid.steps = Number(process.env.WATER);
+    for (let n = 0; n < 300 && !scene.blocks.ready; n++) await shot.run(1);
+    await replay({ scene, run: (dt) => shot.run(1, dt) }, session);
+    if (!!last.flying !== scene.player.flying) scene.player.toggleFlying();
+    scene.freezeHour();
+    if (process.env.NOTAA) scene.toggleSmooth();
+    if (process.env.NOUPSCALE) scene.toggleUpscale();
+    const hold = holder(shot, [last.playerX, last.playerY, last.playerZ], last.playerYaw, last.playerPitch);
+    if (process.env.POUR) {
+      const [ax, , az] = facing(last.playerYaw, 0);
+      const ahead = Number(process.env.AHEAD ?? 3);
+      scene.fluid.pour(last.eyeX + ax * ahead, last.eyeZ + az * ahead, { water: Number(process.env.POUR), reach: 1.5, seconds: 1e6 });
+    }
+    for (let n = 0; n < Number(process.env.WARM ?? 30); n++) {
+      hold();
+      await shot.run(1, 1 / 60);
+    }
+    const name = `${process.env.TAG ?? 'session'}-${LABEL}`;
+    if (process.env.COST) {
+      scene.freezeWater();
+      await costOf(shot, hold, name);
+    } else {
+      // Where the middle of the picture meets the sea's level, under which the gate reads the water
+      const ray = facing(last.playerYaw, last.playerPitch);
+      const along = (last.eyeY - SEA) / Math.max(-ray[1], 1e-3);
+      await measureHeld(shot, name, hold, [last.eyeX + ray[0] * along, last.eyeZ + ray[2] * along], SIDE, SPOT);
+    }
+    shot.destroy();
+  },
+  3_600_000,
+);
 
 /**
  * The river: a trench three cells wide and one deep from the plateau over the spawn's shore down
@@ -248,52 +273,57 @@ const RIVER_VIEWS = [
   { name: 'river-far', lift: 25, back: 37, pitch: -0.6 },
 ];
 
-it.skipIf(!process.env.RIVER)("measures the grain of a river at the recording's hour and size", async () => {
-  const shot = await stage(3728, 2006, { upscale: UPSCALE });
-  const { scene } = shot;
-  scene.day.hour = 17.9;
-  scene.freezeHour();
-  if (!scene.player.flying) scene.player.toggleFlying();
-  const yaw = Math.atan2(-(MOUTH[0] - SPRING[0]), -(MOUTH[1] - SPRING[1]));
-  const [ax, , az] = facing(yaw, 0);
-  let surface = SEA + 2;
-  const pose = (view: (typeof RIVER_VIEWS)[number]) => holder(shot, [RIVER[0] - ax * view.back, surface + view.lift, RIVER[1] - az * view.back], yaw, view.pitch);
-  const far = pose(RIVER_VIEWS.at(-1)!);
-  far();
-  for (let n = 0; n < 300 && !(scene.blocks.ready && scene.blocks.ground(...SPRING) > 0); n++) await shot.run(1);
-  const length = Math.hypot(MOUTH[0] - SPRING[0], MOUTH[1] - SPRING[1]);
-  const dug = new Set<string>();
-  for (let along = 0; along <= length; along += 0.5) {
-    for (let side = -1; side <= 1; side++) {
-      const [x, z] = [Math.floor(SPRING[0] + ax * along - az * side), Math.floor(SPRING[1] + az * along + ax * side)];
-      if (dug.has(`${x},${z}`)) continue;
-      dug.add(`${x},${z}`);
-      const ground = scene.blocks.ground(x, z);
-      if (ground > SEA) scene.put(x, ground - 1, z, Kind.air);
-    }
-  }
-  await shot.run(2);
-  scene.fluid.pour(SPRING[0], SPRING[1], { water: Number(process.env.POUR ?? 15), reach: 1, seconds: 1e6 });
-  // The spring's water runs down to the sea before the views
-  for (let n = 0; n < Number(process.env.WARM ?? 600); n++) {
+it.skipIf(!process.env.RIVER)(
+  "measures the grain of a river at the recording's hour and size",
+  async () => {
+    const shot = await stage(3728, 2006, { upscale: UPSCALE });
+    const { scene } = shot;
+    scene.day.hour = 17.9;
+    scene.freezeHour();
+    if (!scene.player.flying) scene.player.toggleFlying();
+    const yaw = Math.atan2(-(MOUTH[0] - SPRING[0]), -(MOUTH[1] - SPRING[1]));
+    const [ax, , az] = facing(yaw, 0);
+    let surface = SEA + 2;
+    const pose = (view: (typeof RIVER_VIEWS)[number]) =>
+      holder(shot, [RIVER[0] - ax * view.back, surface + view.lift, RIVER[1] - az * view.back], yaw, view.pitch);
+    const far = pose(RIVER_VIEWS.at(-1)!);
     far();
-    await shot.run(1, 1 / 60);
-  }
-  const [x, z] = RIVER.map(Math.floor) as [number, number];
-  surface = scene.blocks.ground(x, z) + Math.max(...(await waterNear(scene, x + 0.5, z + 0.5)).map((cell) => cell.water));
-  if (process.env.COST) scene.freezeWater();
-  for (const view of RIVER_VIEWS.filter(({ name }) => !ONLY || ONLY.includes(name))) {
-    const hold = pose(view);
-    for (let n = 0; n < 30; n++) {
-      hold();
+    for (let n = 0; n < 300 && !(scene.blocks.ready && scene.blocks.ground(...SPRING) > 0); n++) await shot.run(1);
+    const length = Math.hypot(MOUTH[0] - SPRING[0], MOUTH[1] - SPRING[1]);
+    const dug = new Set<string>();
+    for (let along = 0; along <= length; along += 0.5) {
+      for (let side = -1; side <= 1; side++) {
+        const [x, z] = [Math.floor(SPRING[0] + ax * along - az * side), Math.floor(SPRING[1] + az * along + ax * side)];
+        if (dug.has(`${x},${z}`)) continue;
+        dug.add(`${x},${z}`);
+        const ground = scene.blocks.ground(x, z);
+        if (ground > SEA) scene.put(x, ground - 1, z, Kind.air);
+      }
+    }
+    await shot.run(2);
+    scene.fluid.pour(SPRING[0], SPRING[1], { water: Number(process.env.POUR ?? 15), reach: 1, seconds: 1e6 });
+    // The spring's water runs down to the sea before the views
+    for (let n = 0; n < Number(process.env.WARM ?? 600); n++) {
+      far();
       await shot.run(1, 1 / 60);
     }
-    const name = `${view.name}-${LABEL}`;
-    if (process.env.COST) await costOf(shot, hold, name);
-    else await measureHeld(shot, name, hold, RIVER, SIDE, SPOT);
-  }
-  shot.destroy();
-}, 3_600_000);
+    const [x, z] = RIVER.map(Math.floor) as [number, number];
+    surface = scene.blocks.ground(x, z) + Math.max(...(await waterNear(scene, x + 0.5, z + 0.5)).map((cell) => cell.water));
+    if (process.env.COST) scene.freezeWater();
+    for (const view of RIVER_VIEWS.filter(({ name }) => !ONLY || ONLY.includes(name))) {
+      const hold = pose(view);
+      for (let n = 0; n < 30; n++) {
+        hold();
+        await shot.run(1, 1 / 60);
+      }
+      const name = `${view.name}-${LABEL}`;
+      if (process.env.COST) await costOf(shot, hold, name);
+      else await measureHeld(shot, name, hold, RIVER, SIDE, SPOT);
+    }
+    shot.destroy();
+  },
+  3_600_000,
+);
 
 it.skipIf(!!process.env.SESSION || !!process.env.RIVER)('measures the water grain', async () => {
   const shot = await stage(WIDTH, HEIGHT, { smooth: !process.env.NOTAA, upscale: UPSCALE });
@@ -337,7 +367,9 @@ it.skipIf(!!process.env.SESSION || !!process.env.RIVER)('measures the water grai
       }
       savePng(`${OUT}/${name}-shimmer`, WIDTH, HEIGHT, map);
     }
-    lines.push(`${name}: grain ${(grain / FRAMES).toFixed(2)}${process.env.MOVE ? '' : `, shimmer ${(shimmer / (FRAMES - 1)).toFixed(2)}`}`);
+    lines.push(
+      `${name}: grain ${(grain / FRAMES).toFixed(2)}${process.env.MOVE ? '' : `, shimmer ${(shimmer / (FRAMES - 1)).toFixed(2)}`}`,
+    );
   }
   shot.destroy();
   appendFileSync(outputPath(`${OUT}/grain.txt`), `${lines.join('\n')}\n`);

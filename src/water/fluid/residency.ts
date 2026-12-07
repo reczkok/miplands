@@ -5,39 +5,89 @@ import { OPEN, openCellOf, shapeAt } from '../../world/land.ts';
 import { Flows, remapOver } from '../interval-remap.ts';
 import { DEPARTED, DEPARTED_PAGES_SHIFT, openToWater, packFloors, RESTS, seaColumn, SKY, WINDOW_TILES } from '../pools.ts';
 import {
-  AROUND, ARRIVED, Cell, CHANGED, COLUMNS, countOf, DEPTHS_HEADER, fastestOf, firstOf, FLUX, HAND, LAYS_AT, MOVED, OWNED, RUSHING, shelvesWord, SHUT,
-  SLICE_SHIFT, Space, SPACES, Stored, STIRRED, TILES, WATERED, WET,
+  AROUND,
+  ARRIVED,
+  Cell,
+  CHANGED,
+  COLUMNS,
+  countOf,
+  DEPTHS_HEADER,
+  fastestOf,
+  firstOf,
+  FLUX,
+  HAND,
+  LAYS_AT,
+  MOVED,
+  OWNED,
+  RUSHING,
+  shelvesWord,
+  SHUT,
+  SLICE_SHIFT,
+  Space,
+  SPACES,
+  Stored,
+  STIRRED,
+  TILES,
+  WATERED,
+  WET,
 } from './schema.ts';
 import type { State } from './state.ts';
 
-/**
- * The window's tiles coming and going: `hand` confirms what each departing tile leaves in its
- * slot, `admit` gives each slot whose column left the window to the one that came in, `want` and
- * `remap` list the columns' spaces anew from the volume, `store` writes tiles' water into their
- * slots, `differ` marks the tiles off their rest, and `seaRing` finds the open sea about the window.
- */
+const tileKernel = tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } });
+const columnKernel = tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } });
+
+const Before = d.struct({
+  ground: d.vec2f,
+  first: d.u32,
+  count: d.u32,
+  memory: Flows,
+  /** The arriving tile's first record in this column, and the live slice's floor */
+  records: d.u32,
+  slice: d.f32,
+});
+const After = d.struct({ slot: d.u32, first: d.u32, floor: d.f32, ceiling: d.f32 });
+const MARK = { stirred: 1, wet: 2, rushing: 4, changed: 8 };
+
+/** Hand off departing columns before admitting new owners to their slots */
 export function create(state: State) {
   const {
-    root, terrain, records, where, cell, held, depth, shelfCount, flowed, activity, tiled, ringSea, pool, cornerOf, slotOf, inTile, laneAt, tileOf,
-    poolOf, landGroundAt, restAt, writeDepth, unbacked, readySlice, threadOf,
+    root,
+    terrain,
+    records,
+    where,
+    cell,
+    held,
+    depth,
+    shelfCount,
+    flowed,
+    activity,
+    tiled,
+    ringSea,
+    pool,
+    cornerOf,
+    slotOf,
+    inTile,
+    laneAt,
+    tileOf,
+    poolOf,
+    landGroundAt,
+    restAt,
+    writeDepth,
+    unbacked,
+    readySlice,
+    threadOf,
   } = state;
   const { leaseAt } = terrain.water;
+
   const storing = root.createUniform(Stored);
   const handing = root.createUniform(Stored);
   const handGenerations = root.createUniform(d.arrayOf(d.vec4u, WINDOW_TILES / 4));
+
   const handWet = tgpu.workgroupVar(d.atomic(d.u32));
   const handReady = tgpu.workgroupVar(d.u32);
   const marking = tgpu.workgroupVar(d.atomic(d.u32));
   const leased = tgpu.workgroupVar(d.i32);
-  const tileKernel = tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } });
-  const columnKernel = tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } });
 
-  /** A column's spaces as they stood: its ground's, those it listed, then its arriving tile's records in the live slice. */
-  const Before = d.struct({
-    ground: d.vec2f, first: d.u32, count: d.u32, memory: Flows,
-    /** The arriving tile's first record in this column, and the live slice's floor. */
-    records: d.u32, slice: d.f32,
-  });
   const windowBefore = {
     read: (before: d.Infer<typeof Before>, k: number) => {
       'use gpu';
@@ -65,8 +115,7 @@ export function create(state: State) {
       return Flows({ out: records.flowsOf(record, 4), kept: records.flowsOf(record, 8) });
     },
   };
-  /** A column's spaces as listed anew: its slot, its first listed space, and its ground's floor and ceiling. */
-  const After = d.struct({ slot: d.u32, first: d.u32, floor: d.f32, ceiling: d.f32 });
+
   const windowAfter = {
     read: (after: d.Infer<typeof After>, k: number) => {
       'use gpu';
@@ -94,10 +143,11 @@ export function create(state: State) {
       }
     },
   };
+
   const remapWindow = remapOver(windowBefore, windowAfter);
   const remapDeparture = remapOver(windowBefore, { read: records.read, setDepth: records.setDepth, setFlows: records.setMemory });
 
-  /** Confirms rest against both the departing columns and the tile's cold intervals. */
+  /** Confirms rest against both the departing columns and the tile's cold intervals */
   const hand = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
@@ -107,9 +157,10 @@ export function create(state: State) {
       const source = held.$.columns[slotOf(column)];
       if (job.w === 0) {
         const first = job.xy * SIDE;
-        if (lid === 0) handReady.$ = d.u32((source.flags >>> SLICE_SHIFT) !== d.u32(where.$.floor) && readySlice(first, first - cornerOf()));
+        if (lid === 0) handReady.$ = d.u32(source.flags >>> SLICE_SHIFT !== d.u32(where.$.floor) && readySlice(first, first - cornerOf()));
         if (std.workgroupUniformLoad(handReady.$) === 0) return;
       }
+
       if ((lid & 1) === 0 && pool.$.geometry[slot] === 0) {
         const beside = held.$.columns[slotOf(column + d.vec2i(1, 0))].seen;
         pool.$.floors[(slot * COLUMNS + lid) >>> 1] = packFloors(source.seen, beside);
@@ -128,6 +179,7 @@ export function create(state: State) {
         }
       }
       std.workgroupBarrier();
+
       const wet = std.atomicLoad(handWet.$);
       if (lid !== 0) return;
       const discarded = block !== 0 && (job.w & HAND.discards) !== 0 && wet === 0;
@@ -137,18 +189,14 @@ export function create(state: State) {
         pool.$.geometry[slot] = 0;
       }
       if ((job.w & HAND.confirms) !== 0) {
-        const pages = records.store.count(std.select(block, d.u32(0), discarded));
-        const flags = wet | std.select(d.u32(0), d.u32(DEPARTED.discarded), discarded) | (pages << DEPARTED_PAGES_SHIFT);
+        const pages = records.store.count(std.select(block, 0, discarded));
+        const flags = wet | std.select(d.u32(0), DEPARTED.discarded, discarded) | (pages << DEPARTED_PAGES_SHIFT);
         pool.$.confirmed[slot] = d.vec2u(handGenerations.$[wid.x >>> 2][wid.x & 3], flags);
       }
     }),
   });
 
-  /**
-   * Takes each slot whose column left the window for the one that came in: the column leaving
-   * writes its water into its tile's slot in the pools, if it has one, and the column coming in
-   * takes its tile's, or else the generator's still water over the land as it was.
-   */
+  /** Save outgoing columns before their slots take new owners. Restore arriving water from its pool slot when available */
   const admit = root.createComputePipeline({
     compute: columnKernel(({ id }) => {
       'use gpu';
@@ -156,6 +204,7 @@ export function create(state: State) {
         depth.$[DEPTHS_HEADER] = d.vec2u(cornerOf());
         depth.$[DEPTHS_HEADER + 1] = d.vec2u();
       }
+
       const thread = threadOf(id);
       const slot = id.y * VOLUME + id.x;
       const leaving = Cell(cell.$.columns[slot]);
@@ -163,10 +212,13 @@ export function create(state: State) {
       const n = d.u32(tile.y * TILES + tile.x);
       const same = std.all(std.eq(leaving.owner, thread.xy));
       const floor = d.u32(where.$.floor);
-      const reproject = ((tiled.$.reproject[n >>> 5] >>> (n & 31)) & 1) !== 0 &&
-        (leaving.flags >>> SLICE_SHIFT) !== floor && readySlice(thread.xy, thread.zw);
+      const reproject =
+        ((tiled.$.reproject[n >>> 5] >>> (n & 31)) & 1) !== 0 &&
+        leaving.flags >>> SLICE_SHIFT !== floor &&
+        readySlice(thread.xy, thread.zw);
       const active = !unbacked(thread.zw);
       if (same && !reproject && active === ((leaving.flags & OWNED) !== 0)) return;
+
       if ((leaving.flags & OWNED) !== 0) {
         const out = poolOf(leaving.owner, tiled.$.before, 0);
         if (out !== SHUT) {
@@ -179,16 +231,21 @@ export function create(state: State) {
           const area = records.Column({ depth: out * COLUMNS + at, first, floor: leaving.seen, roof: records.roofIn(entry.y) });
           if (at === 0) pool.$.written[out] = 1;
           records.setDepth(area, d.u32(0), d.f32(0));
-          remapDeparture(Before({
-            ground: d.vec2f(leaving.seen, leaving.water),
-            first: firstOf(leaving.shelves),
+          remapDeparture(
+            Before({
+              ground: d.vec2f(leaving.seen, leaving.water),
+              first: firstOf(leaving.shelves),
+              count,
+              memory: Flows({ out: leaving.waterOut, kept: leaving.kept }),
+              records: 0,
+              slice: 0,
+            }),
             count,
-            memory: Flows({ out: leaving.waterOut, kept: leaving.kept }),
-            records: 0,
-            slice: 0,
-          }), count, area, records.countIn(entry.y));
+            area,
+            records.countIn(entry.y),
+          );
         }
-        // The tile it leaves for takes its flows with its depths
+
         const gone = tileOf(leaving.owner) - tiled.$.before;
         if (std.all(std.ge(gone, d.vec2i())) && std.all(std.lt(gone, d.vec2i(TILES)))) {
           const m = d.u32(gone.y * TILES + gone.x);
@@ -199,6 +256,7 @@ export function create(state: State) {
           }
         }
       }
+
       const ground = landGroundAt(thread.zw);
       const into = poolOf(thread.xy, tiled.$.after, 1);
       const rest = restAt(thread.zw);
@@ -235,16 +293,16 @@ export function create(state: State) {
     }),
   });
 
-  /** Whether a cell of the volume, by its place in the window and its storey, is open to water: air or a tree's. */
   const openAt = (local: d.v2i, storey: number) => {
     'use gpu';
     return openToWater(terrain.voxelAt(d.vec3i(local.x, storey, local.y)));
   };
-  /** Whether a run of open cells from `start`, a storey or -1 from under the volume's floor, is the ground's space. */
+
   const isGround = (start: number, floor: number, ground: number) => {
     'use gpu';
     return std.select(d.f32(floor + start) === ground, ground <= d.f32(floor), start < 0);
   };
+
   /**
    * A column's spaces in the volume, by its place in the window, its ground and the volume's
    * floor: the ceiling of the ground's, `SKY` for none, and how many others it has, each a run of
@@ -260,18 +318,18 @@ export function create(state: State) {
       const air = y < STOREYS && openAt(local, y);
       if (air && !open) {
         open = true;
-        start = std.select(y, d.i32(-1), y === 0);
+        start = std.select(y, -1, y === 0);
       }
       if (air || !open) continue;
       open = false;
-      const top = std.select(d.f32(floor + y), d.f32(SKY), y === STOREYS);
+      const top = std.select(d.f32(floor + y), SKY, y === STOREYS);
       if (isGround(start, floor, ground)) ceiling = top;
       else if (start > 0) count++;
     }
-    return d.vec2f(ceiling, d.f32(count));
+    return d.vec2f(ceiling, count);
   };
 
-  /** Counts the spaces every column of the window asks for, before `remap` lists them, and picks the half they go to. */
+  /** Count the requested intervals before selecting the destination half */
   const want = root.createComputePipeline({
     compute: columnKernel(({ id }) => {
       'use gpu';
@@ -286,13 +344,8 @@ export function create(state: State) {
   });
 
   /**
-   * Lists each column's spaces anew from the volume, after it filled or was edited: the ground's,
-   * between `grounds` and the stretch over it, and the others from the lowest, into the half of the
-   * spaces the last listing left alone. The water of each space as it was goes into the space its
-   * floor lies in now, or where rock fills that, the lowest one over it; a space holding more than
-   * it has room for passes the rest up to the next. Where the window asks for more spaces than a
-   * half holds, nothing is listed: every column keeps its spaces and their water, and the CPU
-   * hears of it to refuse edits until a listing fits.
+   * Transfer water to the interval containing its old floor, or the next interval up if rock displaced it.
+   * Carry excess upward. If the new list exceeds capacity, keep the previous intervals and depths
    */
   const remap = root.createComputePipeline({
     compute: columnKernel(({ id }) => {
@@ -300,13 +353,14 @@ export function create(state: State) {
       const wanted = std.atomicLoad(shelfCount.$.wanted);
       const fits = wanted <= SPACES;
       if (id.x === 0 && id.y === 0) {
-        depth.$[DEPTHS_HEADER + 1].x = std.select(d.u32(1), d.u32(0), fits);
+        depth.$[DEPTHS_HEADER + 1].x = d.u32(!fits);
         if (fits) {
           cell.$.base = shelfCount.$.toward;
           std.atomicStore(shelfCount.$.instanceCount, wanted);
         }
       }
       if (!fits) return;
+
       const thread = threadOf(id);
       if (unbacked(thread.zw)) return;
       const slot = id.y * VOLUME + id.x;
@@ -318,6 +372,7 @@ export function create(state: State) {
         cell.$.columns[slot].shelves = shelvesWord(first, count);
         return;
       }
+
       const ground = landGroundAt(thread.zw);
       const floor = where.$.floor;
       const listed = spacesIn(thread.zw, ground, floor);
@@ -331,7 +386,7 @@ export function create(state: State) {
         const air = y < STOREYS && openAt(thread.zw, y);
         if (air && !open) {
           open = true;
-          start = std.select(y, d.i32(-1), y === 0);
+          start = std.select(y, -1, y === 0);
         }
         if (air || !open) continue;
         open = false;
@@ -341,7 +396,7 @@ export function create(state: State) {
           out: d.vec4f(),
           kept: d.vec4f(),
           floor: bottom,
-          ceiling: std.select(d.f32(floor + y), d.f32(SKY), y === STOREYS),
+          ceiling: std.select(d.f32(floor + y), SKY, y === STOREYS),
           water: 0,
           top: bottom,
           scale: 1,
@@ -349,6 +404,7 @@ export function create(state: State) {
         });
         k++;
       }
+
       const was = countOf(here.shelves);
       let block = d.u32(0);
       if ((here.flags & ARRIVED) !== 0) {
@@ -359,14 +415,20 @@ export function create(state: State) {
       cell.$.columns[slot].water = 0;
       cell.$.columns[slot].waterOut = d.vec4f();
       cell.$.columns[slot].kept = d.vec4f();
-      remapWindow(Before({
-        ground: d.vec2f(here.seen, here.water),
-        first: firstOf(here.shelves),
-        count: was,
-        memory: Flows({ out: here.waterOut, kept: here.kept }),
-        records: records.firstIn(block, entry.x),
-        slice: d.f32(floor),
-      }), was + records.countIn(entry.y), After({ slot, first, floor: ground, ceiling }), count);
+      remapWindow(
+        Before({
+          ground: d.vec2f(here.seen, here.water),
+          first: firstOf(here.shelves),
+          count: was,
+          memory: Flows({ out: here.waterOut, kept: here.kept }),
+          records: records.firstIn(block, entry.x),
+          slice: d.f32(floor),
+        }),
+        was + records.countIn(entry.y),
+        After({ slot, first, floor: ground, ceiling }),
+        count,
+      );
+
       const water = cell.$.columns[slot].water;
       cell.$.columns[slot].before = water;
       cell.$.columns[slot].ceiling = ceiling;
@@ -377,10 +439,7 @@ export function create(state: State) {
     }),
   });
 
-  /**
-   * Writes the water of tiles in the window into their slots, a workgroup to a tile, so what the
-   * levels lay from a slot is what the window holds, and its water at rest beside it.
-   */
+  /** Copy window depths and interval records back to their slots for far rendering and later departures */
   const store = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
@@ -438,29 +497,26 @@ export function create(state: State) {
     return false;
   };
 
-  /** Of `differ`'s marks: water off its rest by more than a film, water at all, water running fast, and water strayed from its slot's. */
-  const MARK = { stirred: 1, wet: 2, rushing: 4, changed: 8 };
-  /**
-   * Marks each tile of the window whose water is not at rest, each that holds water, each whose
-   * water runs fast and each whose water strayed from what its slot holds, a workgroup to a tile.
-   */
   const differ = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
-      const tile = d.vec2i(d.i32(wid.x % TILES), d.i32(std.intdiv(wid.x, TILES))) * SIDE;
+      const tile = d.vec2i(wid.x % TILES, std.intdiv(wid.x, TILES)) * SIDE;
       if (unbacked(tile)) return;
       const column = cornerOf() + tile + laneAt(lid);
       if (lid === 0) leased.$ = leaseAt(tileOf(column)).x;
       const slot = std.workgroupUniformLoad(leased.$);
       const here = held.$.columns[slotOf(column)];
-      // A tile without a written slot, or whose ground's or spaces' water strayed from what its slot holds, is to be written
       if (slot < 0 || pool.$.written[slot] === 0) std.atomicOr(marking.$, MARK.changed);
-      else if (std.abs(here.water - pool.$.depths[d.u32(slot) * COLUMNS + lid]) > LAYS_AT || spacesStray(here, records.blockOf(d.u32(slot)), lid)) {
+      else if (
+        std.abs(here.water - pool.$.depths[d.u32(slot) * COLUMNS + lid]) > LAYS_AT ||
+        spacesStray(here, records.blockOf(d.u32(slot)), lid)
+      ) {
         std.atomicOr(marking.$, MARK.changed);
       }
       if (std.abs(here.water - here.rest) > WET) std.atomicOr(marking.$, MARK.stirred);
       if (here.water > WET) std.atomicOr(marking.$, MARK.wet);
       if (fastestOf(here.kept) > FLUX) std.atomicOr(marking.$, MARK.rushing);
+
       // Water in the column's other spaces is never the generator's
       for (let k = d.u32(0); k < countOf(here.shelves); k++) {
         const space = held.$.spaces[firstOf(here.shelves) + k];
@@ -468,6 +524,7 @@ export function create(state: State) {
         if (fastestOf(space.kept) > FLUX) std.atomicOr(marking.$, MARK.rushing);
       }
       std.workgroupBarrier();
+
       if (lid !== 0) return;
       const marked = std.atomicLoad(marking.$);
       const word = wid.x >>> 5;
@@ -479,11 +536,11 @@ export function create(state: State) {
     }),
   });
 
-  /** Finds which tiles about the window are wholly the generator's open water, a workgroup to a tile. */
+  /** A tile counts as open sea only if its columns and the surrounding sample ring agree */
   const seaRing = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
-      const tile = d.vec2i(d.i32(wid.x % AROUND), d.i32(std.intdiv(wid.x, AROUND))) - 1;
+      const tile = d.vec2i(wid.x % AROUND, std.intdiv(wid.x, AROUND)) - 1;
       if (std.all(std.ge(tile, d.vec2i())) && std.all(std.lt(tile, d.vec2i(TILES)))) return;
       const local = tile * SIDE + laneAt(lid);
       // Its columns, then its ring of `OPEN` points: a lake, narrower than open water, holds only its own
@@ -491,15 +548,15 @@ export function create(state: State) {
         if (n === 1 && lid >= OPEN.samples) break;
         const ring = n === 1;
         const place = std.select(cornerOf() + local, openCellOf(tileOf(cornerOf()) + tile, lid), ring);
-        // Whether it is the sea reads the shaped land alone, as `columnAt` would tell it
-        const made = shapeAt(place, std.select(d.i32(1), d.i32(OPEN.spacing), ring));
+        const made = shapeAt(place, std.select(d.i32(1), OPEN.spacing, ring));
         if (!seaColumn(made.x, made.y)) std.atomicOr(marking.$, 1);
       }
       std.workgroupBarrier();
-      if (lid === 0) ringSea.$[wid.x] = std.select(d.u32(1), d.u32(0), std.atomicLoad(marking.$) !== 0);
+      if (lid === 0) ringSea.$[wid.x] = d.u32(std.atomicLoad(marking.$) === 0);
     }),
   });
 
   return { hand, admit, want, remap, store, differ, seaRing, storing, handing, handGenerations };
 }
+
 export type Residency = ReturnType<typeof create>;

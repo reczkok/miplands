@@ -64,7 +64,16 @@ const FRAMES = process.env.FRAMES?.split('-').map(Number);
 let stillOf = '';
 
 type Shot = Awaited<ReturnType<typeof stage>>;
-type Sample = { record: number; queue: number; passes?: GpuCommand[]; own?: number[]; gpu?: number; began: number; ended: number; major: boolean };
+type Sample = {
+  record: number;
+  queue: number;
+  passes?: GpuCommand[];
+  own?: number[];
+  gpu?: number;
+  began: number;
+  ended: number;
+  major: boolean;
+};
 
 const sortedOf = (xs: number[]) => [...xs].sort((a, b) => a - b);
 const at = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * q) - 1))]!;
@@ -243,7 +252,10 @@ it('records the perf ledger benches', async () => {
   const clouds = process.env.CLOUDS !== '0';
   const out = process.env.OUT ?? new URL('../../shots/generated/ledger/', import.meta.url).pathname;
   mkdirSync(out, { recursive: true });
-  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: new URL('../..', import.meta.url), encoding: 'utf8' }).trim();
+  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: new URL('../..', import.meta.url),
+    encoding: 'utf8',
+  }).trim();
   useDawnGlobals();
   const timer = passTimer();
   labelPasses();
@@ -252,7 +264,12 @@ it('records the perf ledger benches', async () => {
   let timing = { record: 0, queue: 0 };
   /** The most faces each region lost in the bench running, for FACES=1. */
   let lost: number[] = [];
-  const make = () => stage(WIDTH, HEIGHT, { ...QUALITY[preset], clouds, frameTiming: (began, recorded, completed) => (timing = { record: recorded - began, queue: completed - recorded }) });
+  const make = () =>
+    stage(WIDTH, HEIGHT, {
+      ...QUALITY[preset],
+      clouds,
+      frameTiming: (began, recorded, completed) => (timing = { record: recorded - began, queue: completed - recorded }),
+    });
 
   async function sample(shot: Shot, frames: number, move?: (n: number) => void, dt = 1 / 60) {
     // SHORT=1 runs a quarter of each bench's frames, to check the benches run
@@ -316,7 +333,21 @@ it('records the perf ledger benches', async () => {
     const line = `${label} ${revision} ${preset}${clouds ? '' : ' no-clouds'} ${bench}: gpu ${fixed(at(s, 0.5))}/${fixed(at(s, 0.95))}/${fixed(at(s, 0.99))}/${fixed(s.at(-1)!)}, queue ${fixed(at(q, 0.5))}/${fixed(at(q, 0.95))}/${fixed(q.at(-1)!)}, record ${fixed(at(r, 0.5))}/${fixed(at(r, 0.95))} (median/p95/p99/max; ${samples.length} frames, ${samples.filter((x) => x.major).length} in a major GC${note})\n`;
     appendFileSync(`${out}/ledger.txt`, line);
     process.stderr.write(line);
-    writeFileSync(`${out}/${label}-${preset}${clouds ? '' : '-noclouds'}-${bench}.json`, JSON.stringify({ label, revision, preset, clouds, bench, gpu, queue: samples.map((x) => x.queue), record: samples.map((x) => x.record), major: samples.map((x) => x.major), passes }));
+    writeFileSync(
+      `${out}/${label}-${preset}${clouds ? '' : '-noclouds'}-${bench}.json`,
+      JSON.stringify({
+        label,
+        revision,
+        preset,
+        clouds,
+        bench,
+        gpu,
+        queue: samples.map((x) => x.queue),
+        record: samples.map((x) => x.record),
+        major: samples.map((x) => x.major),
+        passes,
+      }),
+    );
   }
 
   /** A straight flight at `path.speed`, `path.lift` over the land ahead. */
@@ -352,7 +383,15 @@ it('records the perf ledger benches', async () => {
   async function dive(shot: Shot) {
     const { player } = shot.scene;
     const ground = (x: number, z: number) => shot.scene.terrain.heightAt(x, z) ?? 0;
-    const { at: [x0, z0], height, down, on, level, lift, seconds } = DIVE;
+    const {
+      at: [x0, z0],
+      height,
+      down,
+      on,
+      level,
+      lift,
+      seconds,
+    } = DIVE;
     const yaw = Math.PI;
     await place(shot, { name: 'dive', hour: 16.5, at: [x0, z0], lift: height, yaw, pitch: -1.1 });
     let [x, eye, z] = player.eye;
@@ -404,7 +443,11 @@ it('records the perf ledger benches', async () => {
       report(bench, held);
       // PARTS=1 times the main pass again without each of its parts
       if (process.env.PARTS === '1') {
-        const mainOf = (taken: Sample[]) => taken.reduce((sum, x) => sum + x.passes!.reduce((own, pass, n) => own + ((pass.label ?? '').endsWith(' main') ? x.own![n]! : 0), 0), 0) / taken.length;
+        const mainOf = (taken: Sample[]) =>
+          taken.reduce(
+            (sum, x) => sum + x.passes!.reduce((own, pass, n) => own + ((pass.label ?? '').endsWith(' main') ? x.own![n]! : 0), 0),
+            0,
+          ) / taken.length;
         const rows = [`${label} ${revision} ${preset}${clouds ? '' : ' no-clouds'} spawn main ${mainOf(held).toFixed(3)}; without`];
         for (const part of s.scene.parts) {
           s.scene.omitPart(part);
@@ -425,10 +468,23 @@ it('records the perf ledger benches', async () => {
       s.scene.freezeHour();
       const [bx, , bz] = SPAWN.position.map(Math.floor) as [number, number, number];
       const [fx, , fz] = facing(SPAWN.yaw, 0);
-      await place(s, { name: 'charge', hour: 16.5, at: [bx - fx! * CHARGE.away, bz - fz! * CHARGE.away], lift: CHARGE.lift, yaw: SPAWN.yaw, pitch: 0 });
+      await place(s, {
+        name: 'charge',
+        hour: 16.5,
+        at: [bx - fx! * CHARGE.away, bz - fz! * CHARGE.away],
+        lift: CHARGE.lift,
+        yaw: SPAWN.yaw,
+        pitch: 0,
+      });
       const ground = landOf(s, bx, bz);
       const eye = s.scene.player.eye;
-      const { before, after } = await charge(s, eye, [bx + 0.5, ground + 1, bz + 0.5], [bx + 0.5, ground + CHARGE.looks / 8, bz + 0.5], CHARGE.seconds);
+      const { before, after } = await charge(
+        s,
+        eye,
+        [bx + 0.5, ground + 1, bz + 0.5],
+        [bx + 0.5, ground + CHARGE.looks / 8, bz + 0.5],
+        CHARGE.seconds,
+      );
       const median = at(sortedOf(before.map((x) => x.gpu!)), 0.5);
       report(bench, after, `, calm before ${median.toFixed(2)}`);
       s.scene.freezeHour();
@@ -486,9 +542,20 @@ it('records the perf ledger benches', async () => {
         if (process.env.CALM === 'only') continue;
       }
       const before = await sample(s, BEFORE, () => pin(s, eye));
-      s.scene.brushes.apply({ brush: 'sphere', target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 }, radius: DRAIN.radius, strength: 0.5, inverse: true, kind: Kind.soil });
+      s.scene.brushes.apply({
+        brush: 'sphere',
+        target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 },
+        radius: DRAIN.radius,
+        strength: 0.5,
+        inverse: true,
+        kind: Kind.soil,
+      });
       s.scene.brushes.lift();
-      report(bench, await sample(s, EVENT_SECONDS * 60, () => pin(s, eye)), `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}, awake ${s.scene.fluid.pooled.awake}`);
+      report(
+        bench,
+        await sample(s, EVENT_SECONDS * 60, () => pin(s, eye)),
+        `, calm before ${at(sortedOf(before.map((x) => x.gpu!)), 0.5).toFixed(2)}, awake ${s.scene.fluid.pooled.awake}`,
+      );
       let seconds = EVENT_SECONDS;
       for (const from of [40, 90]) {
         for (; seconds < from; seconds += 1 / 60) {
@@ -507,7 +574,11 @@ it('records the perf ledger benches', async () => {
           await s.run(1);
           seconds += 1 / 60;
         }
-        report('drain-settled', await sample(s, 600, () => pin(s, eye)), `, awake ${s.scene.fluid.pooled.awake} after ${seconds.toFixed(0)} s`);
+        report(
+          'drain-settled',
+          await sample(s, 600, () => pin(s, eye)),
+          `, awake ${s.scene.fluid.pooled.awake} after ${seconds.toFixed(0)} s`,
+        );
       }
     } else if (bench === 'falls') {
       const s = await fresh();

@@ -24,7 +24,13 @@ it.runIf(!!process.env.ART_VIEW)('photographs the block art', async () => {
   const pan = view === 'pan-flowers';
   const [width, height] = pan ? [960, 540] : [1280, 720];
   const scale = Number(process.env.ART_SCALE ?? (view === 'close' ? 1 : 2 / 3));
-  const shot = await stage(width, height, { ...QUALITY.high, seeded: true, upscale: 1 / scale, aim: false, smooth: process.env.ART_TAA !== 'off' });
+  const shot = await stage(width, height, {
+    ...QUALITY.high,
+    seeded: true,
+    upscale: 1 / scale,
+    aim: false,
+    smooth: process.env.ART_TAA !== 'off',
+  });
   try {
     await compose(shot, pan ? 'flowers-mid' : view);
     await shot.run(36);

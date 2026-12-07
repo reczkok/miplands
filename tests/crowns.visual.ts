@@ -57,7 +57,8 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
       for (let x = tx - 6; x <= tx + 6; x++) {
         const column = words[(z - origin.y) * SPAN + (x - origin.x)]!;
         const tree = treeOf(column);
-        if (tree.tall > 0 && x + tree.offset.x === tx && z + tree.offset.y === tz) return { trunk: [tx, tz] as const, foot: heightOf(column) + tree.rise, leaf: tree.leaf, tall: tree.tall };
+        if (tree.tall > 0 && x + tree.offset.x === tx && z + tree.offset.y === tz)
+          return { trunk: [tx, tz] as const, foot: heightOf(column) + tree.rise, leaf: tree.leaf, tall: tree.tall };
       }
     }
     throw new Error(`no tree at ${tx}, ${tz}`);
@@ -118,7 +119,11 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
         // leaves the last, and how far off the picture shows something
         const ahead = [-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
         const right = [Math.cos(yaw), 0, -Math.sin(yaw)];
-        const up = [right[1]! * ahead[2]! - right[2]! * ahead[1]!, right[2]! * ahead[0]! - right[0]! * ahead[2]!, right[0]! * ahead[1]! - right[1]! * ahead[0]!];
+        const up = [
+          right[1]! * ahead[2]! - right[2]! * ahead[1]!,
+          right[2]! * ahead[0]! - right[0]! * ahead[2]!,
+          right[0]! * ahead[1]! - right[1]! * ahead[0]!,
+        ];
         const crossed = new Uint8Array(W * H);
         const leave = new Float32Array(W * H);
         const past = new Uint8Array(W * H);
@@ -164,7 +169,8 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
         // Seam: over the crown's middle rows, the mean light of each column the crown fills, a quarter of a cell apart
         const crown = (at: number) => crossed[at]! > 0 && !past[at];
         let [top, bottom] = [H, 0];
-        for (let at = 0; at < W * H; at++) if (crossed[at]! > 0) [top, bottom] = [Math.min(top, Math.floor(at / W)), Math.max(bottom, Math.floor(at / W))];
+        for (let at = 0; at < W * H; at++)
+          if (crossed[at]! > 0) [top, bottom] = [Math.min(top, Math.floor(at / W)), Math.max(bottom, Math.floor(at / W))];
         const means: (number | undefined)[] = [];
         for (let px = 0; px < W; px++) {
           let [sum, count, all] = [0, 0, 0];
@@ -183,7 +189,9 @@ it("shows through a lone crown's holes, never past a thick crown, and lights it 
           const [a, b] = [means[px], means[px + quarter]];
           if (a !== undefined && b !== undefined) step = Math.max(step, Math.abs(a - b) / Math.max(a, b, DIM));
         }
-        console.log(`${name}: sky through ${((sky / edge) * 100).toFixed(1)}% of ${edge} edge rays; ${through} of ${thick} thick rays through; step ${(step * 100).toFixed(1)}% in a quarter cell`);
+        console.log(
+          `${name}: sky through ${((sky / edge) * 100).toFixed(1)}% of ${edge} edge rays; ${through} of ${thick} thick rays through; step ${(step * 100).toFixed(1)}% in a quarter cell`,
+        );
         if (distance === OPEN.distance) expect.soft(sky / edge, name).toBeGreaterThanOrEqual(OPEN.share);
         expect.soft(through / thick, name).toBeLessThanOrEqual(SHUT);
         expect.soft(step, name).toBeLessThanOrEqual(STEP);

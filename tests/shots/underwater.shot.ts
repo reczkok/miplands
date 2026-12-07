@@ -26,7 +26,8 @@ it('shows the looks under the water', { timeout: 900_000 }, async () => {
   const [sx, , sz] = SPAWN.position;
   const ring = function* () {
     for (let r = 0; r <= 600; r += 3) {
-      for (let a = 0; a < 96; a++) yield [Math.round(sx + Math.cos((a / 96) * Math.PI * 2) * r), Math.round(sz + Math.sin((a / 96) * Math.PI * 2) * r)] as const;
+      for (let a = 0; a < 96; a++)
+        yield [Math.round(sx + Math.cos((a / 96) * Math.PI * 2) * r), Math.round(sz + Math.sin((a / 96) * Math.PI * 2) * r)] as const;
     }
   };
   /** Shallows 2 to 5 deep with a shore rising out of the sea 8 to 16 cells one way, and the way to it. */
@@ -35,14 +36,33 @@ it('shows the looks under the water', { timeout: 900_000 }, async () => {
   let deep: readonly [number, number] | undefined;
   for (const [x, z] of ring()) {
     if (!shallow && land(x, z) <= SEA - 2 && land(x, z) >= SEA - 5) {
-      for (const way of [[1, 0], [0, 1], [-1, 0], [0, -1]] as const) {
-        if ([8, 12, 16].some((d) => land(x + way[0] * d, z + way[1] * d) >= SEA + 1) && land(x - way[0] * 6, z - way[1] * 6) <= SEA - 2) shallow = { at: [x, z], way };
+      for (const way of [
+        [1, 0],
+        [0, 1],
+        [-1, 0],
+        [0, -1],
+      ] as const) {
+        if ([8, 12, 16].some((d) => land(x + way[0] * d, z + way[1] * d) >= SEA + 1) && land(x - way[0] * 6, z - way[1] * 6) <= SEA - 2)
+          shallow = { at: [x, z], way };
       }
     }
-    if ((!deep || land(x, z) < land(...deep)) && land(x, z) <= SEA - 10 && [[8, 0], [-8, 0], [0, 8], [0, -8]].every(([dx, dz]) => land(x + dx!, z + dz!) <= SEA - 8)) deep = [x, z];
+    if (
+      (!deep || land(x, z) < land(...deep)) &&
+      land(x, z) <= SEA - 10 &&
+      [
+        [8, 0],
+        [-8, 0],
+        [0, 8],
+        [0, -8],
+      ].every(([dx, dz]) => land(x + dx!, z + dz!) <= SEA - 8)
+    )
+      deep = [x, z];
   }
   if (!shallow || !deep) throw new Error(`Found shallows ${shallow !== undefined}, deeps ${deep !== undefined}`);
-  appendFileSync(outputPath('under/places.txt'), `shallow ${shallow.at} bed ${land(...shallow.at)} way ${shallow.way}; deep ${deep} bed ${land(...deep)}\n`);
+  appendFileSync(
+    outputPath('under/places.txt'),
+    `shallow ${shallow.at} bed ${land(...shallow.at)} way ${shallow.way}; deep ${deep} bed ${land(...deep)}\n`,
+  );
   const towardShore = Math.atan2(-shallow.way[0], -shallow.way[1]);
   const shallowEye = [shallow.at[0] + 0.5, land(...shallow.at) + 1.6, shallow.at[1] + 0.5];
   const views = [
@@ -62,7 +82,8 @@ it('shows the looks under the water', { timeout: 900_000 }, async () => {
     day.hour = view.hour;
     pin(view.eye);
     player.face(view.yaw, view.pitch);
-    for (let n = 0; n < 400 && !(blocks.ready && blocks.holds(Math.floor(view.eye[0]!), Math.floor(view.eye[2]!))); n++) await shot.run(1, 1 / 30);
+    for (let n = 0; n < 400 && !(blocks.ready && blocks.holds(Math.floor(view.eye[0]!), Math.floor(view.eye[2]!))); n++)
+      await shot.run(1, 1 / 30);
     for (let n = 0; n < 60; n++) {
       pin(view.eye);
       await shot.run(1, 1 / 30);

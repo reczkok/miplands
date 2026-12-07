@@ -110,7 +110,12 @@ function roofOverLake(scene: Scene) {
   const under = around.filter(([cx, cz]) => Math.abs(cx - x) <= 3 && Math.abs(cz - z) <= 3);
   const floors = under.map(([cx, cz]) => scene.blocks.ground(cx, cz));
   for (let j = -3; j <= 3; j++) for (let i = -3; i <= 3; i++) scene.put(x + i, SEA + 3, z + j, Kind.stone);
-  for (const [i, j] of [[-3, -3], [3, -3], [-3, 3], [3, 3]] as const) {
+  for (const [i, j] of [
+    [-3, -3],
+    [3, -3],
+    [-3, 3],
+    [3, 3],
+  ] as const) {
     for (let y = scene.blocks.ground(x + i, z + j); y < SEA + 3; y++) scene.put(x + i, y, z + j, Kind.stone);
   }
   return { x, z, around, under, floors };
@@ -125,9 +130,15 @@ it('keeps water and swimming beneath a roof over a lake, with the same bed near,
   const origin = scene.terrain.origins[0]!;
   const grounds = await scene.terrain.grounds.read();
   const groundOf = (cx: number, cz: number) => grounds[(cz - origin.y - MARGIN) * VOLUME + cx - origin.x - MARGIN]!;
-  expect(under.map(([cx, cz]) => groundOf(cx, cz)), 'the bed under the roof is the lake floor').toEqual(floors);
+  expect(
+    under.map(([cx, cz]) => groundOf(cx, cz)),
+    'the bed under the roof is the lake floor',
+  ).toEqual(floors);
   const surfaces = around.map(([cx, cz]) => groundOf(cx, cz) + (scene.fluid.depthsAt(cx, cz)?.water ?? 0));
-  expect(Math.max(...surfaces) - Math.min(...surfaces), 'one surface under the roof and past its edges, so no fall crosses them').toBeLessThan(0.05);
+  expect(
+    Math.max(...surfaces) - Math.min(...surfaces),
+    'one surface under the roof and past its edges, so no fall crosses them',
+  ).toBeLessThan(0.05);
 
   const { player } = scene;
   const landedAt = [...player.position];
@@ -150,7 +161,10 @@ it('keeps water and swimming beneath a roof over a lake, with the same bed near,
   await shot.run(60);
   const { root } = shot;
   const far = scene.terrain.origins[0]!;
-  const cells = root.createReadonly(d.arrayOf(d.u32, under.length), under.map(([cx, cz]) => (cz - far.y) * SPAN + cx - far.x));
+  const cells = root.createReadonly(
+    d.arrayOf(d.u32, under.length),
+    under.map(([cx, cz]) => (cz - far.y) * SPAN + cx - far.x),
+  );
   const held = root.createMutable(d.arrayOf(d.f32, under.length));
   const read = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
@@ -171,9 +185,14 @@ it('keeps water and swimming beneath a roof over a lake, with the same bed near,
   expect(index).toBeGreaterThanOrEqual(0);
   await shot.run(4);
   const beds = await scene.terrain.beds.read();
-  const tiled = under.flatMap(([cx, cz], k) => (cx >> 4 === bx && cz >> 4 === bz ? [[beds[index * 256 + (cz & 15) * 16 + (cx & 15)], floors[k]]] : []));
+  const tiled = under.flatMap(([cx, cz], k) =>
+    cx >> 4 === bx && cz >> 4 === bz ? [[beds[index * 256 + (cz & 15) * 16 + (cx & 15)], floors[k]]] : [],
+  );
   expect(tiled.length).toBeGreaterThan(9);
-  expect(tiled.map(([bed]) => bed), 'the awake bed under the roof is the lake floor').toEqual(tiled.map(([, floor]) => floor));
+  expect(
+    tiled.map(([bed]) => bed),
+    'the awake bed under the roof is the lake floor',
+  ).toEqual(tiled.map(([, floor]) => floor));
   shot.destroy();
 }, 300_000);
 
@@ -265,7 +284,8 @@ it('churns water that falls off a ledge, not a surge running through one pool', 
       await shot.run(15);
       const cells = (await scene.fluid.cells.read()).columns;
       for (let cz = z0; cz < z1; cz++) {
-        for (let cx = x0; cx < x1; cx++) most = Math.max(most, cells[(((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)]!.churn);
+        for (let cx = x0; cx < x1; cx++)
+          most = Math.max(most, cells[(((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)]!.churn);
       }
     }
     return most;

@@ -5,29 +5,84 @@ import { MARGIN } from '../../terrain/terrain.ts';
 import { create as createLake, find as findLake, type Lake } from '../lakes.ts';
 import { AWAKE, WINDOW_TILES } from '../pools.ts';
 import {
-  ACTIVITY, AROUND, Awake, CHANGED, DIFFERS, EDITED, FACE, FACE_SHIFT, faceKind, FLOWING, HAND, LAYS_AT, LEVELLED, LEVELLED_TOP, LISTING,
-  MILLIONTHS, Ring, RING_WAKES, RUSHING, SHUT, SPACED, STIRRED, tileFace, Tiles, TILES, WATERED, WET,
+  ACTIVITY,
+  AROUND,
+  Awake,
+  CHANGED,
+  DIFFERS,
+  EDITED,
+  FACE,
+  FACE_SHIFT,
+  faceKind,
+  FLOWING,
+  HAND,
+  LAYS_AT,
+  LEVELLED,
+  LEVELLED_TOP,
+  LISTING,
+  MILLIONTHS,
+  Ring,
+  RING_WAKES,
+  RUSHING,
+  SHUT,
+  SPACED,
+  STIRRED,
+  tileFace,
+  Tiles,
+  TILES,
+  WATERED,
+  WET,
 } from './schema.ts';
 import type { Pace } from './pace.ts';
 import { spanOf, sourcedTiles, type Running } from './pours.ts';
 import type { Residency } from './residency.ts';
 import type { State } from './state.ts';
 
-/** How far apart a tile's wet surfaces may stand for its water to settle at one level. */
+/** How far apart a tile's wet surfaces may stand for its water to settle at one level */
 const FLAT = 0.05;
-/** Quiet packets in a row that put an awake tile to sleep, packets between laying a moving window tile, and the seconds between packets. */
+/** Quiet packets in a row that put an awake tile to sleep, packets between laying a moving window tile, and the seconds between packets */
 const SLEEPS = 10;
 const WINDOW_LAYS = 10;
 const PACKET = 0.1;
 
+const awakeWord = (pick: (awake: d.Infer<typeof Awake>) => unknown) => d.memoryLayoutOf(Awake, pick).offset / 4;
+const AT = {
+  tile: awakeWord((a) => a.tile),
+  slot: awakeWord((a) => a.slot),
+  fresh: awakeWord((a) => a.fresh),
+  sides: awakeWord((a) => a.sides),
+  slots: awakeWord((a) => a.slots),
+  edited: awakeWord((a) => a.edited),
+  generation: awakeWord((a) => a.generation),
+};
+const AWAKE_WORDS = d.sizeOf(Awake) / 4;
+const ringWord = (pick: (ring: d.Infer<typeof Ring>) => unknown) => d.memoryLayoutOf(Ring, pick).offset / 4;
+const RING_SLOTTED = ringWord((ring) => ring.slotted);
+const RING_CAPPED = ringWord((ring) => ring.capped);
+const RING_EDITED = ringWord((ring) => ring.edited);
+const CODE_WORDS = RING_EDITED / (AROUND * AROUND);
+
+const sendChanged = (
+  buffer: { write(data: ArrayBuffer, options: { startOffset: number; endOffset: number }): void },
+  words: Uint32Array,
+  sent: Uint32Array,
+) => {
+  let first = 0;
+  while (first < words.length && words[first] === sent[first]) first++;
+  if (first === words.length) return false;
+  let last = words.length - 1;
+  while (words[last] === sent[last]) last--;
+  sent.set(words.subarray(first, last + 1), first);
+  buffer.write(words.buffer as ArrayBuffer, { startOffset: first * 4, endOffset: (last + 1) * 4 });
+  return true;
+};
+
 type Packet = { generations: ReturnType<State['terrain']['water']['leases']['packetGenerations']>; moves: number; frame: number };
 
-/** What a frame's record dispatches, as `update` found it. */
 export interface Plan {
   moved: boolean;
   admitting: boolean;
   relisting: boolean;
-  /** Tiles handed off, awake tiles stepping, and tiles written to their slots. */
   handingOff: number;
   high: number;
   writing: number;
@@ -35,30 +90,25 @@ export interface Plan {
   packing: boolean;
 }
 
-/**
- * The tiles' residency on the CPU: which tiles the window holds and writes to their slots, which
- * past it wake and sleep, the lakes whose reservoirs own tiles, and the tables the GPU's tiles read.
- */
-/**
- * `awakens` tells whether tiles past the window may wake: until it does, as while the awake
- * entries are all taken, a wake waits with its faces closed, and the waiting tiles wake once it does.
- */
+/** When far kernels or awake slots are unavailable, wake requests queue with closed faces */
 export function create(state: State, residency: Residency, pace: Pace, awakens: () => boolean) {
   const { root, terrain, tiled, far, ringed, activities, shelfDraws } = state;
   const { storing, handing, handGenerations } = residency;
   const { leases, live, pageLedger } = terrain.water;
 
-  /** The activity as a packet copied it out, then the lake's bank, for the CPU to read back. */
+  /** The activity as a packet copied it out, then the lake's bank, for the CPU to read back */
   const packets = root.createBuffer(d.arrayOf(d.u32, ACTIVITY + 2));
   const BANK_AT = d.memoryLayoutOf(terrain.pools.dataType, (pools) => pools.banked).offset;
   const activityReader = readback.create(root, packets, { bytes: true, decode: (bytes) => new Uint32Array(bytes.slice(0)) });
 
-  /** The window's least tile when it last took its columns. */
   let corner: [number, number] | undefined;
   const windowCorner: [number, number] = [0, 0];
   const tileBytes = tiled.buffer.arrayBuffer;
-  const tileWords = <T extends Int32ArrayConstructor | Uint32ArrayConstructor>(Kind: T, pick: (tiles: d.Infer<typeof Tiles>) => unknown, length: number) =>
-    new Kind(tileBytes, d.memoryLayoutOf(Tiles, pick).offset, length) as InstanceType<T>;
+  const tileWords = <T extends Int32ArrayConstructor | Uint32ArrayConstructor>(
+    Kind: T,
+    pick: (tiles: d.Infer<typeof Tiles>) => unknown,
+    length: number,
+  ) => new Kind(tileBytes, d.memoryLayoutOf(Tiles, pick).offset, length) as InstanceType<T>;
   const tileBefore = tileWords(Int32Array, (tiles) => tiles.before, 2);
   const tileAfter = tileWords(Int32Array, (tiles) => tiles.after, 2);
   const tileVersions = tileWords(Uint32Array, (tiles) => tiles.versions, WINDOW_TILES);
@@ -66,86 +116,82 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
   const tileSlots = tileWords(Uint32Array, (tiles) => tiles.slots, 2 * TILES * TILES);
   const tileAwake = tileWords(Uint32Array, (tiles) => tiles.awake, TILES * TILES);
   const tileLeaving = tileWords(Uint32Array, (tiles) => tiles.leaving, TILES * TILES);
-  const stats = { claimed: 0, refused: 0, woken: 0, slept: 0, released: 0, settled: 0, awake: 0, stepping: 0, joined: 0, windowCapFrames: 0 };
 
-  /** The lake whose reservoir owns tiles past the fine water, and whether its bank is cleared at the next record. */
+  const stats = {
+    claimed: 0,
+    refused: 0,
+    woken: 0,
+    slept: 0,
+    released: 0,
+    settled: 0,
+    awake: 0,
+    stepping: 0,
+    joined: 0,
+    windowCapFrames: 0,
+  };
+
   let lake: Lake | undefined;
   let clearing = false;
-  /**
-   * The lakes found so far, by each of their tiles, the newest of each; whether a find is under
-   * way; the tiles whose edits found no lake near, or the sea; and how the last find went.
-   */
+  /** Cache the last lake found for each tile and remember searches that found no lake */
   const lakes = new Map<number, Lake>();
   let finding = false;
   let findsLakes = true;
   const unlaked = new Set<number>();
   let found = { ms: 0, tiles: 0 };
 
-  /** The tiles to write into their slots this frame, by key, and the list the GPU takes. */
   const writes = new Set<number>();
-  const stored = Array.from({ length: WINDOW_TILES }, () => d.vec4i());
-  const handedTiles = Array.from({ length: WINDOW_TILES }, () => d.vec4i());
-  const handedGenerations = Array.from({ length: WINDOW_TILES / 4 }, () => d.vec4u());
+  /** Each written tile's x, z and slot, four words a tile */
+  const stored = new Int32Array(4 * WINDOW_TILES);
+  /** Each handed tile's x, z, slot and job word, four words a tile */
+  const handedTiles = new Int32Array(4 * WINDOW_TILES);
+  const handedGenerations = new Uint32Array(WINDOW_TILES);
   const footprint = new Set<number>();
   const preceding = new Set<number>();
-  /** The window's tiles whose water ran fast at the last packet and at the one before, and those kept stirring. */
+
+  /** The window's tiles whose water ran fast at the last packet and at the one before, and those kept stirring */
   let moving = new Set<number>();
   let rushed = new Set<number>();
   const stirring = new Set<number>();
   let windowPackets = 0;
   let windowCap = false;
+
   let capacityDirty = true;
   let previousFree = -1;
   let previousRecords = -1;
   let previousLayout = -1;
-  const delayedSlices = new Set<number>();
   let previousFloor = Number.NaN;
   let raised = -1;
+  const delayedSlices = new Set<number>();
 
   let attemptId = 0;
   let bedReports: Uint32Array | undefined;
   const farTiles = Array.from({ length: AWAKE }, () => ({
-    tile: d.vec2i(), slot: SHUT, fresh: 0, sides: d.vec4u(FACE.sealed << FACE_SHIFT), slots: d.vec4u(SHUT), edited: 0, generation: 0,
+    tile: d.vec2i(),
+    slot: SHUT,
+    fresh: 0,
+    sides: d.vec4u(FACE.sealed << FACE_SHIFT),
+    slots: d.vec4u(SHUT),
+    edited: 0,
+    generation: 0,
   }));
-  /** The awake tiles' and the ring's words, and those the GPU holds, so that only what changed is sent. */
+  /** Compare against the uploaded words to avoid resending unchanged entries */
   const farWords = new Uint32Array(far.buffer.arrayBuffer);
   const ringWords = new Uint32Array(ringed.buffer.arrayBuffer);
   const farSent = farWords.slice();
   const ringSent = ringWords.slice();
-  const wordOf = (pick: (awake: d.Infer<typeof Awake>) => unknown) => d.memoryLayoutOf(Awake, pick).offset / 4;
-  const AT = {
-    tile: wordOf((a) => a.tile), slot: wordOf((a) => a.slot), fresh: wordOf((a) => a.fresh), sides: wordOf((a) => a.sides),
-    slots: wordOf((a) => a.slots), edited: wordOf((a) => a.edited), generation: wordOf((a) => a.generation),
-  };
-  const AWAKE_WORDS = d.sizeOf(Awake) / 4;
-  const ringWord = (pick: (ring: d.Infer<typeof Ring>) => unknown) => d.memoryLayoutOf(Ring, pick).offset / 4;
-  const RING_SLOTTED = ringWord((ring) => ring.slotted);
-  const RING_CAPPED = ringWord((ring) => ring.capped);
-  const RING_EDITED = ringWord((ring) => ring.edited);
-  const CODE_WORDS = RING_EDITED / (AROUND * AROUND);
-  /** Sends the words of `buffer` that differ from those the GPU holds, from the first to the last. */
-  const sendChanged = (buffer: { write(data: ArrayBuffer, options: { startOffset: number; endOffset: number }): void }, words: Uint32Array, sent: Uint32Array) => {
-    let first = 0;
-    while (first < words.length && words[first] === sent[first]) first++;
-    if (first === words.length) return false;
-    let last = words.length - 1;
-    while (words[last] === sent[last]) last--;
-    sent.set(words.subarray(first, last + 1), first);
-    buffer.write(words.buffer as ArrayBuffer, { startOffset: first * 4, endOffset: (last + 1) * 4 });
-    return true;
-  };
   const past = { code: FACE.sealed << FACE_SHIFT, slot: SHUT, generation: 0 };
-  /** Whether the awake tiles changed since the GPU last took them, the indices it steps and the window's moves. */
   let farChanged = false;
   let basinLayout = 0;
-  /** The record a tile last settled in, whose slot its neighbours read until the next refreshes them. */
+  let high = 0;
+
+  /** Neighbours may still read a newly settled tile's slot until the next refresh */
   let recorded = 0;
   let settledAt = -1;
-  let high = 0;
+
   let moves = 0;
   /**
    * The packet the steps add to, and the one copied out and not yet read: the generations and
-   * window moves as it began.
+   * window moves as it began
    */
   let filling: Packet = { generations: leases.packetGenerations(), moves, frame: 0 };
   let copied: Packet | undefined;
@@ -154,13 +200,15 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
   const queue = new Set<number>();
   let serving = false;
 
-  const inWindow = (bx: number, bz: number) => !!corner && bx >= corner[0] && bz >= corner[1] && bx < corner[0] + TILES && bz < corner[1] + TILES;
+  const inWindow = (bx: number, bz: number) =>
+    !!corner && bx >= corner[0] && bz >= corner[1] && bx < corner[0] + TILES && bz < corner[1] + TILES;
+
   const askBed = (bx: number, bz: number, index: number) => {
     const row = leases.byIndex(index)!;
     leases.transition(row.key, { kind: 'bed', attempt: ++attemptId });
     terrain.bed(bx, bz, index, row.bedKey, row.attempt);
   };
-  /** Wakes the waiting tiles into the free entries, nearest the eye first. */
+
   const serve = () => {
     if (!corner || !queue.size || !awakens()) return;
     const [cx, cz] = [corner[0] + TILES / 2, corner[1] + TILES / 2];
@@ -179,6 +227,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       serving = false;
     }
   };
+
   /**
    * Wakes the tile at `bx, bz` past the window, its bed and water laid at the next upload, and
    * returns its awake index; an awake tile asked again stays awake a second longer.
@@ -200,8 +249,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       queue.add(key);
       return -1;
     }
-    // Past the budget a wake waits, its faces closed, until an entry sleeps; while any waits, a
-    // free entry goes to the waiting tile nearest the eye
+    // Queue wake requests when slots are full. Pending requests compete by distance to the eye
     const index = leases.freeIndex();
     if (index < 0 || (queue.size > 0 && !serving)) {
       queue.add(key);
@@ -217,6 +265,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     stats.woken++;
     return index;
   };
+
   const sleep = (index: number, window = false) => {
     const row = leases.byIndex(index)!;
     const [bx, bz] = placeOf(row.key);
@@ -224,6 +273,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     leases.transition(row.key, { kind: window ? 'window' : 'sleep' });
     farChanged = true;
   };
+
   /**
    * Gives the tile at `bx, bz` in the window a slot of its own water, written at this frame's store
    * when it is new to the tile, not yet filled, or `write` asks: a kept slot whose water stands as
@@ -245,7 +295,8 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     if (leases.at(key)?.state !== 'window') leases.transition(key, { kind: 'window' });
     if (write || had < 0 || !leases.at(key)?.filled) writes.add(key);
   };
-  /** What lies past a tile's side, as `Awake.sides` gives it, and the slot of its water where it is not awake and has one. */
+
+  /** Resolve the neighbour from awake, window, settled and generator state before packing its face code */
   const readPast = (bx: number, bz: number) => {
     past.slot = SHUT;
     past.generation = 0;
@@ -267,17 +318,20 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       return;
     }
     const slot = terrain.poolOf(bx, bz);
-    // The GPU's sea masks tell which of the generator's untouched tiles are wholly sea.
     past.code = (slot >= 0 || terrain.touched(bx, bz) ? FACE.sealed : FACE.sea) << FACE_SHIFT;
     if (slot >= 0) past.slot = slot;
   };
 
-  /** Begins a lake's reservoir, as `startLake` says. */
   const startLake = (members: ReadonlyMap<number, Iterable<number>>, levels?: (key: number) => number | undefined) => {
     const free = (key: number) => {
       const [bx, bz] = placeOf(key);
       // A tile whose record this lake never drew holds water of its own, at a level of its own
-      return !inWindow(bx, bz) && terrain.claimedOf(bx, bz) < 0 && !leases.awakeAt(key) && (levels?.(key) !== undefined || !terrain.recorded(bx, bz));
+      return (
+        !inWindow(bx, bz) &&
+        terrain.claimedOf(bx, bz) < 0 &&
+        !leases.awakeAt(key) &&
+        (levels?.(key) !== undefined || !terrain.recorded(bx, bz))
+      );
     };
     lake = createLake(members, free, recorded + 1, levels);
     for (const key of members.keys()) lakes.set(key, lake);
@@ -286,11 +340,8 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     farChanged = true;
     return lake;
   };
-  /**
-   * An edit at the tile `key`: a lake whose tiles lie about it takes the reservoir again, at the
-   * levels it drew its tiles at; else, unless the tile found none before, the lake of water at the
-   * sea's surface nearest it is found, over the frames its survey takes, and begins one.
-   */
+
+  /** Resume a known reservoir at its published levels when an adjacent tile changes */
   const lakeAt = (key: number) => {
     if (finding || !findsLakes || unlaked.has(key)) return;
     const [bx, bz] = placeOf(key);
@@ -336,15 +387,11 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     const low = LEVELLED_TOP - lowest / 1024;
     return highest / 1024 - low <= FLAT && (dry === 0 || LEVELLED_TOP - dry / 1024 >= low - WET);
   };
-  /**
-   * Takes a packet: lays the tiles that moved far enough, wakes what a head asks for, and puts to
-   * sleep the tiles quiet for `SLEEPS` packets in a row. An entry that changed since the packet
-   * began, and the ring when the window moved, are dropped: a head stands until it is answered,
-   * so the next packet asks again.
-   */
+
+  /** Ignore activity for a reused slot or a ring that moved after the packet began. A persistent head requests its wake again */
   const keepAwake = (act: Uint32Array, packet: Packet, sources: readonly Running[]) => {
     farChanged = true;
-    // The tiles each pour of water reaches, once a packet rather than once an awake tile
+    // Compute source footprints once per activity packet
     const spans = sources.filter((pour) => pour.water !== 0).map(spanOf);
     const sourced = (bx: number, bz: number) => spans.some(([x0, z0, x1, z1]) => bx >= x0 && bx <= x1 && bz >= z0 && bz <= z1);
     for (let index = 0; index < high; index++) {
@@ -369,6 +416,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         if (marks & (1 << side)) wake(bx + dx, bz + dz);
       });
       row.quiet = loud ? 0 : row.quiet + 1;
+
       // A lake's tile settled at one level joins its reservoir, or waits for a free settle
       if (row.quiet >= SLEEPS && lake?.member(row.key) && !terrain.touched(bx, bz) && levelOf(act, index, marks)) {
         if (terrain.settle(bx, bz, index, true)) {
@@ -392,20 +440,22 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         } else terrain.watered(bx, bz);
       }
     }
+
     if (!corner || packet.moves !== moves) return;
     const ran = rushed;
     rushed = moving;
     moving = ran;
     moving.clear();
     stirring.clear();
+
     // The window's tiles off their rest take slots, and those beside them that hold water; a
     // tile with a slot at rest, with none beside it off its rest, for `SLEEPS` packets gives it back
     const windowed = (from: number, n: number) => (act[from + (n >>> 5)]! >>> (n & 31)) & 1;
-    // The window draws its own water, so moving window tiles only lay over the far maps every
-    // `WINDOW_LAYS` packets, and once more as they stop running or fall calm
+    // Only the far maps need periodic copies of the live window
     const flushWindow = ++windowPackets >= WINDOW_LAYS;
     if (flushWindow) windowPackets = 0;
-    const strays = (key: number, n: number) => (flushWindow && windowed(CHANGED, n) !== 0) || (rushed.has(key) && windowed(RUSHING, n) === 0);
+    const strays = (key: number, n: number) =>
+      (flushWindow && windowed(CHANGED, n) !== 0) || (rushed.has(key) && windowed(RUSHING, n) === 0);
     for (let n = 0; n < TILES * TILES; n++) {
       const [tx, tz] = [corner[0] + (n % TILES), corner[1] + Math.floor(n / TILES)];
       const key = tileKey(tx, tz);
@@ -422,6 +472,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         if (windowed(WATERED, m)) claimFor(tx + dx, tz + dz, strays(beside, m));
       }
     }
+
     for (let n = 0; n < TILES * TILES; n++) {
       const [tx, tz] = [corner[0] + (n % TILES), corner[1] + Math.floor(n / TILES)];
       const key = tileKey(tx, tz);
@@ -436,12 +487,12 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         }
       }
     }
+
     for (let n = 0; n < AROUND * AROUND; n++) {
       if (windowed(RING_WAKES, n)) wake(corner[0] + (n % AROUND) - 1, corner[1] + Math.floor(n / AROUND) - 1);
     }
   };
 
-  /** Lays the awake tiles and the ring about the window into their words, sending those that changed. */
   const upload = (nowX: number, nowZ: number) => {
     terrain.water.uploadLeases();
     high = 0;
@@ -465,6 +516,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       tile.slot = row.slot;
       tile.generation = row.bedKey;
     }
+
     for (let index = 0; index < high; index++) {
       const tile = farTiles[index]!;
       if (tile.slot === SHUT) continue;
@@ -477,6 +529,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         if (terrain.touched(bx + dx, bz + dz)) tile.edited |= 1 << side;
       });
     }
+
     farTiles.forEach((tile, index) => {
       const at = index * AWAKE_WORDS;
       farWords[at + AT.tile] = tile.tile.x;
@@ -489,6 +542,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       farWords[at + AT.generation] = tile.generation;
     });
     if (sendChanged(far.buffer, farWords, farSent)) basinLayout++;
+
     for (let n = 0; n < AROUND * AROUND; n++) {
       const bx = nowX + (n % AROUND) - 1;
       const bz = nowZ + Math.floor(n / AROUND) - 1;
@@ -503,12 +557,12 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       if (terrain.touched(nowX + (n % TILES), nowZ + Math.floor(n / TILES))) ringWords[RING_EDITED + (n >>> 5)]! |= 1 << (n & 31);
     }
     if (sendChanged(ringed.buffer, ringWords, ringSent)) basinLayout++;
+
     stats.awake = leases.awake;
     stats.stepping = stepping;
     farChanged = false;
   };
 
-  /** Adopts the beds the terrain laid and reported, asking again for those refused. */
   const takeBeds = () => {
     for (const [index, key, generation, attempt] of terrain.bedded) {
       const row = leases.byIndex(index);
@@ -517,6 +571,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       farTiles[index]!.fresh = row.state === 'active' || row.handed ? 0 : 1;
       farChanged = true;
     }
+
     bedReports = terrain.water.takeBeds() ?? bedReports;
     if (!bedReports) return;
     for (let index = 0; index < high; index++) {
@@ -538,10 +593,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     }
   };
 
-  /**
-   * Lays the tables of the window's tiles as it stood and as it stands: each tile's slot, those
-   * leaving handed off to their slots and woken, those coming in taking an awake tile's water.
-   */
+  /** Build both slot tables for the handoff so entering and departing columns can transfer their stored flows */
   const relayTiles = (fromX: number, fromZ: number, nowX: number, nowZ: number, was: boolean, reslice: boolean) => {
     let handingOff = 0;
     let reprojecting = false;
@@ -553,6 +605,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     tileSlots.fill(SHUT, 0, WINDOW_TILES);
     tileAwake.fill(SHUT);
     tileLeaving.fill(SHUT);
+
     for (let n = 0; n < WINDOW_TILES; n++) {
       const lx = fromX + (n % TILES);
       const lz = fromZ + Math.floor(n / TILES);
@@ -588,22 +641,22 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         }
       }
       const generation = leases.at(oldKey)!.generation;
-      const job = handedTiles[handingOff]!;
-      job.x = lx;
-      job.y = lz;
-      job.z = old.slot;
-      job.w = losing ? HAND.confirms | (leases.awakeAt(oldKey) ? 0 : HAND.discards) : 0;
+      const job = 4 * handingOff;
+      handedTiles[job] = lx;
+      handedTiles[job + 1] = lz;
+      handedTiles[job + 2] = old.slot;
+      handedTiles[job + 3] = losing ? HAND.confirms | (leases.awakeAt(oldKey) ? 0 : HAND.discards) : 0;
       if (losing) terrain.water.departed(oldKey, old.slot, generation);
-      handedGenerations[handingOff >>> 2]![handingOff & 3] = generation;
+      handedGenerations[handingOff] = generation;
       handingOff++;
     }
+
     for (let n = 0; n < WINDOW_TILES; n++) {
       const bx = nowX + (n % TILES);
       const bz = nowZ + Math.floor(n / TILES);
       const key = tileKey(bx, bz);
       tileVersions[n] = terrain.water.sliceVersion(key);
       if (live.has(key) && !preceding.has(key)) {
-        // A lake's tile coming in takes its water from the reservoir
         lakes.get(key)?.leave(key);
         const woke = leases.awakeAt(key);
         if (woke) {
@@ -615,6 +668,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       const slot = terrain.claimedOf(bx, bz);
       tileSlots[WINDOW_TILES + n] = slot >= 0 ? slot : SHUT;
     }
+
     tiled.buffer.write(tileBytes);
     return { handingOff, reprojecting };
   };
@@ -625,6 +679,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     claimFor,
     lakeAt,
     startLake,
+
     get findsLakes() {
       return findsLakes;
     },
@@ -646,7 +701,8 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     get pooled() {
       return { ...stats, waiting: queue.size, windowCap };
     },
-    /** The awake tiles stepping, using captured GPU bed status when supplied. */
+
+    /** The awake tiles stepping, using captured GPU bed status when supplied */
     awakeSlots: (status?: readonly d.v2u[]) =>
       farTiles.flatMap((tile, index) => {
         const row = leases.byIndex(index);
@@ -655,35 +711,30 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         return published ? [[tile.tile.x, tile.tile.y, tile.slot, index] as const] : [];
       }),
 
-    /**
-     * Takes the frame's changes to the tiles before its steps: beds laid, tiles leaving and coming
-     * in as the window moves, edits, the last packet's activity, and the tables the GPU reads.
-     * `due` steps run this frame over `sources`, the pours running.
-     */
+    /** Resolve bed reports, window movement, edits and activity before scheduling this frame's solver work */
     update(frame: Frame, due: number, sources: readonly Running[]): Plan {
       recorded++;
       if (lake) {
         lake.frame = recorded;
         lake.seconds = pace.seconds;
       }
-      const raw = root.unwrap(frame.encoder);
-      // A lake begun since the last record banks from 0
       if (clearing) {
-        raw.clearBuffer(root.unwrap(terrain.pools), BANK_AT, 8);
+        root.unwrap(frame.encoder).clearBuffer(root.unwrap(terrain.pools), BANK_AT, 8);
         clearing = false;
       }
+
       // A tile a pour reaches stays awake past the window, which may have left it since it began
       if (due > 0) for (const pour of sources) sourcedTiles(pour, wake);
       takeBeds();
-      // As the window moves, the tiles leaving give their water and flows to their slots and wake,
-      // and those coming in take theirs, and an awake tile's flows; bed work for a tile the window
-      // takes is cancelled with its entry
+
+      // Moving the window transfers depths and flux between window slots and awake tiles
       const origin = terrain.origins[0]!;
       const nowX = (origin.x + MARGIN) / SIDE;
       const nowZ = (origin.y + MARGIN) / SIDE;
       const moved = !corner || corner[0] !== nowX || corner[1] !== nowZ;
       const reslice = terrain.floor !== previousFloor && Number.isFinite(previousFloor);
       previousFloor = terrain.floor;
+
       terrain.water.receiveDepartures((key, wet) => {
         const [bx, bz] = placeOf(key);
         // Its water at rest stands at the still the window read, a record's where it has one; a
@@ -695,6 +746,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         capacityDirty = true;
         farChanged = true;
       });
+
       const was = corner !== undefined;
       const fromX = corner?.[0] ?? nowX;
       const fromZ = corner?.[1] ?? nowZ;
@@ -710,11 +762,19 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         }
         moves++;
       }
+
       let handingOff = 0;
       let admitting = moved || reslice;
       let layoutsChanged = false;
       const layout = terrain.water.layoutEpoch;
-      if (capacityDirty || admitting || terrain.edited.length || leases.free !== previousFree || pageLedger.epoch !== previousRecords || layout !== previousLayout) {
+      if (
+        capacityDirty ||
+        admitting ||
+        terrain.edited.length ||
+        leases.free !== previousFree ||
+        pageLedger.epoch !== previousRecords ||
+        layout !== previousLayout
+      ) {
         preceding.clear();
         for (const key of live) preceding.add(key);
         admitting = terrain.water.coverWindow(footprint) || admitting;
@@ -737,17 +797,16 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         handingOff = relaid.handingOff;
         admitting ||= relaid.reprojecting;
       }
-      // An edit wakes its tiles past the window and the eight about each, or lays an awake one's bed
-      // and rims again
+
+      // Refresh beds and rims for edited tiles and their neighbours
       if (terrain.edited.length) farChanged = true;
-      // A settled tile's slot goes back as the terrain records the frame after; its neighbours read its record from then
+      // Terrain releases the settled slot on the next frame. Refresh neighbours before they read it
       if (settledAt >= 0 && recorded > settledAt) {
         farChanged = true;
         settledAt = -1;
       }
       for (const key of terrain.edited) {
         const [bx, bz] = placeOf(key);
-        // An edited tile of the window with a slot writes its water there again
         if (live.has(key) && terrain.claimedOf(bx, bz) >= 0) writes.add(key);
         for (let n = 0; n < 9; n++) {
           const [tx, tz] = [bx + (n % 3) - 1, bz + Math.floor(n / 3) - 1];
@@ -760,6 +819,7 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
         }
         lakeAt(key);
       }
+
       const act = activityReader.take();
       if (act && copied) {
         lake?.banked(act[ACTIVITY]!, act[ACTIVITY + 1]!, copied.frame);
@@ -770,28 +830,27 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       if (windowCap) stats.windowCapFrames++;
       if (farChanged || moved) upload(nowX, nowZ);
 
-      // Tiles whose water moved, and those given a slot, write all of it there for the levels to lay
       let writing = 0;
       for (const key of writes) {
         const [tx, tz] = placeOf(key);
         const slot = terrain.claimedOf(tx, tz);
         if (slot < 0 || !live.has(key)) continue;
-        const tile = stored[writing++]!;
-        tile.x = tx;
-        tile.y = tz;
-        tile.z = slot;
+        const tile = 4 * writing++;
+        stored[tile] = tx;
+        stored[tile + 1] = tz;
+        stored[tile + 2] = slot;
         terrain.watered(tx, tz);
       }
       writes.clear();
       if (writing > 0) storing.write(stored);
+
       const priming = farTiles.some((tile) => tile.slot !== SHUT && tile.fresh !== 0);
-      // A primed tile is fresh no more, sent with the next upload
       if (priming) for (const tile of farTiles) if (tile.slot !== SHUT) tile.fresh = 0;
       const packing = !copied && frame.time - packetAt >= PACKET;
-      // The volume filled again or was edited: the spaces are listed anew into the other half
+      // Rebuild intervals in the other half when the volume or its edits change
       const relisting = terrain.raised !== raised || admitting || layoutsChanged;
       raised = terrain.raised;
-      if (relisting) raw.clearBuffer(root.unwrap(shelfDraws), LISTING.offset, LISTING.size);
+      if (relisting) root.unwrap(frame.encoder).clearBuffer(root.unwrap(shelfDraws), LISTING.offset, LISTING.size);
       if (handingOff) {
         handing.write(handedTiles);
         handGenerations.write(handedGenerations);
@@ -799,13 +858,13 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
       return { moved, admitting, relisting, handingOff, high, writing, priming, packing };
     },
 
-    /** After the frame's steps: a packet copies the activity out and clears it, with the next read waiting for the last. */
+    /** After the frame's steps: a packet copies the activity out and clears it, with the next read waiting for the last */
     finish(frame: Frame, plan: Plan) {
       if (plan.packing) {
         const raw = root.unwrap(frame.encoder);
         raw.copyBufferToBuffer(root.unwrap(activities), 0, root.unwrap(packets), 0, ACTIVITY * 4);
         raw.copyBufferToBuffer(root.unwrap(terrain.pools), BANK_AT, root.unwrap(packets), ACTIVITY * 4, 8);
-        raw.clearBuffer(root.unwrap(activities));
+        activities.clear(frame.encoder);
         copied = { ...filling, frame: recorded };
         filling = { generations: leases.packetGenerations(), moves, frame: 0 };
         packetAt = frame.time;
@@ -820,4 +879,5 @@ export function create(state: State, residency: Residency, pace: Pace, awakens: 
     },
   };
 }
+
 export type Tiles = ReturnType<typeof create>;

@@ -4,7 +4,6 @@ import { DAWN, hover, VIEWS, type View } from './views.ts';
 
 const find = (name: string) => VIEWS.find((view) => view.name === name)!;
 
-/** The views a frame is timed in: the start at dawn and noon, the summit at dawn, and three wide views of the far land. */
 export const TIMED: View[] = [
   find('hero-dawn'),
   find('hero-noon'),
@@ -19,7 +18,6 @@ export const TIMED: View[] = [
 
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-/** Moves the running game's eye to a view, flying, and lets the land arrive and the picture settle. */
 export async function placeLive(scene: Scene, view: View) {
   const { player, blocks } = scene;
   const [x, z] = (view.at ?? [SPAWN.position[0], SPAWN.position[2]]).map(Math.floor) as [number, number];
@@ -43,13 +41,13 @@ const median = (values: readonly number[]) => {
   return sorted.length % 2 ? sorted[Math.floor(middle)]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
 };
 
-// Omitting a part can expose surfaces that then have to be shaded in its place
-export async function timeViews(scene: Scene, debug: GpuDebug, options: { names?: readonly string[]; seconds?: number; pairs?: number } = {}) {
+// Omitting one pass can expose surfaces that cost more to shade
+export async function timeViews(
+  scene: Scene,
+  debug: GpuDebug,
+  options: { names?: readonly string[]; seconds?: number; pairs?: number } = {},
+) {
   const { names, seconds = 1, pairs = 2 } = options;
-  /**
-   * A measurement's median and slowest GPU milliseconds, or undefined when the GPU returned no
-   * timed frames, as under load from elsewhere.
-   */
   const measure = async () => {
     const measured = await debug.measure({ seconds, dt: 1 / 60, detail: 'group' }).catch(() => undefined);
     return measured?.gpu ? { gpu: measured.gpu.median, slowest: measured.gpu.max, parts: measured.parts } : undefined;
@@ -69,7 +67,9 @@ export async function timeViews(scene: Scene, debug: GpuDebug, options: { names?
       for (let pair = 0; pair < pairs; pair++) {
         const whole = await measure();
         scene.omitPart(part);
-        const without = await wait(200).then(measure).finally(() => scene.omitPart());
+        const without = await wait(200)
+          .then(measure)
+          .finally(() => scene.omitPart());
         await wait(200);
         if (!whole || !without) {
           dropped++;
@@ -84,11 +84,16 @@ export async function timeViews(scene: Scene, debug: GpuDebug, options: { names?
       off.set(part, differences);
     }
     const main = mains.length > 0 ? median(mains) : Number.NaN;
-    const whole = wholes.length > 0 ? `${median(wholes).toFixed(2)} (${range(wholes)}) over ${wholes.length} runs, slowest frame ${slowest.toFixed(2)}` : 'untimed';
+    const whole =
+      wholes.length > 0
+        ? `${median(wholes).toFixed(2)} (${range(wholes)}) over ${wholes.length} runs, slowest frame ${slowest.toFixed(2)}`
+        : 'untimed';
     const drops = dropped > 0 ? `; ${dropped} untimed runs left out` : '';
     lines.push(`${view.name}: whole gpu ${whole}, main pass ${main.toFixed(2)}${drops}`);
     const { faces, lost } = scene.stats();
-    lines.push(`  faces by region ${faces.map((count) => count.toLocaleString('en')).join(' ')}; lost ${lost.reduce((sum, count) => sum + count, 0)}`);
+    lines.push(
+      `  faces by region ${faces.map((count) => count.toLocaleString('en')).join(' ')}; lost ${lost.reduce((sum, count) => sum + count, 0)}`,
+    );
     for (const part of scene.parts) {
       const differences = off.get(part)!;
       const offMs = differences.length > 0 ? median(differences) : Number.NaN;

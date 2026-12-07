@@ -18,7 +18,8 @@ async function atEdge() {
   const z = origin.y + MARGIN + VOLUME / 2 + 8;
   const wake = async () => {
     scene.fluid.wake(edge / 16, Math.floor(z / 16));
-    for (let n = 0; n < 30 && !scene.fluid.awakeSlots().some(([x, tz]) => x === edge / 16 && tz === Math.floor(z / 16)); n++) await shot.run(1);
+    for (let n = 0; n < 30 && !scene.fluid.awakeSlots().some(([x, tz]) => x === edge / 16 && tz === Math.floor(z / 16)); n++)
+      await shot.run(1);
     const tile = scene.fluid.awakeSlots().find(([x, tz]) => x === edge / 16 && tz === Math.floor(z / 16));
     expect(tile, 'tile beside the window has its bed').toBeDefined();
     return tile!;
@@ -27,7 +28,13 @@ async function atEdge() {
 }
 
 it('limits a roofed receiver taking flow from both the window and an awake tile', async () => {
-  const { shot, scene: { fluid, terrain }, edge, z, wake } = await atEdge();
+  const {
+    shot,
+    scene: { fluid, terrain },
+    edge,
+    z,
+    wake,
+  } = await atEdge();
   const [, , slot, index] = await wake();
   const offset = (z & 15) * 16;
   const farGround = (await terrain.beds.read())[index * 256 + offset]!;

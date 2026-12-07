@@ -41,7 +41,12 @@ export const SCRIPTS: Record<string, Script> = {
   walk: {
     at: [0.5, 10, 0.5],
     face: [0, 0],
-    beats: [{ seconds: 3, keys: ['KeyW'] }, { seconds: 2, keys: ['KeyW'], face: [EAST, 0] }, { seconds: 1, keys: ['KeyD'] }, { seconds: 0.5 }],
+    beats: [
+      { seconds: 3, keys: ['KeyW'] },
+      { seconds: 2, keys: ['KeyW'], face: [EAST, 0] },
+      { seconds: 1, keys: ['KeyD'] },
+      { seconds: 0.5 },
+    ],
   },
   jump: {
     at: [0.5, 10, -10],
@@ -109,7 +114,11 @@ export const SCRIPTS: Record<string, Script> = {
   wall: {
     at: [0.5, 12, 0.5],
     face: [0, 0],
-    beats: [{ seconds: 1.5, keys: ['KeyW'], fly: true }, { seconds: 0.5, keys: ['KeyA'] }, { seconds: 2, fly: true }],
+    beats: [
+      { seconds: 1.5, keys: ['KeyW'], fly: true },
+      { seconds: 0.5, keys: ['KeyA'] },
+      { seconds: 2, fly: true },
+    ],
   },
 };
 
@@ -135,4 +144,3 @@ export function trace(script: Script, world: playerOf.World = course) {
   }
   return feet;
 }
-

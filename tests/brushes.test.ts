@@ -11,7 +11,11 @@ import { LEAVE, sphere } from '../src/world/rules.ts';
 import { landOf, PLAYER, worldBlocks } from './brushworld.ts';
 
 it('leaves the bedrock to the rules, as the stamps do', () => {
-  for (const inverse of [0, 1]) expect([BEDROCK - 1, BEDROCK].map((y) => sphere(0, 0, 0, y, 4, inverse, Kind.stone, 0))).toEqual([LEAVE, inverse ? Kind.air : Kind.stone]);
+  for (const inverse of [0, 1])
+    expect([BEDROCK - 1, BEDROCK].map((y) => sphere(0, 0, 0, y, 4, inverse, Kind.stone, 0))).toEqual([
+      LEAVE,
+      inverse ? Kind.air : Kind.stone,
+    ]);
 });
 
 it('keeps a stroke on the plane it started on, and sinks a held sphere into it as far as its radius', () => {
@@ -23,7 +27,14 @@ it('keeps a stroke on the plane it started on, and sinks a held sphere into it a
   expect(cross(plane, [30, 5.5, 0.5], [1, 0, 0], 320, out)).toBe(false);
   // Carving at one spot: a ball at the face, then a cell deeper each two ticks, then nothing past the radius
   const spots = new Map<string, number>();
-  const tick: Tick = { brush: 'sphere', target: { x: 9, y: 5, z: 0, nx: 1, ny: 0, nz: 0 }, radius: 3, strength: 1, inverse: true, kind: Kind.stone };
+  const tick: Tick = {
+    brush: 'sphere',
+    target: { x: 9, y: 5, z: 0, nx: 1, ny: 0, nz: 0 },
+    radius: 3,
+    strength: 1,
+    inverse: true,
+    kind: Kind.stone,
+  };
   const xs = Array.from({ length: 10 }, () => sunk(spots, plane, tick, 0.5)?.target.x);
   expect(xs).toEqual([9, undefined, 8, undefined, 7, undefined, 6, undefined, undefined, undefined]);
   // A spot a few cells along starts at the face again; adding rises off it
@@ -58,19 +69,46 @@ it('keeps a fill request in flight while a sculpt ghost repaints the shared face
   const { root, log } = recordingRoot();
   const blocks = worldBlocks();
   const land = landOf(blocks);
-  const corner = () => { 'use gpu'; return d.vec2i(); };
-  const tile = () => { 'use gpu'; return d.vec3i(); };
-  const space = () => { 'use gpu'; return d.vec3f(); };
-  const no = () => { 'use gpu'; return false; };
+  const corner = () => {
+    'use gpu';
+    return d.vec2i();
+  };
+  const tile = () => {
+    'use gpu';
+    return d.vec3i();
+  };
+  const space = () => {
+    'use gpu';
+    return d.vec3f();
+  };
+  const no = () => {
+    'use gpu';
+    return false;
+  };
   const brushes = brushesOf.create(root, {
     ...land,
-    ground: { ...land.ground, basin: {
-      side: 32, tiles: 0, corner, window: corner, tile,
-      near: space, far: space, cold: space,
-      floor: () => { 'use gpu'; return d.i32(0); },
-      missing: no, nearOutlet: no, farOutlet: no,
-      origin: () => [0, 0], revision: () => '',
-    } },
+    ground: {
+      ...land.ground,
+      basin: {
+        side: 32,
+        tiles: 0,
+        corner,
+        window: corner,
+        tile,
+        near: space,
+        far: space,
+        cold: space,
+        floor: () => {
+          'use gpu';
+          return d.i32(0);
+        },
+        missing: no,
+        nearOutlet: no,
+        farOutlet: no,
+        origin: () => [0, 0],
+        revision: () => '',
+      },
+    },
   });
   await brushes.initFill();
   brushes.toggle();
@@ -155,7 +193,8 @@ it('grades a strip of whole steps between a start and an end, joined face to fac
   expect([plan.levels[at(a[0], a[2])], plan.levels[at(b[0], b[2])]]).toEqual([a[1], b[1]]);
   const seen = new Set([at(a[0], a[2])]);
   for (const n of seen) {
-    for (const next of [n - 1, n + 1, n - plan.width, n + plan.width]) if (plan.classes[next] !== undefined && plan.classes[next] !== padOf.Class.out && !seen.has(next)) seen.add(next);
+    for (const next of [n - 1, n + 1, n - plan.width, n + plan.width])
+      if (plan.classes[next] !== undefined && plan.classes[next] !== padOf.Class.out && !seen.has(next)) seen.add(next);
   }
   expect(seen.has(at(b[0], b[2]))).toBe(true);
   // A click sets the start, a second the end, a third grades; the strip goes in as one stroke

@@ -28,8 +28,14 @@ it('films the eye passing through the surface', { timeout: 900_000 }, async () =
     for (let a = 0; a < 96 && !shallow; a++) {
       const [x, z] = [Math.round(sx + Math.cos((a / 96) * Math.PI * 2) * r), Math.round(sz + Math.sin((a / 96) * Math.PI * 2) * r)];
       if (land(x, z) > SEA - 3 || land(x, z) < SEA - 5) continue;
-      for (const way of [[1, 0], [0, 1], [-1, 0], [0, -1]] as const) {
-        if ([8, 12, 16].some((d) => land(x + way[0] * d, z + way[1] * d) >= SEA + 1) && land(x - way[0] * 6, z - way[1] * 6) <= SEA - 2) shallow = { at: [x, z], way };
+      for (const way of [
+        [1, 0],
+        [0, 1],
+        [-1, 0],
+        [0, -1],
+      ] as const) {
+        if ([8, 12, 16].some((d) => land(x + way[0] * d, z + way[1] * d) >= SEA + 1) && land(x - way[0] * 6, z - way[1] * 6) <= SEA - 2)
+          shallow = { at: [x, z], way };
       }
     }
   }
@@ -51,7 +57,30 @@ it('films the eye passing through the surface', { timeout: 900_000 }, async () =
     return mean;
   };
   const film = async (name: string) => {
-    const recording = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${WIDTH}x${HEIGHT}`, '-r', '30', '-i', '-', '-c:v', 'libx264', '-crf', '18', '-preset', 'slow', '-pix_fmt', 'yuv420p', outputPath(`waterline/${name}-${TAG}.mp4`)]);
+    const recording = spawn('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgba',
+      '-s',
+      `${WIDTH}x${HEIGHT}`,
+      '-r',
+      '30',
+      '-i',
+      '-',
+      '-c:v',
+      'libx264',
+      '-crf',
+      '18',
+      '-preset',
+      'slow',
+      '-pix_fmt',
+      'yuv420p',
+      outputPath(`waterline/${name}-${TAG}.mp4`),
+    ]);
     for (let n = 0; n < 240; n++) {
       pin(surface() + BOB * Math.sin((n / 30) * ((Math.PI * 2) / 3)));
       await shot.run(1, 1 / 30);

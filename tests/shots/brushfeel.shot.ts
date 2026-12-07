@@ -53,7 +53,10 @@ it('times how brushes respond', async () => {
   writeFileSync(new URL('../../../sessions/brushes-feel/feel.txt', import.meta.url), `${patches.length} dry patches\n`, { flag: 'a' });
   const solidIn = (min: readonly number[], size: number) => {
     let count = 0;
-    for (let y = min[1]!; y < min[1]! + size; y++) for (let z = min[2]!; z < min[2]! + size; z++) for (let x = min[0]!; x < min[0]! + size; x++) if (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? -Infinity)) count++;
+    for (let y = min[1]!; y < min[1]! + size; y++)
+      for (let z = min[2]!; z < min[2]! + size; z++)
+        for (let x = min[0]!; x < min[0]! + size; x++)
+          if (blocks.holds(x, z) ? blocks.solid(x, y, z) : y < (blocks.top(x, z) ?? -Infinity)) count++;
     return count;
   };
   const cases: [brush: string, inverse: boolean, radius: number][] = [

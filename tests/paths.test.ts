@@ -15,7 +15,9 @@ const golden: Record<string, number[]> = !recording && existsSync(FIXTURE) ? JSO
 
 describe('golden traces', () => {
   it.skipIf(!recording)('records', () => {
-    const traces = Object.fromEntries(Object.entries(SCRIPTS).map(([name, script]) => [name, trace(script).map((v) => Math.round(v * 1e6) / 1e6)]));
+    const traces = Object.fromEntries(
+      Object.entries(SCRIPTS).map(([name, script]) => [name, trace(script).map((v) => Math.round(v * 1e6) / 1e6)]),
+    );
     writeFileSync(FIXTURE, `${JSON.stringify(traces)}\n`);
   });
 

@@ -82,9 +82,23 @@ it('finds no speckles up close', async () => {
     { name: 'wall', hour: NOON, pitch: -0.1, before: (scene, x, y, z) => wallAhead(scene, x, y, z, 2) },
     { name: 'pit', hour: NOON, pitch: -0.9, before: (scene, x, y, z) => pitAhead(scene, x, y, z, 1) },
     { name: 'walk-grass', hour: GOLDEN, pitch: -0.5, keys: ['KeyW'], turn: [6, 0] },
-    { name: 'strafe-wall', hour: NOON, pitch: -0.2, before: (scene, x, y, z) => wallAhead(scene, x, y, z, 2), keys: ['KeyD'], turn: [-4, 1] },
+    {
+      name: 'strafe-wall',
+      hour: NOON,
+      pitch: -0.2,
+      before: (scene, x, y, z) => wallAhead(scene, x, y, z, 2),
+      keys: ['KeyD'],
+      turn: [-4, 1],
+    },
     { name: 'turn-down', hour: NOON, pitch: -1.1, before: (scene, x, y, z) => pitAhead(scene, x, y, z, 1), turn: [18, 0] },
-    { name: 'walk-pit', hour: GOLDEN, pitch: -0.7, before: (scene, x, y, z) => pitAhead(scene, x, y, z, 3), keys: ['KeyW', 'KeyA'], turn: [3, -1] },
+    {
+      name: 'walk-pit',
+      hour: GOLDEN,
+      pitch: -0.7,
+      before: (scene, x, y, z) => pitAhead(scene, x, y, z, 3),
+      keys: ['KeyW', 'KeyA'],
+      turn: [3, -1],
+    },
   ];
   /** The views that look down far enough that no sky belongs in the picture. */
   const downward = (pitch: number) => pitch < -0.79;

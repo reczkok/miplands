@@ -1,35 +1,18 @@
-/**
- * Harbour light, the cover over the world while it loads: blocks build a lighthouse on a floating
- * island in a sunset sky, a landing for each compile that settles, and at Ready the lantern's beam
- * sweeps the cover off the world's first frame underneath. The sky, the tide, the clouds and the
- * island's bob are the browser's own stepped animations; the blocks are painted on a frame only
- * while one lifts or lands, and nothing is painted once the beam has swept.
- *
- * The tower rises in build order, whichever compile settles, as `progress` measures it: the share
- * of its outline standing is the share of the jobs settled, and the next few jobs compiling hold
- * their groups in the air over it.
- * The crown belongs to no job. It lifts over its seat once the load has started every
- * job its first frames need, and lands once they have all compiled: it hangs while the last jobs
- * compile, whatever order they come in and however many there are.
- */
 import { BODY, CELL, CROWN, type Cell } from './harbour-model.ts';
 import { progress } from './harbour-progress.ts';
 import './harbour.css';
 
-/** The picture's size in its own texels. */
 const W = 136;
 const H = 176;
-/** The highest row anything reaches, the crown lifted and bobbing, which the picture is fitted from. */
+// Topmost row reached by the bobbing crown
 const TOP = 10;
-/** The lantern, which the beam turns round. */
 const LANTERN = [68, 55] as const;
-/** The beam's sweep, in milliseconds. */
+
 const SWEEP = 320;
-/** How long a lifted group rises, and a landed one drops, bounces and throws dust. */
 const LIFTING = 38;
 const LANDING = 154;
 
-/** How much of the tower's outline each group shows: the texels it covers that no group before it did. */
+// Weight each group by newly covered silhouette pixels
 const covered = new Set<number>();
 const OUTLINE = BODY.map((cells) => {
   const before = covered.size;
@@ -37,7 +20,6 @@ const OUTLINE = BODY.map((cells) => {
   return covered.size - before;
 });
 
-/** A group of cells in the air from `born`, landed at `end`. */
 interface Group {
   cells: readonly Cell[];
   crown: boolean;
@@ -46,27 +28,16 @@ interface Group {
 }
 
 export interface Harbour {
-  /** A compile was asked for: `job` is its own identity until it settles. */
   ask(job: object): void;
-  /** A compile was granted its turn. */
   start(job: object): void;
-  /** A compile ended, made or failed. */
   settle(job: object): void;
-  /** The load has started every compile its first frames need. */
+  // All startup compiles have been requested. Some may still be running
   asked(): void;
-  /** Every compile the first frames need has ended. */
   compiled(): void;
-  /** The world's first frame is under the cover: the rest lands and the beam sweeps the cover off. */
   ready(): void;
-  /** Takes the cover away at once, as a stop does. */
   destroy(): void;
 }
 
-/**
- * Mounts the cover on `host`, its art from `assets`, a URL ending in a slash; `texel` is the HUD's
- * texel in CSS pixels, which the label is drawn at, and `expected` how many compiles the last load
- * asked for, which the tower is measured against until as many have been asked.
- */
 export function createHarbour(host: HTMLElement, assets: string, texel: () => number, expected?: number): Harbour {
   const node = <K extends keyof HTMLElementTagNameMap>(tag: K, name: string, parent: HTMLElement) => {
     const element = document.createElement(tag);
@@ -85,6 +56,7 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
   host.classList.add('harbour-cover');
   host.setAttribute('role', 'status');
   host.ariaLabel = 'Loading world';
+
   const sun = node('div', 'sun', host);
   const west = art(host, 'cloud harbour-west', 'cloud-west');
   const east = art(host, 'cloud harbour-east', 'cloud-east');
@@ -93,6 +65,7 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
   art(rig, 'layer', 'shelf');
   const shade = art(rig, 'layer', 'shade');
   const tide = art(node('div', 'window', rig), 'tide', 'tide');
+
   const canvas = (name: string) => {
     const element = node('canvas', name, rig);
     [element.width, element.height] = [W, H];
@@ -104,10 +77,12 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
   const flight = canvas('flight harbour-layer');
   const crowned = canvas('crown harbour-layer');
   const spark = art(rig, 'spark', 'lit');
+
   const caption = node('div', 'caption', host);
   art(caption, 'text', 'label');
   const edge = node('div', 'edge', host);
   const own = new Set<Element>(host.children);
+
   const atlas = new Image();
   atlas.src = `${assets}blocks.png`;
   images.push(atlas);
@@ -120,17 +95,17 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
   let dead = false;
   let readyAt: number | undefined;
   let frame = 0;
+
   let scale = 1;
   let [left, top, width, height] = [0, 0, 0, 0];
 
-  // The jobs, and the tower they raise
   const jobs = progress(OUTLINE, expected);
   let all = false;
   let done = false;
   const groups: Group[] = [];
   let crown: Group | undefined;
 
-  /** Brings the groups up to the jobs: those settled land, those at the front lift, and the crown follows the last jobs. */
+  // Land groups in model order regardless of which compile finishes first. Reserve the crown for completion
   const sync = (t: number) => {
     const { landed, lifted } = jobs.reach();
     for (let n = groups.length; n < lifted; n++) groups.push({ cells: BODY[n]!, crown: false, born: t });
@@ -144,26 +119,48 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
     queue();
   };
 
-  // The ambient loops, stepped as the art is
   const loops: Animation[] = [];
   const bobs: { animation: Animation; ys: readonly number[] }[] = [];
-  const steps = (values: readonly string[], key: string): Keyframe[] => values.map((value, n) => ({ [key]: value, offset: n / (values.length - 1), easing: 'steps(1, end)' }));
+  const steps = (values: readonly string[], key: string): Keyframe[] =>
+    values.map((value, n) => ({ [key]: value, offset: n / (values.length - 1), easing: 'steps(1, end)' }));
   const loop = (element: Element, key: string, values: readonly string[], duration: number) => {
     const animation = element.animate(steps(values, key), { duration, iterations: Infinity, fill: 'both' });
     loops.push(animation);
     return animation;
   };
   const shift = (x: number, y: number) => `translate(${x}px, ${y}px)`;
-  const bob = (element: Element, ys: readonly number[], duration: number) => bobs.push({ animation: loop(element, 'transform', ys.map((y) => shift(0, y)), duration), ys });
+  const bob = (element: Element, ys: readonly number[], duration: number) =>
+    bobs.push({
+      animation: loop(
+        element,
+        'transform',
+        ys.map((y) => shift(0, y)),
+        duration,
+      ),
+      ys,
+    });
   bob(rig, [0, -1, -1, 0, 1, 1, 0], 2480);
   bob(crowned.canvas, [0, -1, -1, -2, -2, -1, -1, 0, 0], 1120);
   bob(flight.canvas, [0, 0, -1, -1, 0], 860);
-  loop(tide, 'transform', [0, 1, 2, 3, 0].map((n) => `translateX(${-n * 25}%)`), 1180);
+  loop(
+    tide,
+    'transform',
+    [0, 1, 2, 3, 0].map((n) => `translateX(${-n * 25}%)`),
+    1180,
+  );
   loop(sun, 'opacity', ['.15', '.21', '.29', '.37', '.43', '.37', '.29', '.21', '.15'], 5100);
-  for (const [cloud, way, duration] of [[west, 1, 10800], [east, -1, 14400]] as const) {
-    loop(cloud, 'transform', [0, 2, 4, 6, 8, 10, 8, 6, 4, 2, 0].map((x) => shift(way * x, 0)), duration);
+  for (const [cloud, way, duration] of [
+    [west, 1, 10800],
+    [east, -1, 14400],
+  ] as const) {
+    loop(
+      cloud,
+      'transform',
+      [0, 2, 4, 6, 8, 10, 8, 6, 4, 2, 0].map((x) => shift(way * x, 0)),
+      duration,
+    );
   }
-  /** Puts the loops at `ms` and plays them, or holds them, as reduced motion does at their start. */
+
   const ambient = (ms: number, play: boolean) => {
     for (const animation of loops) {
       animation.pause();
@@ -172,22 +169,40 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
     }
   };
 
-  // The beam: the cover clipped to the part of a turn the beam has not yet passed, and the beam's edge
   const sweeps: Animation[] = [];
   const point = (angle: number) => {
     const [ox, oy] = [left + LANTERN[0] * scale, top + LANTERN[1] * scale];
     const [dx, dy] = [Math.cos(angle), Math.sin(angle)];
-    const along = Math.min(dx > 1e-6 ? (width - ox) / dx : dx < -1e-6 ? -ox / dx : Infinity, dy > 1e-6 ? (height - oy) / dy : dy < -1e-6 ? -oy / dy : Infinity);
+    const along = Math.min(
+      dx > 1e-6 ? (width - ox) / dx : dx < -1e-6 ? -ox / dx : Infinity,
+      dy > 1e-6 ? (height - oy) / dy : dy < -1e-6 ? -oy / dy : Infinity,
+    );
     return [ox + dx * along, oy + dy * along] as const;
   };
   const wedge = (from: number, to: number) => {
     const origin = [left + LANTERN[0] * scale, top + LANTERN[1] * scale] as const;
-    const corners = ([[width, height], [0, height], [0, 0], [width, 0]] as const).map((corner) => {
+    const corners = (
+      [
+        [width, height],
+        [0, height],
+        [0, 0],
+        [width, 0],
+      ] as const
+    ).map((corner) => {
       let angle = (Math.atan2(corner[1] - origin[1], corner[0] - origin[0]) + Math.PI * 2) % (Math.PI * 2);
       while (angle < from) angle += Math.PI * 2;
       return { corner, angle };
     });
-    const points = [origin, point(from), ...corners.sort((a, b) => a.angle - b.angle).filter(({ angle }) => angle > from && angle < to).map(({ corner }) => corner), point(to), origin];
+    const points = [
+      origin,
+      point(from),
+      ...corners
+        .sort((a, b) => a.angle - b.angle)
+        .filter(({ angle }) => angle > from && angle < to)
+        .map(({ corner }) => corner),
+      point(to),
+      origin,
+    ];
     return `polygon(${points.map(([x, y]) => `${Math.round(x)}px ${Math.round(y)}px`).join(',')})`;
   };
   const sweep = (at: number, play: boolean) => {
@@ -202,7 +217,10 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
       masks.push(wedge(from, turn));
       rays.push(wedge(from, Math.min(turn, from + 0.042 * Math.PI)));
     }
-    for (const [element, list] of [[host, masks], [edge, rays]] as const) {
+    for (const [element, list] of [
+      [host, masks],
+      [edge, rays],
+    ] as const) {
       const animation = element.animate(steps(list, 'clipPath'), { duration: SWEEP, fill: 'both' });
       animation.pause();
       animation.currentTime = at;
@@ -212,11 +230,6 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
     sweeps[0]!.onfinish = () => destroy();
   };
 
-  /**
-   * Fits the picture: whole device pixels a texel, as large as the screen holds from the crown's
-   * height to the island's foot, and the label under it, clear of what else stands on the cover,
-   * such as a note along its top and a badge at its foot.
-   */
   const layout = () => {
     width = host.clientWidth;
     height = host.clientHeight;
@@ -228,6 +241,7 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
       if (from + to < height) above = Math.max(above, to);
       else below = Math.max(below, height - from);
     }
+
     const dpr = devicePixelRatio;
     const t = texel();
     const label = 11 * t;
@@ -240,7 +254,13 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
     top = snap(above + (height - above - below - (H - TOP) * scale - label - 3 * t) / 2 - TOP * scale);
     Object.assign(box.style, { left: `${left}px`, top: `${top}px`, width: `${W * scale}px`, height: `${H * scale}px` });
     Object.assign(spark.style, { left: `${60 * scale}px`, top: `${50 * scale}px`, width: `${17 * scale}px`, height: `${11 * scale}px` });
-    for (const { animation, ys } of bobs) (animation.effect as KeyframeEffect).setKeyframes(steps(ys.map((y) => shift(0, y * scale)), 'transform'));
+    for (const { animation, ys } of bobs)
+      (animation.effect as KeyframeEffect).setKeyframes(
+        steps(
+          ys.map((y) => shift(0, y * scale)),
+          'transform',
+        ),
+      );
     caption.style.top = `${top + H * scale + 3 * t}px`;
     caption.style.height = `${label}px`;
     const cloud = Math.max(1, Math.round(scale * dpr * 0.75)) / dpr;
@@ -252,7 +272,6 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
   const block = (context: CanvasRenderingContext2D, cell: Cell, dy: number, squash = 0) =>
     context.drawImage(atlas, cell[3] * 16, 0, CELL.w, CELL.h, cell[0], cell[1] + dy + squash, CELL.w, CELL.h - squash);
 
-  /** Paints the blocks at `t`: those landed on the ground with their bounce and dust, those in the air lifted over their seats with shadows on what stands under them. */
   const paint = (t: number) => {
     if (!painted || dead) return;
     for (const context of [ground, flight, crowned]) context.clearRect(0, 0, W, H);
@@ -272,7 +291,11 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
       }
       if (!reduce && age >= 20 && age < 118) dust.push(group);
     }
-    const shadows = new Map<string, { cell: Cell; depth: number; dy: number; squash: number; gap: number; far: boolean; distance: number }>();
+
+    const shadows = new Map<
+      string,
+      { cell: Cell; depth: number; dy: number; squash: number; gap: number; far: boolean; distance: number }
+    >();
     for (const group of all) {
       if (group.end !== undefined) continue;
       const lift = reduce ? 1 : Math.min(1, 0.35 + Math.max(0, t - group.born) / 32);
@@ -285,9 +308,11 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
         const gap = cell[5] - support;
         const distance = up + (gap - 1) * CELL.rise;
         const key = `${cell[4]}/${support}`;
-        if ((shadows.get(key)?.distance ?? Infinity) > distance) shadows.set(key, { cell, depth: cell[2] - 86 * gap + 1, dy: 0, squash: 0, gap, far: distance > 14, distance });
+        if ((shadows.get(key)?.distance ?? Infinity) > distance)
+          shadows.set(key, { cell, depth: cell[2] - 86 * gap + 1, dy: 0, squash: 0, gap, far: distance > 14, distance });
       }
     }
+
     standing.push(...shadows.values());
     standing.sort((a, b) => a.depth - b.depth);
     for (const item of standing) {
@@ -312,7 +337,6 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
     shade.style.opacity = String(Math.min(1, groups.filter((group) => group.end !== undefined).length / 100));
   };
 
-  /** Paints the next frame, and the frames after it while a group lifts or lands. */
   const queue = () => {
     if (frame || dead || !painted || readyAt !== undefined) return;
     frame = requestAnimationFrame(() => {
@@ -329,15 +353,17 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
     ambient(now(), readyAt === undefined);
     queue();
   };
+
   const sized = new ResizeObserver(layout);
   sized.observe(host);
-  // What comes to stand on the cover later is fitted round too, and again as it changes size
+  // Recovery messages and credits can change the space available after mount
   const added = new MutationObserver(() => {
     for (const child of host.children) if (!own.has(child)) sized.observe(child);
     layout();
   });
   added.observe(host, { childList: true });
   for (const child of host.children) if (!own.has(child)) sized.observe(child);
+
   layout();
   ambient(0, true);
   motion.addEventListener('change', onMotion);
@@ -372,7 +398,6 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
       changed();
     },
     settle(job) {
-      // A compile that failed has ended too: one that stops the load takes the cover away with it
       jobs.settle(job);
       changed();
     },
@@ -390,7 +415,6 @@ export function createHarbour(host: HTMLElement, assets: string, texel: () => nu
       if (dead || readyAt !== undefined) return;
       const t = now();
       readyAt = t;
-      // What has not landed stands in its seat now, the crown with it, as the beam begins
       const seated = t - LANDING;
       for (let n = groups.length; n < BODY.length; n++) groups.push({ cells: BODY[n]!, crown: false, born: seated });
       for (const group of groups) group.end ??= seated;

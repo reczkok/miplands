@@ -66,7 +66,14 @@ it('carves a lake shore', async () => {
   stand();
   await shot.run(60);
   await save('before');
-  const tick: Tick = { brush: 'sphere', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
+  const tick: Tick = {
+    brush: 'sphere',
+    target: { x, y, z, nx: 0, ny: 1, nz: 0 },
+    radius: RADIUS,
+    strength: 0.5,
+    inverse: true,
+    kind: Kind.soil,
+  };
   scene.brushes.apply(tick);
   scene.brushes.lift();
   pinned = false;
@@ -82,8 +89,15 @@ it('carves a lake shore', async () => {
     seconds += DT;
     await save(`t${String(time).padStart(2, '0')}`);
     const churns = scene.fluid.churning();
-    lines.push(`t ${time}: eye ${player.position.map((v) => v.toFixed(1)).join(',')}, ground under ${blocks.ground(Math.floor(player.position[0]!), Math.floor(player.position[2]!))}`);
-    lines.push(`t ${time}: churning ${churns.length}, top ${churns.slice(0, 6).map((c) => `${c.x - x - 0.5},${c.z - z - 0.5}:${c.churn.toFixed(1)}`).join(' ')}`);
+    lines.push(
+      `t ${time}: eye ${player.position.map((v) => v.toFixed(1)).join(',')}, ground under ${blocks.ground(Math.floor(player.position[0]!), Math.floor(player.position[2]!))}`,
+    );
+    lines.push(
+      `t ${time}: churning ${churns.length}, top ${churns
+        .slice(0, 6)
+        .map((c) => `${c.x - x - 0.5},${c.z - z - 0.5}:${c.churn.toFixed(1)}`)
+        .join(' ')}`,
+    );
     const row: string[] = [];
     for (let dz = -48; dz <= 48; dz += 8) {
       const cells: string[] = [];

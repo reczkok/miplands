@@ -61,7 +61,7 @@ export function remapOver<Before, After>(source: IntervalSource<Before>, target:
       }
       const gap = target.read(after, k);
       const filled = gap.z + carry;
-      carry = std.select(std.max(filled - (gap.y - gap.x), 0), d.f32(0), j === count);
+      carry = std.select(std.max(filled - (gap.y - gap.x), 0), 0, j === count);
       target.setDepth(after, k, filled - carry);
     }
   };

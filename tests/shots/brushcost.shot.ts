@@ -31,7 +31,14 @@ it('times brush ticks and ghosts', async () => {
   for (const radius of [5, 16, 48]) {
     for (const brush of ['sphere', 'raise', 'smooth']) {
       for (const inverse of [false, true]) {
-        const tick: Tick = { brush, target: { x, y: ground - 1, z, nx: 0, ny: 1, nz: 0 }, radius, strength: 0.5, inverse, kind: Kind.stone };
+        const tick: Tick = {
+          brush,
+          target: { x, y: ground - 1, z, nx: 0, ny: 1, nz: 0 },
+          radius,
+          strength: 0.5,
+          inverse,
+          kind: Kind.stone,
+        };
         let whole = 0;
         const steps: number[] = [];
         for (let n = 0; n < 3; n++) {
@@ -78,7 +85,9 @@ it('times brush ticks and ghosts', async () => {
         }
       }
       if (round === 0) continue;
-      rows.push(`ghost ${brush} r${radius}: laying ${spread(shows)} over ${shows.length} frames, idle ${spread(idle)}, ${brushes.ghostFaces} faces`);
+      rows.push(
+        `ghost ${brush} r${radius}: laying ${spread(shows)} over ${shows.length} frames, idle ${spread(idle)}, ${brushes.ghostFaces} faces`,
+      );
     }
   }
   console.log(rows.join('\n'));

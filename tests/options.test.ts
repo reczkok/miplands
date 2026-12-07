@@ -93,7 +93,12 @@ async function mountViewOption(loadedView: 1 | 1.5 | 2, maxView: 1 | 1.5 | 2) {
   vi.stubGlobal('location', { hostname: 'example.com', search: '', href: 'https://example.com/' });
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() });
   vi.stubGlobal('document', { createElement: () => new FakeElement() });
-  vi.doMock('../src/app/cubes.ts', () => ({ draw: vi.fn(), lightOf: () => ({ top: [1, 1, 1], left: [1, 1, 1], right: [1, 1, 1] }), TALL: 16, WIDE: 16 }));
+  vi.doMock('../src/app/cubes.ts', () => ({
+    draw: vi.fn(),
+    lightOf: () => ({ top: [1, 1, 1], left: [1, 1, 1], right: [1, 1, 1] }),
+    TALL: 16,
+    WIDE: 16,
+  }));
   vi.doMock('../src/app/icons.ts', () => ({ paint: vi.fn() }));
 
   const optionsOf = await import('../src/app/options.ts');
@@ -115,9 +120,7 @@ async function mountViewOption(loadedView: 1 | 1.5 | 2, maxView: 1 | 1.5 | 2) {
 
   // Locate the View distance line and click Far (index 1)
   const viewGroup = page.querySelector('[aria-label="View distance"]')!;
-  const viewLine = page.children
-    .flatMap((rows) => rows.children)
-    .find((line) => line.children.includes(viewGroup))!;
+  const viewLine = page.children.flatMap((rows) => rows.children).find((line) => line.children.includes(viewGroup))!;
   const farSlot = viewGroup.children[1]!;
   viewLine.dispatchEvent(new Event('pointerenter'));
   farSlot.dispatchEvent(new Event('click'));
@@ -155,7 +158,12 @@ it('gives honest Water messages when capped above loaded and when solver steps u
     vi.stubGlobal('location', { hostname: 'example.com', search: '', href: 'https://example.com/' });
     vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() });
     vi.stubGlobal('document', { createElement: () => new FakeElement() });
-    vi.doMock('../src/app/cubes.ts', () => ({ draw: vi.fn(), lightOf: () => ({ top: [1, 1, 1], left: [1, 1, 1], right: [1, 1, 1] }), TALL: 16, WIDE: 16 }));
+    vi.doMock('../src/app/cubes.ts', () => ({
+      draw: vi.fn(),
+      lightOf: () => ({ top: [1, 1, 1], left: [1, 1, 1], right: [1, 1, 1] }),
+      TALL: 16,
+      WIDE: 16,
+    }));
     vi.doMock('../src/app/icons.ts', () => ({ paint: vi.fn() }));
 
     const optionsOf = await import('../src/app/options.ts');
@@ -176,9 +184,7 @@ it('gives honest Water messages when capped above loaded and when solver steps u
     );
 
     const waterGroup = page.querySelector('[aria-label="Water"]')!;
-    const waterLine = page.children
-      .flatMap((rows) => rows.children)
-      .find((line) => line.children.includes(waterGroup))!;
+    const waterLine = page.children.flatMap((rows) => rows.children).find((line) => line.children.includes(waterGroup))!;
     waterLine.dispatchEvent(new Event('pointerenter'));
     waterGroup.children[pickIdx]!.dispatchEvent(new Event('click'));
     const tell = page.querySelector('.tell')!.innerHTML;

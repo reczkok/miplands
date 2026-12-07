@@ -36,8 +36,7 @@ function busiest(pixels: Uint8Array) {
   for (let row = 0; row + tall <= rows; row++) {
     for (let column = 0; column + wide <= columns; column++) {
       const corner = (r: number, c: number) => busy[r * (columns + 1) + c]!;
-      const total =
-        corner(row + tall, column + wide) - corner(row, column + wide) - corner(row + tall, column) + corner(row, column);
+      const total = corner(row + tall, column + wide) - corner(row, column + wide) - corner(row + tall, column) + corner(row, column);
       if (total > best[2]!) best = [column * step, row * step, total];
     }
   }
@@ -72,14 +71,15 @@ function shrink(pixels: Uint8Array) {
 
 function selectedViews() {
   const spots = process.env.SPOTS;
-  if (spots) return spots.split(';').map((spot): GalleryView => {
-    const values = spot.split(',').map(Number);
-    if (values.length < 2 || values.length > 6 || !values.every(Number.isFinite)) {
-      throw new Error(`Expected x,z[,yaw,pitch,lift,hour] in SPOTS, got "${spot}"`);
-    }
-    const [x, z, yaw, pitch, lift, hour] = values;
-    return { name: `spot-${x}-${z}`, hour: hour ?? GOLDEN, at: [x!, z!], yaw, pitch, lift };
-  });
+  if (spots)
+    return spots.split(';').map((spot): GalleryView => {
+      const values = spot.split(',').map(Number);
+      if (values.length < 2 || values.length > 6 || !values.every(Number.isFinite)) {
+        throw new Error(`Expected x,z[,yaw,pitch,lift,hour] in SPOTS, got "${spot}"`);
+      }
+      const [x, z, yaw, pitch, lift, hour] = values;
+      return { name: `spot-${x}-${z}`, hour: hour ?? GOLDEN, at: [x!, z!], yaw, pitch, lift };
+    });
   const only = process.env.ONLY;
   if (!only) return DEFAULT_GALLERY;
   return only.split(',').map((name) => {

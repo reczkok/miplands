@@ -54,11 +54,23 @@ it('shows a lake draining', async () => {
   await settle(far, 60);
   await shot.shoot(`${dir}/far-before`);
   await settle(near, 240);
-  for (let n = 0; n < 600 && !(blocks.ready && blocks.holds(hx - RADIUS - 4, hz - RADIUS - 4) && blocks.holds(hx + RADIUS + 4, hz + RADIUS + 4)); n++) await settle(near, 1);
+  for (
+    let n = 0;
+    n < 600 && !(blocks.ready && blocks.holds(hx - RADIUS - 4, hz - RADIUS - 4) && blocks.holds(hx + RADIUS + 4, hz + RADIUS + 4));
+    n++
+  )
+    await settle(near, 1);
   for (let n = 0; n < 600 && fluid.pooled.awake > 0; n++) await settle(near, 1);
   await settle(near, 60);
   await shot.shoot(`${dir}/near-before`);
-  const tick: Tick = { brush: 'sphere', target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
+  const tick: Tick = {
+    brush: 'sphere',
+    target: { x: hx, y: hy, z: hz, nx: 0, ny: 1, nz: 0 },
+    radius: RADIUS,
+    strength: 0.5,
+    inverse: true,
+    kind: Kind.soil,
+  };
   scene.brushes.apply(tick);
   scene.brushes.lift();
   for (let frame = 0; frame <= AFTER * 2; frame++) {
@@ -67,12 +79,29 @@ it('shows a lake draining', async () => {
     if ([0, 10, 30, 60, 120].includes(frame / 2)) await shot.shoot(`${dir}/near-${frame / 2}s`);
     await settle(near, 30);
   }
-  for (let n = 0; n < 600 && SETTLED && fluid.pooled.awake > 0; n++) await settle(near, 30);
-  if (SETTLED) await shot.shoot(`${dir}/near-settled`);
+  if (SETTLED) {
+    for (let n = 0; n < 600 && fluid.pooled.awake > 0; n++) await settle(near, 30);
+    await shot.shoot(`${dir}/near-settled`);
+  }
   await settle(far, 300);
   await shot.shoot(`${dir}/far-after`);
   shot.destroy();
   if (AFTER === 0) return;
   const frames = outputPath(`${dir}/frames`);
-  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-framerate', '12', '-i', `${frames}/%04d.png`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22', outputPath(`${dir}/drain.mp4`)]);
+  execFileSync('ffmpeg', [
+    '-y',
+    '-loglevel',
+    'error',
+    '-framerate',
+    '12',
+    '-i',
+    `${frames}/%04d.png`,
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-crf',
+    '22',
+    outputPath(`${dir}/drain.mp4`),
+  ]);
 }, 1_800_000);

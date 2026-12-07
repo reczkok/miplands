@@ -79,7 +79,12 @@ it('shoots the falls style bench', async () => {
     seeded: true,
     // FAST=1 saves the GPU at each saved picture's frames and, next time, runs only those on the GPU
     ...(TIME === 0 && process.env.DUMP !== '1'
-      ? { checkpoint: { name: `falls-style ${ONLY ?? 'all'} ${WHEN ?? 'all'} ${WIDTH}x${HEIGHT}${process.env.NOFALLS === '1' ? ' nofalls' : ''}`, source: import.meta.url } }
+      ? {
+          checkpoint: {
+            name: `falls-style ${ONLY ?? 'all'} ${WHEN ?? 'all'} ${WIDTH}x${HEIGHT}${process.env.NOFALLS === '1' ? ' nofalls' : ''}`,
+            source: import.meta.url,
+          },
+        }
       : {}),
   });
   try {
@@ -119,7 +124,17 @@ it('shoots the falls style bench', async () => {
         if (cell.owner.x !== cx || cell.owner.y !== cz) return void lines.push(`${dx} ${dz} outside the window`);
         const sent = Math.max(cell.kept.x, cell.kept.y, cell.kept.z, cell.kept.w);
         const slot = (((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME);
-        lines.push([dx, dz, blocks.ground(cx, cz) - bench.floor, cell.water.toFixed(3), sent.toFixed(3), spent[slot]!.toFixed(2), foam[slot]!.toFixed(2)].join(' '));
+        lines.push(
+          [
+            dx,
+            dz,
+            blocks.ground(cx, cz) - bench.floor,
+            cell.water.toFixed(3),
+            sent.toFixed(3),
+            spent[slot]!.toFixed(2),
+            foam[slot]!.toFixed(2),
+          ].join(' '),
+        );
       };
       line(column);
       writeFileSync(`${OUT}${name}.txt`, lines.join('\n'));
@@ -141,7 +156,9 @@ it('shoots the falls style bench', async () => {
         rounds.push(await shot.busy(TIME));
       }
       const label = process.env.NOFALLS === '1' ? 'no falls' : 'falls';
-      timings.push(`${label} ${pose} day: ${rounds.map((ms) => ms.toFixed(2)).join(' ')} ms a frame, ${WIDTH}×${HEIGHT}, ${scene.stats().falls.listed} falls listed`);
+      timings.push(
+        `${label} ${pose} day: ${rounds.map((ms) => ms.toFixed(2)).join(' ')} ms a frame, ${WIDTH}×${HEIGHT}, ${scene.stats().falls.listed} falls listed`,
+      );
       writeFileSync(`${OUT}timing${process.env.NOFALLS === '1' ? '-nofalls' : ''}.txt`, `${timings.join('\n')}\n`);
     };
     if (TIME > 0) await time('A');
@@ -174,7 +191,15 @@ it('shoots the falls style bench', async () => {
     if (left === 0) return;
     // Each later piece goes in once the poses before are shot, and its water finds its way down by day
     for (const [n, poses] of LATE.entries()) {
-      if (ONLY && !ONLY.some((pose) => LATE.slice(n).flat().includes(pose as never))) return;
+      if (
+        ONLY &&
+        !ONLY.some((pose) =>
+          LATE.slice(n)
+            .flat()
+            .includes(pose as never),
+        )
+      )
+        return;
       [bench.diagonal, bench.intense, bench.river, bench.sunken, bench.terraces][n]!();
       scene.day.hour = HOURS.day;
       for (let k = 0; k < 50; k++) {

@@ -61,10 +61,14 @@ function taaTimer() {
     next: () => frames.push([]),
     reset: () => (frames = [[]]),
     async medianMs(skip: number) {
-      for (let n = 0; n < 200 && all.some((pass) => pass.timestamps === 'written' && pass.end === undefined); n++) await new Promise((done) => setTimeout(done, 10));
+      for (let n = 0; n < 200 && all.some((pass) => pass.timestamps === 'written' && pass.end === undefined); n++)
+        await new Promise((done) => setTimeout(done, 10));
       const times = frames.slice(skip, -1).map((frame) =>
-        frame.map((at) => all[at]!).filter((pass) => pass.pipelines.includes('taa') && pass.start !== undefined && pass.end !== undefined)
-          .reduce((sum, pass) => sum + Number(pass.end! - pass.start!) / 1e6, 0));
+        frame
+          .map((at) => all[at]!)
+          .filter((pass) => pass.pipelines.includes('taa') && pass.start !== undefined && pass.end !== undefined)
+          .reduce((sum, pass) => sum + Number(pass.end! - pass.start!) / 1e6, 0),
+      );
       return times.sort((a, b) => a - b)[Math.floor(times.length / 2)]!;
     },
   };
@@ -78,7 +82,10 @@ it('shoots the smear in flight', async () => {
   for (const [move, [speed, turn]] of Object.entries(MOVES)) {
     if (only && !only.includes(move)) continue;
     // A stage of its own, so a move's frames are the same whichever others run
-    const shot = await stage(WIDTH, HEIGHT, { smooth: !process.env.NOTAA, ...(reference ? { upscale: 1, world: 1 } : { upscale: UPSCALE }) });
+    const shot = await stage(WIDTH, HEIGHT, {
+      smooth: !process.env.NOTAA,
+      ...(reference ? { upscale: 1, world: 1 } : { upscale: UPSCALE }),
+    });
     const { scene } = shot;
     await place(shot, HILLS);
     scene.freezeHour();
@@ -94,7 +101,8 @@ it('shoots the smear in flight', async () => {
       const [dx, , dz] = facing(yaw + (turn * t) / 2, 0);
       const [x, z] = [start[0]! + dx * speed * t, start[2]! + dz * speed * t];
       let ground = 0;
-      for (let k = 0; k <= 4; k++) ground = Math.max(ground, scene.terrain.heightAt(x + (dx * speed * k) / 4, z + (dz * speed * k) / 4) ?? 0);
+      for (let k = 0; k <= 4; k++)
+        ground = Math.max(ground, scene.terrain.heightAt(x + (dx * speed * k) / 4, z + (dz * speed * k) / 4) ?? 0);
       height += (Math.max(start[1]!, ground + LIFT) - height) * 0.2;
       scene.player.position.splice(0, 3, x, height, z);
       scene.player.velocity.fill(0);
@@ -107,7 +115,11 @@ it('shoots the smear in flight', async () => {
       if (n % EVERY === EVERY - 1) savePng(`${OUT}/${LABEL}/${move}-${n + 1}`, WIDTH, HEIGHT, await shot.pixels());
     }
     if (scales.length) notes.push(`${LABEL} ${move} widths ${scales.join(' ')}`);
-    if (timer) appendFileSync(outputPath(`${OUT}/cost.txt`), `${LABEL} ${move} ${WIDTH}x${HEIGHT} world ${scene.screen.regions.hdr.width}: taa ${(await timer.medianMs(30)).toFixed(3)} ms\n`);
+    if (timer)
+      appendFileSync(
+        outputPath(`${OUT}/cost.txt`),
+        `${LABEL} ${move} ${WIDTH}x${HEIGHT} world ${scene.screen.regions.hdr.width}: taa ${(await timer.medianMs(30)).toFixed(3)} ms\n`,
+      );
     shot.destroy();
   }
   if (notes.length) appendFileSync(outputPath(`${OUT}/swing.txt`), `${notes.join('\n')}\n`);

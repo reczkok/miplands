@@ -1,7 +1,6 @@
-/** Whether a cell is filled. */
 export type Occupied = (x: number, y: number, z: number) => boolean;
 
-/** A filled cell a ray met, and the side of it facing where the ray came from. */
+/** Hit cell and the normal facing the ray origin */
 export interface Target {
   x: number;
   y: number;
@@ -12,10 +11,8 @@ export interface Target {
 }
 
 /**
- * An upright box over the point between its feet, half-open:
- * `[x - radius, x + radius) × [y, y + height) × [z - radius, z + radius)`. It holds the cells from
- * the floor of its least side up to, not including, the ceiling of its greatest, so a box at a face
- * does not hold the cell past it. `cell` receives the cell a sweep down stops on.
+ * Position lies between the feet. Bounds are half-open on all axes, so touching a face
+ * leaves the cell beyond it clear. A downward sweep stores the floor cell in cell
  */
 export interface Body {
   position: number[];
@@ -24,7 +21,7 @@ export interface Body {
   cell: number[];
 }
 
-/** The direction a yaw and a pitch look along: yaw 0 faces -z, and a rising yaw turns left. */
+/** Yaw zero faces -z. Positive yaw turns left */
 export function facing(yaw: number, pitch: number, out: [number, number, number] = [0, 0, 0]) {
   const level = Math.cos(pitch);
   out[0] = -Math.sin(yaw) * level;
@@ -45,10 +42,7 @@ export const rayScratch = () => ({
   next: [0, 0, 0],
 });
 
-/**
- * Walks the cells along a ray, up to `reach`, into `hit` at the first one `world` fills. Where the
- * ray crosses an edge or corner exactly, `tie` picks which axis it steps first.
- */
+/** At an exact edge or corner crossing, tie determines which axis to advance first */
 export function aimAlong(
   from: readonly number[],
   direction: readonly number[],
@@ -68,6 +62,7 @@ export function aimAlong(
     stride[axis] = Math.abs(1 / along);
     next[axis] = (side[axis] > 0 ? floor + 1 - at : at - floor) * stride[axis];
   }
+
   let entered = -1;
   hit.found = false;
   for (let distance = 0; distance <= reach;) {
@@ -91,21 +86,21 @@ export function aimAlong(
 
 const bits = new Float64Array(1);
 const word = new BigInt64Array(bits.buffer);
-/** The next number past `x` towards +∞ when `up`, else towards -∞. */
+/** Adjacent representable double toward positive or negative infinity */
 function nudge(x: number, up: boolean) {
   if (x === 0) return up ? Number.MIN_VALUE : -Number.MIN_VALUE;
   bits[0] = x;
   word[0]! += x > 0 === up ? 1n : -1n;
   return bits[0];
 }
-/** The largest `p` with `p + reach <= face` in floating point: a side `reach` past `p` that stops at `face`. */
+/** Largest p such that p + reach <= face after floating-point addition */
 export function below(face: number, reach: number) {
   let p = face - reach;
   while (p + reach > face) p = nudge(p, false);
   while (nudge(p, true) + reach <= face) p = nudge(p, true);
   return p;
 }
-/** The smallest `p` with `p - reach >= face` in floating point. */
+/** Smallest p such that p - reach >= face after floating-point subtraction */
 export function above(face: number, reach: number) {
   let p = face + reach;
   while (p - reach < face) p = nudge(p, true);
@@ -113,14 +108,11 @@ export function above(face: number, reach: number) {
   return p;
 }
 
-/** How far a body's sides along `axis` lie under and over its position. */
 const under = (body: Body, axis: number) => (axis === 1 ? 0 : body.radius);
 const over = (body: Body, axis: number, height = body.height) => (axis === 1 ? height : body.radius);
-/** The first and last cell a body holds along `axis`. */
 export const least = (body: Body, axis: number) => Math.floor(body.position[axis]! - under(body, axis));
 export const most = (body: Body, axis: number, height = body.height) => Math.ceil(body.position[axis]! + over(body, axis, height)) - 1;
 
-/** Whether a body, `height` tall, holds a cell `occupied` fills. */
 export function blocked(body: Body, occupied: Occupied, height = body.height) {
   for (let x = least(body, 0); x <= most(body, 0); x++) {
     for (let y = least(body, 1); y <= most(body, 1, height); y++) {
@@ -130,10 +122,7 @@ export function blocked(body: Body, occupied: Occupied, height = body.height) {
   return false;
 }
 
-/**
- * Whether `occupied` fills a cell of the slab at `index` along `axis`, across the cells the body
- * holds on the other two; a floor's is kept in `body.cell`.
- */
+/** Record the supporting cell when testing a slab below the feet */
 function slab(body: Body, axis: number, index: number, occupied: Occupied) {
   const a = axis === 0 ? 1 : 0;
   const b = axis === 2 ? 1 : 2;
@@ -151,11 +140,7 @@ function slab(body: Body, axis: number, index: number, occupied: Occupied) {
   return false;
 }
 
-/**
- * Moves a body `distance` along `axis`, testing each slab of cells it enters on the way, so it
- * passes nothing however far it goes; at the first slab `occupied` fills it stops against that
- * slab's face. Says whether it stopped.
- */
+/** Test every crossed slab to prevent tunnelling, even on large steps */
 export function sweep(body: Body, axis: number, distance: number, occupied: Occupied) {
   const { position } = body;
   const from = position[axis]!;
@@ -180,7 +165,6 @@ export function sweep(body: Body, axis: number, distance: number, occupied: Occu
   return false;
 }
 
-/** Lifts a body onto the top of the cell it meets, or up to `hop` cells, where there it is clear; says whether it is. */
 function hopped(body: Body, hop: number, occupied: Occupied) {
   const from = body.position[1]!;
   for (let up = 1; up <= hop; up++) {
@@ -191,10 +175,7 @@ function hopped(body: Body, hop: number, occupied: Occupied) {
   return false;
 }
 
-/**
- * Sweeps a body by `move` through what `occupied` fills, axis by axis, up to what it meets, or on
- * a side across it up to `hop` cells higher. Returns one bit for each axis it met on.
- */
+/** Sweep each axis in order. A set result bit means movement stopped on that axis */
 export function travel(body: Body, move: readonly number[], occupied: Occupied, hop = 0) {
   const { position } = body;
   let stopped = 0;

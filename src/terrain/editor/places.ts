@@ -5,36 +5,27 @@ import { type Lay } from './schema.ts';
 
 type Counts = Parameters<Editor['upload']>[6];
 
-/** The tiles indexed by chunk of `CHUNK` tiles a side, to find those in a strip without passing over the rest. */
+/** Spatial index granularity, in tiles */
 const CHUNK = 8;
-/**
- * The first level whose cell covers four tiles: from it, levels lay the edits of a stamp going in
- * over many frames once, as it ends or after `HELD` frames, rather than again each frame.
- */
+/** Batch coarse-map updates until the stamp finishes or HELD frames elapse */
 const COARSE = 5;
 const HELD = 30;
 
 const keyOf = (place: Lay) => tileKey(place.x / SIDE, place.z / SIDE) * LEVELS + place.level;
 const empty = () => [Infinity, Infinity, -Infinity, -Infinity];
 
-/**
- * Where the editor lays derived columns over the levels' maps, on the CPU: the tiles with edits or
- * water of their own, and each frame's places to lay over them, with those that found no room
- * waiting for the next frame.
- */
 export function create() {
   const chunks = new Map<number, number[]>();
   const chunked = new Set<number>();
   const tileAt: [number, number] = [0, 0];
-  /** This frame's places by tile and level, and those that wait for the next. */
   const places = new Map<number, Lay>();
   let waiting: Lay[] = [];
-  /** The columns edited since the levels from `COARSE` last laid, the frame the first was, and the frame now. */
+
+  /** Accumulate edit bounds across frames until the next coarse update */
   const unlaid = empty();
   let heldSince = Infinity;
   let frame = 0;
 
-  /** Indexes a tile for `within`. */
   function index(key: number) {
     if (chunked.has(key)) return;
     chunked.add(key);
@@ -43,7 +34,7 @@ export function create() {
     if (!chunks.has(chunk)) chunks.set(chunk, []);
     chunks.get(chunk)!.push(key);
   }
-  /** The tiles indexed from `x0, z0` up to `x1, z1` in columns, by key. */
+  /** Visit indexed tiles intersecting these world-column bounds */
   function within(x0: number, z0: number, x1: number, z1: number, visit: (key: number, bx: number, bz: number) => void) {
     const reach = CHUNK * SIDE;
     for (let cz = Math.floor(z0 / reach); cz * reach < z1; cz++) {
@@ -58,7 +49,7 @@ export function create() {
       }
     }
   }
-  /** Lays the tile at `bx, bz` over `level`'s map, the cell covering it where cells are wider; its water alone where `water`. */
+  /** Lays the tile at `bx, bz` over `level`'s map, the cell covering it where cells are wider; its water alone where `water` */
   function add(level: number, bx: number, bz: number, water = false) {
     const side = Math.max(SIDE, 1 << level);
     const [x, z] = [Math.floor((bx * SIDE) / side) * side, Math.floor((bz * SIDE) / side) * side];
@@ -71,12 +62,11 @@ export function create() {
     within,
     add,
 
-    /** Whether places wait for the next frame. */
     get pending() {
       return waiting.length > 0;
     },
 
-    /** Starts a frame's places: every level of the tiles in `keys`, then those that waited. */
+    /** Starts a frame's places: every level of the tiles in `keys`, then those that waited */
     begin(keys: Iterable<number>) {
       frame++;
       places.clear();
@@ -84,7 +74,6 @@ export function create() {
       for (const place of waiting) places.set(keyOf(place), place);
     },
 
-    /** Each level that `moved` fills its map anew, but for the columns it keeps. */
     moved(origins: readonly d.v4i[], kept: readonly d.v4i[], moved: number) {
       for (let level = 0; level < LEVELS; level++) {
         if (((moved >> level) & 1) === 0) continue;
@@ -96,7 +85,6 @@ export function create() {
           within(x0, z0, x1, z1, visit);
           continue;
         }
-        // The strips around the columns it keeps
         const [k0, k1] = [x0 + (keep.x << level), x0 + (keep.z << level)];
         const [l0, l1] = [z0 + (keep.y << level), z0 + (keep.w << level)];
         within(x0, z0, x1, l0, visit);
@@ -117,10 +105,24 @@ export function create() {
       for (const key of edited) {
         const [bx, bz] = placeOf(key);
         index(key);
-        changed.splice(0, 4, Math.min(changed[0]!, bx * SIDE), Math.min(changed[1]!, bz * SIDE), Math.max(changed[2]!, (bx + 1) * SIDE), Math.max(changed[3]!, (bz + 1) * SIDE));
+        changed.splice(
+          0,
+          4,
+          Math.min(changed[0]!, bx * SIDE),
+          Math.min(changed[1]!, bz * SIDE),
+          Math.max(changed[2]!, (bx + 1) * SIDE),
+          Math.max(changed[3]!, (bz + 1) * SIDE),
+        );
       }
       if (changed[0]! < changed[2]!) {
-        unlaid.splice(0, 4, Math.min(unlaid[0]!, changed[0]!), Math.min(unlaid[1]!, changed[1]!), Math.max(unlaid[2]!, changed[2]!), Math.max(unlaid[3]!, changed[3]!));
+        unlaid.splice(
+          0,
+          4,
+          Math.min(unlaid[0]!, changed[0]!),
+          Math.min(unlaid[1]!, changed[1]!),
+          Math.max(unlaid[2]!, changed[2]!),
+          Math.max(unlaid[3]!, changed[3]!),
+        );
         heldSince = Math.min(heldSince, frame);
       }
       const holding = working && frame - heldSince < HELD;
@@ -129,7 +131,8 @@ export function create() {
       let changes = 0;
       for (let level = 0; level < LEVELS; level++) {
         const [origin, redo] = [origins[level]!, redone[level]!];
-        const cellOf = (along: number, from: number, round: (n: number) => number, out: number) => Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
+        const cellOf = (along: number, from: number, round: (n: number) => number, out: number) =>
+          Math.min(Math.max(round((along - from) / (1 << level)) + out, 0), SPAN);
         const rect = level < COARSE ? changed : coarse;
         redo.x = cellOf(rect[0]!, origin.x, Math.floor, -1);
         redo.y = cellOf(rect[1]!, origin.y, Math.floor, -1);
@@ -139,31 +142,34 @@ export function create() {
           redo.x = redo.y = redo.z = redo.w = 0;
           continue;
         }
-        within(origin.x + (redo.x << level), origin.y + (redo.y << level), origin.x + (redo.z << level), origin.y + (redo.w << level), (_key, bx, bz) => {
-          add(level, bx, bz);
-          changes++;
-        });
+        within(
+          origin.x + (redo.x << level),
+          origin.y + (redo.y << level),
+          origin.x + (redo.z << level),
+          origin.y + (redo.w << level),
+          (_key, bx, bz) => {
+            add(level, bx, bz);
+            changes++;
+          },
+        );
       }
       return { changes, holding };
     },
 
-    /** Leaves every place for the next frame. */
     defer() {
       waiting = [...places.values()];
     },
 
-    /** Hands each place to `enter`, which takes it as a job or refuses it; those refused wait. */
+    /** Jobs refused this frame stay queued */
     plan(enter: (place: Lay) => boolean) {
       waiting = [];
       for (const place of places.values()) if (!enter(place)) waiting.push(place);
     },
 
-    /** Leaves `lays` for the next frame. */
     wait(lays: readonly Lay[]) {
       waiting.push(...lays);
     },
 
-    /** Lays the indexed tiles within the world's cells `x0, z0` to `x1, z1` over `level`'s map again at the next upload. */
     relay(level: number, x0: number, z0: number, x1: number, z1: number) {
       const side = Math.max(SIDE, 1 << level);
       within(x0, z0, x1, z1, (_key, bx, bz) => {
@@ -172,11 +178,7 @@ export function create() {
       });
     },
 
-    /**
-     * Writes into `counts` what `lays` and the levels' `redone` columns changed: the levels laid,
-     * each level's strips of rows whose words change, with two more rows each way, which the far
-     * water's lists read about a cell, and the cells the land's lays laid, for the faces over them.
-     */
+    /** Include two rows on each side for the far water neighbourhood. Land bounds exclude water-only lays */
     report(lays: readonly Lay[], origins: readonly d.v4i[], redone: readonly d.v4i[], counts: Counts) {
       counts.laid = lays.reduce((bits, lay) => bits | (1 << lay.level), 0);
       const strips = (level: number, from: number, to: number) => {
@@ -198,7 +200,12 @@ export function create() {
         rect[at + 2] = none ? cx + across : Math.max(rect[at + 2]!, cx + across);
         rect[at + 3] = none ? cz + across : Math.max(rect[at + 3]!, cz + across);
       }
-      for (const lay of lays) strips(lay.level, Math.floor((lay.z - origins[lay.level]!.y) / (1 << lay.level)), Math.ceil((lay.z + SIDE - origins[lay.level]!.y) / (1 << lay.level)));
+      for (const lay of lays)
+        strips(
+          lay.level,
+          Math.floor((lay.z - origins[lay.level]!.y) / (1 << lay.level)),
+          Math.ceil((lay.z + SIDE - origins[lay.level]!.y) / (1 << lay.level)),
+        );
       redone.forEach((redo, level) => {
         if (redo.y < redo.w) strips(level, redo.y, redo.w);
       });

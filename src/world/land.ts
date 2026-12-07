@@ -16,7 +16,6 @@
  */
 export { BURNT_REACH, UNBLASTED } from './land/burns.ts';
 export { Cell, columnAt, dryOf, heightOf, kindOf, shapeAt } from './land/column.ts';
-export { volcanoNear } from './land/landmarks.ts';
 export {
   bladeOf,
   BLOOMING,
@@ -41,32 +40,8 @@ export {
   unpackLook,
 } from './land/materials.ts';
 export { GROVE, GROVE_SHIFT, groveBox, SHAPE_BOXES, shapeBox, treeAt, treeOf, turnOf } from './land/groves.ts';
-export { GULLIES, gulliesAt } from './land/ranges.ts';
-export { ALPINE, bareSlopeAt, kept, SEED, SNOW, snowLineAt, STEEP, STRATA, stratumOf } from './land/relief.ts';
+export { GULLIES } from './land/ranges.ts';
+export { ALPINE, bareSlopeAt, kept, SNOW, snowLineAt, STEEP, STRATA, stratumOf } from './land/relief.ts';
 export { broadleafOf, standColorOf, standing, standsAt, tonedTreeColorOf, treeColorOf } from './land/stands.ts';
-export {
-  downhillOf,
-  GIANT_TALL,
-  OAK_REACH,
-  OAK_TALL,
-  PALM_TALL,
-  SMALL_GIANT_REACH,
-  SMALL_GIANT_TALL,
-  SPIRE_REACH,
-  SPIRE_TALL,
-  trunkOf,
-} from './land/trees.ts';
-export {
-  OPEN,
-  openCellOf,
-  SETTLED,
-  SETTLED_PLANE,
-  seaOf,
-  settledTop,
-  stillOf,
-  stillWord,
-  surfaceOf,
-  Water,
-  waterWord,
-  wetOf,
-} from './land/water.ts';
+export { downhillOf, GIANT_TALL, OAK_TALL, PALM_TALL, SMALL_GIANT_TALL, SPIRE_TALL, trunkOf } from './land/trees.ts';
+export { OPEN, openCellOf, seaOf, settledTop, stillOf, stillWord, surfaceOf, Water, waterWord, wetOf } from './land/water.ts';

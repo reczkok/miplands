@@ -98,18 +98,21 @@ const spanOf = (centre: number, half: number) => {
  * and a few just outside rolled in, per tree and cell. Its boxes, `shapeBox`, are what `faces`
  * draws a far tree with, so a tree keeps its shape when the volume takes it over from a ring.
  */
-export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, trunk) => {
+export const treeAt = tgpu.fn(
+  [d.vec3i, Tree, d.vec2i],
+  d.u32,
+)((offset, tree, trunk) => {
   'use gpu';
   const centred = offset.x === 0 && offset.z === 0;
   if (tree.leaf === Kind.fir) {
     const radius = firRadius(tree.tall);
     const top = PLATE_BASE + 2 * radius + 1;
-    if (centred && offset.y >= 0) return std.select(std.select(d.u32(0), tree.leaf, offset.y <= top + 2), d.u32(Kind.wood), offset.y <= top);
+    if (centred && offset.y >= 0) return std.select(std.select(0, tree.leaf, offset.y <= top + 2), Kind.wood, offset.y <= top);
     const k = offset.y - PLATE_BASE;
     if (k < -1 || k > top - PLATE_BASE) return d.u32(0);
     const x = std.abs(offset.x);
     const z = std.abs(offset.z);
-    randf.seed4(d.vec4f(d.vec2f(trunk), d.f32(offset.y), d.f32(offset.x * 16 + offset.z)));
+    randf.seed4(d.vec4f(d.vec2f(trunk), offset.y, offset.x * 16 + offset.z));
     const roll = randf.sample();
     const bough = x === 0 || z === 0 || x === z;
     if ((k & 1) === 0) {
@@ -117,15 +120,15 @@ export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, tr
       // along the axes and diagonals some boughs reach a cell past it
       const r = skirtOf(radius, k >> 1);
       const held = firHolds(x, z, r);
-      if (r < 2 || firHolds(x, z, r - 1)) return std.select(d.u32(0), tree.leaf, held);
+      if (r < 2 || firHolds(x, z, r - 1)) return std.select(0, tree.leaf, held);
       if (!firHolds(x, z, r + 1)) return d.u32(0);
-      if (held) return std.select(tree.leaf, d.u32(0), roll < 0.3);
-      return std.select(d.u32(0), tree.leaf, bough && roll < 0.55);
+      if (held) return std.select(tree.leaf, 0, roll < 0.3);
+      return std.select(0, tree.leaf, bough && roll < 0.55);
     }
     // Between two skirts: the top of the tier under, and the tips of the skirt over that droop
     const over = skirtOf(radius, (k + 1) >> 1);
     const droops = over >= 2 && firHolds(x, z, over) && !firHolds(x, z, over - 1) && bough && roll < 0.5;
-    return std.select(d.u32(0), tree.leaf, (k >= 1 && firHolds(x, z, tierTopOf(radius, (k - 1) >> 1))) || droops);
+    return std.select(0, tree.leaf, (k >= 1 && firHolds(x, z, tierTopOf(radius, (k - 1) >> 1))) || droops);
   }
   const turn = turnOf(trunk);
   const crown = birchCrown(tree.tall, turn);
@@ -141,12 +144,12 @@ export const treeAt = tgpu.fn([d.vec3i, Tree, d.vec2i], d.u32)((offset, tree, tr
   const aside = (d.vec3f(offset) + 0.5 - lobe.centre) / std.max(d.vec3f(lobe.wide, lobe.high, lobe.wide), d.vec3f(1e-3));
   const inLobe = lobe.wide > 0 && std.dot(aside, aside) <= 1;
   if (q > 1.35 && !inLobe) return d.u32(0);
-  randf.seed4(d.vec4f(d.vec2f(trunk), d.f32(offset.y), d.f32(offset.x * 16 + offset.z)));
+  randf.seed4(d.vec4f(d.vec2f(trunk), offset.y, offset.x * 16 + offset.z));
   const roll = randf.sample();
   const inner = 1 - 1 / std.min(crown.wide, crown.high);
-  if (q <= 1) return std.select(tree.leaf, d.u32(0), q > inner * inner && roll < 0.33);
-  if (inLobe) return std.select(tree.leaf, d.u32(0), roll < 0.33);
-  return std.select(d.u32(0), tree.leaf, roll < 0.15);
+  if (q <= 1) return std.select(tree.leaf, 0, q > inner * inner && roll < 0.33);
+  if (inLobe) return std.select(tree.leaf, 0, roll < 0.33);
+  return std.select(0, tree.leaf, roll < 0.15);
 });
 
 /**
@@ -162,7 +165,7 @@ export const shapeBox = (leaf: number, tall: number, turn: number, n: number) =>
     const tiers = radius + 1;
     const top = PLATE_BASE + 2 * radius + 1;
     const k = d.i32(n) - 1;
-    if (n === 0) part = Part({ low: d.vec3i(0, 0, 0), size: d.vec3i(1, top + 1, 1) });
+    if (n === 0) part = Part({ low: d.vec3i(), size: d.vec3i(1, top + 1, 1) });
     if (n >= 1 && k < tiers) {
       const r = skirtOf(radius, k);
       part = Part({ low: d.vec3i(-r, PLATE_BASE + 2 * k, -r), size: d.vec3i(2 * r + 1, 2, 2 * r + 1) });
@@ -178,7 +181,7 @@ export const shapeBox = (leaf: number, tall: number, turn: number, n: number) =>
   const up = spanOf(crown.centre.y, crown.high);
   const low = up.x + d.i32(std.round(d.f32(up.y) * 0.25));
   const high = up.x + d.i32(std.round(d.f32(up.y) * 0.75));
-  if (n === 0) part = Part({ low: d.vec3i(0, 0, 0), size: d.vec3i(1, d.i32(std.ceil(crown.centre.y)), 1) });
+  if (n === 0) part = Part({ low: d.vec3i(), size: d.vec3i(1, std.ceil(crown.centre.y), 1) });
   if (n === 1) part = Part({ low: d.vec3i(narrowX.x, up.x, narrowZ.x), size: d.vec3i(narrowX.y, low - up.x, narrowZ.y) });
   if (n === 2) part = Part({ low: d.vec3i(across.x, low, narrowZ.x), size: d.vec3i(across.y, high - low, narrowZ.y) });
   if (n === 3) part = Part({ low: d.vec3i(narrowX.x, low, along.x), size: d.vec3i(narrowX.y, high - low, along.y) });
@@ -223,14 +226,17 @@ export const groveBox = (leaf: number, tall: number, turn: number, n: number) =>
   return part;
 };
 /** The tree of a packed column. */
-export const treeOf = tgpu.fn([d.u32], Tree)((column) => {
+export const treeOf = tgpu.fn(
+  [d.u32],
+  Tree,
+)((column) => {
   'use gpu';
   const bits = column >>> TREE_SHIFT;
   const tall = d.i32(bits & 0x7);
   return Tree({
-    tall: std.select(d.i32(0), tall + 3, tall > 0),
+    tall: std.select(0, tall + 3, tall > 0),
     leaf: leafKindOf((bits >>> 3) & 0x3),
-    offset: d.vec2i(d.i32((bits >>> 5) & 0x3), d.i32((bits >>> 7) & 0x3)),
+    offset: d.vec2i((bits >>> 5) & 0x3, (bits >>> 7) & 0x3),
     rise: d.i32(column) >> 28,
   });
 });

@@ -68,7 +68,12 @@ export async function lakeNear(at: readonly [number, number], SPAN: number) {
     area++;
     const x = at % SPAN;
     const z = (at - x) / SPAN;
-    for (const [nx, nz] of [[x + 1, z], [x - 1, z], [x, z + 1], [x, z - 1]] as const) {
+    for (const [nx, nz] of [
+      [x + 1, z],
+      [x - 1, z],
+      [x, z + 1],
+      [x, z - 1],
+    ] as const) {
       if (nx < 0 || nz < 0 || nx >= SPAN || nz >= SPAN) {
         edge = true;
         continue;
@@ -81,7 +86,8 @@ export async function lakeNear(at: readonly [number, number], SPAN: number) {
     }
   }
   const tiles = new Set<number>();
-  for (let i = 0; i < SPAN * SPAN; i++) if (lake[i]) tiles.add(Math.floor((corner[1] + Math.floor(i / SPAN)) / 16) * 100000 + Math.floor((corner[0] + (i % SPAN)) / 16));
+  for (let i = 0; i < SPAN * SPAN; i++)
+    if (lake[i]) tiles.add(Math.floor((corner[1] + Math.floor(i / SPAN)) / 16) * 100000 + Math.floor((corner[0] + (i % SPAN)) / 16));
   // The reservoir's tiles: each holding a column of the lake, with its columns' heights
   const members = new Map<number, Int16Array>();
   const [tx0, tz0] = [Math.ceil(corner[0] / 16), Math.ceil(corner[1] / 16)];

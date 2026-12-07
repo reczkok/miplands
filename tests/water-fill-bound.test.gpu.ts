@@ -10,23 +10,24 @@ function sphere(x: number, y: number, z: number, radius: number) {
   const min = [x - radius, y - radius, z - radius] as const;
   const bits = new Uint32Array(Math.ceil(size ** 3 / 32));
   const edits = new Map<number, { bx: number; by: number; bz: number; cells: number[] }>();
-  for (let dy = -radius; dy <= radius; dy++) for (let dz = -radius; dz <= radius; dz++) {
-    const wide = Math.floor(Math.sqrt(radius ** 2 - dy ** 2 - dz ** 2));
-    for (let dx = -wide; dx <= wide; dx++) {
-      const px = x + dx;
-      const py = y + dy;
-      const pz = z + dz;
-      const at = stampIndex(dx + radius, dy + radius, dz + radius, size, size);
-      bits[at >>> 5]! |= 1 << (at & 31);
-      const bx = Math.floor(px / SIDE);
-      const by = Math.floor(py / SIDE);
-      const bz = Math.floor(pz / SIDE);
-      const key = tileKey(bx, bz) * 256 + by;
-      let edit = edits.get(key);
-      if (!edit) edits.set(key, edit = { bx, by, bz, cells: [] });
-      edit.cells.push(px - bx * SIDE + SIDE * (pz - bz * SIDE + SIDE * (py - by * SIDE)));
+  for (let dy = -radius; dy <= radius; dy++)
+    for (let dz = -radius; dz <= radius; dz++) {
+      const wide = Math.floor(Math.sqrt(radius ** 2 - dy ** 2 - dz ** 2));
+      for (let dx = -wide; dx <= wide; dx++) {
+        const px = x + dx;
+        const py = y + dy;
+        const pz = z + dz;
+        const at = stampIndex(dx + radius, dy + radius, dz + radius, size, size);
+        bits[at >>> 5]! |= 1 << (at & 31);
+        const bx = Math.floor(px / SIDE);
+        const by = Math.floor(py / SIDE);
+        const bz = Math.floor(pz / SIDE);
+        const key = tileKey(bx, bz) * 256 + by;
+        let edit = edits.get(key);
+        if (!edit) edits.set(key, (edit = { bx, by, bz, cells: [] }));
+        edit.cells.push(px - bx * SIDE + SIDE * (pz - bz * SIDE + SIDE * (py - by * SIDE)));
+      }
     }
-  }
   const store = makeBricks();
   for (const { bx, by, bz, cells } of edits.values()) {
     store.lay(bx, by, bz, Uint16Array.from(cells), cells.length, ruleOf(Kind.stone, Mode.fill));
@@ -47,7 +48,10 @@ it('admits a radius-48 stone Fill using known plain and forest voxel kinds', asy
   const { blocks, terrain } = scene;
   scene.freezeWater();
 
-  for (const [label, cx, seedY, cz] of [['plain', 4104, 246, -2040], ['forest', -20, 255, -4004]] as const) {
+  for (const [label, cx, seedY, cz] of [
+    ['plain', 4104, 246, -2040],
+    ['forest', -20, 255, -4004],
+  ] as const) {
     scene.holdAt([cx, seedY, cz]);
     await shot.run(22);
     const y = blocks.ground(cx, cz) + 35;

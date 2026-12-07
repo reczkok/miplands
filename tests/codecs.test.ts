@@ -26,7 +26,12 @@ const words = Array.from({ length: 64 }, (_, n) => Math.imul(n + 1, 0x9e3779b9) 
 describe('the kind traits', () => {
   // The classes as the kinds' numbers gave them before the trait table
   const by = {
-    woody: (k: number) => k === Kind.wood || k === Kind.leaf || (k >= Kind.fir && k <= Kind.bark) || (k >= Kind.oakBark && k <= Kind.palmBark) || k === Kind.frond,
+    woody: (k: number) =>
+      k === Kind.wood ||
+      k === Kind.leaf ||
+      (k >= Kind.fir && k <= Kind.bark) ||
+      (k >= Kind.oakBark && k <= Kind.palmBark) ||
+      k === Kind.frond,
     barky: (k: number) => k >= Kind.oakBark && k <= Kind.palmBark,
     leafy: (k: number) => k === Kind.leaf || (k >= Kind.fir && k <= Kind.rust) || k === Kind.frond,
     turfy: (k: number) => k === Kind.grass || (k >= Kind.podzol && k <= Kind.coarse),

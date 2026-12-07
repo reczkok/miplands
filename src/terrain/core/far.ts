@@ -8,10 +8,10 @@ import { LEVELS, REACH_SLOPE, SPAN, WATERS } from './layout.ts';
 import type { Levels } from './levels.ts';
 import type { Maps } from './maps.ts';
 
-/** The CPU keeps each level's highest column over tiles of this many of its cells a side. */
+/** Cache one maximum height per 16 × 16 map cells */
 const TILE = 16;
 const TILES = SPAN / TILE;
-/** How far a tree and a cell's rise on it may stand over the column a map holds. */
+/** Height allowance above the map column for crowns and cell rise */
 const TREETOP = 16;
 
 export interface Surface {
@@ -19,10 +19,8 @@ export interface Surface {
   kind: number;
 }
 
-/** No rectangle yet: the first one grown into it replaces it. */
 const empty = () => [Infinity, Infinity, -Infinity, -Infinity];
 
-/** What the CPU's copy of the levels reads: the maps, where the levels lie, the recipes' trees and the editor. */
 export interface FarInputs {
   readonly maps: Maps;
   readonly levels: Levels;
@@ -30,14 +28,9 @@ export interface FarInputs {
   readonly editor: Editor | undefined;
 }
 
-/**
- * The CPU's copy of every level's columns, read back as the maps move and as edits are laid over
- * them, for the lay of the land out to the farthest: surfaces, heights and each level's highest
- * land over tiles.
- */
 export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInputs) {
   const { origins } = levels;
-  // Every level's columns, for the CPU to know the lay of the land out to the farthest
+  // Keep both the adopted and newest completed arrays intact while decoding the next copy
   const columnCopies = Array.from({ length: 3 }, () => new Uint32Array(WATERS));
   let farColumns: Uint32Array | undefined;
   const far = readback.create(root, maps.maps, {
@@ -50,32 +43,27 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
       return copy;
     },
   });
-  /** Each level's highest column in each tile of `TILE` of its cells a side, worked out as asked. */
+
   const tileTops = Array.from({ length: LEVELS }, () => new Uint16Array(TILES * TILES));
   const oldTops = new Uint16Array(TILES * TILES);
-  /** The levels whose tile tops wait for the columns read last, a bit each. */
+  /** Levels whose cached maxima still need updating */
   let untiled = 0;
-  /** Each level's corner when its tile tops were worked out. */
   const tiledAt = Array.from({ length: LEVELS }, () => [Number.NaN, Number.NaN]);
-  /** The levels filled again since the last read was asked for, and since the last one came, a bit each: their every tile works out again. */
+
+  /** Track full refills across both pending and completed readbacks */
   let refilledAsked = 0;
   let refilled = 0;
-  /** The columns edits patched in each level's map, in world columns, since the last read was asked for and since the last one came: their tiles work out again. */
+  /** Patch bounds are in world columns so they survive a level scroll */
   const patchedAsked = Array.from({ length: LEVELS }, empty);
   const patched = Array.from({ length: LEVELS }, empty);
-  /** Each level's corner when its columns were read. */
   const farCorners = Array.from({ length: LEVELS }, () => [0, 0]);
-  /**
-   * What each frame since a read was asked for copied out, by the frame's index: each level's
-   * corner and the revision of the bricks laid over the maps. A read takes those of the frame its
-   * copy was made in, whichever frame asked for it.
-   */
+
+  /** Match readback data to origins and brick revision from the frame that copied it */
   const copied = new Map<number, { readonly corners: readonly (readonly [number, number])[]; readonly revision: number }>();
-  /** The frame the last read was asked for in and the revision laid then, and the frame the last copy read was made in. */
   let askedFrame = -1;
   let askedRevision = 0;
   let readFrame = -1;
-  /** The revision of the bricks the columns read last were laid over. */
+  /** Brick revision of the adopted column copy */
   let farRevision = 0;
 
   /**
@@ -84,8 +72,7 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
    */
   function retile(level: number, left: number, back: number, tile: number) {
     const columns = farColumns!;
-    // A level that moved keeps the tops of its tiles inside its old border, as a fill writes only
-    // the columns that came in; one that stayed keeps them all
+    // Reuse interior tile maxima after a scroll. Edge tiles can contain newly filled columns
     const origin = tiledAt[level]!;
     const dx = (left - origin[0]!) / tile;
     const dz = (back - origin[1]!) / tile;
@@ -139,16 +126,13 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
   return {
     far,
 
-    /** The revision of the bricks the maps the CPU reads were laid over. */
     get revision() {
       return farRevision;
     },
-    /** The revision of the bricks laid when the last read was asked for. */
     get askedRevision() {
       return askedRevision;
     },
 
-    /** Takes the columns of a read that came, with the corners and revision of the frame it copied in. */
     take() {
       const columns = far.take();
       if (!columns) return;
@@ -163,20 +147,32 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
       refilledAsked = 0;
       patchedAsked.forEach((asked, level) => {
         const edges = patched[level]!;
-        edges.splice(0, 4, Math.min(edges[0]!, asked[0]!), Math.min(edges[1]!, asked[1]!), Math.max(edges[2]!, asked[2]!), Math.max(edges[3]!, asked[3]!));
+        edges.splice(
+          0,
+          4,
+          Math.min(edges[0]!, asked[0]!),
+          Math.min(edges[1]!, asked[1]!),
+          Math.max(edges[2]!, asked[2]!),
+          Math.max(edges[3]!, asked[3]!),
+        );
         asked.splice(0, 4, ...empty());
       });
     },
 
-    /** Notes that `level`'s columns `rect`, from x and y to z and w, filled again, so the next read works their tiles out again. */
+    /** Invalidate maxima in the patched rectangle for the next readback */
     patch(level: number, rect: d.v4i) {
       if (rect.x >= rect.z || rect.y >= rect.w) return;
       const [origin, asked] = [origins[level]!, patchedAsked[level]!];
-      const [x0, z0, x1, z1] = [origin.x + (rect.x << level), origin.y + (rect.y << level), origin.x + (rect.z << level), origin.y + (rect.w << level)];
+      const [x0, z0, x1, z1] = [
+        origin.x + (rect.x << level),
+        origin.y + (rect.y << level),
+        origin.x + (rect.z << level),
+        origin.y + (rect.w << level),
+      ];
       asked.splice(0, 4, Math.min(asked[0]!, x0), Math.min(asked[1]!, z0), Math.max(asked[2]!, x1), Math.max(asked[3]!, z1));
     },
 
-    /** Asks for a read of the maps as this frame leaves them, the levels in `whole` filled again, with the bricks of revision `laid` laid over them. */
+    /** Asks for a read of the maps as this frame leaves them, the levels in `whole` filled again, with the bricks of revision `laid` laid over them */
     ask(frame: Frame, whole: number, laid: number) {
       refilledAsked |= whole;
       far.request();
@@ -184,9 +180,10 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
       askedRevision = laid;
     },
 
-    /** Copies the maps out if a read was asked for, noting what the frame copies: a copy asked for and not yet read is made in this frame or a later one. */
+    /** A pending read may copy in a later frame. Save metadata from the actual copy */
     capture(frame: Frame) {
-      if (askedFrame > readFrame) copied.set(frame.index, { corners: origins.map(({ x, y }) => [x, y] as const), revision: editor?.laid ?? 0 });
+      if (askedFrame > readFrame)
+        copied.set(frame.index, { corners: origins.map(({ x, y }) => [x, y] as const), revision: editor?.laid ?? 0 });
       far.capture(frame);
     },
 
@@ -226,7 +223,10 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
       let top = 0;
       const tops = tileTops[level]!;
       for (let tz = z0; tz <= z1; tz++) for (let tx = x0; tx <= x1; tx++) top = Math.max(top, tops[tz * TILES + tx]!);
-      return Math.max(top + Math.max(TREETOP, recipes.tallest + REACH_SLOPE), editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0);
+      return Math.max(
+        top + Math.max(TREETOP, recipes.tallest + REACH_SLOPE),
+        editor?.raisedWithin(x - reach, z - reach, x + reach, z + reach) ?? 0,
+      );
     },
 
     /**
@@ -238,19 +238,18 @@ export function create(root: TgpuRoot, { maps, levels, recipes, editor }: FarInp
       return column === undefined ? undefined : { height: Math.max(column & HEIGHT_MASK, SEA), kind: (column >>> KIND_SHIFT) & KIND_MASK };
     },
 
-    /** Whether a tree stands in the grove at a column, from the level whose cells are groves, or undefined before it is read back. */
+    /** Whether a tree stands in the grove at a column, from the level whose cells are groves, or undefined before it is read back */
     treeAt(x: number, z: number) {
       const column = packedAt(x, z, Math.log2(GROVE));
       return column === undefined ? undefined : column >>> TREE_SHIFT !== 0;
     },
 
-    /** `surfaceAt`'s height alone, with no object made. */
+    /** Height-only query on the hot path */
     heightAt(x: number, z: number) {
       const column = packedAt(x, z);
       return column === undefined ? undefined : Math.max(column & HEIGHT_MASK, SEA);
     },
 
-    /** The land's height at a column from the finest level read back, or undefined before any is. */
     landAt(x: number, z: number) {
       const column = packedAt(x, z, 0);
       return column === undefined ? undefined : column & HEIGHT_MASK;

@@ -7,9 +7,9 @@ import { countOf, Depths, DEPTHS_HEADER, firstOf, WET } from './schema.ts';
 import type { Spaces } from './spaces.ts';
 import type { State } from './state.ts';
 
-/** The side of the square of columns about the player read back every frame, in columns. */
+/** The side of the square of columns about the player read back every frame, in columns */
 const PROBED = 8;
-/** The side of the square of columns whose spaces at the player's height are read back. */
+/** The side of the square of columns whose spaces at the player's height are read back */
 const BODY_PROBED = 3;
 /**
  * The probe's rows: its corner, then each column's water, ground and drift, -1 water outside the
@@ -18,15 +18,14 @@ const BODY_PROBED = 3;
  */
 const BODY_OFFSET = 1 + PROBED * PROBED;
 const PROBE_ROWS = BODY_OFFSET + BODY_PROBED * BODY_PROBED * 3;
-/** The words of the depths' header: the window's corner, then whether its last listing failed to fit. */
+/** The words of the depths' header: the window's corner, then whether its last listing failed to fit */
 const HEADER = DEPTHS_HEADER * 2;
-/** Water churned this hard throws up spray, from this many columns at most. */
+/** Water churned this hard throws up spray, from this many columns at most */
 const SPRAY_HALF = std.pack2x16float(d.vec2f(0, 0.5)) >>> 16;
 const SPRAYING = 48;
 
 type Churned = { x: number; z: number; churn: number; surface: number };
 
-/** The water about the player read back every frame, and the window's depths read back ten times a second. */
 export function create(state: State, spaces: Spaces) {
   const { root, records, cell, depth, depths, cornerOf, slotOf, within } = state;
   const { window, windowFlows } = spaces;
@@ -34,7 +33,7 @@ export function create(state: State, spaces: Spaces) {
   const probes = root.createBuffer(d.arrayOf(d.vec4f, PROBE_ROWS)).$usage('storage');
   const probed = probes.as('mutable');
 
-  /** How fast water leaves a space along x and z, including the sides that become falls. */
+  /** How fast water leaves a space along x and z, including the sides that become falls */
   const currentOf = (slot: number, k: number) => {
     'use gpu';
     if (k < 0) return d.vec2f();
@@ -45,12 +44,14 @@ export function create(state: State, spaces: Spaces) {
     const space = cell.$.spaces[firstOf(cell.$.columns[slot].shelves) + d.u32(k) - 1];
     return (space.kept.xz - space.kept.yw) / std.max(space.water, FILM);
   };
+
   const probeInterval = (slot: number, ground: number, k: number) => {
     'use gpu';
     if (k < 0) return d.vec4f();
     const gap = window.gap(slot, ground, d.u32(k), true);
-    return d.vec4f(gap.x, gap.y, std.min(gap.z, gap.y), d.f32(k));
+    return d.vec4f(gap.xy, std.min(gap.z, gap.y), k);
   };
+
   const probe = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [PROBED, PROBED], in: { id: d.builtin.localInvocationId } })(({ id }) => {
       'use gpu';
@@ -96,7 +97,7 @@ export function create(state: State, spaces: Spaces) {
     }),
   });
 
-  /** The last depths and probe the CPU adopted, each kept safe from late copies with the newest unread one. */
+  /** Only adopt the newest completed readback. Older copies can arrive late */
   let near: Float32Array | undefined;
   const depthCopies = Array.from({ length: 3 }, () => {
     const bytes = new ArrayBuffer(d.sizeOf(Depths));
@@ -124,11 +125,9 @@ export function create(state: State, spaces: Spaces) {
     },
   });
   let churned: Churned[] = [];
-  /** How many times the window's depths have been read back. */
   let readings = 0;
-  const probePoint = { column: d.vec2i(), height: 0 };
+  const probePoint = { column: [0, 0] as [number, number], height: 0 };
 
-  /** The word of a probed column's row, where the probe covers it in the window. */
   function probeSlot(cx: number, cz: number) {
     if (!near) return undefined;
     const px = cx - near[0]!;
@@ -136,6 +135,7 @@ export function create(state: State, spaces: Spaces) {
     const at = 4 + (pz * PROBED + px) * 4;
     return px >= 0 && pz >= 0 && px < PROBED && pz < PROBED && near[at]! >= 0 ? at : undefined;
   }
+
   function bodySlot(cx: number, cz: number) {
     if (!near || probeSlot(cx, cz) === undefined) return undefined;
     const inset = (PROBED - BODY_PROBED + 1) / 2;
@@ -144,13 +144,14 @@ export function create(state: State, spaces: Spaces) {
     if (x < 0 || z < 0 || x >= BODY_PROBED || z >= BODY_PROBED) return undefined;
     return (BODY_OFFSET + (z * BODY_PROBED + x) * 3) * 4;
   }
+
   function bodyInterval(at: number, y: number) {
     const probe = near!;
     if (probe[at]! <= y && y < probe[at + 1]!) return at;
     if (probe[at + 4]! <= y && y < probe[at + 5]!) return at + 4;
     return undefined;
   }
-  /** The words of a world column's depths, where the last read captured it. */
+
   function depthSlot(cx: number, cz: number) {
     if (!read) return undefined;
     const lx = cx - (read.words[HEADER]! | 0);
@@ -158,7 +159,8 @@ export function create(state: State, spaces: Spaces) {
     if (lx < 0 || lz < 0 || lx >= VOLUME || lz >= VOLUME) return undefined;
     return ((((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)) * 2;
   }
-  /** The water over a world column and the ground it lies on as last read back, or undefined outside the captured footprint. */
+
+  /** The water over a world column and the ground it lies on as last read back, or undefined outside the captured footprint */
   function depthsAt(x: number, z: number) {
     const cx = Math.floor(x);
     const cz = Math.floor(z);
@@ -168,17 +170,17 @@ export function create(state: State, spaces: Spaces) {
     if (at === undefined) return undefined;
     return { water: read!.values[at]!, ground: std.unpack2x16float(read!.words[at + 1]!).x };
   }
-  /** The columns churned enough to spray in a read of the depths, the hardest first. */
+
+  /** The columns churned enough to spray in a read of the depths, the hardest first */
   const churnedIn = ({ words, values }: (typeof depthCopies)[number]) => {
     const [cornerX, cornerZ] = [words[HEADER]! | 0, words[HEADER + 1]! | 0];
     const found: Churned[] = [];
     for (let slot = 0; slot < VOLUME * VOLUME; slot++) {
       const packed = words[slot * 2 + 1]!;
       const half = packed >>> 16;
-      // Positive f16 encodings sort by value. Decode only the columns that can spray.
+      // Positive f16 encodings sort by value, so only spray candidates need decoding
       if (half < SPRAY_HALF || half >= 0x8000 || values[slot * 2]! < WET) continue;
       const { x: ground, y: churn } = std.unpack2x16float(packed);
-      // A slot holds the column of the window that wraps to it
       const x = cornerX + (((((slot % VOLUME) - cornerX) % VOLUME) + VOLUME) % VOLUME);
       const z = cornerZ + ((((Math.floor(slot / VOLUME) - cornerZ) % VOLUME) + VOLUME) % VOLUME);
       found.push({ x: x + 0.5, z: z + 0.5, churn, surface: ground + values[slot * 2]! });
@@ -188,7 +190,7 @@ export function create(state: State, spaces: Spaces) {
 
   return {
     probe,
-    /** Adopts the newest reads, and aims the next probe at the player's column and height. */
+    /** Adopts the newest reads, and aims the next probe at the player's column and height */
     take(x: number, y: number, z: number) {
       const taken = depthReader.take();
       if (taken) {
@@ -197,8 +199,8 @@ export function create(state: State, spaces: Spaces) {
         readings++;
       }
       near = probeReader.take() ?? near;
-      probePoint.column.x = Math.floor(x);
-      probePoint.column.y = Math.floor(z);
+      probePoint.column[0] = Math.floor(x);
+      probePoint.column[1] = Math.floor(z);
       probePoint.height = y;
       probeAt.write(probePoint);
     },
@@ -219,10 +221,9 @@ export function create(state: State, spaces: Spaces) {
      * the hardest first, at most `SPRAYING`: each column's middle and its churn.
      */
     churning: () => churned,
-    /** How many times the window's depths have been read back, which `waterAt` answers from. */
     readings: () => readings,
     depthsAt,
-    /** Water depth as last read back, optionally on a specific floor. */
+    /** Water depth as last read back, optionally on a specific floor */
     waterAt(x: number, z: number, floor?: number) {
       const cx = Math.floor(x);
       const cz = Math.floor(z);
@@ -240,7 +241,7 @@ export function create(state: State, spaces: Spaces) {
       const at = depthSlot(cx, cz);
       return at === undefined ? undefined : read!.values[at];
     },
-    /** Surface of the water containing a point, null for dry and undefined where unknown. */
+    /** Surface of the water containing a point, null for dry and undefined where unknown */
     surfaceAtPoint(x: number, y: number, z: number) {
       const body = bodySlot(Math.floor(x), Math.floor(z));
       if (body !== undefined) {
@@ -255,13 +256,13 @@ export function create(state: State, spaces: Spaces) {
       const top = depths.ground + depths.water;
       return depths.water > WET && depths.ground <= y && y < top ? top : null;
     },
-    /** Drift of the ground interval of a probed column, in cells a second along x and z. */
+    /** Drift of the ground interval of a probed column, in cells a second along x and z */
     driftAt(x: number, z: number): [number, number] | undefined {
       const probe = probeSlot(Math.floor(x), Math.floor(z));
       if (probe === undefined) return undefined;
       return [near![probe + 2]!, near![probe + 3]!];
     },
-    /** Drift of the probed interval holding a point, in cells a second along x and z. */
+    /** Drift of the probed interval holding a point, in cells a second along x and z */
     currentAt(x: number, y: number, z: number) {
       const body = bodySlot(Math.floor(x), Math.floor(z));
       if (body === undefined) return undefined;

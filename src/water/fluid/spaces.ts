@@ -1,7 +1,22 @@
 import { d, std } from 'typegpu';
 import { SIDE } from '../../world/bricks.ts';
 import { AWAKE } from '../pools.ts';
-import { along, CHURNS, COLUMNS, countOf, deepOf, FACE, FACE_SHIFT, faceIndex, faceKind, firstOf, SET, Space, tileFace, type Awake } from './schema.ts';
+import {
+  along,
+  CHURNS,
+  COLUMNS,
+  countOf,
+  deepOf,
+  FACE,
+  FACE_SHIFT,
+  faceIndex,
+  faceKind,
+  firstOf,
+  SET,
+  Space,
+  tileFace,
+  type Awake,
+} from './schema.ts';
 import type { State } from './state.ts';
 
 /**
@@ -53,9 +68,10 @@ function spaceFlows<Column>(
       if (k === d.i32(to)) mine = weight;
     }
     if (total > 0) return mine / total;
-    return std.select(d.f32(0), d.f32(1), lowest === d.i32(to));
+    return d.f32(lowest === d.i32(to));
   };
-  /** What space k sends across a side after the spaces past it accept their shares. */
+
+  /** What space k sends across a side after the spaces past it accept their shares */
   const sentOf = (column: Column, at: number, k: number, side: number, there: Column, beside: number) => {
     'use gpu';
     const out = along(outOf(column, at, k), side);
@@ -69,7 +85,8 @@ function spaceFlows<Column>(
     }
     return sent;
   };
-  /** What comes into space k across a side, scaled by the share it takes, and with `churn` how hard what falls in churns it. */
+
+  /** What comes into space k across a side, scaled by the share it takes, and with `churn` how hard what falls in churns it */
   const comingOf = (column: Column, at: number, k: number, side: number, there: Column, beside: number, scale: number, churn: boolean) => {
     'use gpu';
     const own = countOf(column);
@@ -90,6 +107,7 @@ function spaceFlows<Column>(
     }
     return coming;
   };
+
   /**
    * How far a space between `floor` and `ceiling`, its water's top at `top`, stands over the
    * spaces it meets of the next column: most over any, and 1 where it meets one.
@@ -107,7 +125,8 @@ function spaceFlows<Column>(
     }
     return d.vec2f(fall, meets);
   };
-  /** The interval containing `y`: -1 for solid, 0 for ground, then each other space. */
+
+  /** Returns -1 in rock, 0 in the ground interval and a positive index in an upper interval */
   const intervalAt = (column: Column, at: number, y: number) => {
     'use gpu';
     const count = countOf(column);
@@ -120,14 +139,31 @@ function spaceFlows<Column>(
   return { sentOf, comingOf, fallOf, intervalAt };
 }
 
-/** A column's address, where an awake tile's index of `AWAKE` marks a window column, and its ground or lane. */
+/** A column's address, where an awake tile's index of `AWAKE` marks a window column, and its ground or lane */
 const FlowColumn = d.struct({ address: d.vec4u, ground: d.f32, lane: d.u32 });
 
-/** The spaces of the window's columns and of the awake tiles', and how water crosses between them. */
 export function create(state: State) {
-  const { cell, held, flowed, pool, bed, records, far, ringed, slotOf, within, unbacked, ringAt, inTile, liveFace, cornerOf, farColumnIn, farColumnOf } = state;
+  const {
+    cell,
+    held,
+    flowed,
+    pool,
+    bed,
+    records,
+    far,
+    ringed,
+    slotOf,
+    within,
+    unbacked,
+    ringAt,
+    inTile,
+    liveFace,
+    cornerOf,
+    farColumnIn,
+    farColumnOf,
+  } = state;
 
-  /** The window's columns by slot, as `spaceFlows` reads them through `cells`, the ground given by the caller. */
+  /** The window's columns by slot, as `spaceFlows` reads them through `cells`, the ground given by the caller */
   function windowSpaces(cells: typeof cell | typeof held) {
     const gap = (slot: number, ground: number, k: number, now: boolean) => {
       'use gpu';
@@ -139,26 +175,32 @@ export function create(state: State) {
       const space = Space(cells.$.spaces[firstOf(cells.$.columns[slot].shelves) + d.u32(k) - 1]);
       return d.vec3f(space.floor, space.ceiling, std.select(space.top, space.floor + space.water, now));
     };
+
     const count = (slot: number) => {
       'use gpu';
       return countOf(cells.$.columns[slot].shelves);
     };
+
     const out = (slot: number, _ground: number, k: number) => {
       'use gpu';
       if (k === 0) return d.vec4f(cells.$.columns[slot].waterOut);
       return d.vec4f(cells.$.spaces[firstOf(cells.$.columns[slot].shelves) + d.u32(k) - 1].out);
     };
+
     const scale = (slot: number, _ground: number, k: number) => {
       'use gpu';
       if (k === 0) return cells.$.columns[slot].scale;
       return cells.$.spaces[firstOf(cells.$.columns[slot].shelves) + d.u32(k) - 1].scale;
     };
+
     const standing = (slot: number, ground: number, k: number) => {
       'use gpu';
       return gap(slot, ground, k, true);
     };
+
     return { count, gap, out, scale, standing };
   }
+
   const window = windowSpaces(cell);
   const readonlyWindow = windowSpaces(held);
 
@@ -177,7 +219,7 @@ export function create(state: State) {
     const floor = records.floorOf(record);
     return d.vec3f(floor, records.ceilingOf(record), std.select(records.valueOf(record, 2), floor + records.valueOf(record, 1), now));
   };
-  // Proposals need current depths only. The window proposal kernel has eight storage bindings.
+  // Read only current depths here to stay within the proposal kernel's eight storage bindings
   const farStanding = (column: d.v4u, at: number, k: number) => {
     'use gpu';
     if (k === 0) {
@@ -188,17 +230,19 @@ export function create(state: State) {
     const floor = records.floorOf(record);
     return d.vec3f(floor, records.ceilingOf(record), floor + records.valueOf(record, 1));
   };
-  /** The flows space `k` of an awake tile's column would send, and the share of what comes into it that it takes. */
+
   const farOutOf = (column: d.v4u, at: number, k: number) => {
     'use gpu';
     if (k === 0) return d.vec4f(flowed.$[column.x * COLUMNS + at]);
     return records.flowsOf(records.atRecord(column.z, d.u32(k) - 1), 4);
   };
+
   const farScaleOf = (column: d.v4u, at: number, k: number) => {
     'use gpu';
     if (k === 0) return flowed.$[SET + column.x * COLUMNS + at].y;
     return records.valueOf(records.atRecord(column.z, d.u32(k) - 1), 3);
   };
+
   const farCount = (column: d.v4u) => {
     'use gpu';
     return records.countIn(column.w);
@@ -208,41 +252,47 @@ export function create(state: State) {
     'use gpu';
     return FlowColumn({ address: d.vec4u(AWAKE, slot, 0, 0), ground, lane: 0 });
   };
+
   const awakeColumn = (address: d.v4u, lane: number) => {
     'use gpu';
     return FlowColumn({ address, ground: 0, lane });
   };
-  /** Flows between a window column and an awake tile's, over `near` for the window's side. */
+
   function flowOver(near: ReturnType<typeof windowSpaces>) {
     const count = (column: d.Infer<typeof FlowColumn>) => {
       'use gpu';
       if (column.address.x === AWAKE) return near.count(column.address.y);
       return farCount(column.address);
     };
+
     const gap = (column: d.Infer<typeof FlowColumn>, _at: number, k: number, now: boolean) => {
       'use gpu';
       if (column.address.x === AWAKE) return near.gap(column.address.y, column.ground, k, now);
       return farGapOf(column.address, column.lane, k, now);
     };
+
     const out = (column: d.Infer<typeof FlowColumn>, _at: number, k: number) => {
       'use gpu';
       if (column.address.x === AWAKE) return near.out(column.address.y, column.ground, k);
       return farOutOf(column.address, column.lane, k);
     };
+
     const scale = (column: d.Infer<typeof FlowColumn>, _at: number, k: number) => {
       'use gpu';
       if (column.address.x === AWAKE) return near.scale(column.address.y, column.ground, k);
       return farScaleOf(column.address, column.lane, k);
     };
+
     const standing = (column: d.Infer<typeof FlowColumn>, _at: number, k: number) => {
       'use gpu';
       if (column.address.x === AWAKE) return near.standing(column.address.y, column.ground, k);
       return farStanding(column.address, column.lane, k);
     };
+
     return spaceFlows(count, gap, out, scale, standing);
   }
 
-  /** The face past a world column at `local` in the window: its kind, the window's slot or awake index, and the slot of its water. */
+  /** The face past a world column at `local` in the window: its kind, the window's slot or awake index, and the slot of its water */
   const nearFace = (column: d.v2i, local: d.v2i) => {
     'use gpu';
     if (within(local)) {
@@ -253,13 +303,15 @@ export function create(state: State) {
     const face = liveFace(past.x, past.w);
     return d.vec3u(faceKind(face), faceIndex(face), past.y);
   };
+
   const nearBeside = (column: d.v2i, face: d.v3u) => {
     'use gpu';
     if (face.x === FACE.window) return windowColumn(face.y, cell.$.columns[face.y].seen);
     const lane = inTile(column);
     return awakeColumn(farColumnIn(face.y, face.z, lane), lane);
   };
-  /** The face across side `side` of an awake tile's column, `next` its neighbour's place from the tile's least column. */
+
+  /** The face across side `side` of an awake tile's column, `next` its neighbour's place from the tile's least column */
   const awakeFace = (me: d.Infer<typeof Awake>, index: number, next: d.v2i, side: number) => {
     'use gpu';
     const inside = next.x >= 0 && next.y >= 0 && next.x < SIDE && next.y < SIDE;
@@ -272,6 +324,7 @@ export function create(state: State) {
     if (faceKind(face) !== FACE.tile) return d.u32(face);
     return liveFace(face, far.$.tiles[faceIndex(face)].generation);
   };
+
   const awakeBeside = (column: d.v2i, face: number) => {
     'use gpu';
     if (faceKind(face) === FACE.window) return windowColumn(slotOf(column), held.$.columns[slotOf(column)].seen);
@@ -282,16 +335,19 @@ export function create(state: State) {
   return {
     window,
     readonlyWindow,
-    /** Window columns trading with window columns. */
     windowFlows: spaceFlows(window.count, window.gap, window.out, window.scale, window.standing),
-    /** Window columns trading with awake tiles' columns, as the window's kernels see them. */
     nearFlows: flowOver(window),
-    /** Awake tiles' columns trading with window columns, as the far kernels see them. */
     farFlows: flowOver(readonlyWindow),
-    /** Awake tiles' columns trading with each other. */
     tileFlows: spaceFlows(farCount, farGapOf, farOutOf, farScaleOf, farStanding),
-    farGapOf, farStanding, farCount,
-    windowColumn, awakeColumn, nearFace, nearBeside, awakeFace, awakeBeside,
+    farGapOf,
+    farStanding,
+    farCount,
+    windowColumn,
+    awakeColumn,
+    nearFace,
+    nearBeside,
+    awakeFace,
+    awakeBeside,
   };
 }
 export type Spaces = ReturnType<typeof create>;

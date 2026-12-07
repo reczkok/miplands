@@ -9,34 +9,34 @@ import { SPAN, type Terrain } from '../terrain/terrain.ts';
 import type { Shown } from './lod.ts';
 import { surfaceSun } from './surface.ts';
 
-/** Pebbles lie on the cells this near the eye, shrinking away over the last quarter. */
+/** Pebble radius in cells around the eye. They shrink away over the last quarter */
 export const REACH = 20;
 const SIDE = REACH * 2;
-/** Places for a pebble on each cell, filled as thickly as the ground strews them. */
+/** Candidate pebble slots per cell */
 const PER = 4;
-/**
- * The share of the ground pebbles cover where they lie thickest, which the land takes on in their
- * colour as they shrink away.
- */
+/** Peak ground coverage. The land blends in pebble colour by this much where they shrink away */
 export const COVER = 0.25;
 
-/** The footprint and cleft top of a Bracken pebble. */
+/** A broad cleft top on an irregular six-sided footprint. The buried base needs no triangles */
 const CORNERS = tgpu.const(d.arrayOf(d.vec3f, 10), [
-  d.vec3f(-0.94, -0.04, -0.30), d.vec3f(-0.55, -0.04, -0.90), d.vec3f(0.45, -0.04, -0.93),
-  d.vec3f(1, -0.04, 0.06), d.vec3f(0.54, -0.04, 0.87), d.vec3f(-0.46, -0.04, 0.85),
-  d.vec3f(-0.58, 0.55, -0.22), d.vec3f(0.34, 0.62, -0.56),
-  d.vec3f(0.55, 0.62, 0.20), d.vec3f(-0.20, 0.44, 0.56),
+  d.vec3f(-0.94, -0.04, -0.3),
+  d.vec3f(-0.55, -0.04, -0.9),
+  d.vec3f(0.45, -0.04, -0.93),
+  d.vec3f(1, -0.04, 0.06),
+  d.vec3f(0.54, -0.04, 0.87),
+  d.vec3f(-0.46, -0.04, 0.85),
+  d.vec3f(-0.58, 0.55, -0.22),
+  d.vec3f(0.34, 0.62, -0.56),
+  d.vec3f(0.55, 0.62, 0.2),
+  d.vec3f(-0.2, 0.44, 0.56),
 ]);
-// A broad cleft top rests on an irregular, six-sided footprint. The buried base needs no triangles.
 const VERTICES = 36;
-const FACES = tgpu.const(d.arrayOf(d.u32, VERTICES), [
-  6,8,7, 6,9,8, 0,6,1, 1,6,7, 1,7,2, 2,7,3, 3,7,8, 3,8,4, 4,8,9, 4,9,5, 5,9,0, 0,9,6,
-]);
+const FACES = tgpu.const(
+  d.arrayOf(d.u32, VERTICES),
+  [6, 8, 7, 6, 9, 8, 0, 6, 1, 1, 6, 7, 1, 7, 2, 2, 7, 3, 3, 7, 8, 3, 8, 4, 4, 8, 9, 4, 9, 5, 5, 9, 0, 0, 9, 6],
+);
 
-/**
- * A corner of a pebble stretched by `stretch`, turned about the vertical by the angle whose cosine
- * and sine `turn` holds, and set at `middle`.
- */
+/** `turn` holds the cosine and sine of the rotation about the vertical */
 const cornerOf = (corner: number, stretch: d.v3f, turn: d.v2f, middle: d.v3f) => {
   'use gpu';
   const p = CORNERS.$[corner] * stretch;
@@ -50,20 +50,16 @@ const IRON = pigment('iron');
 const Pebble = d.struct({
   position: d.vec4f,
   world: d.vec3f,
-  /** The normal of the pebble's face, the same at its three corners. */
+  /** Flat per-face normal */
   normal: d.vec3f,
   color: d.vec3f,
   uv: d.vec2f,
-  /** How much of the sky the pebble sees. */
   sky: d.f32,
 });
 const Seen = d.struct({ color: d.vec4f });
 const NOWHERE = d.vec4f(0, 0, 2, 1);
 
-/**
- * Creates the pebbles: small stones strewn on the beaches, under the cliffs and over stony floors
- * near the eye, placed in the vertex shader from level 0's columns and looks like the grass.
- */
+/** Placed in the vertex shader from level 0's columns and looks, like the grass */
 export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f, shown: TgpuUniform<typeof Shown>) {
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
@@ -73,7 +69,7 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f, shown: T
     'use gpu';
     const view = cameras.current.$;
     const tile = std.intdiv(instanceIndex, PER);
-    const cell = d.vec2i(std.floor(view.position.xz)) + d.vec2i(d.i32(tile % SIDE), d.i32(std.intdiv(tile, SIDE))) - REACH;
+    const cell = d.vec2i(std.floor(view.position.xz)) + d.vec2i(tile % SIDE, std.intdiv(tile, SIDE)) - REACH;
     const local = d.vec2u(cell - where.$.levels[0].xy);
     const column = map.$[local.y * SPAN + local.x];
     const kind = kindOf(column);
@@ -90,7 +86,7 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f, shown: T
       return Pebble({ position: NOWHERE, world: d.vec3f(), normal: d.vec3f(), color: d.vec3f(), uv: d.vec2f(), sky: 0 });
     }
 
-    // Mostly gravel, a few stones; each flattened, turned and sunk half into the ground
+    // Mostly gravel with a few stones, each flattened, turned and half sunk
     const grade = randf.sample();
     const size = (0.05 + 0.2 * grade * grade * grade) * shown;
     const angle = randf.sample() * 6.2832;
@@ -124,8 +120,8 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f, shown: T
     let color = d.vec3f(pebble.color);
     let surface = std.normalize(pebble.normal);
     const chip = propInk(pebble.uv).w;
-    color *= 0.58 + chip * 0.90;
-    // A shallow mineral lip changes the lit surface at the boundary of a painted chip.
+    color *= 0.58 + chip * 0.9;
+    // A shallow lip at painted chip edges changes the lit normal
     const raised = pebble.world + surface * (chip * 0.007);
     const slope = std.cross(std.dpdx(raised), std.dpdy(raised));
     let cut = std.normalize(std.select(surface, slope, std.dot(slope, slope) > 0));
@@ -147,14 +143,14 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f, shown: T
     return Seen({ color: d.vec4f(lit, 1) });
   };
 
-  /** GI-gated voxel occlusion for point lights on pebbles. */
+  /** Voxel occlusion for point lights, only while GI is on */
   const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
     'use gpu';
     if (std.dot(point.normal, toLight) <= 0) return d.f32(0);
     const fall = shading.falloff(distance, range);
     if (fall <= 0) return d.f32(0);
     if (shown.$.gi <= 0 || distance <= 0.35 || range > 40) return fall;
-    return fall * clearTo(point.position + d.vec3f(0, 0.10, 0), toLight, std.max(distance - 0.04, 0), d.f32(0));
+    return fall * clearTo(point.position + d.vec3f(0, 0.1, 0), toLight, std.max(distance - 0.04, 0), d.f32(0));
   };
 
   return {

@@ -64,7 +64,13 @@ const SITUATIONS: Situation[] = [
       const shore = await shoreOf(shot);
       const bed = await shore.ground(shore.at);
       return {
-        name: 'blasted-bank', hour: 12, at: along(shore.distance + BANK), yaw: SPAWN.yaw + Math.PI, pitch: -Math.atan2(BANK / 4, BANK), height: SEA + BANK / 4, wait: 8,
+        name: 'blasted-bank',
+        hour: 12,
+        at: along(shore.distance + BANK),
+        yaw: SPAWN.yaw + Math.PI,
+        pitch: -Math.atan2(BANK / 4, BANK),
+        height: SEA + BANK / 4,
+        wait: 8,
         before(scene) {
           scene.blocks.stamp(blastsOf.crater([shore.at[0], bed, shore.at[1]], 48, 1, blastsOf.HEAVY));
         },

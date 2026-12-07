@@ -29,7 +29,8 @@ it('keeps another body of water in one of its tiles out of the lake', async () =
   const survey = async (blocks: readonly (readonly [number, number])[]) => {
     const columns = new Uint32Array(blocks.length * SURVEYED * SURVEYED);
     blocks.forEach(([x0, z0], n) => {
-      for (let i = 0; i < SURVEYED * SURVEYED; i++) columns[n * SURVEYED * SURVEYED + i] = at(x0 + (i % SURVEYED), z0 + Math.floor(i / SURVEYED));
+      for (let i = 0; i < SURVEYED * SURVEYED; i++)
+        columns[n * SURVEYED * SURVEYED + i] = at(x0 + (i % SURVEYED), z0 + Math.floor(i / SURVEYED));
     });
     return columns;
   };

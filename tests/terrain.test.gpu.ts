@@ -53,7 +53,16 @@ it('scrolls a map that follows the eye to the columns a whole fill gives, from e
   const to = [4096 + 8, -2048 + 8] as const;
   const whole = await filledAlong(root, [to]);
   const reach = STEP * 8;
-  for (const [dx, dz] of [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]] as const) {
+  for (const [dx, dz] of [
+    [1, 0],
+    [1, 1],
+    [0, 1],
+    [-1, 1],
+    [-1, 0],
+    [-1, -1],
+    [0, -1],
+    [1, -1],
+  ] as const) {
     const from = [to[0] - dx * reach, to[1] - dz * reach] as const;
     const scrolled = await filledAlong(root, [from, to]);
     expect(scrolled.moves[1]! & 0b1111, `levels 0 to 3 move from ${dx}, ${dz}`).toBe(0b1111);
@@ -61,8 +70,12 @@ it('scrolls a map that follows the eye to the columns a whole fill gives, from e
     for (let level = 0; level < LEVELS; level++) {
       if (scrolled.origins[level]!.join() !== whole.origins[level]!.join()) continue;
       const at = level * SPAN * SPAN;
-      expect(scrolled.maps.subarray(at, at + SPAN * SPAN), `level ${level}'s map from ${dx}, ${dz}`).toEqual(whole.maps.subarray(at, at + SPAN * SPAN));
-      expect(scrolled.looks.subarray(at * 2, (at + SPAN * SPAN) * 2), `level ${level}'s looks from ${dx}, ${dz}`).toEqual(whole.looks.subarray(at * 2, (at + SPAN * SPAN) * 2));
+      expect(scrolled.maps.subarray(at, at + SPAN * SPAN), `level ${level}'s map from ${dx}, ${dz}`).toEqual(
+        whole.maps.subarray(at, at + SPAN * SPAN),
+      );
+      expect(scrolled.looks.subarray(at * 2, (at + SPAN * SPAN) * 2), `level ${level}'s looks from ${dx}, ${dz}`).toEqual(
+        whole.looks.subarray(at * 2, (at + SPAN * SPAN) * 2),
+      );
       compared++;
     }
     expect(compared, `levels compared from ${dx}, ${dz}`).toBeGreaterThanOrEqual(4);
@@ -117,9 +130,11 @@ it('lays bricks of every width, of rules past a palette and an opening over the 
       for (let cell = 0; cell < SIDE ** 3; cell++) if (marks(cell)) bits[cell >> 5]! |= 1 << (cell & 31);
       return { min: [x0 + n * SIDE, y0, z0], size: [SIDE, SIDE, SIDE], kind, mode, bits };
     };
-    const shapes = [2, 3, 5, 17].flatMap((rules, n) => kinds.slice(0, rules).map((kind, k) => brick(n, kind, Mode.all, (cell) => cell % rules === k)));
+    const shapes = [2, 3, 5, 17].flatMap((rules, n) =>
+      kinds.slice(0, rules).map((kind, k) => brick(n, kind, Mode.all, (cell) => cell % rules === k)),
+    );
     for (const [k, kind] of kinds.entries()) shapes.push(brick(4, kind, Mode.coat, (cell) => Math.floor((cell % 324) / 18) === k));
-    for (const [k, kind] of kinds.entries()) shapes.push(brick(4, kind, Mode.fill, (cell) => cell % 324 % 18 === k));
+    for (const [k, kind] of kinds.entries()) shapes.push(brick(4, kind, Mode.fill, (cell) => (cell % 324) % 18 === k));
     blocks.stamp(shapes);
     return [x0, y0, z0] as const;
   };
@@ -127,7 +142,9 @@ it('lays bricks of every width, of rules past a palette and an opening over the 
   // And a crater open to the sky beside them
   blocks.stamp(blastsOf.crater([x0 + 100.5, terrain.floor + 40, z0 + 40.5], 6, 1, blastsOf.HEAVY));
   for (let n = 0; n < 60 && blocks.working; n++) await run(1);
-  expect([1, 2, 4, 8, 16].map((width) => blocks.bricks.brick(Math.floor(x0 / SIDE) + Math.log2(width), y0 / SIDE, z0 / SIDE)?.width)).toEqual([1, 2, 4, 8, 16]);
+  expect(
+    [1, 2, 4, 8, 16].map((width) => blocks.bricks.brick(Math.floor(x0 / SIDE) + Math.log2(width), y0 / SIDE, z0 / SIDE)?.width),
+  ).toEqual([1, 2, 4, 8, 16]);
   expect(await differing()).toBe(0);
 
   // A brick along, then away out of reach and back
@@ -196,7 +213,10 @@ async function edited(eye: number[], pooled?: number) {
     };
     const runs = (level: number, x: number, z: number) => {
       const block = words[terrainOf.HANDLES + indexOf(level, x, z)!]!;
-      return Array.from(words.subarray(block + 1, block + 1 + (block && words[block]! & 0xffff)), (run) => [run & 0x7ff, (run >>> 11) & 0x7ff]);
+      return Array.from(words.subarray(block + 1, block + 1 + (block && words[block]! & 0xffff)), (run) => [
+        run & 0x7ff,
+        (run >>> 11) & 0x7ff,
+      ]);
     };
     return Object.assign(read, { runs, listed: (level: number, x: number, z: number) => runs(level, x, z).length > 0 });
   };
@@ -266,7 +286,9 @@ it('opens a big crater under a cliff to the sky, in the volume and the maps', as
   // A cliff forty cells high over the burst's side
   const [x, z] = PLAIN;
   const size = [40, 40, 40] as const;
-  at.blocks.stamp([{ min: [x - 40, 207, z - 20], size, kind: Kind.soil, mode: Mode.all, bits: new Uint32Array(Math.ceil(40 ** 3 / 32)).fill(~0) }]);
+  at.blocks.stamp([
+    { min: [x - 40, 207, z - 20], size, kind: Kind.soil, mode: Mode.all, bits: new Uint32Array(Math.ceil(40 ** 3 / 32)).fill(~0) },
+  ]);
   at.blocks.stamp(blastsOf.crater(SITE, 6, 1, blastsOf.HEAVY));
   await at.settle();
   // No rock is left over the bowl, past the stamp's own box too, and the cliff beside it stands
@@ -339,7 +361,10 @@ it('fills a burn generated ahead as one generated as it burns, and one it did no
     }
     at.terrain.burn([site]);
     await at.run(1);
-    const read = async () => [await wordsOf(at.root, at.terrain.maps as TgpuBuffer<never>), await wordsOf(at.root, at.terrain.looks as TgpuBuffer<never>)];
+    const read = async () => [
+      await wordsOf(at.root, at.terrain.maps as TgpuBuffer<never>),
+      await wordsOf(at.root, at.terrain.looks as TgpuBuffer<never>),
+    ];
     const seen = [await read()];
     await at.settle();
     seen.push(await read());
@@ -376,7 +401,10 @@ it('derives the tiles a small pool dropped again to the same maps', async () => 
   expect(small.derived).toBeGreaterThan(whole.derived);
   for (const [n, seen] of small.seen.entries()) {
     const compared = within(seen, whole.seen[n]!, x + 100, z, 200);
-    expect(compared.map((level) => level.differ), `the maps ${n ? 'after the trip' : 'at first'}`).toEqual(compared.map(() => 0));
+    expect(
+      compared.map((level) => level.differ),
+      `the maps ${n ? 'after the trip' : 'at first'}`,
+    ).toEqual(compared.map(() => 0));
   }
 }, 120_000);
 
@@ -406,7 +434,9 @@ it("lays a tile whose runs found no room in a slot just given to it as generated
   at.blocks.place(own.map(([dx, dz]) => [bx + dx, at.blocks.ground(bx + dx, z + dz) + 4, z + dz, Kind.stone] as const));
   await at.settle();
   const after = await at.maps();
-  const moved = [...gaps, ...own].filter(([dx, dz]) => after(0, bx + dx, z + dz) !== before(0, bx + dx, z + dz) || after.listed(0, bx + dx, z + dz));
+  const moved = [...gaps, ...own].filter(
+    ([dx, dz]) => after(0, bx + dx, z + dz) !== before(0, bx + dx, z + dz) || after.listed(0, bx + dx, z + dz),
+  );
   expect(moved).toEqual([]);
   // The four blocks it took come back, and so do the lists the slot held
   const heap = await at.store().heap.read();
@@ -486,7 +516,8 @@ it('lays the wider levels from the edited columns under each cell as their mean,
         const [x0, z0] = [Math.floor(x / side) * side, Math.floor(z / side) * side];
         if (after(0, x0, z0) === undefined || after(0, x0 + side - 1, z0 + side - 1) === undefined) continue;
         // A cell over a column with a gap, as the blast leaves under its rim, takes its runs' vote
-        if (Array.from({ length: side * side }, (_, k) => after.listed(0, x0 + (k % side), z0 + Math.floor(k / side))).some(Boolean)) continue;
+        if (Array.from({ length: side * side }, (_, k) => after.listed(0, x0 + (k % side), z0 + Math.floor(k / side))).some(Boolean))
+          continue;
         if ((after(level, x0, z0)! & 0xffff) !== expected(level, x0, z0)) count++;
       }
     }

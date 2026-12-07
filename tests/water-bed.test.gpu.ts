@@ -28,7 +28,10 @@ it('holds a requested tile when its bed cannot publish all of its records', asyn
   await shot.run(16);
 
   expect(terrain.claimedOf(bx, bz), 'the tile has a requested slot').toBeGreaterThanOrEqual(0);
-  expect(fluid.awakeSlots().some(([tx, tz]) => tx === bx && tz === bz), 'a refused bed cannot step').toBe(false);
+  expect(
+    fluid.awakeSlots().some(([tx, tz]) => tx === bx && tz === bz),
+    'a refused bed cannot step',
+  ).toBe(false);
 
   shot.root.device.queue.writeBuffer(shot.root.unwrap(terrain.pools), offset, new Uint32Array([RECORD_PAGES]));
   await shot.run(12);

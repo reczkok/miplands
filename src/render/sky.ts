@@ -8,136 +8,114 @@ import { COLORS, SNOW } from '../world/land.ts';
 import { blastLight, frontAt, HIGH, type Atmosphere, type Weather } from './sheet.ts';
 import { bounceShare, surfaceSun } from './surface.ts';
 
-/** Seconds a whole day takes. */
+/** Seconds per in-game day */
 export const DAY = 720;
 const LATITUDE = 0.75;
 const DECLINATION = 0.25;
-/** The sun's light above the air, and the full moon's. */
+type Rgb = [number, number, number];
+
+/** Sun intensity above the atmosphere, and the full moon's */
 const SUN = 6;
-/** The colour of the dust a big charge's shock front raises. */
+/** Dust colour raised by a shock front */
 const DUSTED = d.vec3f(0.62, 0.55, 0.45);
 const MOON = 0.08;
-const MOON_COLOR = d.vec3f(0.5, 0.68, 1);
-/**
- * The moonlit sky's fill at full night, deep blue, on every surface by how much sky it sees, most on
- * what faces up: enough that the land's edges can just be made out at night.
- */
+const MOON_COLOR: Rgb = [0.5, 0.68, 1];
+/** Deep-blue night fill, weighted by sky visibility and upward facing, so land edges stay just readable */
 const NIGHT_FILL = d.vec3f(0.01, 0.021, 0.06);
-/** How much brighter than the sun's the moon's disc shows, for its light, at full night. */
+/** Moon disc size relative to the sun's at full night */
 const MOON_DISC = 2.5;
-/** Hours between the sunlight's colours found exactly, and the sine of the sun's height under which each frame finds its own. */
+/** Hours between exact sunlight colour samples, and the sun height below which every frame samples its own */
 const TINT = 1 / 60;
 const SHARP = 0.02;
 /**
- * The sine of the sun's height where its light on the land has faded out from `SHARP`, so the sun
- * leaves the land over some seconds rather than in the frame its ray first meets the kit's ground,
- * at `GRAZING`, under which the colour it has there holds as it fades.
+ * Sun height where land sunlight finishes fading from `SHARP`, so sunset takes seconds rather than
+ * one frame. Below `GRAZING` the colour is held while it fades
  */
 const SUNDOWN = -0.02;
 const GRAZING = -0.005;
 /**
- * Where the sun's light on a layer of cloud some cells up has faded out: as much later than the
- * land as the horizon dips further there than at the kit's eye, 0.1 km up, a cell a metre.
+ * Sunset height for a cloud layer `cells` up, later than the land's by the extra horizon dip
+ * relative to the kit's 0.1 km eye, at one metre per cell
  */
 const setFor = (cells: number) => SUNDOWN - (Math.sqrt((2 * cells) / 6.36e6) - Math.sqrt(0.2 / 6360));
 const HEAPS_SET = setFor(BASE_Y);
 const SHEET_SET = setFor(HIGH);
 /**
- * The sine of the sun's height under the horizon where the moon takes over as the light, and how
- * far over it the sun fades out first: the sky's last glow at the horizon and the shadows in the
- * air go over some seconds, and the moon's come in as its light does.
+ * Sun height below the horizon where the moon takes over, and the band above it where the sun
+ * fades out first so the afterglow and air shadows hand over gradually
  */
 const DUSK = -0.14;
 const AFTERGLOW = 0.04;
 
-/**
- * The air's haze: how thick it is at the sea, by colour, per cell, and the height over which it
- * thins by e. Far ranges sink into it layer by layer, bluer and paler with each.
- */
+/** Haze density per cell at sea level by colour, and its e-folding height */
 const HAZE = d.vec3f(0.5, 0.7, 1).mul(7e-4);
 const THINS = 300;
-/** The mist pooled over the lakes and low valleys at its thickest, per cell at the sea, and the height over which it thins by e. */
+/** Peak low mist density per cell at sea level, and its e-folding height */
 const MIST = 4e-3;
 const POOLS = 14;
-/** Mist is lighter than the clear air's haze: its droplets scatter more of the sky's light. */
+/** Mist droplets scatter more sky light than clear haze */
 const MIST_LIGHT = 1.3;
-/** The least share of a pixel's light the low mist adds before it is drawn. */
+/** Minimum mist contribution worth drawing */
 const MIST_SEEN = 0.004;
-/**
- * Over this height above the sea the mist along any ray the air shades, out past the land's edge
- * at 30,000 cells, thins under a quarter of `MIST_SEEN`, so a ray that stays over it skips the mist.
- */
+/** Above this height, mist along any ray out to 30,000 cells stays under a quarter of `MIST_SEEN`, so rays can skip it */
 const MIST_TOP = 170;
-/**
- * The ground the sky's bake lights below the horizon, a snowfield's, and how much of the sun on
- * the land comes back up off the ground onto what faces down or aside.
- */
+/** Ground colour baked below the horizon, snowfield colour, and the sun share bounced onto downward and side faces */
 const BAKED_GROUND = d.vec3f(0.1, 0.09, 0.08);
 const SNOWFIELD = COLORS[Kind.snow]!;
 const BOUNCE = 0.6;
-/** The haze's colour away from the sun, towards a low one, and at night. */
+/** Haze tint away from the sun, towards a low sun, and at night */
 const SAGE = d.vec3f(0.445, 0.527, 0.485);
 const PEARL = d.vec3f(0.687, 0.546, 0.402);
 const NIGHT_AIR = d.vec3f(0.007, 0.02, 0.036);
 /**
- * Where the farthest level's land is hidden whatever the haze, by reach across: gone before its
- * map can end however far its centre lags, at half its 256 columns of 128 cells less three
- * quarters of its 2,048-cell step, 14,848 cells.
+ * Distance band that hides the farthest level regardless of haze, before its map can end however
+ * far its centre lags: 256 × 128 / 2 - 0.75 × 2048 = 14,848 cells
  */
 const EDGE = [11800, 14800] as const;
 /**
- * The air before the eye as a volume over the view: columns across and down the screen, and
- * slices along each ray whose far ends lie from `SLICES[0]` to `SLICES[1]` cells out, each a fixed
- * share farther than the one before, 6% here, so the sun's shafts under the trees near the eye
- * fall through slices of their own. Past the last slice the same haze goes on analytically.
- * Nearer than the first slice the air takes that slice's light by its share of the distance.
- * Each frame a slice is lit at a place of its own along it, and each pixel reads the volume a
- * little nearer or farther, so the steps between slices turn to grain. A phone's volume is coarser,
- * its columns a multiple of a workgroup's 8 each way and its slices fewer, each farther past the last.
+ * Froxel volume over the view. Slice far ends grow geometrically from `SLICES[0]` to `SLICES[1]`
+ * (about 6% each on desktop) so near shafts under trees get their own slices. Beyond the last
+ * slice haze continues analytically, and before the first it scales by distance. Per-frame slice
+ * jitter and per-pixel read jitter turn slice steps into grain. Phones use a coarser volume whose
+ * columns stay multiples of the 8×8 workgroup
  */
 const FROXELS = PHONE ? ([112, 64, 80] as const) : ([160, 90, 152] as const);
 const SLICES = [2, 16000] as const;
 const RATIO = Math.log(SLICES[1] / SLICES[0]);
-/** How much farther each slice's far end lies than the one before. */
+/** Ratio between consecutive slice far ends */
 const SLICE_STEP = Math.exp(RATIO / (FROXELS[2] - 1));
 /**
- * The share of a froxel's light each frame finds anew, the rest the last frame's at the same
- * place, so the places it is lit at average out in the volume itself: a froxel spans tens of
- * pixels, too wide for TAA, whose clamp lets a change that broad through. With the eye moving
- * `FRESH` cells a frame or more, the volume is all new.
+ * Froxel history weight. Froxels span tens of pixels, too wide for TAA's clamp to filter, so the
+ * volume averages its own jitter. Moving `FRESH` cells or more in a frame discards history
  */
 const KEPT = 0.9;
 const FRESH = 4;
-/** The golden ratio's fraction, by which the place a froxel is lit at moves on each frame, evenly over its slice. */
+/** Golden-ratio step for an even per-frame spread of the froxel sample position */
 const GOLDEN_STEP = 0.618034;
 /**
- * Forest canopy haze (from the shelter field's foliage channel) and subtle cavern dust (from its
- * rock-enclosure channel), so sun shafts stay crisp without making open daytime air hazy.
+ * Canopy haze from the shelter field's foliage channel and cave dust from its enclosure channel,
+ * so sun shafts read without hazing open daytime air
  */
 const WOODS = 0.012;
 const WOOD_SKY = 0.5;
 const CAVE_AIR = 0.011;
-/**
- * Air in shadow keeps this share of the haze's light, the sky's; the rest is the sun's. Looking
- * towards the sun, sunlit air glows by `GLOW` of the sunlight, narrowing by `NARROW`.
- */
+/** Sky share of haze light in shadow. Forward scatter towards the sun is `GLOW`, with `NARROW` as its exponent */
 const SHADED = 0.4;
 const GLOW = 0.12;
 const NARROW = 8;
-/** How much of the air's glow the open sky shows, where the air the volume holds lies before it. */
+/** Share of the volume's sun glow shown over the open sky */
 const SKY_GLOW = 0.6;
 
-/** The air's volume a frame fills, and the last frame's it keeps a share of. */
 const fillLayout = tgpu.bindGroupLayout({
   gathering: { storageTexture: d.textureStorage3d('rgba16float', 'write-only') },
   last: { texture: d.texture3d(d.f32) },
 });
 
-/** The hours `skip` goes through: dawn, noon, golden hour and night, and their names. */
+/** Stops for `skip`: dawn, noon, golden hour and night */
 export const HOURS = [5.8, 12, 17.6, 23.4] as const;
 const TIMES = ['Dawn', 'Noon', 'Evening', 'Night'] as const;
 
-/** How thick the low mist lies at an hour: crisp and clear by day, rising through dusk, night, and dawn. */
+/** Clear by day, thicker through dusk, night and dawn */
 const mistAt = (hour: number) => {
   const fromDawn = ((hour - 6.2 + 36) % 24) - 12;
   const dawn = Math.exp(-(fromDawn ** 2) / 4);
@@ -148,41 +126,36 @@ const mistAt = (hour: number) => {
 };
 
 const sunAt = (hour: number) => environment.sunAt(hour, LATITUDE, DECLINATION);
-/** How high the sun stands at an hour, as the up part of the direction towards it. */
 export const sunHeightAt = (hour: number) => sunAt(hour).y;
 const moonAt = (hour: number) => environment.sunAt((hour + 12) % 24, LATITUDE, -DECLINATION);
 
-/** How far the night has come with the sun at `sun`, from 0 by day to 1. */
+/** 0 by day, 1 at full night */
 const nightOf = (sun: d.v3f) => std.saturate((-0.03 - sun.y) * 8);
 
-/** The direction towards the light at an hour: the sun, or the moon once the sun is well down. */
+/** The sun, or the moon once the sun is well down */
 export function towards(hour: number) {
   const sun = sunAt(hour);
   return sun.y > DUSK ? sun : moonAt(hour);
 }
 
-/**
- * Creates the day: a sun that crosses the sky and a moon after it, the lighting they drive, shaded
- * by `sunlit` and the clouds, and the sky they light, baked as the light's surroundings while it
- * moves.
- */
+/** Day cycle: sun and moon, the lighting they drive, the baked sky and the froxel air */
 export function create(
   root: TgpuRoot,
   lamps: lighting.PointLights,
   eye: Injectable,
   weather: TgpuBuffer<typeof Weather> & UniformFlag & StorageFlag,
   shade: {
-    /** The share of sunlight that reaches a point of the land past the land itself. */
+    /** Sun share after terrain shadowing */
     readonly sunlit: shading.SunShadowHook;
-    /** The same for a point of the air, more cheaply. */
+    /** Cheaper `sunlit` for points in the air */
     readonly sunAt: (position: d.v3f) => number;
-    /** The share of the sun the clouds overhead let through to a point. */
+    /** Sun share through the clouds overhead */
     readonly cloudAt: (position: d.v3f) => number;
-    /** The same for a point of the air the volume fills. Default `cloudAt`. */
+    /** `cloudAt` for froxels. Defaults to `cloudAt` */
     readonly airCloudAt?: (position: d.v3f) => number;
-    /** How much of the sky a point of the air near the eye sees, 1 further out. */
+    /** Sky visibility near the eye, 1 further out */
     readonly skyAt: (position: d.v3f) => number;
-    /** Optional 4-channel shelter info `(open, canopy, bounce, enclosed)` at a point of the air. */
+    /** Shelter info `(open, canopy, bounce, enclosed)` in the air */
     readonly airInfoAt?: (position: d.v3f) => d.v4f;
   },
 ) {
@@ -198,7 +171,7 @@ export function create(
   const sky = environment.create(root, { size: 64, samples: 16 });
   const held = weather.as('uniform');
 
-  /** The share of the sunlight the sunlit air scatters towards the eye along a direction, over its haze's light. */
+  /** Forward sun scatter towards the eye, on top of the haze light */
   const scatterOf = (direction: d.v3f) => {
     'use gpu';
     return GLOW * std.pow(std.saturate(std.dot(direction, shading.towardsSun())), NARROW);
@@ -210,7 +183,7 @@ export function create(
     return settings.sunColor * (settings.sunIntensity * scattered);
   };
 
-  /** The sun's share at a point, under the clouds' shadows as they drift over the land. */
+  /** Also stores the share in `surfaceSun` for near mist and GI */
   const clouded = (point: shading.Point) => {
     'use gpu';
     const share = sunlit(point) * cloudAt(point.position);
@@ -218,10 +191,7 @@ export function create(
     return share;
   };
 
-  /**
-   * The haze at the horizon behind a direction, as bright as the sky there: cool sage away from
-   * the sun, warm pearl towards it as it sinks, and the slate of the night air after dark.
-   */
+  /** Horizon haze matched to the sky's brightness: sage away from the sun, pearl towards a low sun, slate at night */
   const hazeAlong = (direction: d.v3f) => {
     'use gpu';
     const sky = environment.reflection(std.normalize(d.vec3f(direction.x, 0.04, direction.z)), 0.4);
@@ -233,48 +203,42 @@ export function create(
     return std.mix(sky, (tint / tone.luminance(tint)) * tone.luminance(sky), 0.4);
   };
 
-  /**
-   * The air under the horizon in a direction: the sharp sky just over the horizon line, where the
-   * sky hands over to it, darkening into the haze some degrees down, so the two meet at every hour.
-   */
+  /** Below the horizon, fade from the horizon-line sky into haze so the two meet at every hour */
   const airUnder = (direction: d.v3f) => {
     'use gpu';
     const line = environment.backdrop(std.normalize(d.vec3f(direction.x, 0.02, direction.z)));
     return std.mix(hazeAlong(direction), line, std.smoothstep(-0.25, 0, direction.y));
   };
 
-  /**
-   * The mean thickness, from 1 at the sea, between two heights of air that thins by e over
-   * `thins`: the exact mean of the exponential, or its series where the two heights nearly meet.
-   */
+  /** Mean relative density of exponential air between two heights. Uses a series where they nearly meet */
   const thicknessBetween = (from: number, to: number, thins: number) => {
     'use gpu';
-    // Under the sea's surface the water takes over: the air is no thicker than at the sea
+    // Air below sea level is no denser than at the sea, since water takes over there
     const low = std.exp(-(std.max(from, SEA) - SEA) / thins);
     const high = std.exp(-(std.max(to, SEA) - SEA) / thins);
     const x = (std.max(to, SEA) - std.max(from, SEA)) / thins;
     return std.select((low - high) / x, low * (1 - x / 2 + (x * x) / 6), std.abs(x) < 1e-3);
   };
 
-  // The air's volume: for each slice of a column, the light the air the eye has looked through so
-  // far adds under the land's and the clouds' shadows, and the sun's glow from it. Two take turns
-  // by the frame's number, each frame's filled from the other's, the last frame's
+  // Ping-pong froxel volumes hold in-scattered light per slice plus sun glow. Each frame fills one from the other
   const volumeOf = () => root.createTexture({ size: [...FROXELS], dimension: '3d', format: 'rgba16float' }).$usage('storage', 'sampled');
   const volumes = [volumeOf(), volumeOf()] as const;
   const even = volumes[0].createView(d.texture3d(d.f32));
   const odd = volumes[1].createView(d.texture3d(d.f32));
-  const fills = [root.createBindGroup(fillLayout, { gathering: volumes[0], last: volumes[1] }), root.createBindGroup(fillLayout, { gathering: volumes[1], last: volumes[0] })] as const;
-  /** The volume this frame's number fills. */
+  const fills = [
+    root.createBindGroup(fillLayout, { gathering: volumes[0], last: volumes[1] }),
+    root.createBindGroup(fillLayout, { gathering: volumes[1], last: volumes[0] }),
+  ] as const;
   let filled: 0 | 1 = 0;
   const clamped = root.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-  /** The volume at a place, from 0 to 1 each way, as this frame filled it. */
+  /** Samples the volume this frame filled, in 0..1 coordinates */
   const airAt = (at: d.v3f) => {
     'use gpu';
     if ((held.$.frame & 1) === 0) return std.textureSampleLevel(even.$, clamped.$, at, 0);
     return std.textureSampleLevel(odd.$, clamped.$, at, 0);
   };
 
-  /** How thick the air is at a height, per cell: the haze by colour, and the mist. */
+  /** Per-cell density: haze by colour in `xyz`, mist in `w` */
   const thickness = (height: number) => {
     'use gpu';
     const haze = HAZE * std.exp(-(std.max(height, SEA) - SEA) / THINS);
@@ -282,26 +246,27 @@ export function create(
     return d.vec4f(haze, mist);
   };
 
-  /** The light haze and mist of an optical depth scatter, by the haze's light behind the ray. */
   const tintOf = (behind: d.v3f, depth: d.v4f) => {
     'use gpu';
-    return behind * ((depth.xyz + d.vec3f(depth.w * MIST_LIGHT)) / (depth.xyz + d.vec3f(depth.w + 1e-12)));
+    return behind * ((depth.xyz + depth.w * MIST_LIGHT) / (depth.xyz + (depth.w + 1e-12)));
   };
 
-  /** The optical depth by colour of the haze and the mist together. */
   const opticalDepth = (depth: d.v4f) => {
     'use gpu';
-    return depth.xyz + d.vec3f(depth.w);
+    return depth.xyz + depth.w;
   };
 
-  /** The place a point takes on the screen, from 0 to 1 from its top-left corner. */
+  /** 0..1 screen position from the top-left corner of a clip-space point */
+  const screenFrom = (clip: d.v4f) => {
+    'use gpu';
+    return (clip.xy / clip.w) * d.vec2f(0.5, -0.5) + 0.5;
+  };
   const screenOf = (position: d.v3f) => {
     'use gpu';
-    const clip = cameras.current.$.viewProjection * d.vec4f(position, 1);
-    return d.vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    return screenFrom(cameras.current.$.viewProjection * d.vec4f(position, 1));
   };
 
-  /** The haze's and the mist's optical depth along a ray from a height, rising by `rise` a cell, over a distance. */
+  /** Haze and mist optical depth along a ray rising `rise` per cell */
   const depthAlong = (height: number, rise: number, distance: number) => {
     'use gpu';
     const to = height + rise * distance;
@@ -313,18 +278,15 @@ export function create(
     'use gpu';
     const start = d.f32(SLICES[1]);
     const height = cameras.current.$.position.y;
-    // The light let through as far as `start`, from its own depth: a ratio of the two far
-    // transmittances is 0/0 once both run out
+    // Compute transmittance to `start` directly, since a ratio of far transmittances becomes 0/0
     const reached = std.exp(std.neg(opticalDepth(depthAlong(height, direction.y, start))));
     const depth = depthAlong(height + direction.y * start, direction.y, distance - start);
     return reached * tintOf(hazeAlong(direction), depth) * (1 - std.exp(std.neg(opticalDepth(depth))));
   };
 
   /**
-   * The air between the eye and a distance along the ray in `direction` through a place on the
-   * screen: the light it adds from the volume, and past its last slice from the same haze
-   * analytically, and the light it lets through integrated exactly over the haze's and the mist's
-   * heights.
+   * In-scattering comes from the froxels, then analytically past the last slice. Transmittance is
+   * integrated exactly over the haze and mist height profiles
    */
   const airAlong = (uv: d.v2f, length: number, direction: d.v3f) => {
     'use gpu';
@@ -333,20 +295,19 @@ export function create(
     const height = view.position.y;
     const to = height + direction.y * distance;
     let depth = d.vec4f(HAZE * (distance * thicknessBetween(height, to, d.f32(THINS))), 0);
-    // The mist pools low: a ray that stays high over it meets too little to show
+    // Rays that stay above the mist skip it
     if (std.min(height, to) < SEA + MIST_TOP) depth.w = MIST * held.$.mist * distance * thicknessBetween(height, to, d.f32(POOLS));
     const through = std.exp(std.neg(opticalDepth(depth)));
-    // Read between the slices, up to half a slice nearer or farther a pixel and a frame; the last
-    // slice holds the glow, so the woods' air stops at the one before it
-    randf.seed3(d.vec3f(uv, d.f32(held.$.frame % 4096)));
+    // Jitter the read by up to half a slice per pixel and frame. The last slice holds the glow, so
+    // woods transmittance stops one slice short
+    randf.seed3(d.vec3f(uv, held.$.frame % 4096));
     const index = (std.log(std.max(distance, SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1) + randf.sample() - 0.5;
     const sampled = airAt(d.vec3f(uv, (std.clamp(index, 0, FROXELS[2] - 1) + 0.5) / FROXELS[2]));
     const near = std.min(distance / SLICES[0], 1);
     let added = sampled.xyz * near;
     const passed = through * std.mix(1, std.select(sampled.w, 1, index > FROXELS[2] - 2), near);
-    // The mist pools within a few cells of the low ground, too thin for the volume's slices, so
-    // its light adds here over the ray's exact mist, lit as the sun reaches where the ray ends;
-    // a ray through less than a pixel can show of it skips it, and a little more fades it in
+    // Mist hugs the ground in a layer too thin for the slices, so add it here from the exact mist
+    // depth, lit by the sun at the ray's end. Faint mist is skipped and fades in just above that
     const misted = 1 - std.exp(-depth.w);
     if (misted > MIST_SEEN) {
       const mid = airInfoAt(view.position + direction * (distance * 0.5));
@@ -368,20 +329,19 @@ export function create(
     return shading.Air({ added, through: passed });
   };
 
-  /** The sun's glow in the air the volume holds along a direction, as a share of the sunlight. */
+  /** Sun glow stored in the last slice, as a share of sunlight */
   const glowAlong = (direction: d.v3f) => {
     'use gpu';
     const uv = screenOf(cameras.current.$.position + direction * 1000);
     return airAt(d.vec3f(uv, (FROXELS[2] - 0.5) / FROXELS[2])).w;
   };
 
-  // The air in front of a point, and near the farthest level's edge the air under the horizon
-  // that lies beyond it, from any height
+  // Near the farthest level's edge, blend into the below-horizon air
   const air = (point: shading.Point) => {
     'use gpu';
     const eye = cameras.current.$.position;
     const edge = std.smoothstep(EDGE[0], EDGE[1], std.max(std.abs(point.position.x - eye.x), std.abs(point.position.z - eye.z)));
-    // Each side of the edge's band needs only one of the two airs
+    // Outside the edge band only one of the two airs is needed
     if (edge >= 1) return shading.Air({ added: airUnder(std.neg(point.view)), through: d.vec3f() });
     const off = point.position - eye;
     const distance = std.length(off);
@@ -390,10 +350,8 @@ export function create(
     return shading.Air({ added: std.mix(along.added, airUnder(std.neg(point.view)), edge), through: along.through * (1 - edge) });
   };
 
-  // The sky's light, and the sun's off the land around: the bake lights its plain ground under
-  // the horizon, so the land adds its own colour over that, a surface's own standing in for the
-  // ground's, or snow's over the snow line, where snowfields light the rock between them.
-  // Sheltered air gets less of it, as it gets less of the sky
+  // The sky bake lights a plain ground below the horizon, so add the difference from the surface's
+  // own colour, or snow above the snow line. Multi-bounce GI fades this analytic bounce out
   const ambient = (material: shading.Material, point: shading.Point) => {
     'use gpu';
     const air = shading.settings();
@@ -402,8 +360,6 @@ export function create(
     const snowfield = std.smoothstep(SNOW.line - 80, SNOW.line + 40, point.position.y);
     const ground = std.mix(material.color, SNOWFIELD, snowfield);
     const bounce = sunlit * (ground - BAKED_GROUND) * (std.mix(BOUNCE, 1, snowfield) * below * material.occlusion * (1 - bounceShare.$));
-    // A big charge's burst lights everything round it for a moment, and its shock front raises a
-    // band of dust off the land as it runs out, lit by the sun and the sky
     const burst = blastLight(held.$.blast, point.position, point.normal);
     const dust = DUSTED * (frontAt(held.$.front, point.position) * (std.max(shading.towardsSun().y, 0) * air.sunIntensity * 0.6 + 0.1));
     const moonlit = NIGHT_FILL * (held.$.night * material.occlusion * (0.35 + 0.65 * std.max(point.normal.y, 0)));
@@ -419,8 +375,7 @@ export function create(
     points: { table: lamps },
   });
   const daylight = sky.add(tgpu.fn(environment.daylight).pipe(light.inject()));
-  // The sky's light on the high sheet and on the low banks is the same along every ray, so it is
-  // worked out once each time the sky is baked rather than at every pixel that shows them
+  // Sky light on the sheet and banks is direction-independent, so compute it once per sky bake
   const written = weather.as('mutable');
   const lightSheet = root.pipe(sky.inject()).createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [1] })(() => {
@@ -434,7 +389,7 @@ export function create(
     }),
   });
 
-  /** Where a point lay on the last frame's screen, and how far a step along a direction moved it there, and the eye then. */
+  /** Last frame's clip position, clip direction and eye, for reprojecting froxel history */
   const clipBefore = history.previously((point: d.v3f) => {
     'use gpu';
     return cameras.current.$.viewProjection * d.vec4f(point, 1);
@@ -449,11 +404,8 @@ export function create(
   });
 
   /**
-   * Fills the air's volume, a column of slices for each place on the screen, from the eye
-   * outwards: each slice's haze, lit by the haze's light where the sun is hidden from it
-   * by the land or the clouds and more where it reaches, glowing towards the sun, from a place
-   * along the slice that moves each frame, blended into the last frame's volume where it held
-   * the same place, unless the eye moved so far that it keeps none of it.
+   * Marches each froxel column outwards, lighting each slice at a jittered point with sky haze plus
+   * sun where land and clouds allow, then blends with reprojected history unless the eye moved too far
    */
   const fillAir = root
     .pipe(eye.inject())
@@ -477,11 +429,10 @@ export function create(
         const before = eyeBefore();
         const moved = std.distance(ray.origin, before);
         const fresh = std.max(std.mix(1 - KEPT, 1, std.saturate(moved / FRESH)), whole.$);
-        // From an eye that stayed put, turned or not, a slice's far end lies as far as it did
+        // A stationary eye keeps slice distances, even while turning
         const stayed = moved <= 1e-4;
         const step = std.fract(d.f32(held.$.frame % 4096) * GOLDEN_STEP);
         randf.seed2(d.vec2f(id.xy));
-        // The ray on the last frame's screen, along which each slice's end lies
         const clipFrom = clipBefore(ray.origin);
         const clipAlong = clipAlongBefore(ray.direction);
         let to = d.f32(SLICES[0]);
@@ -495,7 +446,7 @@ export function create(
           let veiled = d.f32(1);
           let enclosed = d.f32(0);
 
-          // Beyond 67 cells (`38 * sqrt(3) ≈ 65.8`), `fieldIn` is strictly 0 so shelter channels are `(1, 0, 0, 0)`
+          // Past 67 cells (`38 * sqrt(3) ≈ 65.8`) `fieldIn` is 0, so shelter is always `(1, 0, 0, 0)`
           if (from < 67) {
             const info = airInfoAt(point);
             const open = info.x;
@@ -542,25 +493,25 @@ export function create(
           const now = d.vec4f(added, std.select(wooded, glow, final));
           let stored = d.vec4f(now);
           if (fresh < 1) {
-            // The far end of the slice where the last frame's volume held it, the glow's slice
-            // apart from the woods' air before it
+            // Reproject the slice's far end. The glow slice maps only to itself
             const clip = clipFrom + clipAlong * to;
-            const screen = d.vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+            const screen = screenFrom(clip);
             let index = d.f32(slice);
-            if (!stayed) index = (std.log(std.max(std.distance(ray.origin + ray.direction * to, before), SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
+            if (!stayed)
+              index =
+                (std.log(std.max(std.distance(ray.origin + ray.direction * to, before), SLICES[0]) / SLICES[0]) / RATIO) * (FROXELS[2] - 1);
             if (clip.w > 0 && std.max(std.abs(screen.x - 0.5), std.abs(screen.y - 0.5)) <= 0.5 && index <= FROXELS[2] - 1) {
               const layer = std.select(std.min(index, FROXELS[2] - 2), d.f32(FROXELS[2] - 1), final);
               const then = std.textureSampleLevel(fillLayout.$.last, clamped.$, d.vec3f(screen, (layer + 0.5) / FROXELS[2]), 0);
               stored = std.mix(then, now, fresh);
             }
           }
-          std.textureStore(fillLayout.$.gathering, d.vec3u(id.xy, d.u32(slice)), stored);
+          std.textureStore(fillLayout.$.gathering, d.vec3u(id.xy, slice), stored);
           from = to;
           to *= SLICE_STEP;
         }
       }),
     });
-
 
   const starAt = environment.stars({ cells: 120, chance: 0.3 });
   const behind = (direction: d.v3f) => {
@@ -568,7 +519,7 @@ export function create(
     const star = starAt(direction);
     const tint = std.mix(d.vec3f(1, 0.8, 0.6), d.vec3f(0.65, 0.8, 1), star.seed.y);
     const stars = tint * (std.pow(star.seed.x, 5) * star.disc * held.$.night * 0.6);
-    // Under the horizon the sky is the air the far land fades into
+    // Below the horizon the sky matches the air far land fades into
     const backdrop = std.select(environment.backdrop(direction), airUnder(direction), direction.y < 0.02);
     const settings = shading.settings();
     const glow = settings.sunColor * (settings.sunIntensity * SKY_GLOW * glowAlong(direction));
@@ -577,37 +528,42 @@ export function create(
 
   let hour: number = HOURS[2];
   let baked = Number.NaN;
-  /** How many times the light has jumped: the hour set, or the sun handing the light to the moon or back. */
+  /** Counts hour sets and sun-moon handovers */
   let jumps = 0;
   let sunUp: boolean | undefined;
-  /** Whether the air's volume this frame takes none of the last frame's, as after a jump; the generation it last did so for. */
-  const whole = root.createUniform(d.f32, 0);
+  /** 1 discards froxel history, as after a jump */
+  const whole = root.createUniform(d.f32);
   let wholeNow = 0;
   let warmAt = -1;
   const rebake = clock.cadence({ hz: 5 });
 
   /**
-   * The sunlight's colour costs tens of microseconds on the CPU, so the light blends between its
-   * colours a `TINT` of an hour apart: the colour at the start of the hour's step, at its end, and
-   * at the next step's end, found on a frame half way through. Under `SHARP`, where it turns fast
-   * to black at the horizon, it is found every frame.
+   * Sunlight colour costs tens of microseconds on the CPU, so blend samples `TINT` hours apart and
+   * prefetch the next one halfway through a step. Below `SHARP` it is sampled every frame
    */
-  const tints = { step: Number.NaN, from: d.vec3f(), to: d.vec3f(), next: undefined as d.v3f | undefined, tint: d.vec3f() };
-  const sunlight = { sunDirection: d.vec3f(), sunColor: d.vec3f(), sunIntensity: SUN };
+  const tints = { step: Number.NaN, from: d.vec3f(), to: d.vec3f(), next: undefined as d.v3f | undefined, tint: [0, 0, 0] as Rgb };
+  const sunlight = { sunDirection: d.vec3f(), sunColor: [0, 0, 0] as Rgb, sunIntensity: SUN };
   const moonlight = { sunDirection: d.vec3f(), sunColor: MOON_COLOR, sunIntensity: 0 };
-  const weathered: Atmosphere = { night: 0, mist: 0, frame: 0, heapSun: d.vec3f(), sheetSun: d.vec3f(), beams: 1 };
-  /** The direction towards the light as the last update placed it. */
+  const weathered: Atmosphere = { night: 0, mist: 0, frame: 0, heapSun: [0, 0, 0], sheetSun: [0, 0, 0], beams: 1 };
   let lightTowards = d.vec3f(0, 1, 0);
 
-  /**
-   * The sunlight on what sees the sun go at `set`, with the sun at `height` under `SHARP`: the
-   * land's fade from `SHARP` to `SUNDOWN`, drawn out to end at `set`.
-   */
-  function settingOf(height: number, set: number) {
+  /** The grazing sun `settingOf` samples, and the colour it keeps for each light that sets */
+  const grazed = d.vec3f();
+  const setting: Record<'sun' | 'heaps' | 'sheet', Rgb> = { sun: [0, 0, 0], heaps: [0, 0, 0], sheet: [0, 0, 0] };
+
+  /** Stretches the land's `SHARP` to `SUNDOWN` fade so it ends at `set` instead, into `out` */
+  function settingOf(height: number, set: number, out: Rgb) {
     const y = SHARP + ((height - SHARP) * (SHARP - SUNDOWN)) / (SHARP - set);
-    if (y <= SUNDOWN) return d.vec3f();
+    if (y <= SUNDOWN) return out.fill(0);
     const grazing = Math.max(y, GRAZING);
-    return environment.sunColor(d.vec3f(Math.sqrt(1 - grazing * grazing), grazing, 0)).mul(std.smoothstep(SUNDOWN, SHARP, y));
+    grazed.x = Math.sqrt(1 - grazing * grazing);
+    grazed.y = grazing;
+    const color = environment.sunColor(grazed);
+    const fade = std.smoothstep(SUNDOWN, SHARP, y);
+    out[0] = color.x * fade;
+    out[1] = color.y * fade;
+    out[2] = color.z * fade;
+    return out;
   }
 
   function sunlightOf() {
@@ -621,24 +577,23 @@ export function create(
     } else if (!tints.next && along - step > 0.5) tints.next = environment.sunColor(sunAt((step + 2) * TINT));
     const t = along - step;
     const { from, to, tint } = tints;
-    tint.x = from.x + (to.x - from.x) * t;
-    tint.y = from.y + (to.y - from.y) * t;
-    tint.z = from.z + (to.z - from.z) * t;
+    tint[0] = from.x + (to.x - from.x) * t;
+    tint[1] = from.y + (to.y - from.y) * t;
+    tint[2] = from.z + (to.z - from.z) * t;
     return tint;
   }
 
   return {
     light,
     sky,
-    /** How far the night has come, from 0 by day to 1. */
+    /** 0 by day, 1 at full night */
     get night() {
       return nightOf(sunAt(hour));
     },
-    /** The direction towards the light at the hour of the last update, as `towards` gives it. */
     get towards() {
       return lightTowards;
     },
-    /** The sky with its sun or moon and its stars, for the pixels nothing else covers. */
+    /** Sky, sun or moon disc and stars for uncovered pixels */
     background: environment.background(tgpu.fn(behind).pipe(sky.inject()).pipe(light.inject()), {
       label: 'sky',
     }),
@@ -646,41 +601,44 @@ export function create(
     get hour() {
       return hour;
     },
-    /** Whether the sun is down, when the stilts fold down and the fireflies come out. */
+    /** Stilts fold and fireflies come out after dark */
     get dark() {
       return sunAt(hour).y < -0.02;
     },
     set hour(value: number) {
       hour = ((value % 24) + 24) % 24;
       baked = Number.NaN;
-      // The jump is this one, whichever light the new hour has
+      // Count the jump here, whichever light the new hour has
       jumps++;
       sunUp = undefined;
     },
-    /** How many times the light has jumped, which the scene's generation counts. */
+    /** Feeds the scene's generation counter */
     get jumps() {
       return jumps;
     },
 
-    /** Jumps to the next of dawn, noon, golden hour and night, and names it. */
+    /** Jumps to the next `HOURS` stop and returns its name */
     skip() {
-      const next = Math.max(0, HOURS.findIndex((at) => at > hour + 0.01));
+      const next = Math.max(
+        0,
+        HOURS.findIndex((at) => at > hour + 0.01),
+      );
       this.hour = HOURS[next]!;
       return TIMES[next]!;
     },
 
-    /** Moves the day on by the frame's time, and bakes the sky again when its light has moved. */
+    /** Advances the clock and rebakes the sky when the light has moved */
     update(frame: Frame) {
       hour = (hour + (frame.dt * 24) / DAY) % 24;
       const sun = sunAt(hour);
       if (sunUp !== undefined && sun.y > DUSK !== sunUp) jumps++;
       sunUp = sun.y > DUSK;
       if (sun.y > DUSK) {
-        // The clouds take the land's sunlight, until around sunset each loses it in its own time
+        // Clouds share the land's sunlight until each layer sets at its own height
         const day = sun.y >= SHARP;
-        sunlight.sunColor = day ? sunlightOf() : settingOf(sun.y, SUNDOWN);
-        weathered.heapSun = day ? sunlight.sunColor : settingOf(sun.y, HEAPS_SET);
-        weathered.sheetSun = day ? sunlight.sunColor : settingOf(sun.y, SHEET_SET);
+        sunlight.sunColor = day ? sunlightOf() : settingOf(sun.y, SUNDOWN, setting.sun);
+        weathered.heapSun = day ? sunlight.sunColor : settingOf(sun.y, HEAPS_SET, setting.heaps);
+        weathered.sheetSun = day ? sunlight.sunColor : settingOf(sun.y, SHEET_SET, setting.sheet);
         sunlight.sunDirection = sun;
         sunlight.sunIntensity = SUN * std.smoothstep(DUSK, DUSK + AFTERGLOW, sun.y);
         light.settings.patch(sunlight);
@@ -710,24 +668,24 @@ export function create(
       }
     },
 
-    /**
-     * Fills the air's volume for the frame, after the shadow's layers and before what the air lies
-     * over: whole, keeping none of the last frame's, on the first frame of a `generation`.
-     */
+    /** Record after the shadow layers and before anything that reads the air. A new `generation` discards history */
     record(frame: Frame, generation: number) {
       const fresh = warmAt < generation ? 1 : 0;
       warmAt = generation;
       if (fresh !== wholeNow) whole.write((wholeNow = fresh));
-      // The volume the frame's number fills, as the passes that read it pick it
+      // Must match the parity `airAt` reads
       filled = (weathered.frame & 1) as 0 | 1;
       const pass = frame.encoder.beginComputePass();
-      fillAir.with(fills[filled]).with(pass).dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
+      fillAir
+        .with(fills[filled])
+        .with(pass)
+        .dispatchWorkgroups(FROXELS[0] / 8, Math.ceil(FROXELS[1] / 8));
       pass.end();
     },
 
     initAsync: () => Promise.all([sky.initAsync(), light.initAsync(), fillAir.initAsync(), lightSheet.initAsync()]),
 
-    /** The air's volume as the last frame filled it, for tests. */
+    /** Last filled froxel volume, for tests */
     get air() {
       return volumes[filled];
     },

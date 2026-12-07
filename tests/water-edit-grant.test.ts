@@ -24,8 +24,10 @@ it('charges a whole draft at once and cancels before any publication', async () 
     expect(water.leases.free).toBe(POOLS);
 
     const full = water.pageLedger.reserve(water.pageLedger.room('window'), 'window')!;
-    expect(await water.reserveEdit({ revision: 1, bricks: [[2, 8, 3, replacement]], openings: [] }))
-      .toEqual({ kind: 'waiting', reason: 'records-room' });
+    expect(await water.reserveEdit({ revision: 1, bricks: [[2, 8, 3, replacement]], openings: [] })).toEqual({
+      kind: 'waiting',
+      reason: 'records-room',
+    });
     expect(water.leases.at(tileKey(2, 3))).toBeUndefined();
     expect(water.leases.free).toBe(POOLS);
     full.release();

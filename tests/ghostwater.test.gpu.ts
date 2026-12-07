@@ -35,7 +35,8 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
   for (const [x0, z0] of pads) expect([blocks.holds(x0, z0), blocks.holds(x0 + SIDE - 1, z0 + SIDE - 1)]).toEqual([true, true]);
   const hilly = (n: number) => n % 3 === 0;
   let floor = 0;
-  for (const [x0, z0] of pads) for (let dz = 0; dz < SIDE; dz++) for (let dx = 0; dx < SIDE; dx++) floor = Math.max(floor, blocks.ground(x0 + dx, z0 + dz) + 2);
+  for (const [x0, z0] of pads)
+    for (let dz = 0; dz < SIDE; dz++) for (let dx = 0; dx < SIDE; dx++) floor = Math.max(floor, blocks.ground(x0 + dx, z0 + dz) + 2);
   const solid = (x: number, z: number, from: number, to: number) => {
     for (let y = from; y < to; y++) scene.put(x, y, z, Kind.stone);
   };
@@ -81,7 +82,14 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
 
   const ghost = ghostOf.create(root, brushes.land.ground);
   onTestFinished(() => ghost.destroy());
-  const tickAt = (x: number, top: number, z: number, inverse: boolean): Tick => ({ brush: 'water', target: { x, y: top - 1, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse, kind: Kind.stone });
+  const tickAt = (x: number, top: number, z: number, inverse: boolean): Tick => ({
+    brush: 'water',
+    target: { x, y: top - 1, z, nx: 0, ny: 1, nz: 0 },
+    radius: 3,
+    strength: 1,
+    inverse,
+    kind: Kind.stone,
+  });
 
   /** The ghost's sheets, as `x,z` keys to the height of each sheet's top. */
   async function sheetsOf(tick: Tick) {
@@ -102,7 +110,10 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
         const column = all.columns[wrap(z0 + dz) * VOLUME + wrap(x0 + dx)]!;
         const first = column.shelves & 0x1ffff;
         const shelves = all.spaces.slice(first, first + (column.shelves >>> 17));
-        spaces.set(`${x0 + dx},${z0 + dz}`, [{ floor: column.seen, water: column.water }, ...shelves.map(({ floor, water }) => ({ floor, water }))]);
+        spaces.set(`${x0 + dx},${z0 + dz}`, [
+          { floor: column.seen, water: column.water },
+          ...shelves.map(({ floor, water }) => ({ floor, water })),
+        ]);
       }
     }
     return spaces;
@@ -117,7 +128,8 @@ it('shows the water ghost on the spaces the stream pours into, under a deck and 
     const sheets: Record<string, number> = {};
     for (const [key, spaces] of before) {
       spaces.forEach(({ floor, water }, k) => {
-        if (Math.abs(after.get(key)![k]!.water - water) > STREAM / 2) sheets[key] = Math.round((tick.inverse ? floor + water : floor) * 100) / 100;
+        if (Math.abs(after.get(key)![k]!.water - water) > STREAM / 2)
+          sheets[key] = Math.round((tick.inverse ? floor + water : floor) * 100) / 100;
       });
     }
     return sheets;
@@ -162,7 +174,14 @@ it('shows the water ghost on tiles past the window, asleep and awake', async () 
   const [px, pz] = [Math.floor(player.position[0]!), Math.floor(player.position[2]!)];
   const ghost = ghostOf.create(root, brushes.land.ground);
   onTestFinished(() => ghost.destroy());
-  const tickAt = (x: number, z: number, inverse: boolean): Tick => ({ brush: 'water', target: { x, y: blocks.top(x, z)! - 1, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse, kind: Kind.stone });
+  const tickAt = (x: number, z: number, inverse: boolean): Tick => ({
+    brush: 'water',
+    target: { x, y: blocks.top(x, z)! - 1, z, nx: 0, ny: 1, nz: 0 },
+    radius: 3,
+    strength: 1,
+    inverse,
+    kind: Kind.stone,
+  });
   async function sheetsOf(tick: Tick) {
     ghost.plan(planOf([tick], brushes.land.player()));
     const encoder = root.createCommandEncoder();
@@ -180,7 +199,8 @@ it('shows the water ghost on tiles past the window, asleep and awake', async () 
         for (let dz = -48; dz <= 48; dz += 8) {
           const [x, z] = [(((px + sign * away) >> 4) << 4) + 1, pz + dz];
           let all = true;
-          for (let oz = -3; oz <= 3 && all; oz++) for (let ox = -3; ox <= 3 && all; ox++) all = blocks.top(x + ox, z + oz) !== undefined && wet(x + ox, z + oz);
+          for (let oz = -3; oz <= 3 && all; oz++)
+            for (let ox = -3; ox <= 3 && all; ox++) all = blocks.top(x + ox, z + oz) !== undefined && wet(x + ox, z + oz);
           if (all) return [x, z] as const;
         }
       }
@@ -203,7 +223,10 @@ it('shows the water ghost on tiles past the window, asleep and awake', async () 
   const standing = Object.fromEntries(
     columnsOf(drained).map(([x, z]) => {
       const at = (z & 15) * 16 + (x & 15);
-      return [`${x},${z}`, Math.round((beds[fluid.wake(x >> 4, z >> 4) * 256 + at]! + depths[terrain.poolOf(x >> 4, z >> 4) * 256 + at]!) * 100) / 100];
+      return [
+        `${x},${z}`,
+        Math.round((beds[fluid.wake(x >> 4, z >> 4) * 256 + at]! + depths[terrain.poolOf(x >> 4, z >> 4) * 256 + at]!) * 100) / 100,
+      ];
     }),
   );
   expect(columnsOf(drained).length, 'a sheet over the columns the drain reaches').toBeGreaterThan(20);
@@ -223,15 +246,19 @@ it('keeps the drain ghost on stored water beyond the finest map across wake', as
   await shot.run(22);
   let lowest = Infinity;
   let highest = 0;
-  for (let dz = -6; dz <= 6; dz++) for (let dx = -6; dx <= 6; dx++) {
-    const ground = blocks.ground(x + dx, z + dz);
-    lowest = Math.min(lowest, ground);
-    highest = Math.max(highest, ground);
-  }
+  for (let dz = -6; dz <= 6; dz++)
+    for (let dx = -6; dx <= 6; dx++) {
+      const ground = blocks.ground(x + dx, z + dz);
+      lowest = Math.min(lowest, ground);
+      highest = Math.max(highest, ground);
+    }
   const floor = highest + 2;
   const slab = (min: Shape['min'], size: Shape['size']): Shape => ({
-    min, size, kind: Kind.stone, mode: Mode.all,
-    bits: new Uint32Array(Math.ceil(size[0] * size[1] * size[2] / 32)).fill(0xffffffff),
+    min,
+    size,
+    kind: Kind.stone,
+    mode: Mode.all,
+    bits: new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32)).fill(0xffffffff),
   });
   const deck = floor + 9;
   const walls = (y: number) => [
@@ -268,14 +295,19 @@ it('keeps the drain ghost on stored water beyond the finest map across wake', as
   const ghost = ghostOf.create(root, brushes.land.ground);
   onTestFinished(() => ghost.destroy());
   const sheets = async (on: number) => {
-    const tick: Tick = { brush: 'water', target: { x, y: on - 1, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: true, kind: Kind.stone };
+    const tick: Tick = {
+      brush: 'water',
+      target: { x, y: on - 1, z, nx: 0, ny: 1, nz: 0 },
+      radius: 3,
+      strength: 1,
+      inverse: true,
+      kind: Kind.stone,
+    };
     ghost.plan(planOf([tick], brushes.land.player()));
     const encoder = root.createCommandEncoder();
     ghost.record(encoder);
     encoder.submit();
-    return (await ghost.read())
-      .filter((row) => (row[3]! & 7) === 3)
-      .sort((a, b) => a[0]! - b[0]! || a[2]! - b[2]!);
+    return (await ghost.read()).filter((row) => (row[3]! & 7) === 3).sort((a, b) => a[0]! - b[0]! || a[2]! - b[2]!);
   };
   const sleeping = [await sheets(floor), await sheets(deck)];
   expect(terrain.water.leases.at(key)?.state, 'the preview leaves the tile asleep').toBe('sleeping');

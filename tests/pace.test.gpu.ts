@@ -20,7 +20,8 @@ function channel(scene: Scene, x: number, z: number, floor: number) {
   for (let cz = z - 1; cz <= z + WIDE; cz++) {
     for (let cx = x - 1; cx <= x + LONG; cx++) {
       const wall = cx < x || cz < z || cx >= x + LONG || cz >= z + WIDE;
-      for (let y = scene.blocks.ground(cx, cz) - 1; y < floor + WALLS + 2; y++) scene.put(cx, y, cz, y < floor || (wall && y < floor + WALLS) ? Kind.stone : Kind.air);
+      for (let y = scene.blocks.ground(cx, cz) - 1; y < floor + WALLS + 2; y++)
+        scene.put(cx, y, cz, y < floor || (wall && y < floor + WALLS) ? Kind.stone : Kind.air);
     }
   }
 }
@@ -58,14 +59,22 @@ it('spreads a pour the same in the same seconds at every Water setting', async (
     const cell = columns[(((cz % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((cx % VOLUME) + VOLUME) % VOLUME)]!;
     return cell.water > 0.02;
   };
-  const corners = [[4, -across / 2], [-4 - LONG, -across / 2], [-LONG / 2, 4], [-LONG / 2, -4 - across]].map(([dx, dz]) => [px + dx!, pz + dz!] as const);
+  const corners = [
+    [4, -across / 2],
+    [-4 - LONG, -across / 2],
+    [-LONG / 2, 4],
+    [-LONG / 2, -4 - across],
+  ].map(([dx, dz]) => [px + dx!, pz + dz!] as const);
   const [x0, z0] = corners.find(([x, z]) => {
     for (let cz = z - 1; cz <= z + across; cz++) for (let cx = x - 1; cx <= x + LONG; cx++) if (wet(cx, cz)) return false;
     return true;
   })!;
   let floor = 0;
-  for (let cz = z0 - 1; cz <= z0 + across; cz++) for (let cx = x0 - 1; cx <= x0 + LONG; cx++) floor = Math.max(floor, scene.blocks.ground(cx, cz) + 1);
-  const placed = settings.flatMap((speed, n) => kinds.map((kind, k) => ({ speed, kind, x: x0, z: z0 + (n * kinds.length + k) * (WIDE + 4) })));
+  for (let cz = z0 - 1; cz <= z0 + across; cz++)
+    for (let cx = x0 - 1; cx <= x0 + LONG; cx++) floor = Math.max(floor, scene.blocks.ground(cx, cz) + 1);
+  const placed = settings.flatMap((speed, n) =>
+    kinds.map((kind, k) => ({ speed, kind, x: x0, z: z0 + (n * kinds.length + k) * (WIDE + 4) })),
+  );
   for (const { x, z } of placed) channel(scene, x, z, floor);
   await shot.run(30);
   for (const { kind, x, z } of placed) expect(Math.max(...(await along(scene, x, z, kind))), `${kind} channel dry before its pour`).toBe(0);

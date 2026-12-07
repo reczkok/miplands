@@ -13,92 +13,67 @@ import { held as heldBy, LEAVE, RISE, sphere as sphereCell, WIDEST } from '../wo
 import * as shelfOf from './shelf.ts';
 import { BRUSH_NAMES, inverseOf } from './tools.ts';
 
-/**
- * Brush mode: tools that shape the land where the eye looks, far past the player's reach. A
- * stroke runs from a button's press to its release and applies its brush a steady number of times
- * a second; undo takes back whole strokes.
- */
-
-/** How far along the view the brushes reach, in cells. */
 const REACH = 320;
-/** How many times a second a held stroke applies its brush, whatever the frame rate. */
-export const TICKS = 20;
-/**
- * The most ticks a slow frame folds into one, past which a stroke loses time rather than catching
- * up; and the most a land stroke folds in while its last tick is still going in, which bounds the
- * work a held stroke asks for to what the frames give the shapes.
- */
+const TICKS = 20;
+// Drop excess catch-up time on a slow frame. While a land edit waits,
+// fold at most FOLDED ticks into the next stamp
 const CATCH_UP = 4;
 const FOLDED = TICKS;
-/** The strokes undo keeps. */
+
 const KEPT = 20;
-/** The radii and strengths the wheel steps between, and where they start. */
 const SIZES = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, WIDEST] as const;
-/** The size of `sizes` nearest `to`, the smaller of two as near: a brush's radius is always one of its sizes. */
-const stopOf = (sizes: readonly number[], to: number) => sizes.reduce((best, each) => (Math.abs(each - to) < Math.abs(best - to) ? each : best));
+const stopOf = (sizes: readonly number[], to: number) =>
+  sizes.reduce((best, each) => (Math.abs(each - to) < Math.abs(best - to) ? each : best));
 const STRENGTHS = [0.1, 0.25, 0.5, 0.75, 1] as const;
 const START = { radius: 6, strength: 1, width: 9, grade: 3 };
-/** Points around the ring that marks the face aimed at. */
+
 const POINTS = 48;
-/** How far a ring lying on a surface stands off it, and how strongly a ring shows where the land hides it. */
 const LIFT = 0.06;
 const HIDDEN = 0.45;
-/** The most ticks a fast stroke spaces along its path between two frames' aims, one each half radius: as many as a ghost shows. */
+/** The ring's tint, warmer while a held stroke removes */
+const RING = { adds: d.vec4f(0.95, 0.97, 1, 1), removes: d.vec4f(1, 0.55, 0.35, 1) };
 const SPACED = ghostOf.SEQUENCE;
-/** How fast the water brush pours or drains each column under its ring at full strength, in cells a second. */
+
 const FLOW = 8;
-/** How long a water stroke's pour runs past its last tick, so a slow frame does not break it and a lost lift ends it. */
+// Allow slow frames to renew a stream, but bound its lifetime if the release is lost
 const LINGERS = 3 / TICKS;
 
-/** One application of a brush: all a replay needs to do it again. */
+// A resolved tick contains everything needed for replay
 export interface Tick {
   readonly brush: string;
   readonly target: Target;
   readonly radius: number;
   readonly strength: number;
-  /** Whether it is the brush's inverse: carves or drains. */
   readonly inverse: boolean;
-  /** The kind adding lays. */
   readonly kind: number;
-  /** How many ticks this one does, folded together; one where missing. */
+  // A missing repeat count represents one tick
   readonly times?: number;
-  /** The height Level levels to, the top of the cells it leaves. */
   readonly level?: number;
-  /** Grade's ends, each a column and the height its step ends at: `x, top, z` of the start, then of the end. */
+  // Start and end, each packed as (x, top, z)
   readonly ends?: readonly [number, number, number, number, number, number];
 }
 
-/** What the brushes read of the world and tell it. */
 export interface Land {
   readonly blocks: Blocks;
   solid(x: number, y: number, z: number): boolean;
-  /** The kind of the land's top at a column from the levels' maps. */
   kindAt(x: number, z: number): number | undefined;
-  /** The water's depth in the interval on `floor`, or on the ground when omitted. */
+  // Omit the floor to read water on the ground
   waterAt(x: number, z: number, floor?: number): number | undefined;
-  /** The cells that must stay open, those the player stands in: from the least corner up to, not including, the greatest. */
+  // Player bounds are half-open
   player(): Box;
-  /** Whether the land takes no more changes now, which says why. */
   refused(): boolean;
-  /** Hears that an edit waits for room, or was refused whole. */
   told(answer: Unadmitted): void;
-  /** Hears that bricks were put back, so the volume's cells must follow them. */
   restored(): void;
-  /** Starts a pour the water brushes move and end. */
   stream: Fluid['stream'];
-  /** The land as the ghost reads it on the GPU, the same land as these answers. */
   readonly ground: ghostOf.Ground;
 }
 
 type Stream = NonNullable<ReturnType<Fluid['stream']>>;
 
-/** A box of cells from its least corner up to, not including, its greatest. */
 export type Box = readonly [x0: number, y0: number, z0: number, x1: number, y1: number, z1: number];
 
-/** The open cell before the face a tick aims at, which the brushes but carving work from. */
 export const openOf = ({ x, y, z, nx, ny, nz }: Target) => [x + nx, y + ny, z + nz] as const;
 
-/** Runs a brush's work to its end at once. */
 export function finish<T>(work: Generator<void, T>) {
   for (;;) {
     const step = work.next();
@@ -106,7 +81,6 @@ export function finish<T>(work: Generator<void, T>) {
   }
 }
 
-/** The newest `most` things done, and those undone since the last new one, for undo and redo. */
 export function historyOf<T>(most: number) {
   const done: T[] = [];
   const undone: T[] = [];
@@ -126,19 +100,16 @@ export function historyOf<T>(most: number) {
       if (item !== undefined) done.push(item);
       return item;
     },
-    /** Calls `visit` for each thing kept, done or undone. */
     each(visit: (item: T) => void) {
       for (const item of done) visit(item);
       for (const item of undone) visit(item);
     },
-    /** The thing undo takes back next, and the one redo does again next. */
     get last() {
       return done.at(-1);
     },
     get lastUndone() {
       return undone.at(-1);
     },
-    /** Whether there is a thing to undo, or to redo. */
     get undoable() {
       return done.length > 0;
     },
@@ -148,18 +119,13 @@ export function historyOf<T>(most: number) {
   };
 }
 
-/** A stroke's edit: the land its ticks' shapes are made from. */
 export interface Edit {
   readonly land: Land;
 }
 
-/**
- * The cells of a brick a stroke wrote, each marked in `wrote`, with its rule just before the
- * stroke first wrote it and just after it last did; and the rules others laid over it from its
- * first write to its last, `between`, and since, `since`, made when a rule is first laid there.
- * Undo sets a cell to `before`, `between` and `since` in turn, and redo to `after` and `since`:
- * the land as every rule laid but the stroke's, or with them.
- */
+// For each touched cell, keep its rule before the first write and after the last.
+// Undo reapplies intervening and subsequent rules to the original. Redo reapplies
+// only subsequent rules to the final write
 interface Written {
   readonly at: readonly [bx: number, by: number, bz: number];
   readonly wrote: Uint32Array;
@@ -169,7 +135,6 @@ interface Written {
   since: Uint16Array | undefined;
 }
 
-/** A stroke as undo keeps it: its number, the cells it wrote by brick, and how many of its ticks are queued. */
 interface Kept {
   readonly stroke: number;
   readonly bricks: Map<number, Written>;
@@ -178,13 +143,11 @@ interface Kept {
 
 const wrote = (written: Written, cell: number) => ((written.wrote[cell >> 5]! >>> (cell & 31)) & 1) === 1;
 
-/** A tool for the land: what one tick of a stroke lays, worked out a batch at a time. */
 interface Brush {
   readonly name: string;
   shapes(tick: Tick, stroke: Edit): Generator<void, Shape[]>;
 }
 
-/** The cells a tick marks in a box, by the kind each becomes, as shapes of one mode. */
 function marker(min: readonly [number, number, number], size: readonly [number, number, number]) {
   const bits = new Map<number, Uint32Array>();
   return {
@@ -198,10 +161,9 @@ function marker(min: readonly [number, number, number], size: readonly [number, 
   };
 }
 
-/** The level a fill aimed at a face fills to: the top of the cell aimed at, or under a roof its underside. */
+// Aim at the underside of a ceiling to fill up to that face
 const levelOf = ({ y, ny }: Target) => (ny < 0 ? y : y + 1);
 
-/** The columns of a pad `width` wide about a column, by `x,z`. */
 function footprintOf(cx: number, cz: number, width: number) {
   const half = (width - 1) >> 1;
   const keys: string[] = [];
@@ -209,17 +171,12 @@ function footprintOf(cx: number, cz: number, width: number) {
   return keys;
 }
 
-/**
- * The plane a land stroke keeps to: the face its first tick aimed at, square to `axis` through the
- * cell at `at` along it, looking out along `normal`.
- */
-export interface Plane {
+interface Plane {
   readonly axis: number;
   readonly at: number;
   readonly normal: readonly [number, number, number];
 }
 
-/** The plane of the face a target looks out of, up where it names none. */
 export function planeOf({ x, y, z, nx, ny, nz }: Target): Plane {
   const axis = nx ? 0 : nz ? 2 : 1;
   const normal: [number, number, number] = [0, 0, 0];
@@ -227,10 +184,6 @@ export function planeOf({ x, y, z, nx, ny, nz }: Target): Plane {
   return { axis, at: [x, y, z][axis]!, normal };
 }
 
-/**
- * Aims `out` at the cell of the plane the view from `eye` crosses its face at, looking out of it,
- * and says whether the face lies ahead within `reach`.
- */
 export function cross({ axis, at, normal }: Plane, eye: readonly number[], along: readonly number[], reach: number, out: Target) {
   const t = (at + (normal[axis]! > 0 ? 1 : 0) - eye[axis]!) / along[axis]!;
   if (!(t > 0 && t * Math.hypot(along[0]!, along[1]!, along[2]!) <= reach)) return false;
@@ -239,16 +192,16 @@ export function cross({ axis, at, normal }: Plane, eye: readonly number[], along
   return true;
 }
 
-/** How deep a held sphere's stroke bit each spot of its plane, by the spot's key. */
 type Spots = { get(key: string): number | undefined };
 
-/**
- * A held sphere's tick on its plane, sunk under the plane when carving or raised off it when
- * adding by as deep as the spot it lands on has bitten: a fresh spot at the plane, then `step`
- * deeper a tick, as far as the radius. A spot is a square of the plane a quarter radius wide, and
- * one already stamped as deep as the tick reaches is skipped.
- */
-export function sunk(spots: Spots & { set(key: string, depth: number): unknown }, plane: Plane, tick: Tick, step: number): Tick | undefined {
+// Track penetration in quarter-radius squares on the original stroke plane.
+// Repeated ticks at one spot deepen the cut or raise the addition up to the radius
+export function sunk(
+  spots: Spots & { set(key: string, depth: number): unknown },
+  plane: Plane,
+  tick: Tick,
+  step: number,
+): Tick | undefined {
   const key = spotOf(plane, tick);
   const was = spots.get(key);
   const depth = was === undefined ? 0 : Math.min(tick.radius, was + step * (tick.times ?? 1));
@@ -257,32 +210,26 @@ export function sunk(spots: Spots & { set(key: string, depth: number): unknown }
   return sunkBy(plane, tick, depth);
 }
 
-/** The tick a held sphere's stroke stamps next at the spot `tick` lands on, as `sunk` will give it a tick of `step` at a time. */
-export function nextSunk(spots: Spots, plane: Plane, tick: Tick, step: number) {
+function nextSunk(spots: Spots, plane: Plane, tick: Tick, step: number) {
   const was = spots.get(spotOf(plane, tick));
   if (was === undefined) return sunkBy(plane, tick, 0);
   const ticks = Math.max(1, Math.ceil((Math.floor(was) + 1 - was) / step));
   return sunkBy(plane, tick, Math.min(tick.radius, was + step * ticks));
 }
 
-/** The spot of its plane a sphere's tick lands on, a square a quarter radius wide. */
 const spotOf = ({ axis }: Plane, { target, radius }: Tick) => {
   const wide = Math.max(1, Math.round(radius / 4));
   return [target.x, target.y, target.z].map((value, n) => (n === axis ? '' : Math.floor(value / wide))).join();
 };
-/** A sphere's tick moved off its plane by `depth` cells, rounded down: into the land carving, out of it adding. */
 const sunkBy = ({ normal }: Plane, tick: Tick, depth: number): Tick => {
   const off = Math.floor(depth) * (tick.inverse ? -1 : 1);
   const { target } = tick;
   return { ...tick, target: { ...target, x: target.x + normal[0] * off, y: target.y + normal[1] * off, z: target.z + normal[2] * off } };
 };
 
-/**
- * The plan the GPU builds a frame's ghost from: the ticks of its sequence, in order, which share a
- * brush and a reach, and the cells `player` stands in, which stay open.
- */
 export function planOf(ticks: readonly Tick[], player: Box): ghostOf.Plan {
-  if (ticks.length === 0 || ticks.length > ghostOf.SEQUENCE) throw new Error(`a plan holds 1 to ${ghostOf.SEQUENCE} ticks, not ${ticks.length}`);
+  if (ticks.length === 0 || ticks.length > ghostOf.SEQUENCE)
+    throw new Error(`a plan holds 1 to ${ghostOf.SEQUENCE} ticks, not ${ticks.length}`);
   const { brush, radius, inverse, kind } = ticks[0]!;
   const reach = Math.ceil(radius);
   const steps = Array.from({ length: ghostOf.SEQUENCE }, (_, n) => {
@@ -303,7 +250,6 @@ export function planOf(ticks: readonly Tick[], player: Box): ghostOf.Plan {
   };
 }
 
-/** A ball: adding lays the kind into the air beside the target, carving clears it around the target. */
 const sphere: Brush = {
   name: 'sphere',
   *shapes({ target, radius, inverse, kind }, { land }) {
@@ -313,14 +259,16 @@ const sphere: Brush = {
     const carve = inverse ? 1 : 0;
     const [x0, y0, z0, x1, y1, z1] = land.player();
     const marks = marker([cx - reach, cy - reach, cz - reach], [reach * 2 + 1, reach * 2 + 1, reach * 2 + 1]);
-    // The rule leaves every cell past the ball, the bedrock and the ceiling, so only the run of each
-    // row inside them is asked; along a run it answers by the row and whether the player stands there
+    // Limit the scan to row spans inside the sphere, between bedrock and ceiling
     for (let y = Math.max(cy - reach, BEDROCK); y <= Math.min(cy + reach, CEILING - 1); y++) {
       for (let z = cz - reach; z <= cz + reach; z++) {
         const across = (y - cy) ** 2 + (z - cz) ** 2;
         if (across > reach2) continue;
         const span = Math.floor(Math.sqrt(reach2 - across));
-        const [free, kept] = [sphereCell(0, y - cy, z - cz, y, reach2, carve, kind, 0), sphereCell(0, y - cy, z - cz, y, reach2, carve, kind, 1)];
+        const [free, kept] = [
+          sphereCell(0, y - cy, z - cz, y, reach2, carve, kind, 0),
+          sphereCell(0, y - cy, z - cz, y, reach2, carve, kind, 1),
+        ];
         for (let x = cx - span; x <= cx + span; x++) {
           const becomes = free === kept || heldBy(x, y, z, x0, y0, z0, x1, y1, z1) === 0 ? free : kept;
           if (becomes !== LEAVE) marks.mark(x, y, z, becomes);
@@ -332,7 +280,6 @@ const sphere: Brush = {
   },
 };
 
-/** What Level reads of the land: the volume's cells and floors, the water over them and the bricks' revisions. */
 export const padReadsOf = ({ blocks, waterAt, player }: Land): padOf.Reads => ({
   holds: blocks.holds,
   within: (y) => y >= blocks.corner[1] && y < blocks.corner[1] + STOREYS,
@@ -345,7 +292,13 @@ export const padReadsOf = ({ blocks, waterAt, player }: Land): padOf.Reads => ({
   changedAt: blocks.bricks.changedAt,
 });
 
-/** Levels a pad about the column aimed at to its tick's level, as `level.ts` plans it from the land as it is when the stamp goes in. */
+function shapesOf(plan: padOf.Plan, reads: padOf.Reads) {
+  if (plan.blocked || plan.waiting) return [];
+  const marks = marker([plan.x0, plan.low, plan.z0], [plan.width, plan.high - plan.low, plan.depth]);
+  padOf.eachCell(plan, reads, marks.mark);
+  return marks.shapes(Mode.all);
+}
+
 const pad: Brush = {
   name: 'level',
   *shapes({ target, radius, level }, { land }) {
@@ -357,7 +310,6 @@ const pad: Brush = {
   },
 };
 
-/** Grades a strip between its tick's ends, as `level.ts` plans it from the land as it is when the stamp goes in. */
 const grade: Brush = {
   name: 'grade',
   *shapes({ radius, ends }, { land }) {
@@ -369,68 +321,42 @@ const grade: Brush = {
   },
 };
 
-/** The shapes that lay a plan, none where it is blocked or waits for the volume. */
-function shapesOf(plan: padOf.Plan, reads: padOf.Reads) {
-  if (plan.blocked || plan.waiting) return [];
-  const marks = marker([plan.x0, plan.low, plan.z0], [plan.width, plan.high - plan.low, plan.depth]);
-  padOf.eachCell(plan, reads, marks.mark);
-  return marks.shapes(Mode.all);
-}
-
-/** The brushes that shape the land. */
 export const BRUSHES: readonly Brush[] = [sphere, pad, grade];
-/**
- * The brushes: the land's, then the water's. Water pours or drains under the ring while held;
- * fill, at a press, fills each closed basin beside the target up to the target cell's top, or
- * drains it down to there.
- */
 const NAMES = BRUSH_NAMES;
 
 const Ring = d.struct({
-  /** The loop's points, `w` 1 where it is shown. */
   points: d.arrayOf(d.vec4f, POINTS),
-  /** The surface's size in pixels, and the line's width. */
   size: d.vec4f,
   color: d.vec4f,
 });
 const Strip = d.struct({ position: d.vec4f, across: d.f32 });
-/** The scene's depth, the sea's surface in it, which the ring is drawn over and tested against. */
 export const behind = bindings.layout({ depth: { texture: d.textureDepth2d() } });
 const Seen = d.struct({ color: d.vec4f });
 
-/** What the brushes read of the land on the CPU: tops and kinds. */
-export function readsOf(land: Land) {
+function readsOf(land: Land) {
   const { blocks } = land;
-  /**
-   * The top of a column's stretch by height `y`: in the volume, of the stretch that holds `y`, else
-   * the highest under it, so a ring aimed under a deck lies on the floor and one on the deck on the
-   * deck; past it, the maps' highest top.
-   */
+  // Use the interval under the aim so a ring beneath a deck stays on the floor
   const topAt = (x: number, z: number, y: number) => (blocks.holds(x, z) ? blocks.groundNear(x, z, y) : blocks.top(x, z));
-  /** A cell's kind where the volume holds it, else the maps' top's. */
   const kindOf = (x: number, y: number, z: number) => (blocks.holds(x, z) ? blocks.get(x, y, z) : (land.kindAt(x, z) ?? Kind.soil));
   return { topAt, kindOf };
 }
 
-/** The plane a land stroke keeps to once its first tick aims, with the cell on it the view last crossed. */
 type Course = Plane & { readonly target: Target };
 
-/**
- * A held press, of the brush's inverse or not: the ticks applied and due, the land ticks queued to
- * go in, where the last tick aimed, from which a fast stroke spaces its next ones, and its plane with
- * how deep a sphere bit each spot; or Level's, painting pads at its height, with the columns its
- * pads levelled by `x,z`.
- */
-type Held = { readonly is: 'held'; readonly inverse: boolean; applied: number; due: number; queued: number; last?: Target; plane?: Course & { readonly spots: Map<string, number> }; readonly levelled?: Set<string> };
+type Held = {
+  readonly is: 'held';
+  readonly inverse: boolean;
+  applied: number;
+  due: number;
+  queued: number;
+  last?: Target;
+  plane?: Course & { readonly spots: Map<string, number> };
+  readonly levelled?: Set<string>;
+};
 
-/**
- * The press: idle; held; or settling, lifted or put back with land ticks still queued, which go in
- * before it is idle. The ghost reads the land and the stroke's columns only while no land tick is
- * queued, so it never sees half a tick.
- */
+// A released stroke can still have queued edits. Hold its preview until all of them settle
 type Stroke = { readonly is: 'idle' } | Held | { readonly is: 'settling'; queued: number };
 
-/** The ticks a held stroke lays next, and the stroke as they leave it: its due and applied ticks, its last aim, its plane and the spots they sink. */
 interface Sequence {
   readonly ticks: readonly Tick[];
   readonly due: number;
@@ -442,13 +368,11 @@ interface Sequence {
 
 type Preview = { readonly at: 'none' } | { readonly at: 'live'; readonly plan: ghostOf.Plan };
 
-/** Where a fill aimed at a face fills: the column before it, to `levelOf`. */
 const fillAt = (aim: Target): fillOf.FillAt => {
   const [x, , z] = openOf(aim);
   return { x, z, level: levelOf(aim) };
 };
 
-/** A grade a press fired, as the tick that lays it. */
 const gradeTick = ({ a, b, width }: handOf.Fired, kind: number): Tick => ({
   brush: 'grade',
   target: { x: b[0], y: b[1] - 1, z: b[2], nx: 0, ny: 1, nz: 0 },
@@ -461,43 +385,30 @@ const gradeTick = ({ a, b, width }: handOf.Fired, kind: number): Tick => ({
 
 const NOTHING: Preview = { at: 'none' };
 
-export interface BrushOptions {
-  /** Tracks whether the brush preview pipelines (ring, ghost, shelf) have compiled. */
+interface BrushOptions {
   readonly previewRow?: { readonly ready: boolean; readonly now: { readonly state: string } };
-  /** Tracks whether the fill brush's GPU basin search has compiled. */
   readonly fillRow?: { readonly ready: boolean; readonly now: { readonly state: string } };
-  /** Reports status messages to the player when a brush cannot act. */
   readonly tell?: (words: string) => void;
 }
 
-/**
- * Creates brush mode, off. Off, it costs a frame nothing but the tests of `on`; on, it walks the
- * view to the land each frame and draws its ring over the finished picture.
- */
 export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }: BrushOptions = {}) {
   const { blocks } = land;
   const ring = root.createUniform(Ring);
   const points = Array.from({ length: POINTS }, () => d.vec4f());
   const ghost = ghostOf.create(root, land.ground);
+
   let stroke: Stroke = { is: 'idle' };
   let preview: Preview = NOTHING;
-  /** The fill's basin search, where the land gives the ghost basins to search. */
   const fill = ghost.basin && land.ground.basin ? fillOf.create(ghost.basin, land.ground.basin, land.stream) : undefined;
-  /** The kind adding lays, as the last frame's ticks were asked for. */
   let adding: number = Kind.stone;
   const shown = { points, size: d.vec4f(), color: d.vec4f() };
-  /** Whether the ring shows: brush mode is on and the aim gives it a place. */
   let ringed = false;
   const target: Target & { found: boolean } = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, found: false };
+
   const strokes = historyOf<Kept>(KEPT);
-  /** The strokes whose ticks are still queued, which the history may not hold yet. */
   const unsettled = new Set<Kept>();
-  /** The journal, read for the cells the kept strokes wrote and the rules laid over them since. */
   const journal = blocks.bricks.reader();
-  /**
-   * The cells the kept strokes wrote, by brick, whose every rule laid the journal hears: one that
-   * leaves a written cell as it is now still lies over it once undo takes the stroke back.
-   */
+  // Track writes even when their value already matches. Undo can expose those later rules
   const written = new Uint32Array(CELLS / 32);
   blocks.bricks.keep((bx, by, bz) => {
     sync();
@@ -514,20 +425,19 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     strokes.each(add);
     return any ? written : undefined;
   });
+
   let on = false;
   let chosen = 0;
   let radius: number = START.radius;
   let strength: number = START.strength;
-  /** Each brush's radius and strength as it was left, which taking it again brings back. */
   const kept: (readonly [radius: number, strength: number])[] = [];
-  /** The edit the ticks applied since the last lift go into, what undo keeps of it, and its number from 1. */
+
   let edit: Edit | undefined;
   let keeping: Kept | undefined;
   let edits = 0;
-  /** The sequence the frame's ghost was made from, by what it was made from, which `ticks` lays when they agree. */
   let made: { readonly held: Held; readonly key: string; readonly sequence: Sequence } | undefined;
-  /** The pour a water stroke moves with its ticks. */
   let stream: Stream | undefined;
+
   const { topAt, kindOf } = readsOf(land);
   const shelf = shelfOf.create(root);
   const pads = handOf.create(padReadsOf(land), shelf, () => blocks.adopted, {
@@ -546,11 +456,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     },
   });
 
-  /**
-   * Where the ring lies, always flat, and how wide: Sphere's round the ball's middle; the water's on
-   * the water's surface over the column it pours on, or on its top where dry; the fill's at the
-   * level it fills to. Level and Grade show their pads instead.
-   */
   function ringOf(): readonly [x: number, y: number, z: number, reach: number] | undefined {
     const brush = NAMES[chosen]!;
     if (!target.found || brush === 'level' || brush === 'grade') return undefined;
@@ -564,7 +469,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     return [ox + 0.5, levelOf(target) + LIFT, oz + 0.5, 0.75];
   }
 
-  /** Lays the ring's points flat about a centre, or hides it. */
   function loop(at: ReturnType<typeof ringOf>) {
     for (let n = 0; n < POINTS; n++) {
       const turn = (n / POINTS) * Math.PI * 2;
@@ -581,17 +485,10 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     }
   }
 
-  /** How far a held sphere sinks into its plane a tick. */
   const sinking = () => (strength * Math.max(RISE, radius)) / TICKS;
 
-  /**
-   * The ticks a held stroke lays after `dt` seconds more at the cell aimed at, adding `kind`, and
-   * the stroke as they leave it, which this leaves as it is: the ticks due folded into one, or for
-   * a land stroke that moved far, shared among a few spaced along the way; and none while a land
-   * tick before is still queued, which folds into the next as many as `FOLDED`. A land stroke's
-   * first tick fixes the plane it keeps to, and a sphere's ticks sink into it as `sunk` says. With
-   * `next`, a frame none is due in gives the one that comes next, for the ghost.
-   */
+  // Plan without changing the held stroke. The ghost can request the next tick even
+  // when none is due. Only ticks() commits the resulting time and penetration
   function sequenceOf(held: Held, dt: number, kind: number, next = false): Sequence {
     const brush = NAMES[chosen]!;
     const shaping = brush !== 'water' && brush !== 'fill';
@@ -601,22 +498,37 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     if (waits) return none;
     const { x, y, z, nx, ny, nz } = target;
     if (brush === 'level') {
-      // A pad once the one before went in and the plan is ready, where the footprint reaches columns the stroke has not levelled
-      if (!held.levelled || pads.levelStanding().is !== 'ready' || !footprintOf(x, z, radius).some((key) => !held.levelled!.has(key))) return none;
+      if (!held.levelled || pads.levelStanding().is !== 'ready' || !footprintOf(x, z, radius).some((key) => !held.levelled!.has(key)))
+        return none;
       const last = { x, y, z, nx, ny, nz };
-      return { ...none, ticks: [{ brush, target: last, radius, strength: 1, inverse: false, kind, level: pads.level }], applied: held.applied + 1, last };
+      return {
+        ...none,
+        ticks: [{ brush, target: last, radius, strength: 1, inverse: false, kind, level: pads.level }],
+        applied: held.applied + 1,
+        last,
+      };
     }
-    // A fill is one tick a press
     let times = brush !== 'fill' ? Math.floor(due * TICKS) : held.applied === 0 ? Math.min(1, Math.floor(due * TICKS)) : 0;
     if (times === 0 && next && (brush !== 'fill' || held.applied === 0)) times = 1;
     if (times === 0) return none;
     due -= times / TICKS;
-    const plane = held.plane ?? (shaping ? { ...planeOf(target), target: { x, y, z, nx, ny, nz }, spots: new Map<string, number>() } : undefined);
+
+    const plane =
+      held.plane ?? (shaping ? { ...planeOf(target), target: { x, y, z, nx, ny, nz }, spots: new Map<string, number>() } : undefined);
     const from = held.last;
     const last = { x, y, z, nx, ny, nz };
-    const tickAt = (at: Target, share: number): Tick => ({ brush, target: at, radius, strength, inverse: held.inverse, kind, ...(share !== 1 ? { times: share } : {}) });
-    // A land stroke that moved far since its last tick lays ticks spaced along the way, on the same face, sharing its ticks
-    const along = from && shaping && from.nx === nx && from.ny === ny && from.nz === nz ? Math.hypot(x - from.x, y - from.y, z - from.z) : 0;
+    const tickAt = (at: Target, share: number): Tick => ({
+      brush,
+      target: at,
+      radius,
+      strength,
+      inverse: held.inverse,
+      kind,
+      ...(share !== 1 ? { times: share } : {}),
+    });
+    // Distribute ticks along the same face to avoid gaps during fast drags
+    const along =
+      from && shaping && from.nx === nx && from.ny === ny && from.nz === nz ? Math.hypot(x - from.x, y - from.y, z - from.z) : 0;
     const steps = Math.min(SPACED, Math.ceil(along / Math.max(1, radius / 2)));
     const spaced =
       steps <= 1
@@ -628,40 +540,58 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
           });
     const made = { due, applied: held.applied + times, last, plane };
     if (brush !== 'sphere') return { ...made, ticks: spaced, spots: new Map() };
-    // The spots the ticks sink, kept apart from the stroke's until they are laid
+
+    // Keep speculative depths separate until the planned ticks are applied
     const spots = new Map<string, number>();
-    const depths = { get: (key: string) => (spots.has(key) ? spots.get(key) : plane!.spots.get(key)), set: (key: string, depth: number) => spots.set(key, depth) };
+    const depths = {
+      get: (key: string) => (spots.has(key) ? spots.get(key) : plane!.spots.get(key)),
+      set: (key: string, depth: number) => spots.set(key, depth),
+    };
     const ticks = spaced.flatMap((tick) => sunk(depths, plane!, tick, sinking()) ?? []);
     if (next && ticks.length === 0) ticks.push(nextSunk(depths, plane!, spaced.at(-1)!, sinking()));
     return { ...made, ticks, spots };
   }
 
-  /** The sequence a held stroke lays after `dt` seconds more, made once for the ghost and `ticks` alike while the stroke, the aim and the settings stay. */
   function sequenceFor(held: Held, dt: number) {
-    const key = [dt, held.due, held.applied, held.queued, chosen, radius, strength, target.x, target.y, target.z, target.nx, target.ny, target.nz].join();
+    const key = [
+      dt,
+      held.due,
+      held.applied,
+      held.queued,
+      chosen,
+      radius,
+      strength,
+      target.x,
+      target.y,
+      target.z,
+      target.nx,
+      target.ny,
+      target.nz,
+    ].join();
     if (made?.held !== held || made.key !== key) made = { held, key, sequence: sequenceOf(held, dt, adding) };
     return made.sequence;
   }
 
-  /**
-   * The ghost the aim, the settings and the stroke ask for this frame of `dt` seconds. At rest, a
-   * stroke's first tick, or the water the water brush would pour on the tops or drain; held, the
-   * ticks the frame lays, which `ticks` gives, or where none is due the next.
-   */
   function previewOf(dt: number): Preview {
     if (!target.found) return NOTHING;
     const brush = NAMES[chosen]!;
     const held = stroke.is === 'held' ? stroke : undefined;
     if (brush === 'fill' || brush === 'level' || brush === 'grade') return NOTHING;
     const { x, y, z, nx, ny, nz } = target;
-    if (!held) return { at: 'live', plan: planOf([{ brush, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: inverseOf(brush, false), kind: adding }], land.player()) };
+    if (!held)
+      return {
+        at: 'live',
+        plan: planOf(
+          [{ brush, target: { x, y, z, nx, ny, nz }, radius, strength, inverse: inverseOf(brush, false), kind: adding }],
+          land.player(),
+        ),
+      };
     const { ticks } = sequenceFor(held, dt);
     const shown = ticks.length > 0 ? ticks : sequenceOf(held, dt, adding, true).ticks;
     if (shown.length === 0) return NOTHING;
     return { at: 'live', plan: planOf(shown, land.player()) };
   }
 
-  /** The kept stroke of a number, while undo keeps it or its ticks are queued. */
   function keptOf(number: number) {
     let found: Kept | undefined;
     for (const kept of unsettled) if (kept.stroke === number) found = kept;
@@ -671,12 +601,18 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     return found;
   }
 
-  /** Marks the cells a tick of a kept stroke changed as written, with their rules before its first write and after its last. */
   function write(kept: Kept, delta: Delta) {
     const key = brickKey(delta.bx, delta.by, delta.bz);
     let written = kept.bricks.get(key);
     if (!written) {
-      written = { at: [delta.bx, delta.by, delta.bz], wrote: new Uint32Array(CELLS / 32), before: new Uint16Array(CELLS), after: new Uint16Array(CELLS), between: undefined, since: undefined };
+      written = {
+        at: [delta.bx, delta.by, delta.bz],
+        wrote: new Uint32Array(CELLS / 32),
+        before: new Uint16Array(CELLS),
+        after: new Uint16Array(CELLS),
+        between: undefined,
+        since: undefined,
+      };
       kept.bricks.set(key, written);
     }
     const { since } = written;
@@ -686,7 +622,7 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
         written.wrote[cell >> 5]! |= 1 << (cell & 31);
         written.before[cell] = delta.before[n]!;
       } else if (since && since[cell] !== IDENTITY) {
-        // What others laid since the stroke last wrote the cell now lies between its writes
+        // A new stroke write turns subsequent rules into intervening rules
         written.between ??= new Uint16Array(CELLS).fill(IDENTITY);
         written.between[cell] = compose(written.between[cell]!, since[cell]!);
         since[cell] = IDENTITY;
@@ -695,7 +631,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     }
   }
 
-  /** Lays a delta's rule over what was laid since at each cell a kept stroke wrote. */
   function layOver(kept: Kept, delta: Delta, op: number) {
     const written = kept.bricks.get(brickKey(delta.bx, delta.by, delta.bz));
     if (!written) return;
@@ -706,11 +641,7 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     }
   }
 
-  /**
-   * Reads the journal up to now into the kept strokes: a tick's cells into its stroke, and every
-   * other rule laid, but an undo's or a redo's, over the cells each wrote. Ticks of other strokes
-   * stay out, as history: a newer stroke is undone before an older one is.
-   */
+  // Other brush strokes have their own history entries and will be undone newest first
   function sync() {
     journal.take((deltas) => {
       for (const delta of deltas) {
@@ -730,7 +661,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     });
   }
 
-  /** The rules undo sets the cells a stroke wrote to, or redo, by brick. */
   function rewritesOf(kept: Kept, redo: boolean): Rewrite[] {
     const rewrites: Rewrite[] = [];
     for (const written of kept.bricks.values()) {
@@ -740,18 +670,15 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
         if (!wrote(written, cell)) continue;
         const since = written.since?.[cell] ?? IDENTITY;
         cells.push(cell);
-        rules.push(redo ? compose(written.after[cell]!, since) : compose(written.before[cell]!, compose(written.between?.[cell] ?? IDENTITY, since)));
+        rules.push(
+          redo ? compose(written.after[cell]!, since) : compose(written.before[cell]!, compose(written.between?.[cell] ?? IDENTITY, since)),
+        );
       }
       rewrites.push([...written.at, Uint16Array.from(cells), Uint16Array.from(rules)]);
     }
     return rewrites;
   }
 
-  /**
-   * Queues a land edit to go in after those queued before it: `ask` hands the blocks the edit and
-   * what it hears. The stroke counts it queued until it goes in, `then` hearing it, or is refused,
-   * and settles once nothing it queued is left.
-   */
   function queue(ask: (asked: { told(answer: Unadmitted): void; after(): void }) => void, then: () => void, ended?: () => void) {
     if (stroke.is === 'idle') stroke = { is: 'settling', queued: 0 };
     stroke.queued++;
@@ -773,15 +700,9 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     });
   }
 
-  /**
-   * Undoes the last stroke kept, or redoes the last undone, once the edits queued before have gone
-   * in, if the water admits it: its cells take the rules `rewritesOf` gives over the land as it is
-   * then, and the history moves.
-   */
   function putBack(redo: boolean) {
     let taking: Kept | undefined;
-    // An undo takes back the newest stroke, though its ticks are still queued: those waiting for room
-    // it drops, and it takes back what of the stroke went in, if any
+    // Cancel unadmitted ticks, then undo the part of the newest stroke that committed
     const newest = redo ? undefined : ([...unsettled].at(-1) ?? strokes.last);
     queue(
       ({ told, after }) =>
@@ -802,10 +723,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     );
   }
 
-  /**
-   * Pours water on the columns under the ring, or drains them with `inverse`, by the column before
-   * the face aimed at, moving the stroke's one pour rather than starting one a tick.
-   */
   function pourOn({ target, radius, strength, inverse }: Tick) {
     const [ox, oy, oz] = openOf(target);
     const [x, z] = [ox + 0.5, oz + 0.5];
@@ -814,7 +731,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
   }
 
   return {
-    /** Reads the journal into the kept strokes, and what the GPU answered the fill. */
     settle(dt: number) {
       sync();
       fill?.settle(dt);
@@ -829,25 +745,21 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
     get ghostShows() {
       return preview.at === 'live' || (fill?.shows ?? false);
     },
-    /** The face the brush aims at, as the last `show` found it. */
+
     get target(): Readonly<Target & { found: boolean }> {
       return target;
     },
-    /** The plan the GPU builds the ghost from this frame, if any. */
     get plan() {
       return preview.at === 'live' ? preview.plan : undefined;
     },
-    /**
-     * Makes the ghost from the aim `show` found, once the frame's land work is in, so a held
-     * stroke's ticks follow the ones that just went in; and records the passes that build it.
-     * While land ticks are queued the ghost stays as it was, and the fill's searches wait.
-     */
+    // Record after land edits. While a tick is queued, a new preview could show a partial stamp
     record(frame: Recording) {
       if (stroke.is !== 'idle' && stroke.queued > 0) return;
       const fillReady = !fillRow || fillRow.ready;
       const previewReady = !previewRow || previewRow.ready;
       preview = on && previewReady ? previewOf(frame.dt) : NOTHING;
-      if (fillReady) fill?.record(frame, on && target.found && NAMES[chosen] === 'fill' && stroke.is !== 'held' ? fillAt(target) : undefined);
+      if (fillReady)
+        fill?.record(frame, on && target.found && NAMES[chosen] === 'fill' && stroke.is !== 'held' ? fillAt(target) : undefined);
       if (!previewReady) return;
       ghost.showBasin(fillReady && (fill?.shows ?? false));
       if (preview.at !== 'live') {
@@ -859,28 +771,23 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       fill?.overdraw();
     },
 
-    /** How many faces the ghost last drew, and the faces, read back: for tests and timing. */
+    // GPU readback for tests and profiling
     ghostDrawn: () => ghost.drawn(),
     ghostRead: () => ghost.read(),
-    /** The land the brushes read and change. */
     land,
-    /** How many fills run. */
     get filling() {
       return fill?.running ?? 0;
     },
-    /** Whether the fill's answer where it aims is still being searched for. */
     get laying() {
       return fill?.laying ?? false;
     },
 
-    /** The chosen brush's name. */
     get brush() {
       return NAMES[chosen]!;
     },
     get on() {
       return on;
     },
-    /** Turns brush mode on or off, and says which. */
     toggle() {
       this.lift();
       on = !on;
@@ -888,25 +795,24 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return on;
     },
 
-    /** Takes the next brush, and says which. */
     cycle() {
       return this.choose(NAMES[(chosen + 1) % NAMES.length]!);
     },
 
-    /** Takes the brush named, and says which. */
     choose(name: string) {
       this.lift();
       kept[chosen] = [radius, strength];
       const was = chosen;
       chosen = Math.max(0, NAMES.indexOf(name));
-      [radius, strength] = kept[chosen] ?? (NAMES[chosen] === 'level' ? [START.width, 1] : NAMES[chosen] === 'grade' ? [START.grade, 1] : [START.radius, START.strength]);
+      [radius, strength] =
+        kept[chosen] ??
+        (NAMES[chosen] === 'level' ? [START.width, 1] : NAMES[chosen] === 'grade' ? [START.grade, 1] : [START.radius, START.strength]);
       radius = stopOf(this.sizes, radius);
       if (chosen !== was) pads.reset();
       pads.update();
       return NAMES[chosen]!;
     },
 
-    /** The chosen brush's radius, in cells, and its strength, from 0 to 1. */
     get radius() {
       return radius;
     },
@@ -914,11 +820,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return strength;
     },
 
-    /**
-     * Steps the radius, or with `strength` the strength, to the next of its values, or the one
-     * before with a negative `step`; from between two it lands on the nearer one past it. Past the
-     * last it stays, or with `round` goes round to the first.
-     */
     turn(step: number, which: 'radius' | 'strength', round = false) {
       if (which === 'strength' && !this.strong) return;
       const values: readonly number[] = which === 'strength' ? STRENGTHS : this.sizes;
@@ -930,37 +831,25 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       else strength = to;
     },
 
-    /** Sets the radius, in cells, to the chosen brush's size nearest it. */
     setRadius(to: number) {
       radius = stopOf(this.sizes, to);
     },
 
-    /** The sizes the chosen brush steps between: Level's widths, the others' radii. */
     get sizes(): readonly number[] {
       return NAMES[chosen] === 'level' || NAMES[chosen] === 'grade' ? padOf.WIDTHS : SIZES;
     },
-    /** Whether the chosen brush has a strength: Level and fill do not. */
     get strong() {
       return NAMES[chosen] !== 'level' && NAMES[chosen] !== 'grade' && NAMES[chosen] !== 'fill';
     },
 
-    /** Level as the HUD tells it, as `level-state.ts` says. */
     get pad() {
       return pads.pad;
     },
 
-    /** Grade as the HUD tells it, as `level-state.ts` says. */
     get grade() {
       return pads.grade;
     },
 
-    /**
-     * Starts a stroke, of the brush's inverse with `inverse`: carving or draining; after
-     * the land ticks still queued. Level's first click samples the height aimed at, and `inverse`
-     * samples again; once sampled, a press paints pads at that height while held, the first where
-     * it aims. Grade's clicks set its start, its end, then grade, and `inverse` steps back. Returns
-     * why a press does nothing yet, for the HUD to tell.
-     */
     press(inverse: boolean): string | undefined {
       this.lift();
       if (NAMES[chosen] === 'level') {
@@ -976,7 +865,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return undefined;
     },
 
-    /** Ends the stroke, if one runs, its edit and its pour; it settles while its land ticks go in. */
     lift() {
       if (stroke.is === 'held') stroke = stroke.queued > 0 ? { is: 'settling', queued: stroke.queued } : { is: 'idle' };
       edit = undefined;
@@ -985,15 +873,10 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       stream = undefined;
     },
 
-    /** Whether a stroke runs. */
     get stroking() {
       return stroke.is === 'held';
     },
 
-    /**
-     * Aims along the view from the eye, and lays the ring flat where it lands, as `ringOf` says. A
-     * land stroke aims at its plane instead, where the view crosses it, or where it last did.
-     */
     show(eye: readonly number[], along: readonly number[], width: number, height: number) {
       const plane = stroke.is === 'held' ? stroke.plane : undefined;
       if (plane) {
@@ -1005,16 +888,13 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       ringed = at !== undefined;
       loop(at);
       pads.update();
-      shown.size = d.vec4f(width, height, Math.max(3, width / 640), 0);
-      shown.color = stroke.is === 'held' && stroke.inverse ? d.vec4f(1, 0.55, 0.35, 1) : d.vec4f(0.95, 0.97, 1, 1);
+      shown.size.x = width;
+      shown.size.y = height;
+      shown.size.z = Math.max(3, width / 640);
+      shown.color = stroke.is === 'held' && stroke.inverse ? RING.removes : RING.adds;
       ring.write(shown);
     },
 
-    /**
-     * The ticks a held stroke is due after `dt` seconds more, at the cell the view lands on, adding
-     * `kind`, as `sequenceOf` says: the ones the ghost showed this frame where it was made for the
-     * same `dt`. They are the stroke's from then on.
-     */
     ticks(dt: number, kind: number): Tick[] {
       adding = kind;
       const fired = pads.take();
@@ -1029,11 +909,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return ticks.map((tick) => (tick.kind === kind ? tick : { ...tick, kind }));
     },
 
-    /**
-     * Applies a tick of the stroke that runs, or starts one: its shapes are made and go in after
-     * the shapes before them, and undo keeps the cells they change as the journal tells them. Says
-     * whether the land took the tick.
-     */
     apply(tick: Tick): boolean {
       if (tick.brush === 'water') return (pourOn(tick), true);
       if (tick.brush === 'fill') {
@@ -1065,14 +940,13 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
             { source: { cause: 'tick', edit: 0, stroke: kept.stroke }, told },
           ),
         () => {
-          // A stroke joins the history once its first tick goes in
+          // Record the stroke on its first committed tick
           if (strokes.last !== kept) strokes.push(kept);
         },
         () => {
           if (--kept.queued === 0) unsettled.delete(kept);
         },
       );
-      // A grade is a stroke of its own, which undo takes back whole
       if (tick.brush === 'grade') {
         edit = undefined;
         keeping = undefined;
@@ -1080,7 +954,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return true;
     },
 
-    /** Takes back the last stroke kept, if any, and says whether there was one. Water is not taken back. */
     undo() {
       this.lift();
       if (!strokes.undoable && unsettled.size === 0) return false;
@@ -1088,7 +961,6 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return true;
     },
 
-    /** Whether a land stroke can be taken back, a stroke still queued too, or done again. */
     get undoable() {
       return strokes.undoable || unsettled.size > 0;
     },
@@ -1096,17 +968,12 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return strokes.redoable;
     },
 
-    /**
-     * What the fill would do where the eye lands, as the ghost last found: the level and the
-     * columns of the basins it would fill, none where the water would spill; or nothing in reach.
-     */
     get aimed() {
       const at = fillAt(target);
       const found = fill?.answerAt(at);
       return { found: target.found, level: at.level, columns: found?.columns ?? 0, status: found?.status ?? 'searching' };
     },
 
-    /** Does the last stroke undone again, if any, and says whether there was one. */
     redo() {
       this.lift();
       if (!strokes.redoable) return false;
@@ -1114,11 +981,9 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return true;
     },
 
-    /** The brush, its radius and strength, and the column under the target, for the readout. */
     describe() {
       const [x, y, z] = openOf(target);
       const named = (kind: number | undefined) => Object.keys(Kind).find((name) => Kind[name as keyof typeof Kind] === kind) ?? '?';
-      // Numbers keep their width, so the line holds still as they change
       const wide = (value: number | string, width: number) => String(value).padStart(width);
       const brush =
         NAMES[chosen] === 'fill'
@@ -1130,17 +995,13 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
       return `${brush} · column ${wide(x, 6)}, ${wide(z, 6)}: ground ${wide(ground ?? '?', 3)}, ${named(ground === undefined ? undefined : kindOf(x, ground - 1, z)).padEnd(6)}${water ? `, water ${wide(water.toFixed(1), 4)}` : ''}${blocks.holds(x, z) ? '' : ' (maps)'}`;
     },
 
-    /**
-     * The ring, which a pass over the finished picture draws while brush mode is on, reading the
-     * scene's depth through `behind`: fainter where the land or the sea's surface hides it.
-     */
     drawing: passes.drawing({
       label: 'brush ring',
       Vertex: Strip,
       at: (vertexIndex: number, _instanceIndex: number) => {
         'use gpu';
         const segment = std.intdiv(vertexIndex, 6);
-        const corner = vertexIndex - segment * 6;
+        const corner = vertexIndex % 6;
         const first = std.intdiv(segment, POINTS) * POINTS;
         const a = ring.$.points[segment];
         const b = ring.$.points[first + ((segment - first + 1) % POINTS)];
@@ -1149,22 +1010,21 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
         const half = ring.$.size.xy * 0.5;
         const along = (cb.xy / cb.w - ca.xy / ca.w) * half;
         const way = along / std.max(std.length(along), 1e-4);
-        const side = std.select(d.f32(-1), d.f32(1), corner === 2 || corner === 4 || corner === 5);
+        const side = std.select(d.f32(-1), 1, corner === 2 || corner === 4 || corner === 5);
         const end = std.select(ca, cb, corner === 1 || corner === 2 || corner === 4);
         const offset = (d.vec2f(-way.y, way.x) * side * ring.$.size.z * 0.5) / half;
-        // A segment with an end behind the eye is left out
-        const kept = std.select(d.f32(0), a.w * b.w, ca.w > 0.05 && cb.w > 0.05);
-        return Strip({ position: d.vec4f(end.xy + offset * end.w, end.z, end.w) * kept, across: side });
+        const kept = std.select(0, a.w * b.w, ca.w > 0.05 && cb.w > 0.05);
+        return Strip({ position: d.vec4f(end.xy + offset * end.w, end.zw) * kept, across: side });
       },
       pixelOf: (strip) => {
         'use gpu';
         const edge = std.abs(strip.across);
         const core = 1 - std.smoothstep(0.3, 0.55, edge);
-        // The scene's depth, drawn at its own size, under this pixel of the picture; nearer is greater
+        // Sample at scene resolution. Reversed depth puts nearer values higher
         const size = std.textureDimensions(behind.$.depth);
-        const texel = std.min(d.vec2i(strip.position.xy * d.vec2f(size) / ring.$.size.xy), d.vec2i(size) - 1);
+        const texel = std.min(d.vec2i((strip.position.xy * d.vec2f(size)) / ring.$.size.xy), d.vec2i(size) - 1);
         const hidden = strip.position.z < std.textureLoad(behind.$.depth, texel, 0);
-        const alpha = (1 - std.smoothstep(0.75, 1, edge)) * 0.92 * std.select(d.f32(1), d.f32(HIDDEN), hidden);
+        const alpha = (1 - std.smoothstep(0.75, 1, edge)) * 0.92 * std.select(d.f32(1), HIDDEN, hidden);
         return Seen({ color: d.vec4f(std.mix(d.vec3f(0.04), ring.$.color.xyz, core) * alpha, alpha) });
       },
       color: passes.shaded,
@@ -1173,12 +1033,11 @@ export function create(root: TgpuRoot, land: Land, { previewRow, fillRow, tell }
         if (ringed) pass.draw(POINTS * 6);
       },
     }),
-    /** The ghost of what the brush would do, which the pass over the finished picture draws. */
+
     ghost: ghost.drawing,
-    /** Level's preview: under each column's water in the scene's pass, over it in the pass over the water. */
+    // Split the shelf at the water surface so its submerged portion is composited with the bed
     shelf: { under: shelf.under, over: shelf.over },
 
-    /** Frees the ghost's, shelf's and ring's buffers. */
     destroy() {
       ghost.destroy();
       shelf.destroy();

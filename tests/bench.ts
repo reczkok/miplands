@@ -2,7 +2,11 @@ import type { Cell } from '../src/world/blocks.ts';
 import { Kind } from '../src/world/cells.ts';
 import canyon from './canyon.json' with { type: 'json' };
 
-type Blocks = { ground(x: number, z: number): number; solid(x: number, y: number, z: number): boolean; place(cells: readonly Cell[], asked?: { after?(): void }): void };
+type Blocks = {
+  ground(x: number, z: number): number;
+  solid(x: number, y: number, z: number): boolean;
+  place(cells: readonly Cell[], asked?: { after?(): void }): void;
+};
 type Pouring = { pour(x: number, z: number, options: { seconds: number; reach?: number; water?: number; top?: number; y?: number }): void };
 
 /**
@@ -275,7 +279,8 @@ export function terracesBench(blocks: Blocks, fluid: Pouring, x: number, z: numb
   }
   // The basin on the cliff, walled at its back and sides, open over the cliff's face
   const cliff = f + heightOf(0, 34);
-  for (let dx = 12; dx < 32; dx++) for (let dz = 34; dz < 40; dz++) if (dx === 12 || dx === 31 || dz === 39) build.set(x + dx, cliff, z + dz, Kind.stone);
+  for (let dx = 12; dx < 32; dx++)
+    for (let dz = 34; dz < 40; dz++) if (dx === 12 || dx === 31 || dz === 39) build.set(x + dx, cliff, z + dz, Kind.stone);
   build.pour(x + 22, z + 37, { water: 14, reach: 2, seconds: FOREVER });
   build.pour(x + 6.5, z + 22, { water: 2, reach: 0.8, seconds: FOREVER });
   build.pour(x + 37.5, z + 17, { water: 3, reach: 0.8, seconds: FOREVER });
@@ -344,14 +349,16 @@ export function handOverBench(blocks: Blocks, fluid: Pouring, x: number, z: numb
  */
 function strengthOf(build: ReturnType<typeof builder>, x: number, back: number, f: number) {
   const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number) => {
-    for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) build.set(x + cx, y, back - 1 - cz, Kind.stone);
+    for (let cz = z0; cz < z1; cz++)
+      for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) build.set(x + cx, y, back - 1 - cz, Kind.stone);
   };
   const pool = (x0: number, z0: number, x1: number, z1: number) => {
     fill(x0 - 1, z0 - 1, x1 + 1, z0, f, f + 1);
     fill(x0 - 1, z0, x0, z1, f, f + 1);
     fill(x1, z0, x1 + 1, z1, f, f + 1);
     // Squares of drains five cells a side along its back, where the water falls in, none past its walls
-    for (let cx = x0 + 2; cx < x1 + 2; cx += 5) build.pour(x + Math.min(cx, x1 - 3), back - 1 - (z1 - 3), { water: -200, reach: 2.9, top: f + 1, seconds: FOREVER });
+    for (let cx = x0 + 2; cx < x1 + 2; cx += 5)
+      build.pour(x + Math.min(cx, x1 - 3), back - 1 - (z1 - 3), { water: -200, reach: 2.9, top: f + 1, seconds: FOREVER });
   };
   const lake = (x0: number, z0: number, x1: number, z1: number, y: number, gap: readonly [number, number]) => {
     fill(x0, z0, x1, z1, f, y);
@@ -464,10 +471,12 @@ export function fallsStyleBench(blocks: Blocks, fluid: Pouring, x: number, z: nu
   let floor = 0;
   // and an apron cleared in front of it and at its sides, where the eye stands
   const apron = 12;
-  for (let dz = 0; dz < size[1] + apron; dz++) for (let dx = -apron; dx < size[0] + apron; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
+  for (let dz = 0; dz < size[1] + apron; dz++)
+    for (let dx = -apron; dx < size[0] + apron; dx++) floor = Math.max(floor, blocks.ground(x + dx, z + dz));
   const f = floor;
   const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number, kind: number) => {
-    for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) build.set(x + cx, y, back - 1 - cz, kind);
+    for (let cz = z0; cz < z1; cz++)
+      for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) build.set(x + cx, y, back - 1 - cz, kind);
   };
   const pour = (px: number, pz: number, options: Parameters<Pouring['pour']>[2]) => build.pour(x + px, back - pz, options);
   for (let dz = 0; dz < size[1] + apron; dz++) {
@@ -555,7 +564,8 @@ export function fallsStyleBench(blocks: Blocks, fluid: Pouring, x: number, z: nu
       }
     }
     const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number) => {
-      for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) late.set(x + cx, y, back - 1 - cz, Kind.stone);
+      for (let cz = z0; cz < z1; cz++)
+        for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) late.set(x + cx, y, back - 1 - cz, Kind.stone);
     };
     fill(150, -10, 151, 30, f, f + 4);
     fill(157, -10, 158, 30, f, f + 4);
@@ -563,7 +573,14 @@ export function fallsStyleBench(blocks: Blocks, fluid: Pouring, x: number, z: nu
     fill(150, -11, 158, -10, f, f + 4);
     fill(151, 12, 157, 30, f, f + 2);
     fill(151, -10, 157, 12, f, f + 1);
-    for (const [bx, bz, y] of [[152, 9, f + 1], [155, 6, f + 1], [153, 10, f + 1], [154, 15, f + 2], [156, 17, f + 2]] as const) fill(bx, bz, bx + 1, bz + 1, y, y + 1);
+    for (const [bx, bz, y] of [
+      [152, 9, f + 1],
+      [155, 6, f + 1],
+      [153, 10, f + 1],
+      [154, 15, f + 2],
+      [156, 17, f + 2],
+    ] as const)
+      fill(bx, bz, bx + 1, bz + 1, y, y + 1);
     late.pour(x + 154, back - 27, { water: 40, reach: 2, top: f + 3.2, seconds: FOREVER });
     late.pour(x + 154, back + 8, { water: -200, reach: 2.5, top: f + 2.2, seconds: FOREVER });
     late.done();
@@ -601,7 +618,8 @@ export function fallsStyleBench(blocks: Blocks, fluid: Pouring, x: number, z: nu
     // Laid on a plinth five cells over the floor, so its foot stands clear of the water about the bench
     const g = f + 5;
     const fill = (x0: number, z0: number, x1: number, z1: number, y0: number, y1: number) => {
-      for (let cz = z0; cz < z1; cz++) for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) late.set(x + cx, y, back - 1 - cz, Kind.stone);
+      for (let cz = z0; cz < z1; cz++)
+        for (let cx = x0; cx < x1; cx++) for (let y = y0; y < y1; y++) late.set(x + cx, y, back - 1 - cz, Kind.stone);
     };
     fill(206, 0, 258, 38, f, g);
     for (let k = 0; k < 12; k++) {

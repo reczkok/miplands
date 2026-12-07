@@ -3,7 +3,16 @@ import { recordingRoot } from '@typegpu/kit/testing';
 import { expect, it, onTestFinished } from 'vitest';
 import * as editorOf from '../src/terrain/editor.ts';
 import * as terrainOf from '../src/terrain/terrain.ts';
-import { LAKE_MASKS, MASKS_AT, MEMBERS_AT, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, settledEntryOf, settledKeyOf } from '../src/water/pools/schema.ts';
+import {
+  LAKE_MASKS,
+  MASKS_AT,
+  MEMBERS_AT,
+  SETTLED_ENTRIES,
+  SETTLED_PROBES,
+  SETTLED_SIDE,
+  settledEntryOf,
+  settledKeyOf,
+} from '../src/water/pools/schema.ts';
 import * as lakesOf from '../src/water/lakes.ts';
 import { tileKey } from '../src/world/bricks.ts';
 import * as blocksOf from '../src/world/blocks.ts';
@@ -153,7 +162,7 @@ it('does not alias lake membership across SETTLED_SIDE (128-tile) wraps', () => 
   terrain.lake = lakesOf.create(membership, () => true, 0);
   expect(members).toBeDefined();
   const has = (bx: number, bz: number) => {
-    const tag = (settledKeyOf(bx, bz) >>> 0) || 1;
+    const tag = settledKeyOf(bx, bz) >>> 0 || 1;
     let at = settledEntryOf(bx, bz);
     for (let n = 0; n < SETTLED_PROBES; n++) {
       if (members![at] === 0) return false;

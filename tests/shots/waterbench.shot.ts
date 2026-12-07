@@ -37,7 +37,9 @@ const SECONDS = Number(process.env.SECONDS ?? 20);
  * take the frames that follow. A capture arms a little after it starts, so a pause a frame or two
  * early still takes the event's frame.
  */
-const CAPTURE = process.env.CAPTURE ? { file: process.env.CAPTURE.split(':')[0]!, after: Number(process.env.CAPTURE.split(':')[1] ?? 30) } : undefined;
+const CAPTURE = process.env.CAPTURE
+  ? { file: process.env.CAPTURE.split(':')[0]!, after: Number(process.env.CAPTURE.split(':')[1] ?? 30) }
+  : undefined;
 
 async function captureHere(file: string) {
   writeFileSync(`${file}.ready`, String(process.pid));
@@ -113,7 +115,10 @@ function timePasses() {
     const at = names.length;
     if (!timing || descriptor?.timestampWrites || at * 2 + 2 > QUERIES) return descriptor ?? ({} as T);
     names.push(descriptor?.label ?? section ?? (NAMED ? sites() : '?'));
-    return { ...descriptor, timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: at * 2, endOfPassWriteIndex: at * 2 + 1 } } as T;
+    return {
+      ...descriptor,
+      timestampWrites: { querySet: timing.querySet, beginningOfPassWriteIndex: at * 2, endOfPassWriteIndex: at * 2 + 1 },
+    } as T;
   };
   encoder.beginComputePass = function (descriptor) {
     return original.compute.call(this, timed(descriptor));
@@ -132,7 +137,8 @@ function timePasses() {
   };
   queue.writeBuffer = function (buffer, offset, data, dataOffset, size) {
     // A typed array's offset and size count its elements, any other source's bytes
-    const unit = ArrayBuffer.isView(data) && !(data instanceof DataView) ? (data as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT : 1;
+    const unit =
+      ArrayBuffer.isView(data) && !(data instanceof DataView) ? (data as unknown as { BYTES_PER_ELEMENT: number }).BYTES_PER_ELEMENT : 1;
     const whole = 'byteLength' in data ? data.byteLength / unit : 0;
     const bytes = (size ?? whole - (dataOffset ?? 0)) * unit;
     const name = buffer.label || section || 'other';
@@ -240,9 +246,13 @@ function breachOf(scene: Scene, tarn: Tarn, from = 0) {
     if (low < best.low) best = { at: [tarn.at[0] + out[0] * bank, tarn.at[1] + out[1] * bank], out, low, bank };
   }
   if (process.env.DEBUG === '1') {
-    const row = (dx: number, dz: number) => Array.from({ length: 31 }, (_, k) => ground(tarn.at[0] + dx * (k - 15) * 2, tarn.at[1] + dz * (k - 15) * 2)).join(' ');
+    const row = (dx: number, dz: number) =>
+      Array.from({ length: 31 }, (_, k) => ground(tarn.at[0] + dx * (k - 15) * 2, tarn.at[1] + dz * (k - 15) * 2)).join(' ');
     const { player } = scene;
-    appendFileSync(outputPath('waterbench/debug.txt'), `${JSON.stringify({ tarn, best, player: player.position, ready: scene.blocks.ready })}\n x: ${row(1, 0)}\n z: ${row(0, 1)}\n`);
+    appendFileSync(
+      outputPath('waterbench/debug.txt'),
+      `${JSON.stringify({ tarn, best, player: player.position, ready: scene.blocks.ready })}\n x: ${row(1, 0)}\n z: ${row(0, 1)}\n`,
+    );
   }
   return best;
 }
@@ -254,7 +264,8 @@ function lowestWay(scene: Scene, tarn: Tarn) {
     const angle = (k / 64) * Math.PI * 2;
     const out = [Math.cos(angle), Math.sin(angle)] as [number, number];
     let low = Infinity;
-    for (let r = tarn.across / 2 + 6; r < tarn.across / 2 + 20; r++) low = Math.min(low, landOf(scene, tarn.at[0] + out[0] * r, tarn.at[1] + out[1] * r));
+    for (let r = tarn.across / 2 + 6; r < tarn.across / 2 + 20; r++)
+      low = Math.min(low, landOf(scene, tarn.at[0] + out[0] * r, tarn.at[1] + out[1] * r));
     if (low < best.low) best = { out, low };
   }
   return best;
@@ -289,7 +300,16 @@ async function goTo(shot: Shot, x: number, z: number, height: number) {
 }
 
 /** Digs out a box of columns, `y0` up to `y1`, along `out` from `from` for `length`, `half` either side. */
-function trench(scene: Scene, from: readonly number[], out: readonly number[], length: number, half: number, y0: number, y1: number, kind: number = Kind.air) {
+function trench(
+  scene: Scene,
+  from: readonly number[],
+  out: readonly number[],
+  length: number,
+  half: number,
+  y0: number,
+  y1: number,
+  kind: number = Kind.air,
+) {
   const done = new Set<string>();
   for (let along = 0; along < length; along += 0.5) {
     for (let side = -half; side <= half; side += 0.5) {
@@ -326,8 +346,15 @@ const EVENTS: Event[] = [
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 30);
       const { at, out } = breachOf(shot.scene, tarn);
       const y = landOf(shot.scene, at[0], at[1]);
-      await standAt(shot, [at[0] + out[0] * 26 - out[1] * 18, tarn.surface + 14, at[1] + out[1] * 26 + out[0] * 18], [at[0], tarn.surface, at[1]]);
-      return { act: () => shot.scene.blast([Math.floor(at[0]) + 0.5, y, Math.floor(at[1]) + 0.5], 8), line: { from: [at[0] - out[0] * 10, at[1] - out[1] * 10], out, length: 30 } };
+      await standAt(
+        shot,
+        [at[0] + out[0] * 26 - out[1] * 18, tarn.surface + 14, at[1] + out[1] * 26 + out[0] * 18],
+        [at[0], tarn.surface, at[1]],
+      );
+      return {
+        act: () => shot.scene.blast([Math.floor(at[0]) + 0.5, y, Math.floor(at[1]) + 0.5], 8),
+        line: { from: [at[0] - out[0] * 10, at[1] - out[1] * 10], out, length: 30 },
+      };
     },
   },
   {
@@ -338,8 +365,15 @@ const EVENTS: Event[] = [
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 30);
       const { at, out } = breachOf(shot.scene, tarn);
       const from = [at[0] - out[0] * 3, at[1] - out[1] * 3];
-      await standAt(shot, [at[0] + out[0] * 34 - out[1] * 10, tarn.surface + 30, at[1] + out[1] * 34 + out[0] * 10], [at[0] + out[0] * 6, tarn.surface - 2, at[1] + out[1] * 6]);
-      return { act: () => trench(shot.scene, from, out, 30, 1, Math.floor(tarn.surface) - 2, Math.floor(tarn.surface) + 6), line: { from, out, length: 34 } };
+      await standAt(
+        shot,
+        [at[0] + out[0] * 34 - out[1] * 10, tarn.surface + 30, at[1] + out[1] * 34 + out[0] * 10],
+        [at[0] + out[0] * 6, tarn.surface - 2, at[1] + out[1] * 6],
+      );
+      return {
+        act: () => trench(shot.scene, from, out, 30, 1, Math.floor(tarn.surface) - 2, Math.floor(tarn.surface) + 6),
+        line: { from, out, length: 34 },
+      };
     },
   },
   {
@@ -376,15 +410,23 @@ const EVENTS: Event[] = [
       await goTo(shot, tarn.at[0], tarn.at[1], tarn.surface + 40);
       const way = lowestWay(shot.scene, tarn).out;
       // Near the bank, so the volume holds it
-      await goTo(shot, tarn.at[0] + way[0] * tarn.across / 2, tarn.at[1] + way[1] * tarn.across / 2, tarn.surface + 20);
+      await goTo(shot, tarn.at[0] + (way[0] * tarn.across) / 2, tarn.at[1] + (way[1] * tarn.across) / 2, tarn.surface + 20);
       const { at, out } = breachOf(shot.scene, tarn, tarn.across / 2 - 30);
       const from = [at[0] - out[0] * 4, at[1] - out[1] * 4];
       let length = 4;
       while (length < 40 && landOf(shot.scene, at[0] + out[0] * length, at[1] + out[1] * length) >= tarn.surface - 6) length++;
       trench(shot.scene, from, out, length + 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 8);
       const lip = [at[0] + out[0] * length, at[1] + out[1] * length];
-      await standAt(shot, [lip[0]! + out[0] * 24 - out[1] * 14, tarn.surface + 26, lip[1]! + out[1] * 24 + out[0] * 14], [lip[0]! - out[0] * 4, tarn.surface - 6, lip[1]! - out[1] * 4], 20);
-      return { act: () => trench(shot.scene, from, out, 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 1, Kind.stone), line: { from, out, length: length + 12 } };
+      await standAt(
+        shot,
+        [lip[0]! + out[0] * 24 - out[1] * 14, tarn.surface + 26, lip[1]! + out[1] * 24 + out[0] * 14],
+        [lip[0]! - out[0] * 4, tarn.surface - 6, lip[1]! - out[1] * 4],
+        20,
+      );
+      return {
+        act: () => trench(shot.scene, from, out, 4, 1, Math.floor(tarn.surface) - 1, Math.floor(tarn.surface) + 1, Kind.stone),
+        line: { from, out, length: length + 12 },
+      };
     },
   },
   {
@@ -404,7 +446,10 @@ const EVENTS: Event[] = [
       }
       const [px, pz, top] = peak as [number, number, number];
       await goTo(shot, px, pz, top + 40);
-      const springs = Array.from({ length: 16 }, (_, n) => [px + 24 * Math.cos((n / 16) * Math.PI * 2), pz + 24 * Math.sin((n / 16) * Math.PI * 2)]);
+      const springs = Array.from({ length: 16 }, (_, n) => [
+        px + 24 * Math.cos((n / 16) * Math.PI * 2),
+        pz + 24 * Math.sin((n / 16) * Math.PI * 2),
+      ]);
       await standAt(shot, [px - 50, top + 60, pz - 50], [px + 20, top - 20, pz + 20], 6);
       if (process.env.DEBUG === '1') appendFileSync(outputPath('waterbench/debug.txt'), `hill-flood: peak ${px} ${pz} ${top}\n`);
       const act = () => {
@@ -426,8 +471,15 @@ const EVENTS: Event[] = [
       while (shore < 200 && groundAt(shore) >= SEA) shore++;
       const at = [hx + out[0]! * (shore + 8), hz + out[1]! * (shore + 8)];
       const y = landOf(shot.scene, at[0]!, at[1]!);
-      await standAt(shot, [at[0]! - out[0]! * 24 - out[1]! * 6, SEA + 12, at[1]! - out[1]! * 24 + out[0]! * 6], [at[0]! + out[0]! * 60, SEA, at[1]! + out[1]! * 60]);
-      return { act: () => shot.scene.blocks.stamp(blastsOf.crater([Math.floor(at[0]!) + 0.5, y, Math.floor(at[1]!) + 0.5], 48, 1, blastsOf.HEAVY)), line: { from: at, out, length: 60 } };
+      await standAt(
+        shot,
+        [at[0]! - out[0]! * 24 - out[1]! * 6, SEA + 12, at[1]! - out[1]! * 24 + out[0]! * 6],
+        [at[0]! + out[0]! * 60, SEA, at[1]! + out[1]! * 60],
+      );
+      return {
+        act: () => shot.scene.blocks.stamp(blastsOf.crater([Math.floor(at[0]!) + 0.5, y, Math.floor(at[1]!) + 0.5], 48, 1, blastsOf.HEAVY)),
+        line: { from: at, out, length: 60 },
+      };
     },
   },
   {
@@ -456,7 +508,10 @@ const EVENTS: Event[] = [
       const wall = plug;
       const eye = [basin[0]! - out[0]! * 30 - out[1]! * 30, SEA + 22, basin[1]! - out[1]! * 30 + out[0]! * 30];
       await standAt(shot, eye, [basin[0]! - out[0]! * 8, SEA - 3, basin[1]! - out[1]! * 8], 6);
-      return { act: () => shot.scene.blast([wall[0]! + 0.5, SEA - 1, wall[1]! + 0.5], 6), line: { from: [wall[0]! + out[0]! * 8, wall[1]! + out[1]! * 8], out: [-out[0]!, -out[1]!], length: 36 } };
+      return {
+        act: () => shot.scene.blast([wall[0]! + 0.5, SEA - 1, wall[1]! + 0.5], 6),
+        line: { from: [wall[0]! + out[0]! * 8, wall[1]! + out[1]! * 8], out: [-out[0]!, -out[1]!], length: 36 },
+      };
     },
   },
 ];
@@ -464,7 +519,13 @@ const EVENTS: Event[] = [
 const quantile = (sorted: number[], q: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * q) - 1))]!;
 const spread = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b);
-  return { median: quantile(sorted, 0.5), p90: quantile(sorted, 0.9), p95: quantile(sorted, 0.95), p99: quantile(sorted, 0.99), max: sorted.at(-1)! };
+  return {
+    median: quantile(sorted, 0.5),
+    p90: quantile(sorted, 0.9),
+    p95: quantile(sorted, 0.95),
+    p99: quantile(sorted, 0.99),
+    max: sorted.at(-1)!,
+  };
 };
 const fixed = (n: number) => n.toFixed(2);
 
@@ -489,7 +550,10 @@ it('records frames through water events', async () => {
   const events = EVENTS.filter(({ name }) => !names || names.includes(name));
   if (!events.length) throw new Error('EVENTS must name at least one event');
   const label = process.env.LABEL ?? 'unlabelled';
-  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: new URL('../..', import.meta.url), encoding: 'utf8' }).trim();
+  const revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+    cwd: new URL('../..', import.meta.url),
+    encoding: 'utf8',
+  }).trim();
   // Every device asks for timestamps
   const request = GPUAdapter.prototype.requestDevice;
   GPUAdapter.prototype.requestDevice = function (descriptor) {
@@ -499,8 +563,14 @@ it('records frames through water events', async () => {
     GPUAdapter.prototype.requestDevice = request;
   });
   // A capture times nothing and stills slow the frames they follow, so both keep out of the ledger
-  const ledger = new URL(CAPTURE || process.env.SHOOT === '1' ? '../../shots/generated/waterbench-captures.txt' : '../../shots/waterbench.txt', import.meta.url);
-  appendFileSync(ledger, `\n${new Date().toISOString()} ${revision} ${label}: preset ${preset}, 2560x1440, ${BEFORE} frames before, ${SECONDS} s after, 1/60 s frames, water ${WATER}×, view ${VIEW}×\n`);
+  const ledger = new URL(
+    CAPTURE || process.env.SHOOT === '1' ? '../../shots/generated/waterbench-captures.txt' : '../../shots/waterbench.txt',
+    import.meta.url,
+  );
+  appendFileSync(
+    ledger,
+    `\n${new Date().toISOString()} ${revision} ${label}: preset ${preset}, 2560x1440, ${BEFORE} frames before, ${SECONDS} s after, 1/60 s frames, water ${WATER}×, view ${VIEW}×\n`,
+  );
   const timer = timePasses();
   for (const event of events) {
     const shot = await stage(2560, 1440, { ...quality, seeded: false });
@@ -535,21 +605,41 @@ it('records frames through water events', async () => {
       const raised = scene.terrain.raised;
       Object.defineProperty(scene.terrain, 'raised', { get: () => raised });
     }
-    const debug = (when: string) => process.env.DEBUG === '1' && appendFileSync(outputPath('waterbench/debug.txt'), `${label} ${event.name} ${when}: ${depthsAlong(scene, line)}\n`);
+    const debug = (when: string) =>
+      process.env.DEBUG === '1' &&
+      appendFileSync(outputPath('waterbench/debug.txt'), `${label} ${event.name} ${when}: ${depthsAlong(scene, line)}\n`);
     debug('before');
     const eye = [scene.player.position[0]!, scene.player.eye[1], scene.player.position[2]!];
-    type Sample = { cpu: number; queue: number; gpu: number; parts: Record<string, number>; sections: Record<string, number>; act: number; actParts: Record<string, number>; uploads: number; uploaded: Record<string, [number, number]>; laid: [number, number]; jobs: [number, number]; awake: [number, number]; passes: [string, number][] };
+    type Sample = {
+      cpu: number;
+      queue: number;
+      gpu: number;
+      parts: Record<string, number>;
+      sections: Record<string, number>;
+      act: number;
+      actParts: Record<string, number>;
+      uploads: number;
+      uploaded: Record<string, [number, number]>;
+      laid: [number, number];
+      jobs: [number, number];
+      awake: [number, number];
+      passes: [string, number][];
+    };
     const samples: Sample[] = [];
     // The editor's derive and lay jobs a frame
     const jobsOf = () => (made.editor as { cached: { derived: number; laid: number } }).cached;
     const total = BEFORE + SECONDS * 60;
-    const stills = process.env.SHOOT === '1' ? new Set([BEFORE - 1, BEFORE + 30, BEFORE + 120, BEFORE + 300, BEFORE + 600, total - 1]) : new Set<number>();
+    const stills =
+      process.env.SHOOT === '1'
+        ? new Set([BEFORE - 1, BEFORE + 30, BEFORE + 120, BEFORE + 300, BEFORE + 600, total - 1])
+        : new Set<number>();
     // The tiles about the eye, ring by ring from just past the volume, as many as wake at once
     const [ex, ez] = [Math.floor(eye[0]! / 16), Math.floor(eye[2]! / 16)];
     const full: [number, number][] = [];
     for (let r = VOLUME / 32 + 1; full.length < AWAKE; r++) {
       for (let tz = ez - r; tz <= ez + r; tz++) {
-        for (let tx = ex - r; tx <= ex + r; tx++) if (Math.max(Math.abs(tx - ex), Math.abs(tz - ez)) === r && full.length < AWAKE) full.push([tx, tz]);
+        for (let tx = ex - r; tx <= ex + r; tx++)
+          if (Math.max(Math.abs(tx - ex), Math.abs(tz - ez)) === r && full.length < AWAKE) full.push([tx, tz]);
       }
     }
     // What staging wrote counts in no frame
@@ -610,37 +700,96 @@ it('records frames through water events', async () => {
     };
     const features = ['shader-f16', 'subgroups'].filter((feature) => shot.root.device.features.has(feature)).join(', ') || 'none';
     const left = [...SKIP, ...(DRY ? ['lays'] : [])];
-    const lines = [`${label} ${event.name} (eye ${eye.map((v) => v.toFixed(1)).join(' ')}; features ${features}${left.length ? `; left out ${left.join(', ')}` : ''}${FULL ? '; every awake tile held' : ''}):`];
+    const lines = [
+      `${label} ${event.name} (eye ${eye.map((v) => v.toFixed(1)).join(' ')}; features ${features}${left.length ? `; left out ${left.join(', ')}` : ''}${FULL ? '; every awake tile held' : ''}):`,
+    ];
     const row = (name: string, values: number[], calm: number) => {
       const s = spread(values);
-      lines.push(`  ${name.padEnd(12)} before ${fixed(calm)} | after median ${fixed(s.median)} p90 ${fixed(s.p90)} p95 ${fixed(s.p95)} p99 ${fixed(s.p99)} max ${fixed(s.max)}`);
+      lines.push(
+        `  ${name.padEnd(12)} before ${fixed(calm)} | after median ${fixed(s.median)} p90 ${fixed(s.p90)} p95 ${fixed(s.p95)} p99 ${fixed(s.p99)} max ${fixed(s.max)}`,
+      );
     };
-    row('gpu', after.map(({ gpu }) => gpu), base);
-    row('queue wall', after.map(({ queue }) => queue), spread(before.map(({ queue }) => queue)).median);
-    row('cpu record', after.map(({ cpu }) => cpu), baseCpu);
-    lines.push(`  elevated: gpu ${elevated(after.map(({ gpu }) => gpu), base).toFixed(1)} s, cpu ${elevated(after.map(({ cpu }) => cpu), baseCpu).toFixed(1)} s; frames over 8 ms gpu ${after.filter(({ gpu }) => gpu > 8).length}, over 16.7 ms ${after.filter(({ gpu }) => gpu > 16.7).length}`);
-    for (const part of PARTS) row(`gpu ${part}`, after.map(({ parts }) => parts[part] ?? 0), spread(before.map(({ parts }) => parts[part] ?? 0)).median);
-    for (const name of SECTIONS) row(`cpu ${name}`, after.map(({ sections }) => sections[name] ?? 0), spread(before.map(({ sections }) => sections[name] ?? 0)).median);
+    row(
+      'gpu',
+      after.map(({ gpu }) => gpu),
+      base,
+    );
+    row(
+      'queue wall',
+      after.map(({ queue }) => queue),
+      spread(before.map(({ queue }) => queue)).median,
+    );
+    row(
+      'cpu record',
+      after.map(({ cpu }) => cpu),
+      baseCpu,
+    );
+    lines.push(
+      `  elevated: gpu ${elevated(
+        after.map(({ gpu }) => gpu),
+        base,
+      ).toFixed(1)} s, cpu ${elevated(
+        after.map(({ cpu }) => cpu),
+        baseCpu,
+      ).toFixed(
+        1,
+      )} s; frames over 8 ms gpu ${after.filter(({ gpu }) => gpu > 8).length}, over 16.7 ms ${after.filter(({ gpu }) => gpu > 16.7).length}`,
+    );
+    for (const part of PARTS)
+      row(
+        `gpu ${part}`,
+        after.map(({ parts }) => parts[part] ?? 0),
+        spread(before.map(({ parts }) => parts[part] ?? 0)).median,
+      );
+    for (const name of SECTIONS)
+      row(
+        `cpu ${name}`,
+        after.map(({ sections }) => sections[name] ?? 0),
+        spread(before.map(({ sections }) => sections[name] ?? 0)).median,
+      );
     const kb = (values: number[]) => (values.reduce((sum, v) => sum + v, 0) / values.length / 1024).toFixed(1);
-    lines.push(`  uploads: before ${kb(before.map(({ uploads }) => uploads))} KB a frame, after ${kb(after.map(({ uploads }) => uploads))} KB a frame, most ${(Math.max(...after.map(({ uploads }) => uploads)) / 1024).toFixed(1)} KB`);
+    lines.push(
+      `  uploads: before ${kb(before.map(({ uploads }) => uploads))} KB a frame, after ${kb(after.map(({ uploads }) => uploads))} KB a frame, most ${(Math.max(...after.map(({ uploads }) => uploads)) / 1024).toFixed(1)} KB`,
+    );
     // The buffers written most after the event: mean and most bytes a frame, and most writes
     const names = new Set(after.flatMap(({ uploaded }) => Object.keys(uploaded)));
     const written = [...names].map((name) => {
       const bytes = after.map(({ uploaded }) => uploaded[name]?.[0] ?? 0);
-      return { name, mean: bytes.reduce((sum, v) => sum + v, 0) / bytes.length, most: Math.max(...bytes), calls: Math.max(...after.map(({ uploaded }) => uploaded[name]?.[1] ?? 0)) };
+      return {
+        name,
+        mean: bytes.reduce((sum, v) => sum + v, 0) / bytes.length,
+        most: Math.max(...bytes),
+        calls: Math.max(...after.map(({ uploaded }) => uploaded[name]?.[1] ?? 0)),
+      };
     });
     written.sort((a, b) => b.most - a.most);
-    lines.push(`  most written: ${written.slice(0, 6).map(({ name, mean, most, calls }) => `${name} ${(mean / 1024).toFixed(1)}/${(most / 1024).toFixed(1)} KB x${calls}`).join(', ')}`);
+    lines.push(
+      `  most written: ${written
+        .slice(0, 6)
+        .map(({ name, mean, most, calls }) => `${name} ${(mean / 1024).toFixed(1)}/${(most / 1024).toFixed(1)} KB x${calls}`)
+        .join(', ')}`,
+    );
     const acting = after[0]!.actParts;
-    lines.push(`  event on the CPU: ${fixed(after[0]!.act)} ms (${Object.entries(acting).map(([name, ms]) => `${name} ${fixed(ms)}`).join(', ')})`);
+    lines.push(
+      `  event on the CPU: ${fixed(after[0]!.act)} ms (${Object.entries(acting)
+        .map(([name, ms]) => `${name} ${fixed(ms)}`)
+        .join(', ')})`,
+    );
     const lays = (side: 0 | 1) => after.reduce((sum, { laid }) => sum + laid[side], 0);
-    lines.push(`  tiles laid again for their water: ${lays(0)} in the window, ${lays(1)} past it, on ${after.filter(({ laid }) => laid[0] + laid[1] > 0).length} frames${DRY ? ' (DRY: none laid)' : ''}`);
+    lines.push(
+      `  tiles laid again for their water: ${lays(0)} in the window, ${lays(1)} past it, on ${after.filter(({ laid }) => laid[0] + laid[1] > 0).length} frames${DRY ? ' (DRY: none laid)' : ''}`,
+    );
     const jobs = (side: 0 | 1) => after.reduce((sum, { jobs }) => sum + jobs[side], 0);
     lines.push(`  editor jobs: ${jobs(0)} tiles derived, ${jobs(1)} places laid`);
     const awake = (side: 0 | 1, at = after.length - 1) => Math.max(...after.slice(0, at + 1).map(({ awake }) => awake[side]));
-    lines.push(`  awake tiles past the volume: most stepping ${awake(0)} (by 5 s ${awake(0, 300)}, 10 s ${awake(0, 600)}), most waiting ${awake(1)}`);
+    lines.push(
+      `  awake tiles past the volume: most stepping ${awake(0)} (by 5 s ${awake(0, 300)}, 10 s ${awake(0, 600)}), most waiting ${awake(1)}`,
+    );
     appendFileSync(ledger, `${lines.join('\n')}\n`);
-    writeFileSync(outputPath(`waterbench/${label}-${event.name}.json`), JSON.stringify({ revision, label, event: event.name, preset, eye, samples }));
+    writeFileSync(
+      outputPath(`waterbench/${label}-${event.name}.json`),
+      JSON.stringify({ revision, label, event: event.name, preset, eye, samples }),
+    );
     timer.detach();
     shot.destroy();
   }

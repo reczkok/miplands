@@ -46,7 +46,11 @@ it('grows the groves’ trees on the CPU as the GPU does', async () => {
     if (tree.tall === 0 || tree.leaf === Kind.leaf || tree.leaf === Kind.rust) continue;
     const family = tree.leaf === Kind.fir ? 'fir' : 'birch';
     const cpu = tgpu['~unstable'].simulate(() => offsets.map((offset) => treeAt(offset, tree, found[n]!))).value;
-    for (let k = 0; k < OFFSETS; k++) if (grown[n * OFFSETS + k] !== cpu[k]) mismatches.push(`square ${squares[n]} column ${columns[n]} offset ${offsets[k]}: gpu ${grown[n * OFFSETS + k]} cpu ${cpu[k]} (${family})`);
+    for (let k = 0; k < OFFSETS; k++)
+      if (grown[n * OFFSETS + k] !== cpu[k])
+        mismatches.push(
+          `square ${squares[n]} column ${columns[n]} offset ${offsets[k]}: gpu ${grown[n * OFFSETS + k]} cpu ${cpu[k]} (${family})`,
+        );
   }
   expect(mismatches).toEqual([]);
   root.destroy();

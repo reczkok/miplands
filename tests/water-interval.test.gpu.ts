@@ -9,7 +9,7 @@ async function stackedRooms() {
   onTestFinished(() => shot.destroy());
   const { scene } = shot;
   const [x, z] = [Math.floor(scene.player.position[0]!) + 7, Math.floor(scene.player.position[2]!) + 8];
-  const floors = Array.from({ length: 9 }, (_, n) => scene.blocks.ground(x + n % 3 - 1, z + Math.floor(n / 3) - 1));
+  const floors = Array.from({ length: 9 }, (_, n) => scene.blocks.ground(x + (n % 3) - 1, z + Math.floor(n / 3) - 1));
   const base = Math.max(...floors) + 3;
   const decks = Array.from({ length: 5 }, (_, n) => base + n * 5);
   for (let y = base - 1; y < base + 24; y++) {
@@ -59,7 +59,10 @@ it('attaches a spring to its named open cell under stacked decks', async () => {
   await shot.run(12);
 
   const capped = await read();
-  expect(capped.spaces.map((space) => space.water), 'a spring with a solid outlet has no interval').toEqual([0, 0, 0, 0, 0]);
+  expect(
+    capped.spaces.map((space) => space.water),
+    'a spring with a solid outlet has no interval',
+  ).toEqual([0, 0, 0, 0, 0]);
 
   scene.put(x, base + 1, z, Kind.air);
   await shot.run(12);

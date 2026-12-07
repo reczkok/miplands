@@ -19,7 +19,8 @@ function tilesOf(pixels: Uint8Array) {
   for (let y = 0; y < HEIGHT; y++) {
     for (let x = 0; x < WIDTH; x++) {
       const at = (y * WIDTH + x) * 4;
-      tiles[Math.floor(y / TILE_H) * (WIDTH / TILE_W) + Math.floor(x / TILE_W)]! += 0.2126 * pixels[at]! + 0.7152 * pixels[at + 1]! + 0.0722 * pixels[at + 2]!;
+      tiles[Math.floor(y / TILE_H) * (WIDTH / TILE_W) + Math.floor(x / TILE_W)]! +=
+        0.2126 * pixels[at]! + 0.7152 * pixels[at + 1]! + 0.0722 * pixels[at + 2]!;
     }
   }
   return tiles.map((sum) => sum / (TILE_W * TILE_H));
@@ -30,7 +31,10 @@ it("keeps the picture's tone when the world is drawn 1.5 times smaller", async (
     let reference: Float64Array | undefined;
     for (const upscale of [1, UPSCALE]) {
       const shot = await stage(WIDTH, HEIGHT, { upscale });
-      await place(shot, VIEWS.find((view) => view.name === name)!);
+      await place(
+        shot,
+        VIEWS.find((view) => view.name === name)!,
+      );
       await shot.run(96, 0);
       const tiles = tilesOf(await shot.pixels());
       shot.destroy();

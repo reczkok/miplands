@@ -4,10 +4,10 @@ import { d, type TgpuRoot } from 'typegpu';
 import { quat } from 'wgpu-matrix';
 import type { Charge } from './blasts.ts';
 
-/** How many live charges show at once as 3D bodies. */
+/** Charges past this many are not drawn */
 const MOST = 28;
 
-/** Forged dark iron bomb shell (glow = 0, faint ember heat in tint) or glowing fuse/warhead band (glow > 0). */
+/** Dark iron shell with faint heat in `tint` when `glow` is 0, otherwise a glowing fuse band */
 const ChargeKind = instances.define('Charge', {
   host: { glow: d.f32, tint: d.vec3f },
   material: (pixel) => {
@@ -21,17 +21,13 @@ const ChargeKind = instances.define('Charge', {
   },
 });
 
-/**
- * Renders live thrown and planted bombs and big charges as 3D forged-iron bodies with pulsing
- * incandescent fuse bands that brighten and accelerate as detonation nears.
- */
 export function create(root: TgpuRoot) {
   const body = meshes.icosphere({ radius: 0.31, segments: 2 });
   const band = meshes.torus({ radius: 0.33, tube: 0.055, ringSegments: 22, tubeSegments: 6 });
   const pool = meshPool.create(root, meshPool.roomFor([body, band]));
   const shapes = [pool.add(body), pool.add(band)] as const;
   const set = instances.create(root, pool, { kind: ChargeKind, capacity: MOST * 2 });
-  const slots = Array.from({ length: MOST }, () => shapes.map((shape) => set.add(shape, { scale: 0 })));
+  const slots = Array.from({ length: MOST }, () => [set.add(shapes[0], { scale: 0 }), set.add(shapes[1], { scale: 0 })] as const);
   const { position, scale, rotation, glow, tint } = set.fields;
   const spin = quat.create();
   let time = 0;
@@ -50,7 +46,7 @@ export function create(root: TgpuRoot) {
       for (const charge of charges) {
         const pair = slots[count++];
         if (!pair) break;
-        const [bodyId, bandId] = pair as [typeof slots[0][0], typeof slots[0][1]];
+        const [bodyId, bandId] = pair;
         const [x, y, z] = charge.position as [number, number, number];
         const size = charge.big ? 2.65 : 1;
         const lift = charge.resting ? (charge.big ? 0.72 : 0.24) : 0;
@@ -76,7 +72,7 @@ export function create(root: TgpuRoot) {
         rotation.write(bodyId, spin);
         rotation.write(bandId, spin);
 
-        // Shell stays crisp dark forged iron with subtle warm heat; band pulses amber -> hot gold
+        // The band pulses faster and brighter, from amber towards hot gold, as the fuse runs down
         const shellHeat = urgency * urgency * (0.08 + 0.14 * pulse);
         glow.set(bodyId, 0);
         tint.set(bodyId, shellHeat * 1.2, shellHeat * 0.3, shellHeat * 0.05);
@@ -87,8 +83,8 @@ export function create(root: TgpuRoot) {
       }
 
       for (let i = count; i < lastActive; i++) {
-        scale.set(slots[i]![0]!, 0, 0, 0);
-        scale.set(slots[i]![1]!, 0, 0, 0);
+        scale.set(slots[i]![0], 0, 0, 0);
+        scale.set(slots[i]![1], 0, 0, 0);
       }
       set.flush();
       lastActive = count;

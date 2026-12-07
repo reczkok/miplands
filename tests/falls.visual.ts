@@ -28,7 +28,10 @@ async function benched() {
 
 async function capture(save: boolean) {
   const { shot, bench } = await benched();
-  const { root, scene: { player, screen } } = shot;
+  const {
+    root,
+    scene: { player, screen },
+  } = shot;
   const depth = root.unwrap(screen.textures.depth);
   const lit = root.unwrap(screen.textures.lit);
   try {
@@ -65,9 +68,12 @@ it('draws waterfall depth and color in all four bench views', async () => {
     for (let at = 0; at < depths.length; at++) {
       if (depths[at]! <= prior.depths[at]!) continue;
       const p = at * 4;
-      if (Math.abs(color[p]! - prior.color[p]!) > 0.01 ||
-          Math.abs(color[p + 1]! - prior.color[p + 1]!) > 0.01 ||
-          Math.abs(color[p + 2]! - prior.color[p + 2]!) > 0.01) drawn++;
+      if (
+        Math.abs(color[p]! - prior.color[p]!) > 0.01 ||
+        Math.abs(color[p + 1]! - prior.color[p + 1]!) > 0.01 ||
+        Math.abs(color[p + 2]! - prior.color[p + 2]!) > 0.01
+      )
+        drawn++;
     }
     expect(drawn, name).toBeGreaterThan(100);
   }

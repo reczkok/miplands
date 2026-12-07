@@ -7,11 +7,13 @@ import { landed } from './shoot.ts';
 
 function box(x: number, y: number, z: number, width: number, height: number, kind: number, mode: number): Shape {
   const size = [width, height, width] as const;
-  const bits = new Uint32Array(Math.ceil(width * width * height / 32));
-  for (let dy = 0; dy < height; dy++) for (let dz = 0; dz < width; dz++) for (let dx = 0; dx < width; dx++) {
-    const bit = stampIndex(dx, dy, dz, width, width);
-    bits[bit >>> 5]! |= 1 << (bit & 31);
-  }
+  const bits = new Uint32Array(Math.ceil((width * width * height) / 32));
+  for (let dy = 0; dy < height; dy++)
+    for (let dz = 0; dz < width; dz++)
+      for (let dx = 0; dx < width; dx++) {
+        const bit = stampIndex(dx, dy, dz, width, width);
+        bits[bit >>> 5]! |= 1 << (bit & 31);
+      }
   return { min: [x, y, z], size, bits, kind, mode };
 }
 
@@ -31,21 +33,28 @@ it('bounds GPU-derived intervals across adjacent tiles and successive edits', as
     return seed % n;
   };
   let tree: [number, number, number] | undefined;
-  for (let dz = -32; dz <= 32 && !tree; dz++) for (let dx = -32; dx <= 32 && !tree; dx++) {
-    const [x, z] = [eyeX! + dx, eyeZ! + dz];
-    const top = blocks.ground(x, z);
-    for (let y = top; y < top + 18; y++) if (woody(blocks.get(x, y, z))) {
-      tree = [x, y, z];
-      break;
+  for (let dz = -32; dz <= 32 && !tree; dz++)
+    for (let dx = -32; dx <= 32 && !tree; dx++) {
+      const [x, z] = [eyeX! + dx, eyeZ! + dz];
+      const top = blocks.ground(x, z);
+      for (let y = top; y < top + 18; y++)
+        if (woody(blocks.get(x, y, z))) {
+          tree = [x, y, z];
+          break;
+        }
     }
-  }
   expect(tree, 'the conditional fill also sees a generated tree').toBeDefined();
   const bx = Math.round(tree![0] / SIDE);
   const bz = Math.round(tree![2] / SIDE);
   const x = bx * SIDE;
   const z = bz * SIDE;
   const ground = blocks.ground(x, z);
-  const tiles = [[bx - 1, bz - 1], [bx, bz - 1], [bx - 1, bz], [bx, bz]] as const;
+  const tiles = [
+    [bx - 1, bz - 1],
+    [bx, bz - 1],
+    [bx - 1, bz],
+    [bx, bz],
+  ] as const;
 
   let recorded = 0;
   let listed = 0;

@@ -76,7 +76,10 @@ for (const view of views) {
       const volumeAdoptions = scene.blocks.adopted - adopted;
       const { width, height } = scene.screen.regions.depth;
       const path = outputPath(`garbage/${view.name}.json`);
-      writeFileSync(path, JSON.stringify({ frames: FRAMES, sampling, width, height, start, end, volumeAdoptions, bytesPerFrame, sites }, null, 2));
+      writeFileSync(
+        path,
+        JSON.stringify({ frames: FRAMES, sampling, width, height, start, end, volumeAdoptions, bytesPerFrame, sites }, null, 2),
+      );
       console.log(`${view.name}: ${Math.round(bytesPerFrame)} B/frame (${path})`);
       const distance = Math.hypot(end[0] - start[0], end[2] - start[2]);
       if (view.name === 'walk') {

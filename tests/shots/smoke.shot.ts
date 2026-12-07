@@ -18,7 +18,8 @@ const CLIPS = (process.env.CLIPS ?? 'rim,small,turf,slope').split(',');
 it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, async () => {
   const shot = await stage(WIDTH, HEIGHT, { ...QUALITY.medium, aim: false });
   const { player, blocks, terrain, day } = shot.scene;
-  const groundAt = (x: number, z: number) => (blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0));
+  const groundAt = (x: number, z: number) =>
+    blocks.holds(Math.floor(x), Math.floor(z)) ? blocks.ground(Math.floor(x), Math.floor(z)) : (terrain.heightAt(x, z) ?? 0);
   const pin = (eye: readonly number[]) => player.position.splice(0, 3, eye[0]!, eye[1]! - (player.eye[1] - player.position[1]), eye[2]!);
   const lookAt = (target: readonly number[]) => {
     const eye = player.eye;
@@ -40,7 +41,12 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
   for (let r = 16; r <= 60; r += 4) {
     for (let a = 0; a < 32; a++) {
       const [x, z] = [Math.round(sx + Math.cos((a / 32) * Math.PI * 2) * r), Math.round(sz + Math.sin((a / 32) * Math.PI * 2) * r)];
-      for (const [ux, uz] of [[1, 0], [0, 1], [-1, 0], [0, -1]] as const) {
+      for (const [ux, uz] of [
+        [1, 0],
+        [0, 1],
+        [-1, 0],
+        [0, -1],
+      ] as const) {
         const rise = groundAt(x + ux * 8, z + uz * 8) - groundAt(x - ux * 8, z - uz * 8);
         if (rise > slope.rise && groundAt(x, z) > 2) slope = { at: [x, z], up: [ux, uz], rise };
       }
@@ -49,7 +55,14 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
 
   const dry = (x: number, z: number) => (terrain.landAt(x, z) ?? 0) >= SEA;
   /** Films six seconds after `act` sets charges off around `at`, from `distance` back along `back`, looking `lift` above it. */
-  const film = async (name: string, at: readonly number[], back: readonly number[], distance: number, lift: number, act: (target: readonly number[], frame: () => Promise<Uint8Array>) => Promise<void>) => {
+  const film = async (
+    name: string,
+    at: readonly number[],
+    back: readonly number[],
+    distance: number,
+    lift: number,
+    act: (target: readonly number[], frame: () => Promise<Uint8Array>) => Promise<void>,
+  ) => {
     const target = [at[0]! + 0.5, groundAt(at[0]!, at[1]!), at[1]! + 0.5];
     let [ex, ez] = [target[0]! + back[0]! * distance, target[2]! + back[1]! * distance];
     for (let n = 0; n < 20 && !dry(ex, ez); n++) [ex, ez] = [ex - back[0]! * 2, ez - back[1]! * 2];
@@ -57,7 +70,30 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
     await hold(eye);
     lookAt([target[0]!, target[1]! + lift, target[2]!]);
     await shot.run(20, 1 / 30);
-    const recording = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${WIDTH}x${HEIGHT}`, '-r', '30', '-i', '-', '-c:v', 'libx264', '-crf', '16', '-preset', 'slow', '-pix_fmt', 'yuv420p', outputPath(`smoke/${name}-${TAG}.mp4`)]);
+    const recording = spawn('ffmpeg', [
+      '-y',
+      '-loglevel',
+      'error',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgba',
+      '-s',
+      `${WIDTH}x${HEIGHT}`,
+      '-r',
+      '30',
+      '-i',
+      '-',
+      '-c:v',
+      'libx264',
+      '-crf',
+      '16',
+      '-preset',
+      'slow',
+      '-pix_fmt',
+      'yuv420p',
+      outputPath(`smoke/${name}-${TAG}.mp4`),
+    ]);
     const frame = async () => {
       pin(eye);
       lookAt([target[0]!, target[1]! + lift, target[2]!]);
@@ -87,7 +123,12 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
   if (CLIPS.includes('rim')) {
     await film('rim', turf, [-0.8, -0.6], 5, 1, async (target, frame) => {
       // Ahead of the eye and to each side, one every quarter second
-      for (const [side, ahead] of [[-1.5, -1], [1.5, 0], [-0.5, 1], [1, -0.5]] as const) {
+      for (const [side, ahead] of [
+        [-1.5, -1],
+        [1.5, 0],
+        [-0.5, 1],
+        [1, -0.5],
+      ] as const) {
         drop(target[0]! + 0.6 * side + 0.8 * ahead, target[2]! - 0.8 * side + 0.6 * ahead, 5, false);
         for (let n = 0; n < 8; n++) await frame();
       }
@@ -105,6 +146,7 @@ it('films the smoke of a big charge near the ground', { timeout: 1_800_000 }, as
   // From high enough to burst as it lands
   if (CLIPS.includes('turf')) await film('turf', turf, [-0.8, -0.6], 60, 10, async (target) => drop(target[0]!, target[2]!, 45, true));
   // Seen from below, with the slope rising behind the burst
-  if (CLIPS.includes('slope')) await film('slope', slope.at, [-slope.up[0]!, -slope.up[1]!], 60, 10, async (target) => drop(target[0]!, target[2]!, 45, true));
+  if (CLIPS.includes('slope'))
+    await film('slope', slope.at, [-slope.up[0]!, -slope.up[1]!], 60, 10, async (target) => drop(target[0]!, target[2]!, 45, true));
   shot.destroy();
 });

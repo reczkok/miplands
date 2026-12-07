@@ -17,30 +17,30 @@ const RADII = [1, 2, 3.5, 4.7, 8, 13.8, 16, 26, 48];
 
 /** The hashes 937a1d6 gave, a tick each in order, but for the three r48 adds' bedrock cells. */
 const EXPECTED: string[] = [
-  "sphere+ r48 f0: b8663a01",
-  "sphere+ r48 f0: 3164e818",
-  "sphere- r16 f2 maps: fdc75470",
-  "sphere+ r1 f4: b0530fa3",
-  "sphere- r16 f1: 357b8779",
-  "sphere- r16 f1: c1537682",
-  "sphere- r16 f1: 77faa7f7",
-  "sphere+ r13.8 f3: aa9b5c6f",
-  "sphere+ r13.8 f3: 47636f50",
-  "sphere- r13.8 f5: 9c8b8566",
-  "sphere- r13.8 f5: 1c8bfdb3",
-  "sphere- r13.8 f5: a3eac8ec",
-  "sphere+ r26 f2 maps: b27428d1",
-  "sphere+ r26 f2 maps: 29812b5c",
-  "sphere+ r26 f2 maps: 8115c973",
-  "sphere- r48 f4: 4c035787",
-  "sphere- r48 f4: 8d6bfbc8",
-  "sphere+ r16 f0: afdf3d90",
-  "sphere- r26 f3: 82caaa7b",
-  "sphere- r26 f3: 6230f56e",
-  "sphere- r26 f3: 2a634885",
-  "sphere+ r16 f5: 453c0a29",
-  "sphere+ r16 f5: e4aefbb2",
-  "sphere- r48 f1: edfe1717",
+  'sphere+ r48 f0: b8663a01',
+  'sphere+ r48 f0: 3164e818',
+  'sphere- r16 f2 maps: fdc75470',
+  'sphere+ r1 f4: b0530fa3',
+  'sphere- r16 f1: 357b8779',
+  'sphere- r16 f1: c1537682',
+  'sphere- r16 f1: 77faa7f7',
+  'sphere+ r13.8 f3: aa9b5c6f',
+  'sphere+ r13.8 f3: 47636f50',
+  'sphere- r13.8 f5: 9c8b8566',
+  'sphere- r13.8 f5: 1c8bfdb3',
+  'sphere- r13.8 f5: a3eac8ec',
+  'sphere+ r26 f2 maps: b27428d1',
+  'sphere+ r26 f2 maps: 29812b5c',
+  'sphere+ r26 f2 maps: 8115c973',
+  'sphere- r48 f4: 4c035787',
+  'sphere- r48 f4: 8d6bfbc8',
+  'sphere+ r16 f0: afdf3d90',
+  'sphere- r26 f3: 82caaa7b',
+  'sphere- r26 f3: 6230f56e',
+  'sphere- r26 f3: 2a634885',
+  'sphere+ r16 f5: 453c0a29',
+  'sphere+ r16 f5: e4aefbb2',
+  'sphere- r48 f1: edfe1717',
 ];
 
 it('lays the shapes rc 937a1d6 laid, tick for tick', () => {
@@ -60,10 +60,21 @@ it('lays the shapes rc 937a1d6 laid, tick for tick', () => {
     // Undersides are the deck's, from x 90 to 110 and z 20 to 40
     const [x, z] = [12 + Math.floor(random() * 104), 12 + Math.floor(random() * 104)];
     const target = faceNear(land, frame, past ? 150 + (x % 80) : frame === 3 ? 92 + (x % 16) : x, frame === 3 ? 22 + (z % 16) : z);
-    const base = { brush, target, radius: RADII[Math.floor(random() * RADII.length)]!, strength: [0.25, 0.5, 1][Math.floor(random() * 3)]!, inverse: Math.floor(n / 2) % 2 === 1, kind: Kind.stone };
+    const base = {
+      brush,
+      target,
+      radius: RADII[Math.floor(random() * RADII.length)]!,
+      strength: [0.25, 0.5, 1][Math.floor(random() * 3)]!,
+      inverse: Math.floor(n / 2) % 2 === 1,
+      kind: Kind.stone,
+    };
     const strokes = 1 + Math.floor(random() * 3);
     for (let k = 0; k < strokes && hashes.length < EXPECTED.length; k++) {
-      const tick: Tick = { ...base, target: { ...target, [frame >> 1 === 0 ? 'z' : 'x']: target[frame >> 1 === 0 ? 'z' : 'x'] + k }, ...(k === 1 ? { times: 2 } : {}) };
+      const tick: Tick = {
+        ...base,
+        target: { ...target, [frame >> 1 === 0 ? 'z' : 'x']: target[frame >> 1 === 0 ? 'z' : 'x'] + k },
+        ...(k === 1 ? { times: 2 } : {}),
+      };
       laid = [];
       brushes.apply(tick);
       blocks.work();

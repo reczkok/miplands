@@ -23,11 +23,11 @@ export const volcanoOf = (cell: d.v2f) => {
   const active = randf.sample() < std.mix(0.06, 0.85, countryOf(warped(centre)).w);
   const radius = 300 + 160 * randf.sample();
   const tall = 220 + 130 * randf.sample();
-  return d.vec4f(centre, radius, std.select(d.f32(0), tall, active));
+  return d.vec4f(centre, radius, std.select(0, tall, active));
 };
 
 /** How far a column lies from the nearest volcano's centre, in that volcano's radii: past 1 off its cone. */
-export const volcanoNear = (xz: d.v2f) => {
+const volcanoNear = (xz: d.v2f) => {
   'use gpu';
   const p = xz + SEED;
   const home = std.floor(p / VOLCANO_CELL);

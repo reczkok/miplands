@@ -42,7 +42,10 @@ it.runIf(process.env.TIME === '1')('times the grass reach', { timeout: 1_800_000
     await shot.run(30);
     const without = await queued();
     scene.omitPart();
-    appendFileSync(outputPath('reach/cost.txt'), `${tag} view ${process.env.VIEW ?? 1} ${pose.name}: frame ${whole.toFixed(2)} ms, without detail ${without.toFixed(2)}, detail ${(whole - without).toFixed(2)}\n`);
+    appendFileSync(
+      outputPath('reach/cost.txt'),
+      `${tag} view ${process.env.VIEW ?? 1} ${pose.name}: frame ${whole.toFixed(2)} ms, without detail ${without.toFixed(2)}, detail ${(whole - without).toFixed(2)}\n`,
+    );
   }
   shot.destroy();
 });
@@ -65,8 +68,11 @@ it.runIf(process.env.POP === '1')('pops no blades as the eye crosses a cell', { 
     const after = await at(0.04);
     const marks = new Uint8Array(before);
     const { share } = changeOf(before, after, marks);
-    savePng(`reach/${tag}/${pose.name}-pop${process.env.FROM ?? ""}`, w, h, marks);
-    appendFileSync(outputPath('reach/pop.txt'), `${tag} from ${process.env.FROM ?? 1.98} ${pose.name}: ${(share * 100).toFixed(3)}% of pixels change\n`);
+    savePng(`reach/${tag}/${pose.name}-pop${process.env.FROM ?? ''}`, w, h, marks);
+    appendFileSync(
+      outputPath('reach/pop.txt'),
+      `${tag} from ${process.env.FROM ?? 1.98} ${pose.name}: ${(share * 100).toFixed(3)}% of pixels change\n`,
+    );
   }
   shot.destroy();
 });

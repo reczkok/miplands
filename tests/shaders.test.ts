@@ -3,6 +3,7 @@ import { offscreenSurface, recordingRoot } from '@typegpu/kit/testing';
 import { expect, it } from 'vitest';
 import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
 import { createScene } from '../src/app/scene.ts';
+import { PHONE } from '../src/app/reach.ts';
 import { settled } from '../src/app/rows.ts';
 import { BRUSH_NAMES } from '../src/tools/tools.ts';
 
@@ -41,7 +42,9 @@ it('detects both bare vec3f uniforms and single-vec3f uniform structs while allo
   expect(findLoneVec3fUniforms('@group(0) @binding(0) var<uniform> u: vec3f;')).toHaveLength(1);
   expect(findLoneVec3fUniforms('@group(0) @binding(0) var<uniform> u: vec3<f32>;')).toHaveLength(1);
   expect(findLoneVec3fUniforms('struct Solo { v: vec3f }\n@group(0) @binding(0) var<uniform> u: Solo;')).toHaveLength(1);
-  expect(findLoneVec3fUniforms('struct Solo {\n  @align(16) v: vec3<f32>,\n}\n@group(0) @binding(0) var<uniform> u: Solo;')).toHaveLength(1);
+  expect(findLoneVec3fUniforms('struct Solo {\n  @align(16) v: vec3<f32>,\n}\n@group(0) @binding(0) var<uniform> u: Solo;')).toHaveLength(
+    1,
+  );
   expect(findLoneVec3fUniforms('struct Multi { v: vec3f, pad: f32 }\n@group(0) @binding(0) var<uniform> u: Multi;')).toEqual([]);
   expect(findLoneVec3fUniforms('struct Solo { v: vec3f }\n@group(0) @binding(0) var<storage, read> s: Solo;')).toEqual([]);
 });
@@ -61,11 +64,14 @@ it('statically checks generated WGSL (including clouds) against two known Safari
     return encoder;
   };
   const surface = offscreenSurface(root, { width: 64, height: 36, format: 'bgra8unorm' });
-  const scene = await createScene(root, surface, { clouds: true, gi: 'multi' });
+  // Phones allocate no multi-bounce volume, so they build standard GI's shaders instead
+  const scene = await createScene(root, surface, { clouds: true, gi: PHONE ? 'standard' : 'multi' });
   await settled(scene.rows);
-  await scene.rows.gi.settled;
-  expect(scene.rows.gi.ready).toBe(true);
-  expect(pipelines.bindingsOf(scene.giPipeline!).over).toEqual([]);
+  if (!PHONE) {
+    await scene.rows.gi.settled;
+    expect(scene.rows.gi.ready).toBe(true);
+    expect(pipelines.bindingsOf(scene.giPipeline!).over).toEqual([]);
+  }
   const loop = frames.create(root, (frame) => scene.frame(frame));
   let frame = 0;
   const run = (count: number) => {

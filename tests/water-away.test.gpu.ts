@@ -15,7 +15,7 @@ it('keeps a blocked spring after 30 seconds, without spending its requested dura
   const origin = terrain.origins[0]!;
   const x = origin.x + MARGIN + VOLUME + 8;
   const z = origin.y + MARGIN + VOLUME / 2 + 8;
-  const key = (n: number) => tileKey(-6000 + n % 100, -5000 + Math.floor(n / 100));
+  const key = (n: number) => tileKey(-6000 + (n % 100), -5000 + Math.floor(n / 100));
   for (let n = 0; terrain.water.leases.free > WINDOW_TILES; n++) {
     terrain.water.leases.transition(key(n), { kind: 'claim', window: false });
   }

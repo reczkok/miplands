@@ -20,7 +20,7 @@ async function windowAtPlain() {
   const keys: [number, number][] = [];
   const occupy = (left: number) => {
     for (let n = keys.length; terrain.water.leases.free > left; n++) {
-      const x = -6000 + n % 100;
+      const x = -6000 + (n % 100);
       const z = -5000 + Math.floor(n / 100);
       terrain.water.leases.transition(tileKey(x, z), { kind: 'claim', window: false });
       keys.push([x, z]);
@@ -98,12 +98,13 @@ it('seals newly exposed unslotted tiles until the window has its share again', a
   const { shot, scene, terrain, fluid, bx, bz, corner, keys, occupy } = await windowAtPlain();
   // Every departing tile is off rest, so its slot stays occupied while the window moves.
   const cells = await fluid.cells.read();
-  for (let tz = 0; tz < VOLUME / SIDE; tz++) for (let tx = 0; tx < VOLUME / SIDE; tx++) {
-    terrain.claim(bx + tx, bz + tz);
-    const cx = (bx + tx) * SIDE + 8;
-    const cz = (bz + tz) * SIDE + 8;
-    cells.columns[wrap(cz) * VOLUME + wrap(cx)]!.water += 2;
-  }
+  for (let tz = 0; tz < VOLUME / SIDE; tz++)
+    for (let tx = 0; tx < VOLUME / SIDE; tx++) {
+      terrain.claim(bx + tx, bz + tz);
+      const cx = (bx + tx) * SIDE + 8;
+      const cz = (bz + tz) * SIDE + 8;
+      cells.columns[wrap(cz) * VOLUME + wrap(cx)]!.water += 2;
+    }
   occupy(0);
   const x = bx * SIDE + 8;
   const z = (bz + 3) * SIDE + 8;

@@ -11,7 +11,14 @@ import { Tone } from '../src/tools/ghost.ts';
  * with another kind as added, as the commit replaces them.
  */
 
-const STEPS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+const STEPS = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+] as const;
 const sidesOn = (direction: number) => {
   const [axis, against] = [direction >> 1, direction & 1];
   return [(axis + 1 + against) % 3, (axis + 2 - against) % 3] as const;
@@ -23,14 +30,23 @@ const sidesOn = (direction: number) => {
  */
 export function laidFaces(ticks: Tick | readonly Tick[], land: Land): string[] {
   const faces: string[] = [];
-  const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) => faces.push(`${x},${y},${z},${direction | (tone << 3) | (edges << 6)}`);
-  const shapes = ('brush' in ticks ? [ticks] : ticks).flatMap((tick) => finish(BRUSHES.find((each) => each.name === tick.brush)!.shapes(tick, { land })));
+  const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) =>
+    faces.push(`${x},${y},${z},${direction | (tone << 3) | (edges << 6)}`);
+  const shapes = ('brush' in ticks ? [ticks] : ticks).flatMap((tick) =>
+    finish(BRUSHES.find((each) => each.name === tick.brush)!.shapes(tick, { land })),
+  );
   if (shapes.length === 0) return faces;
   const low = [0, 1, 2].map((axis) => Math.min(...shapes.map((shape) => shape.min[axis]!)) - 1);
   const size = [0, 1, 2].map((axis) => Math.max(...shapes.map((shape) => shape.min[axis]! + shape.size[axis]!)) + 1 - low[axis]!);
   const [sx, sy, sz] = size as [number, number, number];
   const tones = new Uint8Array(sx * sy * sz);
-  for (const { min, size: [wx, wy, wz], kind, mode, bits } of shapes) {
+  for (const {
+    min,
+    size: [wx, wy, wz],
+    kind,
+    mode,
+    bits,
+  } of shapes) {
     for (let cy = 0; cy < wy; cy++) {
       for (let cz = 0; cz < wz; cz++) {
         for (let cx = 0; cx < wx; cx++) {
@@ -41,7 +57,8 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land): string[] {
           // Laying all, a kind over a tree's cell replaces it as it fills air
           const was = land.blocks.holds(x, z) ? land.blocks.get(x, y, z) : Kind.air;
           const fills = !solid || (mode === Mode.all && woody(was) && was !== kind);
-          tones[x - low[0]! + sx * (z - low[2]! + sz * (y - low[1]!))] = kind === Kind.air ? (solid ? Tone.remove : 0) : fills ? Tone.add : 0;
+          tones[x - low[0]! + sx * (z - low[2]! + sz * (y - low[1]!))] =
+            kind === Kind.air ? (solid ? Tone.remove : 0) : fills ? Tone.add : 0;
         }
       }
     }
@@ -60,7 +77,10 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land): string[] {
           if (tone === Tone.add && !tones[at + out] && land.solid(low[0]! + x + dx, low[1]! + y + dy, low[2]! + z + dz)) continue;
           let edges = 0;
           sidesOn(direction).forEach((axis, n) => {
-            for (const [bit, sign] of [[0, -1], [1, 1]] as const) {
+            for (const [bit, sign] of [
+              [0, -1],
+              [1, 1],
+            ] as const) {
               const beside = at + sign * strides[axis]!;
               if (tones[beside] !== tone || tones[beside + out] === tone) edges |= 1 << (n * 2 + bit);
             }
@@ -78,9 +98,13 @@ export function laidFaces(ticks: Tick | readonly Tick[], land: Land): string[] {
  * over the space the stream pours into there, as `spaceAt` gives it: a pour's on its floor, a
  * drain's on that space's water.
  */
-export function sheetFaces(tick: Tick, spaceAt: (x: number, z: number, y: number) => readonly [floor: number, water: number, which: number]): string[] {
+export function sheetFaces(
+  tick: Tick,
+  spaceAt: (x: number, z: number, y: number) => readonly [floor: number, water: number, which: number],
+): string[] {
   const faces: string[] = [];
-  const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) => faces.push(`${x},${Math.fround(y)},${z},${direction | (tone << 3) | (edges << 6)}`);
+  const face = (x: number, y: number, z: number, direction: number, tone: number, edges: number) =>
+    faces.push(`${x},${Math.fround(y)},${z},${direction | (tone << 3) | (edges << 6)}`);
   const [ox, oy, oz] = openOf(tick.target);
   const keyOf = (x: number, z: number) => (x + 2 ** 20) * 2 ** 21 + z + 2 ** 20;
   const sheets = new Map<number, readonly [number, number, number]>();
@@ -98,8 +122,14 @@ export function sheetFaces(tick: Tick, spaceAt: (x: number, z: number, y: number
   const tone = tick.inverse ? Tone.drain : Tone.water;
   for (const [x, z, height] of sheets.values()) {
     let edges = 0;
-    [[0, 1], [1, 0]].forEach(([dx, dz], n) => {
-      for (const [bit, sign] of [[0, -1], [1, 1]] as const) {
+    [
+      [0, 1],
+      [1, 0],
+    ].forEach(([dx, dz], n) => {
+      for (const [bit, sign] of [
+        [0, -1],
+        [1, 1],
+      ] as const) {
         const beside = sheets.get(keyOf(x + sign * dx!, z + sign * dz!));
         if (!beside || Math.abs(beside[2] - height) > 0.01) edges |= 1 << (n * 2 + bit);
       }

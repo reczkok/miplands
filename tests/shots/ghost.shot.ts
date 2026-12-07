@@ -11,7 +11,8 @@ it('lays each brush ghost from above, at a wall and under a ledge, and times the
   const [x, z] = [Math.floor(player.position[0]), Math.floor(player.position[2]) + 14];
   const ground = scene.blocks.ground(x, z);
   // A pit 10 wide, 7 deep, a ledge over its far side
-  for (let y = ground - 7; y < ground + 4; y++) for (let dz = 0; dz < 10; dz++) for (let dx = 0; dx < 10; dx++) scene.put(x + dx, y, z + dz, Kind.air);
+  for (let y = ground - 7; y < ground + 4; y++)
+    for (let dz = 0; dz < 10; dz++) for (let dx = 0; dx < 10; dx++) scene.put(x + dx, y, z + dz, Kind.air);
   for (let dz = 6; dz < 10; dz++) for (let dx = 0; dx < 10; dx++) scene.put(x + dx, ground - 2, z + dz, Kind.stone);
   if (!player.flying) player.toggleFlying();
   await shot.run(10);
@@ -31,10 +32,22 @@ it('lays each brush ghost from above, at a wall and under a ledge, and times the
   const [px, pz] = [x - 30, z - 30];
   const plain = scene.blocks.ground(px, pz);
   const views = {
-    above: [[x + 5, ground + 3, z - 6], [x + 4, ground - 8, z + 3]],
-    wall: [[x + 8.5, ground - 4, z + 3.5], [x - 1, ground - 4, z + 3]],
-    under: [[x + 5.5, ground - 6.5, z + 4.5], [x + 5, ground - 2, z + 8]],
-    plain: [[px + 0.5, plain + 14, pz - 16], [px, plain - 1, pz]],
+    above: [
+      [x + 5, ground + 3, z - 6],
+      [x + 4, ground - 8, z + 3],
+    ],
+    wall: [
+      [x + 8.5, ground - 4, z + 3.5],
+      [x - 1, ground - 4, z + 3],
+    ],
+    under: [
+      [x + 5.5, ground - 6.5, z + 4.5],
+      [x + 5, ground - 2, z + 8],
+    ],
+    plain: [
+      [px + 0.5, plain + 14, pz - 16],
+      [px, plain - 1, pz],
+    ],
   } as const;
   for (const brush of ['sphere', 'raise', 'smooth', 'water', 'fill']) {
     brushes.choose(brush);

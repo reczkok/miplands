@@ -4,34 +4,75 @@ import { LEVEL } from '../../world/cells.ts';
 import { Edge, edgeOf } from '../edges.ts';
 import { RESTS } from '../pools.ts';
 import {
-  along, Awake, COLUMNS, deepOf, DIFFERS, DRIES, EDITED, FACE, faceIndex, faceKind, FLOWING, FLUX, KEEPS, LEVELLED, LEVELLED_TOP, maskOf, MILLIONTHS,
-  MOVED, PULL, SET, SHUT, sideOf, SPACED, TAU, WAKE_HEAD, WET,
+  along,
+  Awake,
+  COLUMNS,
+  deepOf,
+  DIFFERS,
+  DRIES,
+  EDITED,
+  FACE,
+  faceIndex,
+  faceKind,
+  FLOWING,
+  FLUX,
+  KEEPS,
+  LEVELLED,
+  LEVELLED_TOP,
+  maskOf,
+  MILLIONTHS,
+  MOVED,
+  PULL,
+  SET,
+  SHUT,
+  sideOf,
+  SPACED,
+  TAU,
+  WAKE_HEAD,
+  WET,
 } from './schema.ts';
 import type { Pace } from './pace.ts';
 import type { Spaces } from './spaces.ts';
 import type { State } from './state.ts';
 
-/**
- * The awake tiles past the window step as its columns do, a workgroup to a tile, each reading
- * the window's and the other awake tiles' columns across their faces.
- */
+/** One workgroup steps each awake tile. Window and tile kernels exchange proposals before moving water */
 export function create(state: State, spaces: Spaces, pace: Pace) {
-  const { root, far, flowed, pool, bed, rim, seaSides, poured, activity, held, records, settled, slotOf, acrossOf, laneAt, inTile, hasBed, groupHasBed, farColumnOf } = state;
-  const { readonlyWindow, farFlows, tileFlows, farGapOf, farStanding, farCount, windowColumn, awakeColumn, awakeFace, awakeBeside } = spaces;
+  const {
+    root,
+    far,
+    flowed,
+    pool,
+    bed,
+    rim,
+    seaSides,
+    poured,
+    activity,
+    held,
+    records,
+    settled,
+    slotOf,
+    acrossOf,
+    laneAt,
+    inTile,
+    hasBed,
+    groupHasBed,
+    farColumnOf,
+  } = state;
+  const { readonlyWindow, farFlows, tileFlows, farGapOf, farStanding, farCount, windowColumn, awakeColumn, awakeFace, awakeBeside } =
+    spaces;
   const { paced, lasting, pulled, limitedFlow, pouredStep, bankedOf } = pace;
-  /** Of a tile's columns in a step: the most a depth moved, as bits, the marks they set, their levels and what they sent a lake. */
+  /** Of a tile's columns in a step: the most a depth moved, as bits, the marks they set, their levels and what they sent a lake */
   const stirring = tgpu.workgroupVar(d.atomic(d.u32));
   const marking = tgpu.workgroupVar(d.atomic(d.u32));
   const levelled = tgpu.workgroupVar(d.arrayOf(d.atomic(d.u32), 3));
-  /** Water a workgroup's columns sent to a lake's reservoir at a step, in `BANKED.faces` units, wrapping. */
+  /** Water a workgroup's columns sent to a lake's reservoir at a step, in `BANKED.faces` units, wrapping */
   const banking = tgpu.workgroupVar(d.atomic(d.u32));
   const tileKernel = tgpu.computeFn({ workgroupSize: [COLUMNS], in: { wid: d.builtin.workgroupId, lid: d.builtin.localInvocationIndex } });
-  /** The rim of an awake tile's column across a side its tile does not share with an awake one. */
   const rimOf = (index: number, side: number, local: d.v2i) => {
     'use gpu';
     return d.vec2f(rim.$[index * 4 * SIDE + d.u32(side) * SIDE + d.u32(std.select(local.x, local.y, side < 2))]);
   };
-  /** Whether pour `n` reaches a world column, and pours into space `k` of its awake column. */
+
   const pours = (n: number, column: d.v2i, own: d.v4u, lane: number, k: number) => {
     'use gpu';
     const pour = poured.$.items[n];
@@ -39,7 +80,7 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
     return std.dot(off, off) <= pour.reach * pour.reach && pour.water !== 0 && tileFlows.intervalAt(own, lane, pour.y) === d.i32(k);
   };
 
-  /** Gives each awake tile that just woke with no flows of its own still ones, once, before the frame's steps. */
+  /** Clear carried flux for newly awake tiles before their first step */
   const prime = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
@@ -51,13 +92,7 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
     }),
   });
 
-  /**
-   * Sets the flows of the awake tiles' columns as the window's `flow` sets its own: across a side,
-   * another awake tile and the window trade water, an untouched tile wholly the sea gives and
-   * takes it, and anything else is a wall, which a head across it from either side wakes. A
-   * column's other spaces flow to the awake columns beside as the ground's does, walled in
-   * elsewhere. Marks the sides with a head and a face crossed fast.
-   */
+  /** Each face trades with a live neighbour, a reservoir or the boundary condition encoded in its rim */
   const flow = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
@@ -73,6 +108,7 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
       const seas = seaSides.$[wid.x];
       // The generator's own disagreements are no head: one side or the other must be off its rest
       const offHere = (me.edited & EDITED) !== 0 || std.abs(water - pool.$.depths[RESTS + me.slot * COLUMNS + lid]) > WET;
+
       let falls = d.vec4f();
       let fed = d.vec4f();
       let open = d.vec4f();
@@ -140,21 +176,24 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
               if (found.state !== 0) surface = std.max(found.level, edge.x);
             }
             if (offHere || offThere) {
-              if ((water > WET && top > surface + WAKE_HEAD) || (surface > edge.x + WET && surface > top + WAKE_HEAD)) marks |= d.u32(1) << d.u32(side);
+              if ((water > WET && top > surface + WAKE_HEAD) || (surface > edge.x + WET && surface > top + WAKE_HEAD))
+                marks |= d.u32(1) << d.u32(side);
             }
           }
         }
       }
-      // As the window's, the flows build on what moved at the last step, not on what was offered
+
+      // Carry over accepted flux from the previous step
       const flows = pulled(flowed.$[MOVED + wid.x * COLUMNS + lid], falls + parting * (TAU / paced.$.step), deep, open);
       const out = std.max(flows, d.vec4f());
       const flux = limitedFlow(out, water) + std.min(flows, d.vec4f()) * fed + flowed.$[wid.x * COLUMNS + lid] * waits;
       flowed.$[wid.x * COLUMNS + lid] = d.vec4f(flux);
       if (std.any(std.ne(lake, d.vec4f()))) std.atomicAdd(banking.$, bankedOf(flux, lake));
-      // Its neighbours read how far it rose at this step, so only the rest is written
+
+      // Neighbours read the rise during this dispatch
       flowed.$[SET + wid.x * COLUMNS + lid].x = top;
       flowed.$[SET + wid.x * COLUMNS + lid].y = 1;
-      // Water standing in a deck against a sleeping column can wake it
+
       for (let k = d.u32(0); k < records.countIn(own.w); k++) {
         const record = records.atRecord(own.z, k);
         const bottom = records.floorOf(record);
@@ -196,7 +235,6 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
     }),
   });
 
-  /** Sets the share of the water flowing into each space of the awake tiles' columns at this step that it takes, as the window's `accept` does. */
   const accept = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
@@ -221,15 +259,11 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
         const gap = farGapOf(own, lid, k, false);
         const scale = std.min(1, std.max(gap.y - gap.z, 0) / std.max(coming * paced.$.step, 1e-9));
         if (k === 0) flowed.$[SET + wid.x * COLUMNS + lid].y = scale;
-        else records.setValue(records.atRecord(own.z, d.u32(k) - 1), 3, scale);
+        else records.setValue(records.atRecord(own.z, k - 1), 3, scale);
       }
     }),
   });
 
-  /**
-   * Moves the awake tiles' water along their flows, as the window's `move` does, and adds the
-   * most a depth moved to its tile's sum; water coming in fast from the window marks it.
-   */
   const move = root.createComputePipeline({
     compute: tileKernel(({ wid, lid }) => {
       'use gpu';
@@ -241,7 +275,6 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
       const from = awakeColumn(own, lid);
       const was = pool.$.depths[me.slot * COLUMNS + lid];
       const scale = flowed.$[SET + wid.x * COLUMNS + lid].y;
-      // What crosses each side as the spaces past it take it; past a side not awake, all of it
       let sent = d.vec4f(flowed.$[wid.x * COLUMNS + lid]);
       let water = was;
       let fastest = d.f32(0);
@@ -267,9 +300,10 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
       }
       water -= paced.$.step * std.dot(sent, d.vec4f(1));
       flowed.$[MOVED + wid.x * COLUMNS + lid] = d.vec4f(sent);
-      // The water poured on its columns, as the window's take it
+
       for (let n = d.u32(0); n < poured.$.count; n++) {
-        if (pours(n, column, own, lid, 0)) water += pouredStep(poured.$.items[n].water, poured.$.items[n].top, bed.$[own.x * COLUMNS + lid], water);
+        if (pours(n, column, own, lid, 0))
+          water += pouredStep(poured.$.items[n].water, poured.$.items[n].top, bed.$[own.x * COLUMNS + lid], water);
       }
       if (water < WET) water -= paced.$.step * DRIES;
       water = std.max(water, 0);
@@ -282,9 +316,9 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
         std.atomicMax(levelled.$[0], d.u32((ground + water) * 1024));
         std.atomicMax(levelled.$[1], d.u32((LEVELLED_TOP - ground - water) * 1024));
       } else std.atomicMax(levelled.$[2], d.u32((LEVELLED_TOP - ground) * 1024));
-      // The column's other spaces trade water with the awake columns beside as the ground's does
+
       for (let k = d.u32(1); k <= records.countIn(own.w); k++) {
-        const record = records.atRecord(own.z, d.u32(k) - 1);
+        const record = records.atRecord(own.z, k - 1);
         const before = records.valueOf(record, 1);
         const share = records.valueOf(record, 3);
         let out = d.vec4f();
@@ -315,7 +349,8 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
         }
         kept -= paced.$.step * std.dot(out, d.vec4f(1));
         for (let n = d.u32(0); n < poured.$.count; n++) {
-          if (pours(n, column, own, lid, k)) kept = std.max(kept + pouredStep(poured.$.items[n].water, poured.$.items[n].top, records.floorOf(record), kept), 0);
+          if (pours(n, column, own, lid, k))
+            kept = std.max(kept + pouredStep(poured.$.items[n].water, poured.$.items[n].top, records.floorOf(record), kept), 0);
         }
         if (kept < WET) kept -= paced.$.step * DRIES;
         kept = std.max(kept, 0);
@@ -329,6 +364,7 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
       if (fastest > FLUX) std.atomicOr(marking.$, FLOWING);
       if (differs) std.atomicOr(marking.$, DIFFERS);
       std.workgroupBarrier();
+
       if (lid !== 0) return;
       const most = std.bitcastU32toF32(std.atomicLoad(stirring.$));
       std.atomicAdd(activity.$[wid.x * 2], d.u32(std.min(most, 10) * MILLIONTHS));
@@ -338,23 +374,24 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
     }),
   });
 
-  /** An awake tile's place in tiles, and 1 where it holds a slot, else 0, by its index. */
+  /** An awake tile's place in tiles, and 1 where it holds a slot, else 0, by its index */
   const farTileOf = (index: number) => {
     'use gpu';
     const me = Awake(far.$.tiles[index]);
-    return d.vec3i(me.tile, std.select(d.i32(0), d.i32(1), hasBed(index, me)));
+    return d.vec3i(me.tile, d.i32(hasBed(index, me)));
   };
-  /** How many spaces over its ground's an awake tile's column at `at` has, by the tile's index. */
+
   const farSpacesOf = (index: number, at: number) => {
     'use gpu';
     return records.countIn(farColumnOf(index, at).w);
   };
-  /** The floor of space `k` of an awake tile's column, 0 its ground's. */
+
   const farFloorOf = (index: number, at: number, k: number) => {
     'use gpu';
     return farGapOf(farColumnOf(index, at), at, k, true).x;
   };
-  /** The space at height `y` over a world column of the awake tile at `index`, as `spaceAt` gives the window's; -2 where its water is not laid. */
+
+  /** The space at height `y` over a world column of the awake tile at `index`, as `spaceAt` gives the window's; -2 where its water is not laid */
   const farSpaceAt = (index: number, column: d.v2i, y: number) => {
     'use gpu';
     if (!hasBed(index, Awake(far.$.tiles[index]))) return d.vec3f(0, 0, -2);
@@ -363,15 +400,17 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
     const k = tileFlows.intervalAt(own, at, y);
     if (k < 0) return d.vec3f(0, 0, -1);
     const space = farStanding(own, at, d.u32(k));
-    return d.vec3f(space.x, space.z - space.x, d.f32(k));
+    return d.vec3f(space.x, space.z - space.x, k);
   };
-  /** The face code and the adjoining column's place in its tile. */
+
+  /** The face code and the adjoining column's place in its tile */
   const farBesideOf = (index: number, at: number, side: number) => {
     'use gpu';
     const me = Awake(far.$.tiles[index]);
     const local = laneAt(at);
     return d.vec2u(awakeFace(me, index, local + SIDES.$[side], side), acrossOf(local, side));
   };
+
   /**
    * The fall across side `side` of an awake tile's column from its space `k` over its ground's,
    * as the window's falls find one, onto the space past the face that holds the floor's height:
@@ -379,8 +418,9 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
    */
   const farFallOver = (index: number, at: number, k: number, side: number) => {
     'use gpu';
+    if (!hasBed(index, Awake(far.$.tiles[index]))) return d.vec4f();
     const own = farColumnOf(index, at);
-    if (!hasBed(index, Awake(far.$.tiles[index])) || k < 1 || k > records.countIn(own.w)) return d.vec4f();
+    if (k < 1 || k > records.countIn(own.w)) return d.vec4f();
     const beside = farBesideOf(index, at, side);
     if (faceKind(beside.x) !== FACE.tile) return d.vec4f();
     const record = records.atRecord(own.z, d.u32(k) - 1);
@@ -389,14 +429,14 @@ export function create(state: State, spaces: Spaces, pace: Pace) {
     const floor = d.f32(records.floorOf(record));
     const lip = floor + records.valueOf(record, 1);
     const there = farColumnOf(faceIndex(beside.x), beside.y);
-    let landing = d.vec2f(-1e9, -1e9);
+    let landing = d.vec2f(-1e9);
     for (let j = d.u32(0); j <= records.countIn(there.w); j++) {
       const gap = farGapOf(there, beside.y, j, true);
-      if (gap.x <= floor && gap.y > floor) landing = d.vec2f(gap.z, gap.y);
+      if (gap.x <= floor && gap.y > floor) landing = gap.zy;
     }
     const edge = edgeOf(d.vec2f(floor, lip), d.vec2f(landing.x));
     if (landing.y <= floor || edge.kind !== Edge.open || std.min(records.ceilingOf(record), landing.y) <= lip) return d.vec4f();
-    return d.vec4f(edge.lip, edge.foot, flux, std.select(d.f32(-1), d.f32(1), side === 0 || side === 2));
+    return d.vec4f(edge.lip, edge.foot, flux, std.select(d.f32(-1), 1, side === 0 || side === 2));
   };
 
   return { prime, flow, accept, move, farTileOf, farSpacesOf, farFloorOf, farSpaceAt, farBesideOf, farFallOver };

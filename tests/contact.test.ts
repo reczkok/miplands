@@ -3,7 +3,11 @@ import * as playerOf from '../src/sim/player.ts';
 
 /** Water from the floor at 10 up to 11, dry from 11 to 13, and an upper deck's water from 13 to 16. */
 const top = (y: number) => (y >= 10 && y < 11 ? 11 : y >= 13 && y < 16 ? 16 : null);
-const decks = { solid: (_x: number, y: number) => y < 10, water: (_x: number, y: number) => top(y), wet: (_x: number, y: number) => top(y) !== null };
+const decks = {
+  solid: (_x: number, y: number) => y < 10,
+  water: (_x: number, y: number) => top(y),
+  wet: (_x: number, y: number) => top(y) !== null,
+};
 
 describe('contact reads', () => {
   it('reads the water holding the feet under a deck with a dry gap: a cell deep, lifted with the eye out and never out of it', () => {

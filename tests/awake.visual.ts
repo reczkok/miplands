@@ -67,7 +67,13 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
   const depth = root.unwrap(scene.screen.textures.depth)!;
   const lineTexture = root.unwrap(scene.screen.textures.waterline)!;
   const nearestTexture = root.unwrap(scene.screen.textures.nearest)!;
-  const [depths, nearests, lines, maps, pixels] = await Promise.all([depthsOf(root, depth), depthsOf(root, nearestTexture), linesOf(root, lineTexture), terrain.maps.read(), shot.pixels()]);
+  const [depths, nearests, lines, maps, pixels] = await Promise.all([
+    depthsOf(root, depth),
+    depthsOf(root, nearestTexture),
+    linesOf(root, lineTexture),
+    terrain.maps.read(),
+    shot.pixels(),
+  ]);
   const waters = maps.slice(WATERS);
   const eye = scene.player.eye;
   const near = nearFor(eye[1]! - (terrain.heightAt(eye[0]!, eye[2]!) ?? eye[1]!));
@@ -111,21 +117,32 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
     if (d <= 1e-6) continue;
     const [sx, sy] = [(((x + 0.5) / WIDTH) * 2 - 1) * wide, (1 - ((y + 0.5) / HEIGHT) * 2) * tall];
     const distance = (FAR * near) / ((FAR - near) * d + near);
-    const [wx, wy, wz] = [0, 1, 2].map((axis) => eye[axis]! + distance * (ahead[axis]! + right[axis]! * sx + up[axis]! * sy)) as [number, number, number];
+    const [wx, wy, wz] = [0, 1, 2].map((axis) => eye[axis]! + distance * (ahead[axis]! + right[axis]! * sx + up[axis]! * sy)) as [
+      number,
+      number,
+      number,
+    ];
     const [lx, lz] = [wx - window[0]!, wz - window[1]!];
     if (lx > -CLEAR && lz > -CLEAR && lx < VOLUME + CLEAR && lz < VOLUME + CLEAR) continue;
     const slack = FILM + distance * JITTER;
-    const drawn = lines[Math.floor((y * lineTexture.height) / HEIGHT) * lineTexture.width + Math.floor((x * lineTexture.width) / WIDTH)] === 1 || Math.abs(wy - LEVEL) < slack;
+    const drawn =
+      lines[Math.floor((y * lineTexture.height) / HEIGHT) * lineTexture.width + Math.floor((x * lineTexture.width) / WIDTH)] === 1 ||
+      Math.abs(wy - LEVEL) < slack;
     if (drawn) {
       marked.set([40, 60, 160, 255], at * 4);
       continue;
     }
     // The levels the land there may be drawn from, read as faces.ts reads them: from the nearest
     // fading land along the ray where it lies within `APART` of the point drawn
-    const n = nearests[Math.floor((y * nearestTexture.height) / HEIGHT) * nearestTexture.width + Math.floor((x * nearestTexture.width) / WIDTH)]!;
+    const n =
+      nearests[Math.floor((y * nearestTexture.height) / HEIGHT) * nearestTexture.width + Math.floor((x * nearestTexture.width) / WIDTH)]!;
     const nearer = (FAR * near) / ((FAR - near) * n + near);
     const kept = Math.abs(nearer - distance) <= distance * APART ? nearer : distance;
-    const [ax, ay, az] = [0, 1, 2].map((axis) => eye[axis]! + kept * (ahead[axis]! + right[axis]! * sx + up[axis]! * sy)) as [number, number, number];
+    const [ax, ay, az] = [0, 1, 2].map((axis) => eye[axis]! + kept * (ahead[axis]! + right[axis]! * sx + up[axis]! * sy)) as [
+      number,
+      number,
+      number,
+    ];
     const reach = Math.hypot(Math.max(Math.abs(ax - eye[0]!), Math.abs(az - eye[2]!)), ay - eye[1]!);
     // The point judged: just back along the ray, so a point on a block's side lies over the cell it is seen from
     const ray = [0, 1, 2].map((axis) => ahead[axis]! + right[axis]! * sx + up[axis]! * sy);
@@ -153,7 +170,9 @@ async function judge(shot: Shot, side: 'finer' | 'coarser') {
           const cell = cellOf(level, bx, bz);
           return cell < 0 ? '' : `L${level} k${waters[cell]! & 3} s${((waters[cell]! >>> 10) / 1024).toFixed(2)}`;
         });
-        found.samples.push(`  hole px ${x},${y} rgb ${[...pixels.subarray(at * 4, at * 4 + 3)].join(',')} eye ${Math.hypot(wx - eye[0]!, wz - eye[2]!).toFixed(0)} at ${wx.toFixed(1)},${wy.toFixed(2)},${wz.toFixed(1)} ${side} level ${level}: ${words.filter(Boolean).join(' | ')}; window-relative ${lx.toFixed(1)},${lz.toFixed(1)}; crossing ${crossingOf()}`);
+        found.samples.push(
+          `  hole px ${x},${y} rgb ${[...pixels.subarray(at * 4, at * 4 + 3)].join(',')} eye ${Math.hypot(wx - eye[0]!, wz - eye[2]!).toFixed(0)} at ${wx.toFixed(1)},${wy.toFixed(2)},${wz.toFixed(1)} ${side} level ${level}: ${words.filter(Boolean).join(' | ')}; window-relative ${lx.toFixed(1)},${lz.toFixed(1)}; crossing ${crossingOf()}`,
+        );
       }
       continue;
     }
@@ -227,7 +246,9 @@ async function watch(name: string, distance: number, circling: boolean) {
   const p = scene.fluid.pooled;
   const { lost } = await scene.sea.runs();
   note(`${name} holes/coarsened/wide each half second: ${counts.join(' ')}`);
-  note(`${name}: most holes ${holes}, most wide coarsened ${wide}${holes + wide ? ` (worst at ${worst} s)` : ''}; runs lost ${lost}; awake ${p.awake}, woken ${p.woken}, slept ${p.slept}, waiting ${p.waiting}`);
+  note(
+    `${name}: most holes ${holes}, most wide coarsened ${wide}${holes + wide ? ` (worst at ${worst} s)` : ''}; runs lost ${lost}; awake ${p.awake}, woken ${p.woken}, slept ${p.slept}, waiting ${p.waiting}`,
+  );
   await shot.shoot(`awake-${name}-60s`);
   shot.destroy();
   return { holes, wide, lost };

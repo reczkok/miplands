@@ -1,72 +1,57 @@
 import { d, std } from 'typegpu';
 import { VIEW } from '../app/reach.ts';
-import { LEVELS } from '../terrain/terrain.ts';
+import { LEVELS, spacingOf } from '../terrain/terrain.ts';
 
-/** The volume, then each level's ring. */
+/** The volume plus one ring per level */
 export const REGIONS = LEVELS + 1;
-/**
- * From this region out the land is drawn as one surface rather than blocks: each top's corners
- * meet the tops beside it that differ from it by no more than `GENTLE` of the level's cells.
- */
+/** From this region out, tops join neighbours within `GENTLE` cells into one smooth surface */
 export const SMOOTH = 5;
 export const GENTLE = 1.5;
-/** From level 4 out, where cliffs are narrower than a cell, slopes up to this many cells a cell smooth, so a range's flanks never stand in blocks. */
+/** From level 4 out cliffs are narrower than a cell, so slopes up to this many cells per cell smooth too */
 export const FLANKS = 4;
-/** The first level whose lakes' shores cross its cells: its cells by a lake's lie in quarters. */
+/** First level whose lake shores cross its cells, so cells next to lakes split into quarters */
 export const QUARTERED = SMOOTH - 2;
-/** The most a corner moves, in its region's cells, as it smooths into the land and turns into the coarser level's: `FLANKS` of its own and of the coarser level's cells twice over. */
+/** Max corner travel in region cells while smoothing and morphing into the coarser level */
 export const TURNS = FLANKS * 3;
 /**
- * Each level's ring covers its whole map, under the finer ones too, and from `FADE` of the finer
- * level's cells from the eye for `FADING` more the two trade pixels: whichever way the levels
- * have stepped, both are there across the band.
+ * Each ring covers its whole map, under the finer rings too. Past `FADE` finer-level cells from
+ * the eye the two levels dither across a `FADING` band, so both exist whichever way they stepped
  */
 export const FADE = 96 * VIEW;
 export const FADING = 18 * VIEW;
-/** How far out, in cells, the far land turns from its maps' blocks to one smooth surface. */
+/** Distance in cells where far land switches from blocks to one smooth surface */
 const SMOOTH_FROM = 6000;
-/**
- * The first region drawn as one surface. Far land keeps its blocks, each level's sliding to the
- * coarser level's as they fade, out to the first map that begins at or past `SMOOTH_FROM` cells,
- * never nearer than `SMOOTH`.
- */
+/** First region drawn as one surface: the first whose map starts at or past `SMOOTH_FROM`, never nearer than `SMOOTH` */
 export const SMOOTH_AT = (() => {
   let region = SMOOTH;
   while (region < REGIONS && FADE * 2 ** (region - 2) < SMOOTH_FROM) region++;
   return region;
 })();
-/** The first region whose blocks do not slide as they fade: the one that turns into one surface. */
+/** First region whose blocks do not slide as they fade */
 export const SLIDING = SMOOTH_AT - 1;
-/** How far out, in cells, the land shows a crown: past it every pixel is the smooth far land's. */
+/** Past this many cells every pixel belongs to the smooth far land */
 export const CROWNS_REACH = FADE * 2 ** (SLIDING - 1);
-/**
- * How far land `reach` from the eye has faded out of `level` towards the next coarser, 0 to 1:
- * the two trade pixels between. The land's rings and the water's levels both read it.
- */
+/** 0..1 fade of land at `reach` from `level` towards the next coarser one. Read by both land rings and water levels */
 export const fadeOf = (level: number, reach: number) => {
   'use gpu';
-  return std.saturate((reach / d.f32(d.u32(1) << d.u32(level)) - FADE) / FADING);
+  return std.saturate((reach / spacingOf(level) - FADE) / FADING);
 };
 /**
- * What the land's colour carries in its alpha past its light: this plus the level its land was
- * drawn from, so the passes after it read the level each pixel kept rather than choosing it again.
- *
- * The contract on `hdr`'s alpha, which the water reads through `keptOf`: 16 to 16 + `LEVELS` - 1,
- * whole, is a level the land drew; anything else means no land of the levels drew the pixel, and
- * the water chooses its level from the depth there. Nothing reads the alpha as coverage. Any opaque
- * drawing into `hdr` before the water writes an alpha below 16, such as 1, or leaves it untouched.
+ * `hdr` alpha contract read by water through `keptOf`: a whole value in `KEPT..KEPT + LEVELS - 1`
+ * is the level the land drew. Anything else means no land level drew the pixel alone and water picks
+ * its level from depth. Alpha is never coverage, so any other opaque pass writes below 16 (e.g. 1)
+ * or leaves it untouched
  */
 export const KEPT = 16;
-/** The level the land drawn at a pixel came from, from its colour's alpha, or -1 where none of the land's drawings drew it alone. */
+/** Level the land at a pixel came from, or -1 */
 export const keptOf = (alpha: number) => {
   'use gpu';
   const level = alpha - KEPT;
-  return std.select(d.i32(-1), d.i32(level), level >= 0 && level < LEVELS && std.fract(level) === 0);
+  return std.select(-1, d.i32(level), level >= 0 && level < LEVELS && std.fract(level) === 0);
 };
 /**
- * Level 0's ring lies under the whole volume, and the volume gives way to it over this band of
- * distances from the eye, in cells, by the largest of their three ways: well inside the volume's
- * side, top and floor wherever it stands, so the hand-over stays where it is when the volume moves.
+ * Distance band in cells where the volume hands over to level 0's ring, measured as the max over
+ * side, top and floor. It sits well inside the volume so the hand-over stays put as the volume moves
  */
 export const HANDOVER = [40, 50] as const;
 
@@ -81,7 +66,7 @@ export const Shown = d.struct({
   world: d.f32,
   gi: d.f32,
   giFrom: d.u32,
-  /** Bit 0: world holds at least one `Kind.stained` block (fits in padding before `stain`). */
+  /** Bit 0: the world holds at least one `Kind.stained` block. Fits in the padding before `stain` */
   flags: d.u32,
   stain: d.vec4f,
   metal: d.vec4f,

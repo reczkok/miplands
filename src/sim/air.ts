@@ -2,28 +2,20 @@ import type { Box } from '../world/bricks.ts';
 import { Kind, SEA } from '../world/cells.ts';
 import type { Terrain } from '../terrain/terrain.ts';
 
-/** The way the wind blows over the land, along x and z, and how far upwind a slope is read. */
 export const WIND = [0.8, 0.6] as const;
 const UPWIND = 14;
-/**
- * Wind rising over a slope that faces it: `GAIN` cells a second for each cell the slope climbs per
- * cell, up to `MOST`, fading out `ABOVE` cells over the slope and more over a taller one.
- */
+/** Windward slope sets the vertical speed. Lift decays with altitude above the ridge */
 const RIDGE = { gain: 11, most: 10, above: 45 } as const;
-/**
- * Warm air off sunny ground: one column at most in each square this many cells wide, rising this
- * fast over its kind of ground by day, this wide, and up to `CEILING` or this high over the
- * ground, whichever is higher.
- */
+
+/** At most one thermal per square. Its base strength depends on the ground material */
 const SQUARE = 220;
 const WARMTH: Partial<Record<number, number>> = { [Kind.ash]: 15, [Kind.clay]: 11, [Kind.sand]: 8, [Kind.stone]: 5 };
 const RADIUS = 32;
 const HEIGHT = 300;
 const CEILING = 900;
-/** The most squares kept read, the oldest let go first: one read again comes out the same. */
+/** Evicted squares regenerate from their coordinates */
 const KEPT = 1024;
 
-/** A column of warm air: where it stands, the highest ground around its foot, how fast it rises there and how high it reaches. */
 export interface Thermal {
   x: number;
   z: number;
@@ -32,24 +24,17 @@ export interface Thermal {
   top: number;
 }
 
-/** The same small numbers from a square every time, salted. */
 export const rolls = (x: number, z: number, salt = 0) => {
   let seed = (Math.imul(x, 73856093) ^ Math.imul(z, 19349663) ^ Math.imul(salt, 83492791)) >>> 0;
   return () => ((seed = Math.imul(seed ^ (seed >>> 15), 2246822507) >>> 0) % 10007) / 10007;
 };
 
-/**
- * Creates the air over the land: wind lifting off the slopes that face it, and warm columns over
- * dry rock and ash, strongest at noon. `surfaceAt` reads the land once it is known, at the maps'
- * `mapsRevision`; `sun` says how strongly the sun warms the ground, from 0 at night to 1.
- */
 export function create(land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevision'>, sun: () => number) {
   const { surfaceAt, heightAt } = land;
-  /** Each square's warm column as last read, or null for none, and the revision the maps must reach before a square the land changed under is read again. */
+  /** Cache dry squares as null. Wait for the edited map revision before resampling */
   const squares = new Map<string, Thermal | null>();
   const stale = new Map<string, number>();
 
-  /** The warm column of a square, if it has one, once the land under it is known: read again once the maps show a change to it. */
   function thermalOf(x: number, z: number) {
     const key = `${x},${z}`;
     const known = squares.get(key);
@@ -60,14 +45,20 @@ export function create(land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevis
     const surface = surfaceAt(at[0], at[1]);
     if (surface === undefined) return known ?? undefined;
     const warmth = surface.height > SEA + 6 ? (WARMTH[surface.kind] ?? 0) : 0;
-    // Birds circle over the highest ground around, clear of a slope beside the column
+
+    // Use the highest surrounding ground so circling birds clear nearby slopes
     let base = surface.height;
-    for (let n = 0; n < 8; n++) base = Math.max(base, heightAt(at[0] + Math.cos(n * 0.785) * RADIUS * 1.5, at[1] + Math.sin(n * 0.785) * RADIUS * 1.5) ?? base);
+    for (let n = 0; n < 8; n++) {
+      const x = at[0] + Math.cos(n * 0.785) * RADIUS * 1.5;
+      const z = at[1] + Math.sin(n * 0.785) * RADIUS * 1.5;
+      base = Math.max(base, heightAt(x, z) ?? base);
+    }
     const top = Math.max(base + HEIGHT, CEILING);
     const thermal = warmth > 0 && roll() < 0.75 ? { x: at[0], z: at[1], base, rise: warmth * (0.8 + roll() * 0.4), top } : null;
     squares.delete(key);
     stale.delete(key);
     squares.set(key, thermal);
+
     if (squares.size > KEPT) {
       const oldest = squares.keys().next().value!;
       squares.delete(oldest);
@@ -75,9 +66,10 @@ export function create(land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevis
     }
     return thermal ?? undefined;
   }
+  const found: Thermal[] = [];
 
   return {
-    /** Reads again, once the maps reach `revision`, the squares whose land a change in `box` reached. */
+    /** Invalidate overlapping squares once the CPU map reaches revision */
     forget(box: Box, revision: number) {
       for (let sz = Math.floor(box[2] / SQUARE); sz <= Math.floor((box[5] - 1) / SQUARE); sz++) {
         for (let sx = Math.floor(box[0] / SQUARE); sx <= Math.floor((box[3] - 1) / SQUARE); sx++) {
@@ -87,12 +79,11 @@ export function create(land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevis
       }
     },
 
-    /** How fast the air rises at a point, in cells a second, off slopes and warm ground. */
+    /** Combined slope and thermal lift, in cells per second */
     updraft(x: number, y: number, z: number) {
       const ground = heightAt(x, z);
       if (ground === undefined) return 0;
       let rise = 0;
-      // Wind meets a slope and rides up it, and over the crest a little way
       const upwind = heightAt(x - WIND[0] * UPWIND, z - WIND[1] * UPWIND);
       const lee = heightAt(x + WIND[0] * UPWIND, z + WIND[1] * UPWIND);
       if (upwind !== undefined && lee !== undefined) {
@@ -118,10 +109,10 @@ export function create(land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevis
       return rise;
     },
 
-    /** The warm columns within `around` squares of a point, standing while the sun is up. */
-    thermals(x: number, z: number) {
+    /** The warm columns within `around` squares of a point, standing while the sun is up, nearest first. The list is reused by the next call */
+    thermals(x: number, z: number): readonly Thermal[] {
       const around = 2;
-      const found: Thermal[] = [];
+      found.length = 0;
       if (sun() <= 0) return found;
       const [squareX, squareZ] = [Math.floor(x / SQUARE), Math.floor(z / SQUARE)];
       for (let sz = squareZ - around; sz <= squareZ + around; sz++) {

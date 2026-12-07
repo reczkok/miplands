@@ -19,7 +19,8 @@ const VIEWS = {
 
 const sorted = (values: number[]) => [...values].sort((a, b) => a - b);
 const at = (values: number[], share: number) => sorted(values)[Math.min(values.length - 1, Math.floor(share * values.length))]!;
-const summary = (values: number[]) => `median ${at(values, 0.5).toFixed(2)}, p95 ${at(values, 0.95).toFixed(2)}, worst ${Math.max(...values).toFixed(2)} ms`;
+const summary = (values: number[]) =>
+  `median ${at(values, 0.5).toFixed(2)}, p95 ${at(values, 0.95).toFixed(2)}, worst ${Math.max(...values).toFixed(2)} ms`;
 
 async function time(name: string, view: (typeof VIEWS)[keyof typeof VIEWS]) {
   let last = 0;
@@ -48,7 +49,12 @@ async function time(name: string, view: (typeof VIEWS)[keyof typeof VIEWS]) {
     const after: number[] = [];
     for (let n = 0; n < 900; n++) after.push(await frame());
     process.stderr.write(
-      `\n${name}: before ${summary(before)}\n${name}: first second ${summary(after.slice(0, 30))}; first frames ${after.slice(0, 4).map((ms) => ms.toFixed(1)).join(', ')} ms\n${name}: 0–30 s ${summary(after)}, worst at ${(after.indexOf(Math.max(...after)) / 30).toFixed(2)} s; frames over 16.7 ms ${after.filter((ms) => ms > 1000 / 60).length}\n` +
+      `\n${name}: before ${summary(before)}\n${name}: first second ${summary(after.slice(0, 30))}; first frames ${after
+        .slice(0, 4)
+        .map((ms) => ms.toFixed(1))
+        .join(
+          ', ',
+        )} ms\n${name}: 0–30 s ${summary(after)}, worst at ${(after.indexOf(Math.max(...after)) / 30).toFixed(2)} s; frames over 16.7 ms ${after.filter((ms) => ms > 1000 / 60).length}\n` +
         `${name}: by 5 s ${[0, 5, 10, 15, 20, 25].map((s) => `${s}–${s + 5}: ${at(after.slice(s * 30, (s + 5) * 30), 0.5).toFixed(2)}`).join(', ')}\n`,
     );
   } finally {

@@ -72,7 +72,8 @@ it('settles a lake after a blast', async () => {
   };
   const ring = (r: number) => {
     const at: number[] = [];
-    for (let z = -HALF; z <= HALF; z++) for (let x = -HALF; x <= HALF; x++) if (Math.abs(Math.hypot(x, z) - r) < 0.5) at.push((z + HALF) * side + x + HALF);
+    for (let z = -HALF; z <= HALF; z++)
+      for (let x = -HALF; x <= HALF; x++) if (Math.abs(Math.hypot(x, z) - r) < 0.5) at.push((z + HALF) * side + x + HALF);
     return at;
   };
   const rings = { centre: [HALF * side + HALF], rim: ring(RADIUS), mid: ring(2 * RADIUS), out: ring(3 * RADIUS - 1) };
@@ -175,7 +176,8 @@ it('settles a lake after a blast', async () => {
     const row: string[] = [];
     for (let x = HALF - RADIUS - 2; x <= HALF + RADIUS + 2; x++) {
       let sum = 0;
-      for (let n = 120; n < Math.min(360, series.length - 1); n++) sum += Math.abs(series[n + 1]![z * side + x]! - 2 * series[n]![z * side + x]! + series[n - 1]![z * side + x]!);
+      for (let n = 120; n < Math.min(360, series.length - 1); n++)
+        sum += Math.abs(series[n + 1]![z * side + x]! - 2 * series[n]![z * side + x]! + series[n - 1]![z * side + x]!);
       row.push((sum / 240).toFixed(3));
     }
     ringing.push(row.join(' '));
@@ -187,7 +189,11 @@ it('settles a lake after a blast', async () => {
     grounds.push(row.join(' '));
   }
   writeFileSync(new URL('ringing.txt', DIR), `${ringing.join('\n')}\n\n${grounds.join('\n')}\n`);
-  report.alternation = { checker: +(board / (series.length - 30)).toFixed(4), checkerMost: +boardMost.toFixed(4), steps: +(second / first).toFixed(3) };
+  report.alternation = {
+    checker: +(board / (series.length - 30)).toFixed(4),
+    checkerMost: +boardMost.toFixed(4),
+    steps: +(second / first).toFixed(3),
+  };
   writeFileSync(new URL('report.json', DIR), `${JSON.stringify(report, null, 1)}\n`);
   console.log(JSON.stringify(report));
   shot.destroy();

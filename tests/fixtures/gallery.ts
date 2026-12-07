@@ -25,7 +25,7 @@ const [HOME_X, , HOME_Z] = SPAWN.position;
 
 async function acrossTheView(shot: Shot) {
   const { player } = shot.scene;
-  const [dx, dz] = [Math.cos(player.yaw) * 4 / 60, Math.sin(player.yaw) * 4 / 60];
+  const [dx, dz] = [(Math.cos(player.yaw) * 4) / 60, (Math.sin(player.yaw) * 4) / 60];
   for (let n = 0; n < 30; n++) {
     player.position[0] -= dx;
     player.position[2] += dz;
@@ -56,8 +56,13 @@ function craterView(name: string, along: number, distance: number, lift: number,
   const [x, z] = fromSpawn(along);
   const heavy = radius === 48;
   return {
-    name, hour: heavy ? 16 : 12, at: fromSpawn(along - distance), lift,
-    yaw: SPAWN.yaw, pitch: -Math.atan2(lift + 5, distance), wait: heavy ? 30 : 8,
+    name,
+    hour: heavy ? 16 : 12,
+    at: fromSpawn(along - distance),
+    lift,
+    yaw: SPAWN.yaw,
+    pitch: -Math.atan2(lift + 5, distance),
+    wait: heavy ? 30 : 8,
     before(scene) {
       const hit = [x, scene.blocks.ground(Math.floor(x), Math.floor(z)), z] as const;
       if (heavy) scene.blocks.stamp(crater(hit, radius, 1, HEAVY));
@@ -72,13 +77,15 @@ const unfiltered = { smooth: false, upscale: 1 };
 function sculptAt(scene: Shot['scene'], x: number, z: number) {
   const ground = scene.blocks.ground(x, z);
   return (across: number, up: number, along: number, radius: number, carve = false) => {
-    scene.brushes.apply(stoneBall(
-      Math.round(x - AHEAD_Z * across + AHEAD_X * along),
-      ground + up,
-      Math.round(z + AHEAD_X * across + AHEAD_Z * along),
-      radius,
-      carve,
-    ));
+    scene.brushes.apply(
+      stoneBall(
+        Math.round(x - AHEAD_Z * across + AHEAD_X * along),
+        ground + up,
+        Math.round(z + AHEAD_X * across + AHEAD_Z * along),
+        radius,
+        carve,
+      ),
+    );
   };
 }
 
@@ -87,7 +94,13 @@ export const GALLERY: readonly GalleryView[] = [
   craterView('sea-floor-crater', 40, 34, 18, 12),
   craterView('lake-rim', 70, 46, 6, 48),
   {
-    name: 'cave', hour: 11, at: fromSpawn(-45), lift: 16, yaw: SPAWN.yaw, pitch: -0.14, wait: 3,
+    name: 'cave',
+    hour: 11,
+    at: fromSpawn(-45),
+    lift: 16,
+    yaw: SPAWN.yaw,
+    pitch: -0.14,
+    wait: 3,
     options: unfiltered,
     before(scene) {
       const ball = sculptAt(scene, Math.floor(HOME_X), Math.floor(HOME_Z));
@@ -97,8 +110,14 @@ export const GALLERY: readonly GalleryView[] = [
     },
   },
   {
-    name: 'lake-overhang', hour: 11, at: [LAKE[0] - AHEAD_X * 45, LAKE[1] - AHEAD_Z * 45],
-    lift: 16, yaw: SPAWN.yaw, pitch: -0.14, wait: 3, options: unfiltered,
+    name: 'lake-overhang',
+    hour: 11,
+    at: [LAKE[0] - AHEAD_X * 45, LAKE[1] - AHEAD_Z * 45],
+    lift: 16,
+    yaw: SPAWN.yaw,
+    pitch: -0.14,
+    wait: 3,
+    options: unfiltered,
     before(scene) {
       const ball = sculptAt(scene, ...LAKE);
       for (let n = 0; n < 11; n++) ball(n * 5 - 25, 9, 0, 5);
@@ -106,29 +125,52 @@ export const GALLERY: readonly GalleryView[] = [
     },
   },
   {
-    name: 'far-lake', hour: 11, at: [LAKE[0] - AHEAD_X * 400, LAKE[1] - AHEAD_Z * 400],
-    lift: 48, yaw: SPAWN.yaw, pitch: -0.12, options: unfiltered,
+    name: 'far-lake',
+    hour: 11,
+    at: [LAKE[0] - AHEAD_X * 400, LAKE[1] - AHEAD_Z * 400],
+    lift: 48,
+    yaw: SPAWN.yaw,
+    pitch: -0.12,
+    options: unfiltered,
   },
   { name: 'forest-edge', hour: 12, at: [3585, -2670], yaw: Math.atan2(59, 4), pitch: 0.1 },
   {
-    name: 'forest-shafts', hour: SHAFT_HOUR, at: [3643, -2894], lift: 1,
-    yaw: Math.atan2(-sun.x, -sun.z) + 0.3, pitch: 0.1,
+    name: 'forest-shafts',
+    hour: SHAFT_HOUR,
+    at: [3643, -2894],
+    lift: 1,
+    yaw: Math.atan2(-sun.x, -sun.z) + 0.3,
+    pitch: 0.1,
     followUps: [{ name: 'forest-shafts-moving', run: acrossTheView }],
   },
   {
-    name: 'under-canopy', hour: 12, at: [-20, -4004], lift: 1, yaw: 0, pitch: 0.05,
+    name: 'under-canopy',
+    hour: 12,
+    at: [-20, -4004],
+    lift: 1,
+    yaw: 0,
+    pitch: 0.05,
     followUps: [{ name: 'under-canopy-moving', run: acrossTheView }],
   },
   { name: 'lone-palm', hour: 12, at: [3524, 2619], lift: 2, yaw: Math.atan2(-19, -7), pitch: 0.15 },
   { name: 'bench-jungle', hour: 12, options: { treeBench: true }, at: [3739, -2738], lift: 4, yaw: Math.PI / 4, pitch: 0.24 },
   { name: 'bench-under-oak', hour: 18.4, options: { treeBench: true }, at: [3693, -2812], yaw: Math.atan2(3, 2), pitch: 1.2 },
   {
-    name: 'falling-leaves', hour: 12, at: [3684, -2836], yaw: 2.19, pitch: 0.18, wait: 8,
+    name: 'falling-leaves',
+    hour: 12,
+    at: [3684, -2836],
+    yaw: 2.19,
+    pitch: 0.18,
+    wait: 8,
     followUps: [1, 2].map((n) => ({ name: `falling-leaves-${n}s`, run: (shot) => shot.run(60) })),
   },
   {
-    name: 'stilts-wide', hour: 16, lift: 12, pitch: -0.06,
-    yaw: Math.atan2(HOME_X - 4150, HOME_Z + 2950), wait: 4,
+    name: 'stilts-wide',
+    hour: 16,
+    lift: 12,
+    pitch: -0.06,
+    yaw: Math.atan2(HOME_X - 4150, HOME_Z + 2950),
+    wait: 4,
     followUps: [{ name: 'stilts-close', run: closeToStilt }],
   },
 ];

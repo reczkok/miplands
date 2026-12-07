@@ -2,7 +2,7 @@ import { d, std, type TgpuMutable } from 'typegpu';
 import { SIDE, SIDE_SHIFT } from '../../world/bricks.ts';
 import { SEA } from '../../world/cells.ts';
 import { heightOf, settledTop } from '../../world/land.ts';
-import { type PoolData, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, SIDES_SHIFT, TileWater } from './schema.ts';
+import { type PoolData, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, settledEntryOf, settledKeyOf, SIDES_SHIFT, TileWater } from './schema.ts';
 
 /**
  * The settled tiles' lookups over a view of the pools: the entry of the tile `tile`, its `state` 0
@@ -13,8 +13,8 @@ import { type PoolData, SETTLE, SETTLED_ENTRIES, SETTLED_PROBES, SETTLED_SIDE, S
 export const settledIn = (pools: TgpuMutable<typeof PoolData>) => {
   const at = (tile: d.v2i) => {
     'use gpu';
-    const key = (((d.u32(tile.x) & 0xffff) << 16) | (d.u32(tile.y) & 0xffff)) ^ 0x80008000;
-    let entry = ((d.u32(tile.x) & (SETTLED_SIDE - 1)) * SETTLED_SIDE) | (d.u32(tile.y) & (SETTLED_SIDE - 1));
+    const key = settledKeyOf(d.u32(tile.x), d.u32(tile.y));
+    let entry = settledEntryOf(d.u32(tile.x), d.u32(tile.y));
     // Only a matching occupied record is read whole; empty entries hold state 0
     for (let n = 0; n < SETTLED_PROBES; n++) {
       if (pools.$.settled[entry].state === 0) break;
@@ -25,9 +25,9 @@ export const settledIn = (pools: TgpuMutable<typeof PoolData>) => {
   };
   const member = (tile: d.v2i) => {
     'use gpu';
-    const raw = (((d.u32(tile.x) & 0xffff) << 16) | (d.u32(tile.y) & 0xffff)) ^ 0x80008000;
-    const key = std.select(raw, d.u32(1), raw === 0);
-    let entry = ((d.u32(tile.x) & (SETTLED_SIDE - 1)) * SETTLED_SIDE) | (d.u32(tile.y) & (SETTLED_SIDE - 1));
+    const raw = settledKeyOf(d.u32(tile.x), d.u32(tile.y));
+    const key = std.select(raw, 1, raw === 0);
+    let entry = settledEntryOf(d.u32(tile.x), d.u32(tile.y));
     for (let n = 0; n < SETTLED_PROBES; n++) {
       const got = pools.$.members[entry];
       if (got === 0) return false;
@@ -56,10 +56,10 @@ export const settledIn = (pools: TgpuMutable<typeof PoolData>) => {
       const f = spot - std.floor(spot);
       const east = corner.x === own.x;
       const south = corner.y === own.y;
-      const step = d.vec2i(std.select(d.i32(-1), d.i32(1), east), std.select(d.i32(-1), d.i32(1), south));
+      const step = d.vec2i(std.select(d.i32(-1), 1, east), std.select(d.i32(-1), 1, south));
       const toward = d.vec2f(std.select(1 - f.x, f.x, east), std.select(1 - f.y, f.y, south));
-      const xSide = std.select(d.u32(2), d.u32(1), east);
-      const zSide = std.select(d.u32(8), d.u32(4), south);
+      const xSide = std.select(d.u32(2), 1, east);
+      const zSide = std.select(d.u32(8), 4, south);
       const sides = found.state >>> SIDES_SHIFT;
       let x = level;
       let z = level;

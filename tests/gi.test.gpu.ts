@@ -3,14 +3,12 @@ import { MARGIN } from '../src/terrain/core/layout.ts';
 import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
 import { landed } from './shoot.ts';
 
-/** Decodes an IEEE-754 float16 bit pattern to a JavaScript number. */
 const half = (bits: number) => {
   const exponent = (bits >> 10) & 0x1f;
   const value = 2 ** (exponent ? exponent - 15 : -14) * ((exponent ? 1 : 0) + (bits & 0x3ff) / 1024);
   return bits & 0x8000 ? -value : value;
 };
 
-/** Reads one `(x, y, z)` volume cell's `(r, g, b, a)` from the newest `128³` `rgba16float` GI texture. */
 async function readGiCell(shot: Awaited<ReturnType<typeof landed>>, worldX: number, worldY: number, worldZ: number) {
   const { scene, root } = shot;
   const ox = scene.terrain.origins[0]!.x + MARGIN;
@@ -53,12 +51,8 @@ it('keeps sealed 1-block-walled rooms strictly zero under midday sun and beside 
     const [px, , pz] = player.position.map(Math.floor) as [number, number, number];
     const baseY = blocks.ground(px, pz) + 3;
 
-    // 1. Sealed 1-block-thick stone box (`5×5×5` outer, `3×3×3` interior) under direct midday sun,
-    //    adjacent to a lit torch chamber separated by ONLY a single 1-block stone wall at `dx = +2`.
-    //    - Sealed room air: dx in [-1..+1], dy in [1..3], dz in [-1..+1]
-    //    - 1-block partition wall: dx = +2
-    //    - Lit torch room air: dx in [+3..+5], dy in [1..3], dz in [-1..+1] with torch at (+4, 2, 0)
-    //    - Open L-extension off the torch room: dx in [+4..+5], dy in [1..3], dz in [+2..+4] (around corner!)
+    // Sealed 3×3×3 stone room beside a torch chamber separated by a 1-block wall at dx = +2,
+    // with an open L-shaped extension off the torch room at dz = +2..+4
     const bx = px + 8;
     const bz = pz + 8;
     for (let dx = -2; dx <= 6; dx++) {
@@ -73,14 +67,13 @@ it('keeps sealed 1-block-walled rooms strictly zero under midday sun and beside 
     }
     scene.put(bx + 4, baseY + 2, bz, Kind.lamp);
 
-    // Let the edits land in the volume, then start the GI solver fresh from zero so we test true steady-state isolation (not pre-build outdoor history)
+    // Start the GI solver fresh after the edits land so pre-build outdoor history cannot mask isolation
     await shot.run(4, 1 / 30);
     await scene.setGi('multi');
     await scene.rows.gi.settled;
     expect(scene.rows.gi.ready).toBe(true);
     await shot.run(45, 1 / 30);
 
-    // Every air cell inside the sealed 1-block-walled room must stay strictly 0.000 (zero sun OR torch leak!)
     const sealedCenter = await readGiCell(shot, bx, baseY + 2, bz);
     const sealedBesideWall = await readGiCell(shot, bx + 1, baseY + 2, bz);
     const wall = await readGiCell(shot, bx + 2, baseY + 2, bz);

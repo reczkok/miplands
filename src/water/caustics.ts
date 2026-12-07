@@ -2,29 +2,26 @@ import type { Frame } from '@typegpu/kit';
 import { perlin2d } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 
-/** The pattern's tile: `SIZE` texels a side over `TILE` cells, the blocks' 16 texels a cell. */
+/** Match the terrain's 16 texels per cell */
 const SIZE = 128;
 const TILE = 8;
-/** Noise cells across the tile, which the noise's gradients wrap at, so the pattern tiles. */
+/** Wrap gradients on the noise lattice to keep the baked tile seamless */
 const PERIOD = 6;
 /**
  * The noise's gradient at a lattice junction, wrapped at `PERIOD`: the bake reads each one a few
  * times, once, so it hashes them as it goes, with no cache to fill, and no kernel to compile before
  * the first frame, as a cache's fill would.
  */
-const wrappedGradient = tgpu.fn([d.vec2i], d.vec2f)((junction) => {
+const wrappedGradient = tgpu.fn(
+  [d.vec2i],
+  d.vec2f,
+)((junction) => {
   'use gpu';
   return perlin2d.computeJunctionGradient(((junction % PERIOD) + PERIOD) % PERIOD);
 });
-/** How fast each of the two layers the bed reads drifts, in cells a second, a texel at a time. */
 const DRIFTS = [d.vec2f(0.21, 0.08), d.vec2f(-0.07, 0.17)] as const;
 
-/**
- * Creates the water's caustics: a tile of light lines, baked once from noise whose gradients wrap
- * at the tile's edge, so it repeats without a seam. The bed reads it twice, drifting two ways and
- * turned a quarter apart, and keeps the brighter, so the two nets of lines cross and part as they
- * slide. Its red holds the lines and its green and blue a gentle tilt of the surface over them.
- */
+/** Bake once, then drift two copies over the bed in whole texel steps */
 export function create(root: TgpuRoot) {
   const texture = root.createTexture({ size: [SIZE, SIZE], format: 'rgba8unorm' }).$usage('storage', 'sampled');
   const written = texture.createView(d.textureStorage2d('rgba8unorm', 'write-only'));
@@ -46,7 +43,6 @@ export function create(root: TgpuRoot) {
   return {
     initAsync: () => bake.initAsync(),
 
-    /** Bakes the tile on the first frame it is recorded in. */
     record(frame: Frame) {
       if (baked) return;
       baked = true;
@@ -55,22 +51,26 @@ export function create(root: TgpuRoot) {
       pass.end();
     },
 
-    /** The light lines at a point, in cells, at a time, in steps of the blocks' texels, from 0 to 1. */
     at: (xz: d.v2f, time: number) => {
       'use gpu';
       const texel = (std.floor(xz * (SIZE / TILE)) + 0.5) / SIZE;
       const a = std.textureSampleLevel(read.$, nearest.$, texel + std.floor(DRIFTS[0] * time * (SIZE / TILE)) / SIZE, 0).x;
-      const b = std.textureSampleLevel(read.$, nearest.$, d.vec2f(-texel.y, texel.x) + std.floor(DRIFTS[1] * time * (SIZE / TILE)) / SIZE, 0).x;
+      const b = std.textureSampleLevel(
+        read.$,
+        nearest.$,
+        d.vec2f(-texel.y, texel.x) + std.floor(DRIFTS[1] * time * (SIZE / TILE)) / SIZE,
+        0,
+      ).x;
       return std.max(a, b);
     },
 
-    /** The lines spread wide and soft, at `scale` times the tile, for shafts that hang under the surface. */
+    /** The lines spread wide and soft, at `scale` times the tile, for shafts that hang under the surface */
     soft: (xz: d.v2f, scale: number) => {
       'use gpu';
       return std.textureSampleLevel(read.$, linear.$, xz / (TILE * scale), 0).x;
     },
 
-    /** The surface's tilt over a point, in steps of the blocks' texels, each way from -1 to 1. */
+    /** The surface's tilt over a point, in steps of the blocks' texels, each way from -1 to 1 */
     tilt: (xz: d.v2f, time: number) => {
       'use gpu';
       const texel = (std.floor(xz * (SIZE / TILE)) + 0.5) / SIZE;

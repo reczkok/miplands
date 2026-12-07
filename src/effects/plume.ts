@@ -5,10 +5,7 @@ import type { Row } from '../app/rows.ts';
 import type { Boxes } from '../render/boxes.ts';
 import * as listedOf from '../render/clouds/listed.ts';
 
-/**
- * Big-charge voxel base-surge collar and shockwave wall, meshed via `listedOf` and shaded with
- * wrapped sunlight, forward scattering, sky fill, and inner blast heat.
- */
+// A big charge's voxel base-surge collar and shockwave wall, drawn through `listedOf`
 
 const WAYS = 192;
 const RING_ROWS = 4;
@@ -35,23 +32,23 @@ const SHOCK_HEIGHT = tgpu.const(d.arrayOf(d.f32, FRONT_ROWS), [0.76, 1.16, 1.38,
 
 const SURGE_DARK = d.vec3f(0.38, 0.35, 0.34);
 const SURGE_WARM = d.vec3f(0.58, 0.52, 0.45);
-const SHOCK_LEAD = d.vec3f(0.90, 0.89, 0.86);
-const SHOCK_TRAIL = d.vec3f(0.66, 0.60, 0.53);
+const SHOCK_LEAD = d.vec3f(0.9, 0.89, 0.86);
+const SHOCK_TRAIL = d.vec3f(0.66, 0.6, 0.53);
 const WARM_SUN = d.vec3f(1.3, 0.92, 0.56);
 
-/** Distance a big charge's shock front has run `t` seconds after detonation, in cells. Runs on CPU too. */
+/** Shock front distance in cells `t` seconds after detonation, shared with the CPU */
 export const shockOf = (t: number) => {
   'use gpu';
   return SHOCK.sound * t + SHOCK.burst * (1 - std.exp(-t / SHOCK.slows));
 };
 
-/** How strongly a shock front `reach` cells out shows, from 0 to 1. Runs on CPU too. */
+/** Shock front visibility from 0 to 1 at `reach` cells, shared with the CPU */
 export const shockStrength = (reach: number, scale: number) => {
   'use gpu';
   return (std.smoothstep(scale * 0.7, scale * 1.9, reach) * (1 - reach / SHOCKS)) / (1 + reach / 1500);
 };
 
-/** How long a blast's base-surge and shockwave cubes last, in seconds. */
+/** Seconds until both the surge and the shock front are gone */
 export const lastsOf = () => Math.max(RINGED, (SHOCKS + 200 - SHOCK.burst) / SHOCK.sound);
 
 const Cube = d.struct({
@@ -73,14 +70,13 @@ const lobe = (cosine: number, g: number) => {
 
 const surgeFire = (heat: number) => {
   'use gpu';
-  const ember = std.mix(d.vec3f(0.75, 0.14, 0.02), d.vec3f(1.0, 0.48, 0.10), std.smoothstep(0.05, 0.36, heat));
-  const warm = std.mix(ember, d.vec3f(1.0, 0.80, 0.36), std.smoothstep(0.34, 0.68, heat));
-  const hot = std.mix(warm, d.vec3f(1.0, 0.97, 0.90), std.smoothstep(0.68, 0.94, heat));
+  const ember = std.mix(d.vec3f(0.75, 0.14, 0.02), d.vec3f(1.0, 0.48, 0.1), std.smoothstep(0.05, 0.36, heat));
+  const warm = std.mix(ember, d.vec3f(1.0, 0.8, 0.36), std.smoothstep(0.34, 0.68, heat));
+  const hot = std.mix(warm, d.vec3f(1.0, 0.97, 0.9), std.smoothstep(0.68, 0.94, heat));
   const g = std.smoothstep(0.08, 0.95, heat);
   return hot * (g * g * 14 + g * 0.8);
 };
 
-/** Creates the big-charge voxel plume renderer (base-surge collar and shockwave wall). */
 export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   const state = root.createUniform(Plumes);
   const cubesBuf = root.createBuffer(d.arrayOf(Cube, ALL)).$usage('storage');
@@ -91,14 +87,21 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   const ringGround = ringHeights.as('readonly');
   const shockGround = shockHeights.as('readonly');
 
-  const bursts = Array.from({ length: PLUMES }, () => ({ origin: d.vec3f(), scale: 1, radius: 0, at: -1e9 }));
+  const bursts = Array.from({ length: PLUMES }, () => ({
+    origin: [0, 0, 0] as readonly [number, number, number],
+    scale: 1,
+    radius: 0,
+    at: -1e9,
+  }));
   const ringFan = new Float32Array(WAYS * RING_STEPS);
   const shockFan = new Float32Array(WAYS * STEPS);
+
   let now = 0;
   let next = 0;
   let empty = false;
   const shown = () => bursts.some((burst) => now - burst.at <= lastsOf());
 
+  // Ground tables hold -1e9 where no land was found along a ray
   const sampleRingGround = (tableStart: number, way: number, along: number) => {
     'use gpu';
     const clamped = std.clamp(along, 0, RING_STEPS - 1.001);
@@ -134,7 +137,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     const reach = outerReach - RING_TRAIL.$[row] * depthScale;
     if (reach <= 0.1) return Cube(HIDDEN);
 
-    const stagger = std.select(d.f32(0), d.f32(0.5), (row & 1) === 1);
+    const stagger = std.select(0, 0.5, (row & 1) === 1);
     const angle = (d.f32(way) + stagger + (randf.sample() * 2 - 1) * 0.1) * (6.2831853 / WAYS);
     const out = d.vec3f(std.cos(angle), 0, std.sin(angle));
 
@@ -181,7 +184,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     const rowStrength = std.saturate((strength - rowCut) / std.max(1 - rowCut, 0.1));
     if (rowStrength <= 0.01) return Cube(HIDDEN);
 
-    const stagger = std.select(d.f32(0), d.f32(0.5), (row & 1) === 1);
+    const stagger = std.select(0, 0.5, (row & 1) === 1);
     const angle = (d.f32(way) + stagger + (randf.sample() * 2 - 1) * 0.08) * (6.2831853 / WAYS);
     const out = d.vec3f(std.cos(angle), 0, std.sin(angle));
 
@@ -198,7 +201,10 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
     const leadArc = 1.28 * ((6.2831853 * reach) / WAYS);
     const h = SHOCK_HEIGHT.$[row] * wide * std.sqrt(rowStrength) * (0.72 + 0.58 * randf.sample());
     if (h < 0.8) return Cube(HIDDEN);
-    const rawSpan = std.max(std.select(leadArc * (0.88 + 0.24 * randf.sample()) * std.smoothstep(0, 0.12, rowStrength), leadArc, row === 0), wide * 0.95);
+    const rawSpan = std.max(
+      std.select(leadArc * (0.88 + 0.24 * randf.sample()) * std.smoothstep(0, 0.12, rowStrength), leadArc, row === 0),
+      wide * 0.95,
+    );
     const span = std.min(rawSpan, std.max(h * 1.55, leadArc * 1.05));
 
     const pos = d.vec3f(origin.x, g + h * (0.32 + 0.18 * randf.sample()), origin.z) + out * reach;
@@ -215,7 +221,8 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const t = state.$.now - burst.at;
       let cube = Cube(HIDDEN);
       if (t >= 0 && slot < RING && t <= RINGED) cube = ringed(burst.origin, burst.radius, slot, t, plume * WAYS * RING_STEPS);
-      else if (t >= 0 && slot >= RING && shockOf(t) < SHOCKS + 200) cube = shocked(burst.origin, burst.scale, slot - RING, t, plume * WAYS * STEPS);
+      else if (t >= 0 && slot >= RING && shockOf(t) < SHOCKS + 200)
+        cube = shocked(burst.origin, burst.scale, slot - RING, t, plume * WAYS * STEPS);
       placed.$[id.x] = Cube(cube);
     }),
   });
@@ -228,21 +235,17 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const c = cubesIn.$[i];
       return listedOf.Placed({ middle: d.vec3f(c.position), size: d.vec3f(c.size) });
     },
-    floorOf: (i) => {
-      'use gpu';
-      return d.f32(i);
-    },
     visible: (i) => {
       'use gpu';
       return cubesIn.$[i].size.y > 0.05;
     },
     shade: (point) => {
       'use gpu';
-      const c = cubesIn.$[d.u32(std.round(listedOf.heap.$.x))];
+      const c = cubesIn.$[listedOf.tag.$];
       const air = shading.settings();
       const sun = shading.towardsSun();
       const share = shading.sunShare(point);
-      // Soft cloud-style volumetric shading: height gradient in the wave + wrapped sun + forward scatter + sky fill
+      // Cloud-style shading: height gradient, wrapped sun, forward scatter and sky fill
       const high = std.saturate((point.position.y - c.ground) / std.max(c.size.y * 0.9, 1));
       const wrap = std.saturate((std.dot(point.normal, sun) + 0.55) / 1.55);
       const through = std.mix(0.28, 1.0, wrap * (0.55 + 0.45 * high));
@@ -264,6 +267,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   return {
     renderer: cubes.drawing,
 
+    /** Samples ground heights along each ray on the CPU and replaces the oldest of `PLUMES` bursts */
     burst(at: readonly number[], scale: number, radius: number, heightAt: (x: number, z: number) => number | undefined) {
       const ringStep = (RING_FAN_REACH * radius) / (RING_STEPS - 1);
       for (let way = 0; way < WAYS; way++) {
@@ -279,7 +283,7 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       }
       ringHeights.write(ringFan.buffer, { startOffset: next * ringFan.byteLength, endOffset: (next + 1) * ringFan.byteLength });
       shockHeights.write(shockFan.buffer, { startOffset: next * shockFan.byteLength, endOffset: (next + 1) * shockFan.byteLength });
-      bursts[next] = { origin: d.vec3f(at[0]!, at[1]!, at[2]!), scale, radius, at: now };
+      bursts[next] = { origin: [at[0]!, at[1]!, at[2]!], scale, radius, at: now };
       next = (next + 1) % PLUMES;
     },
 

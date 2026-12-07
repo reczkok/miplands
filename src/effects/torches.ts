@@ -2,25 +2,24 @@ import { instances, materials, meshPool } from '@typegpu/kit';
 import { d, std, type TgpuRoot } from 'typegpu';
 import { quat } from 'wgpu-matrix';
 
-/** How many sculpted 3D torches render around the player at once. */
+/** Torches per mount type drawn at once */
 const MOST = 64;
-/** 1/64-cell modeling grid unit. */
+/** Models are built on a 1/64-cell grid */
 const G = 1 / 64;
-/** Outward lean baked into the wall-mounted torch shaft & iron basket (~26°). */
+/** Outward lean of the wall torch shaft and basket, about 26° */
 const TILT = 0.46;
 const SIN_T = Math.sin(TILT);
 const COS_T = Math.cos(TILT);
 
-/** Flame base in 1/64 grid units for floor vs wall torches (wall local +z points away from wall). */
+/** Flame bases in cells; wall-local +z points away from the wall */
 const FLOOR_FLAME_Y = 40 * G;
 const WALL_PIVOT_Y = 9;
 const WALL_PIVOT_Z = 9;
 const WALL_FLAME_Y = (WALL_PIVOT_Y + 37 * COS_T) * G;
 const WALL_FLAME_Z = (WALL_PIVOT_Z + 37 * SIN_T) * G;
-/** Main flame tongue height in world cells (22 grid units). */
 const MAIN_FLAME_H = 22 * G;
 
-/** Material/tongue tags stored in vertex `uv.x`. */
+/** Material and flame tongue tags, stored in `uv.x` */
 const MAT_OAK = 0;
 const MAT_IRON = 1;
 const MAT_COAL_DARK = 2;
@@ -37,7 +36,6 @@ const srgb = (hex: number): readonly [number, number, number] => {
   return [c(16), c(8), c(0)];
 };
 
-/** Actual Bracken oak bark pigments (`#55463e`, `#70533f`, `#805f49`) in linear RGB. */
 const OAK_DARK = d.vec3f(...srgb(0x55463e));
 const OAK_MID = d.vec3f(...srgb(0x70533f));
 const OAK_LIGHT = d.vec3f(...srgb(0x805f49));
@@ -55,7 +53,7 @@ const norm = (v: Vec3): Vec3 => {
   return [v[0] / l, v[1] / l, v[2] / l];
 };
 
-/** Lightweight hard-edged indexed geometry builder with per-face normals and `(matTag, toneOrH)` UVs. */
+/** Flat-shaded indexed geometry with `(tag, tone or flame height)` in the UVs */
 function builder() {
   const positions: Vec3[] = [];
   const normals: Vec3[] = [];
@@ -71,7 +69,7 @@ function builder() {
     indices.push(base, base + 1, base + 2);
   };
 
-  /** Adds a CCW outward quad `(a, b, c, d)` with flat normal. */
+  /** Counter-clockwise when seen from outside */
   const quad = (a: Vec3, b: Vec3, c: Vec3, dPt: Vec3, tag: number, ta: number, tb = ta, tc = ta, td = ta) => {
     const n = norm(cross(sub(b, a), sub(c, a)));
     const base = positions.length;
@@ -81,7 +79,7 @@ function builder() {
     indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   };
 
-  /** Adds a closed axis-aligned box in 1/64-grid coordinates, optionally transformed by `xf`. */
+  /** Coordinates are in grid units */
   const box = (
     x0: number,
     y0: number,
@@ -112,7 +110,7 @@ function builder() {
     emit(5, p000, p100, p101, p001); // -y
   };
 
-  /** 8-vertex clipped-square octagon in XZ at `(cx, y, cz)` with `halfW` and corner `clip`. */
+  /** A square with clipped corners in the XZ plane, in grid units */
   const octRing = (y: number, halfW: number, clip = 1, cx = 0, cz = 0, xf?: (p: Vec3) => Vec3): Vec3[] => {
     const c = Math.max(0, Math.min(clip, halfW * 0.45));
     const h = halfW;
@@ -132,7 +130,7 @@ function builder() {
     });
   };
 
-  /** Lofts stacked closed polygon rings with outward CCW faces and caps. */
+  /** Rings must wind counter-clockwise seen from +y */
   const loft = (
     rings: readonly Vec3[][],
     tag: number,
@@ -146,7 +144,6 @@ function builder() {
       const b = rings[r + 1]!;
       for (let i = 0; i < n; i++) {
         const j = (i + 1) % n;
-        // Ring vertices wind CCW when viewed from +y (a[i] -> a[j] goes left-to-right from outside -> CCW outward is a[j], a[i], b[i], b[j])
         quad(a[j]!, a[i]!, b[i]!, b[j]!, tag, toneFor(r, i));
       }
     }
@@ -156,19 +153,13 @@ function builder() {
     }
     if (capTop) {
       const top = rings[rings.length - 1]!;
-      for (let i = 1; i < n - 1; i++) tri(top[0]!, top[i + 1]!, top[i]!, tag, toneFor(rings.length - 1, 0), toneFor(rings.length - 1, 0), toneFor(rings.length - 1, 0));
+      for (let i = 1; i < n - 1; i++)
+        tri(top[0]!, top[i + 1]!, top[i]!, tag, toneFor(rings.length - 1, 0), toneFor(rings.length - 1, 0), toneFor(rings.length - 1, 0));
     }
   };
 
-  /** Adds a stepped voxel flame tongue whose vertices carry normalized height `h` in `uv.y`. */
-  const addTongue = (
-    tag: number,
-    scale: number,
-    yawRad: number,
-    rootX: number,
-    rootY: number,
-    rootZ: number,
-  ) => {
+  /** Stepped flame tongue carrying its normalized height in `uv.y` for the deform */
+  const addTongue = (tag: number, scale: number, yawRad: number, rootX: number, rootY: number, rootZ: number) => {
     const sections: readonly [h: number, halfW: number, cx: number, cz: number][] = [
       [0, 5, 0, 0],
       [5, 6, 0, 0],
@@ -209,12 +200,11 @@ function builder() {
       const h1 = y1 / maxH;
       const bot = ringAt(y0, w0, cx0, cz0);
       const top = ringAt(y1, w0, cx0, cz0);
-      // Vertical walls holding footprint `w0` cleanly from `y0` to `y1`
       for (let i = 0; i < 8; i++) {
         const j = (i + 1) % 8;
         quad(bot[j]!, bot[i]!, top[i]!, top[j]!, tag, h0, h0, h1, h1);
       }
-      // Horizontal stepped ledge connecting `w0` to next section `w1` (same winding yields +Y when stepping in, -Y when flaring out)
+      // The same winding faces up when the tongue steps in and down when it flares out
       const nextBot = ringAt(y1, w1, cx1, cz1);
       if (w1 !== w0) {
         for (let i = 0; i < 8; i++) {
@@ -226,15 +216,13 @@ function builder() {
         for (let i = 1; i < 7; i++) tri(bot[0]!, bot[i]!, bot[i + 1]!, tag, 0, 0, 0);
       }
     }
-    // Cap top of last section
     const [yLast, wLast, cxLast, czLast] = sections[sections.length - 1]!;
     const cap = ringAt(yLast, wLast, cxLast, czLast);
     for (let i = 1; i < 7; i++) tri(cap[0]!, cap[i + 1]!, cap[i]!, tag, 1, 1, 1);
   };
 
-  /** Adds the shared torch head: carved oak handle, two iron bands, flared socket, 4 open curved iron prongs, and 3 glowing coal chunks. */
+  /** Oak handle, iron bands, socket, basket prongs and coals shared by both mounts */
   const addTorchBody = (xf?: (p: Vec3) => Vec3) => {
-    // 1. Sculpted oak handle (clipped-square octagons with one lighter vertical grain strip)
     const handleSpec: readonly [number, number][] = [
       [3, 3],
       [6, 4],
@@ -248,25 +236,21 @@ function builder() {
       handleSpec.map(([y, hw]) => octRing(y, hw, 1, 0, 0, xf)),
       MAT_OAK,
       (r, f) => {
-        // Lighter oak grain running along two adjacent faces with staggered heights
+        // Lighter grain along two adjacent faces at staggered heights
         if (f === 0 && r >= 1 && r <= 4) return 0.92;
         if (f === 1 && r >= 2 && r <= 5) return 0.88;
         return (f & 1) === 0 ? 0.48 : 0.2;
       },
     );
 
-    // 2. Two projecting forged-iron grip bands (y=9..12 and y=28..31)
     loft([octRing(9, 5, 1, 0, 0, xf), octRing(12, 5, 1, 0, 0, xf)], MAT_IRON, (_, f) => ((f & 1) === 0 ? 0.25 : 0.08));
     loft([octRing(28, 4.2, 1, 0, 0, xf), octRing(31, 4.2, 1, 0, 0, xf)], MAT_IRON, (_, f) => ((f & 1) === 0 ? 0.28 : 0.1));
 
-    // 3. Flared wrought-iron socket (y=32..36, half-width 4 -> 7) with forged rim highlight
-    loft(
-      [octRing(32, 4, 1, 0, 0, xf), octRing(35, 6.8, 1.5, 0, 0, xf), octRing(36.2, 7.2, 1.5, 0, 0, xf)],
-      MAT_IRON,
-      (r) => (r >= 1 ? 0.85 : 0.2),
+    loft([octRing(32, 4, 1, 0, 0, xf), octRing(35, 6.8, 1.5, 0, 0, xf), octRing(36.2, 7.2, 1.5, 0, 0, xf)], MAT_IRON, (r) =>
+      r >= 1 ? 0.85 : 0.2,
     );
 
-    // 4. Four open swept 2×3 forged iron basket prongs curving out to radius 9 at y=42 then inward to y=44/46
+    // Basket prongs curve out then back in, alternating heights
     for (let k = 0; k < 4; k++) {
       const ang = (k * Math.PI) / 2 + Math.PI / 4;
       const ca = Math.cos(ang);
@@ -279,7 +263,6 @@ function builder() {
         [topY, 7.8, 0.85, 1.0],
       ];
       const rings = prongRingsSpec.map(([y, rad, w, t]) => {
-        // Local 4-corner rib section oriented radially outward along (ca, sa)
         const tx = -sa;
         const tz = ca;
         const pts: [number, number][] = [
@@ -296,7 +279,6 @@ function builder() {
       loft(rings, MAT_IRON, (r) => (r >= 2 ? 0.82 : 0.15));
     }
 
-    // 5. Three jagged coal chunks seated inside the iron basket (dark upper crust + glowing inward cut faces)
     const coals: readonly [cx: number, cy: number, cz: number, w: number, h: number][] = [
       [-3, 38, 0, 7, 5],
       [3, 39, -2, 6, 4],
@@ -313,14 +295,10 @@ function builder() {
         cz + hw,
         MAT_COAL_DARK,
         (face) => {
-          // Top face stays dark charred crust; lower/inward cut faces glow incandescent orange through the basket bars
+          // Tops stay dark crust while inward and lower faces glow through the basket bars
           if (face === 4) return [MAT_COAL_DARK, 0.05];
           const inward =
-            (face === 2 && cx < 0) ||
-            (face === 3 && cx > 0) ||
-            (face === 0 && cz <= 0) ||
-            (face === 1 && cz > 0) ||
-            face === 5;
+            (face === 2 && cx < 0) || (face === 3 && cx > 0) || (face === 0 && cz <= 0) || (face === 1 && cz > 0) || face === 5;
           return inward ? [MAT_COAL_GLOW, 0.9] : [MAT_COAL_DARK, 0.35];
         },
         xf,
@@ -328,9 +306,8 @@ function builder() {
     }
   };
 
-  /** Builds a closed polygonal prism (used for the wall sconce triangular gusset). */
+  /** Triangular wall bracket, profile in (z, y) */
   const addGusset = (halfW: number) => {
-    // Side profile in (z, y): (2, 3), (12, 11), (2, 13)
     const pts: readonly [number, number][] = [
       [2, 3],
       [12, 11],
@@ -376,9 +353,8 @@ function builder() {
   return { box, octRing, loft, addTorchBody, addTongue, addGusset, build };
 }
 
-/** Builds the complete sculpted floor torch + complete sculpted wall sconce torch on the 1/64-cell grid. */
 function buildTorchMeshes() {
-  // Floor torch: octagonal iron plinth + upright handle/basket/coals + 3-tongue stepped flame
+  // Floor torch: iron plinth, upright body and three flame tongues
   const f = builder();
   const footSpec: readonly [number, number][] = [
     [0, 8],
@@ -396,7 +372,7 @@ function buildTorchMeshes() {
   f.addTongue(MAT_FLAME_SIDE_A, 0.62, Math.PI * 0.5, -4, 40, 1);
   f.addTongue(MAT_FLAME_SIDE_B, 0.43, (230 * Math.PI) / 180, 3, 40, 3);
 
-  // Wall torch: wall plate at z=0, two rivets, triangular gusset, .46 rad leaned shaft/basket/coals, vertical flame above coals
+  // Wall torch: plate, rivets and bracket, a body leaned by `TILT`, and an upright flame
   const w = builder();
   w.box(-6.5, 1.5, 0, 6.5, 20.5, 2, MAT_IRON, (face) => [MAT_IRON, face === 0 ? 0.35 : 0.16]);
   w.box(-1.5, 16, 2, 1.5, 19, 3.4, MAT_IRON, 0.85);
@@ -405,11 +381,7 @@ function buildTorchMeshes() {
   const lean = (p: Vec3): Vec3 => {
     const dy = p[1] - 3 * G;
     const dz = p[2];
-    return [
-      p[0],
-      WALL_PIVOT_Y * G + dy * COS_T - dz * SIN_T,
-      WALL_PIVOT_Z * G + dy * SIN_T + dz * COS_T,
-    ];
+    return [p[0], WALL_PIVOT_Y * G + dy * COS_T - dz * SIN_T, WALL_PIVOT_Z * G + dy * SIN_T + dz * COS_T];
   };
   w.addTorchBody(lean);
   const fy = WALL_FLAME_Y / G;
@@ -421,7 +393,7 @@ function buildTorchMeshes() {
   return { floor: f.build(), wall: w.build() };
 }
 
-/** Smooth piecewise linear color ramp over normalized height `h` in `[0, 1]`. */
+/** HDR flame colour over normalized height; side tongues start further up the ramp and burn cooler */
 const flameRamp = (h: number, side: boolean) => {
   'use gpu';
   const s = std.saturate(std.select(h, h * 0.72 + 0.34, side));
@@ -437,10 +409,7 @@ const flameRamp = (h: number, side: boolean) => {
   return col;
 };
 
-/**
- * Sculpted floor/wall torch instance kind: static oak/iron hardware with flame vertices deformed
- * per-instance from `dance = (dx, dz, f, b)`.
- */
+/** Only flame vertices deform, from `dance = (dx, dz, flicker, bend)` */
 const TorchKind = instances.define('Torch', {
   host: { dance: d.vec4f },
   deform: (vertex, instance) => {
@@ -458,11 +427,11 @@ const TorchKind = instances.define('Torch', {
     let extraBend = d.f32(0);
     let extraLift = d.f32(0);
     if (tag > 4.5 && tag < 5.5) {
-      tongueH = d.f32(MAIN_FLAME_H * 0.62);
+      tongueH = MAIN_FLAME_H * 0.62;
       extraBend = 0.02 * b * h2;
       extraLift = 0.035 * b * h;
     } else if (tag >= 5.5) {
-      tongueH = d.f32(MAIN_FLAME_H * 0.43);
+      tongueH = MAIN_FLAME_H * 0.43;
       extraBend = -0.02 * b * h2;
       extraLift = -0.035 * b * h;
     }
@@ -507,7 +476,7 @@ const WALLS = [
   [0, 1, 0, -1, Math.PI],
 ] as const;
 
-export interface TorchPose {
+interface TorchPose {
   wall: boolean;
   px: number;
   py: number;
@@ -542,9 +511,8 @@ export function createTorchPose(): TorchPose {
 }
 
 /**
- * Evaluates a torch's mount, organic multi-harmonic flame flicker `(dx, dz, f, b)`, dancing light
- * position/intensity/color (70% up the deformed main tongue), and spark emitter tip (95%) into
- * `out` with zero heap allocations using the exact integer cell `(x, y, z)`.
+ * Writes a torch's mount, flicker, light (70% up the deformed main tongue) and spark tip (95%) into
+ * `out` without allocating. The integer cell seeds the flicker phase
  */
 export function sampleTorch(
   x: number,
@@ -556,11 +524,9 @@ export function sampleTorch(
 ): TorchPose {
   const twoPi = Math.PI * 2;
   const p = (((1.7 * x + 2.9 * y + 3.1 * z) % twoPi) + twoPi) % twoPi;
-  // Calm, cozy multi-harmonic firelight breath (slow organic drift, zero high-frequency strobing)
+  // Slow layered harmonics avoid high-frequency strobing
   const f =
-    0.62 * Math.sin(2.5 * t + p + 0.45 * Math.sin(1.05 * t + p)) +
-    0.28 * Math.sin(5.4 * t + 1.9 * p) +
-    0.10 * Math.sin(9.1 * t - 0.7 * p);
+    0.62 * Math.sin(2.5 * t + p + 0.45 * Math.sin(1.05 * t + p)) + 0.28 * Math.sin(5.4 * t + 1.9 * p) + 0.1 * Math.sin(9.1 * t - 0.7 * p);
   const dx = 0.024 * Math.sin(2.7 * t + p) + 0.007 * Math.sin(5.9 * t - 1.6 * p);
   const dz = 0.018 * Math.sin(2.3 * t - p) + 0.006 * Math.sin(5.1 * t + p);
   const b = Math.sin(3.9 * t + 1.4 * p);
@@ -589,7 +555,7 @@ export function sampleTorch(
   out.f = f;
   out.b = b;
 
-  // Compute exact world position at height fraction `h` up the deformed main flame tongue
+  // Mirrors the GPU deform of the main tongue
   const cy = Math.cos(out.yaw);
   const sy = Math.sin(out.yaw);
   const baseY = out.wall ? WALL_FLAME_Y : FLOOR_FLAME_Y;
@@ -611,16 +577,12 @@ export function sampleTorch(
   const warm = 0.5 + 0.5 * f;
   out.color[0] = 1;
   out.color[1] = 0.56 + 0.06 * warm;
-  out.color[2] = 0.20 + 0.06 * warm;
+  out.color[2] = 0.2 + 0.06 * warm;
   return out;
 }
 
 const UP: [number, number, number] = [0, 1, 0];
 
-/**
- * Renders placed torches as sculpted 1/64-grid floor or wall-sconce models with baked animated
- * 3-tongue voxel flames driven by one `vec4f` per torch.
- */
 export function create(root: TgpuRoot) {
   const { floor, wall } = buildTorchMeshes();
   const pool = meshPool.create(root, meshPool.roomFor([floor, wall]));
@@ -640,8 +602,13 @@ export function create(root: TgpuRoot) {
       return lastFloor + lastWall > 0;
     },
 
-    /** Updates every visible torch (floor + wall) from reusable integer cell tuples without allocating. */
-    update(cells: readonly (readonly [number, number, number])[], count: number, solid: (cx: number, cy: number, cz: number) => boolean, time: number) {
+    /** Allocation-free over reused cell tuples */
+    update(
+      cells: readonly (readonly [number, number, number])[],
+      count: number,
+      solid: (cx: number, cy: number, cz: number) => boolean,
+      time: number,
+    ) {
       const shown = Math.min(count, MOST);
       if (shown === 0 && lastFloor === 0 && lastWall === 0) return;
 

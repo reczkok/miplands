@@ -8,11 +8,20 @@ import { landed } from './shoot.ts';
 async function waterIn(scene: Scene, x0: number, z0: number, x1: number, z1: number) {
   const cells = (await scene.fluid.cells.read()).columns;
   const depths: number[] = [];
-  for (let z = z0; z < z1; z++) for (let x = x0; x < x1; x++) depths.push(cells[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!.water);
+  for (let z = z0; z < z1; z++)
+    for (let x = x0; x < x1; x++)
+      depths.push(cells[(((z % VOLUME) + VOLUME) % VOLUME) * VOLUME + (((x % VOLUME) + VOLUME) % VOLUME)]!.water);
   return depths;
 }
 
-const tickOf = (brush: string, x: number, y: number, z: number, inverse = false): Tick => ({ brush, target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius: 2, strength: 1, inverse, kind: Kind.stone });
+const tickOf = (brush: string, x: number, y: number, z: number, inverse = false): Tick => ({
+  brush,
+  target: { x, y, z, nx: 0, ny: 1, nz: 0 },
+  radius: 2,
+  strength: 1,
+  inverse,
+  kind: Kind.stone,
+});
 
 it('pours with one held pour, stops at the lift, fills a pit to a level and drains it', async () => {
   const shot = await landed(160, 90);
@@ -21,7 +30,8 @@ it('pours with one held pour, stops at the lift, fills a pit to a level and drai
   const ground = scene.blocks.ground(x, z);
   expect(ground).toBeGreaterThan(SEA + 2);
   const floor = ground - 6;
-  for (let y = floor; y < ground + 4; y++) for (let dz = 0; dz < 8; dz++) for (let dx = 0; dx < 8; dx++) scene.put(x + dx, y, z + dz, Kind.air);
+  for (let y = floor; y < ground + 4; y++)
+    for (let dz = 0; dz < 8; dz++) for (let dx = 0; dx < 8; dx++) scene.put(x + dx, y, z + dz, Kind.air);
   await shot.run(4);
   const { brushes } = scene;
   // Two seconds of a held stroke: 40 ticks on one pour, then a lift ends it

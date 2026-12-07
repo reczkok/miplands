@@ -11,7 +11,9 @@ it('gives a woken tile of a lake its water from the reservoir, so the water is h
   const { fluid, terrain } = shot.scene;
   const lake = fluid.startLake((await lakeNear(LAKE, 1024)).members);
   await shot.run(30);
-  const key = [...lake.owned].find((tile) => lake.levelOf(tile)! > 0 && [...lake.members.get(tile)!].some((h) => h < lake.levelOf(tile)! - 1))!;
+  const key = [...lake.owned].find(
+    (tile) => lake.levelOf(tile)! > 0 && [...lake.members.get(tile)!].some((h) => h < lake.levelOf(tile)! - 1),
+  )!;
   const [bx, bz] = placeOf(key);
   const before = lake.water;
   shot.scene.freezeWater();

@@ -32,23 +32,62 @@ const TEXTURE = { COPY_SRC: 1, COPY_DST: 2 };
 const STAGING = 128 << 20;
 /** Bytes per texel of the formats a checkpoint saves and restores. Other formats, depth32float that a copy cannot write and multisampled textures are left to the frames, which draw them anew. */
 const TEXEL: Record<string, number> = {
-  r8unorm: 1, r8snorm: 1, r8uint: 1, r8sint: 1, stencil8: 1,
-  rg8unorm: 2, rg8snorm: 2, rg8uint: 2, rg8sint: 2, r16float: 2, r16uint: 2, r16sint: 2, depth16unorm: 2,
-  rgba8unorm: 4, 'rgba8unorm-srgb': 4, rgba8snorm: 4, rgba8uint: 4, rgba8sint: 4, bgra8unorm: 4, 'bgra8unorm-srgb': 4,
-  r32float: 4, r32uint: 4, r32sint: 4, rg16float: 4, rg16uint: 4, rg16sint: 4, rgb10a2unorm: 4, rgb10a2uint: 4,
-  rg11b10ufloat: 4, rgb9e5ufloat: 4,
-  rg32float: 8, rg32uint: 8, rg32sint: 8, rgba16float: 8, rgba16uint: 8, rgba16sint: 8,
-  rgba32float: 16, rgba32uint: 16, rgba32sint: 16,
+  r8unorm: 1,
+  r8snorm: 1,
+  r8uint: 1,
+  r8sint: 1,
+  stencil8: 1,
+  rg8unorm: 2,
+  rg8snorm: 2,
+  rg8uint: 2,
+  rg8sint: 2,
+  r16float: 2,
+  r16uint: 2,
+  r16sint: 2,
+  depth16unorm: 2,
+  rgba8unorm: 4,
+  'rgba8unorm-srgb': 4,
+  rgba8snorm: 4,
+  rgba8uint: 4,
+  rgba8sint: 4,
+  bgra8unorm: 4,
+  'bgra8unorm-srgb': 4,
+  r32float: 4,
+  r32uint: 4,
+  r32sint: 4,
+  rg16float: 4,
+  rg16uint: 4,
+  rg16sint: 4,
+  rgb10a2unorm: 4,
+  rgb10a2uint: 4,
+  rg11b10ufloat: 4,
+  rgb9e5ufloat: 4,
+  rg32float: 8,
+  rg32uint: 8,
+  rg32sint: 8,
+  rgba16float: 8,
+  rgba16uint: 8,
+  rgba16sint: 8,
+  rgba32float: 16,
+  rgba32uint: 16,
+  rgba32sint: 16,
 };
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const immediate = globalThis.setImmediate;
 
 type Kind = 'done' | 'map' | 'compute' | 'render';
-type Settled = { kind: Kind; call: number; ok: boolean; batch?: number; ranges?: [offset: number, size: number, at: number][] } | { kind: 'mark'; call: number; batch?: number };
+type Settled =
+  | { kind: Kind; call: number; ok: boolean; batch?: number; ranges?: [offset: number, size: number, at: number][] }
+  | { kind: 'mark'; call: number; batch?: number };
 type Tracked = { object: GPUBuffer | GPUTexture; signature: string; live: boolean };
 type Attached = { entry: Tracked; clear: boolean };
-type Saved = { signature: string; at: number; size: number; mips?: { bytesPerRow: number; rows: number; size: [number, number, number]; at: number }[] };
+type Saved = {
+  signature: string;
+  at: number;
+  size: number;
+  mips?: { bytesPerRow: number; rows: number; size: [number, number, number]; at: number }[];
+};
 
 function sourcesUnder(dir: string, into: string[] = []) {
   for (const name of readdirSync(dir).sort()) {
@@ -79,7 +118,10 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
   const slug = name.replace(/[^\w.-]+/g, '_');
   const store = resolve(ROOT, process.env.CHECKPOINTS ?? 'shots/generated/checkpoints');
   const shot = fileURLToPath(source);
-  const all = hashOf(name, [...sourcesUnder(join(ROOT, 'src')), ...sourcesUnder(join(ROOT, 'tests')).filter((file) => file.endsWith('.ts'))]);
+  const all = hashOf(name, [
+    ...sourcesUnder(join(ROOT, 'src')),
+    ...sourcesUnder(join(ROOT, 'tests')).filter((file) => file.endsWith('.ts')),
+  ]);
   const own = `${slug}-${all.hash.slice(0, 12)}`;
   // Recordings of this shot that log their pipelines and writes, newest first
   const found = existsSync(store)
@@ -110,7 +152,9 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
     ? (JSON.parse(readFileSync(join(dir, 'requests.json'), 'utf8')) as Record<Kind, string[]>)
     : { done: [], map: [], compute: [], render: [] };
   const reads = replaying ? readFileSync(join(dir, 'reads.bin')) : undefined;
-  const recordedMeta = replaying ? (JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')) as { pipelines: Record<string, string> }) : undefined;
+  const recordedMeta = replaying
+    ? (JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')) as { pipelines: Record<string, string> })
+    : undefined;
   // Each pipeline's hash by its kind, label and count among those of that label, and each write's,
   // outside the marked stretches, in order: what the replay checks REUSE against
   const pipelines: Record<string, string> = {};
@@ -188,7 +232,16 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
   // While replaying: the recorded map a buffer holds instead of a real one
   const faking = new WeakMap<GPUBuffer, { event: Extract<Settled, { ok: boolean }>; next: number; write: boolean }>();
 
-  type Waiting = { ready: boolean; ok: boolean; value?: unknown; error?: unknown; fake: boolean; settle(ok: boolean, value?: unknown, error?: unknown): void; buffer?: GPUBuffer; write?: boolean };
+  type Waiting = {
+    ready: boolean;
+    ok: boolean;
+    value?: unknown;
+    error?: unknown;
+    fake: boolean;
+    settle(ok: boolean, value?: unknown, error?: unknown): void;
+    buffer?: GPUBuffer;
+    write?: boolean;
+  };
   const waiting = new Map<string, Waiting>();
   /** While replaying: the first event of the log not yet settled. */
   let cursor = 0;
@@ -219,12 +272,16 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       if (!first) return;
       const events: Extract<Settled, { ok: boolean }>[] = [];
       let end = cursor;
-      for (; log[end] && log[end]!.batch === first.batch; end++) if (log[end]!.kind !== 'mark') events.push(log[end] as (typeof events)[number]);
+      for (; log[end] && log[end]!.batch === first.batch; end++)
+        if (log[end]!.kind !== 'mark') events.push(log[end] as (typeof events)[number]);
       for (const event of events) {
         const entry = waiting.get(`${event.kind}#${event.call}`);
         if (!entry?.ready) {
           clearTimeout(stalled);
-          stalled = setTimeout(() => fail(`waited 30 s for ${event.kind} #${event.call}, event ${cursor} of ${log.length}`), 30_000).unref();
+          stalled = setTimeout(
+            () => fail(`waited 30 s for ${event.kind} #${event.call}, event ${cursor} of ${log.length}`),
+            30_000,
+          ).unref();
           return;
         }
       }
@@ -265,7 +322,13 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
     // The CPU sees what the recording saw: only pipelines and a saved picture's reads are real
     const fake = (kind === 'done' || kind === 'map') && !reading;
     return new Promise<T>((resolve, reject) => {
-      const entry: Waiting = { ready: fake, ok: true, fake, settle: (ok, value, error) => (ok ? resolve(value as T) : reject(error)), ...extra };
+      const entry: Waiting = {
+        ready: fake,
+        ok: true,
+        fake,
+        settle: (ok, value, error) => (ok ? resolve(value as T) : reject(error)),
+        ...extra,
+      };
       waiting.set(`${kind}#${call}`, entry);
       if (!fake) {
         real()
@@ -286,14 +349,18 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
     const getMappedRange = buffer.getMappedRange.bind(buffer);
     const unmap = buffer.unmap.bind(buffer);
     buffer.mapAsync = (mode, offset, size) =>
-      settleInOrder('map', `${buffer.size}:${mode}:${offset}:${size}`, () => mapAsync(mode, offset, size), { buffer, write: (mode & 2) !== 0 });
+      settleInOrder('map', `${buffer.size}:${mode}:${offset}:${size}`, () => mapAsync(mode, offset, size), {
+        buffer,
+        write: (mode & 2) !== 0,
+      });
     buffer.getMappedRange = (offset = 0, size?: number) => {
       const fake = faking.get(buffer);
       if (fake) {
         const length = size ?? buffer.size - offset;
         if (fake.write) return new ArrayBuffer(length);
         const range = fake.event.ranges?.[fake.next++];
-        if (!range || range[0] !== offset || range[1] !== length) return fail(`map read ${offset}+${length} of a ${buffer.size}-byte buffer`);
+        if (!range || range[0] !== offset || range[1] !== length)
+          return fail(`map read ${offset}+${length} of a ${buffer.size}-byte buffer`);
         return new Uint8Array(reads!.subarray(range[2], range[2] + length)).buffer;
       }
       const mapped = getMappedRange(offset, size);
@@ -350,7 +417,10 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
   device.createTexture = (descriptor) => {
     const saved = TEXEL[descriptor.format] !== undefined && (descriptor.sampleCount ?? 1) === 1;
     const texture = createTexture(saved ? { ...descriptor, usage: descriptor.usage | TEXTURE.COPY_SRC | TEXTURE.COPY_DST } : descriptor);
-    if (!saved) unsaved.add(`${descriptor.format}${(descriptor.sampleCount ?? 1) > 1 ? ` ×${descriptor.sampleCount}` : ''} ${descriptor.label ?? ''}`.trim());
+    if (!saved)
+      unsaved.add(
+        `${descriptor.format}${(descriptor.sampleCount ?? 1) > 1 ? ` ×${descriptor.sampleCount}` : ''} ${descriptor.label ?? ''}`.trim(),
+      );
     else {
       const entry = {
         object: texture,
@@ -382,8 +452,11 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
     const n = labels.get(label) ?? 0;
     labels.set(label, n + 1);
     const key = `${label}#${n}`;
-    const text = JSON.stringify(descriptor, (field, value: unknown) =>
-      (value && typeof value === 'object' && modules.get(value as GPUShaderModule)) || (field === 'layout' && typeof value !== 'string' ? 'layout' : value),
+    const text = JSON.stringify(
+      descriptor,
+      (field, value: unknown) =>
+        (value && typeof value === 'object' && modules.get(value as GPUShaderModule)) ||
+        (field === 'layout' && typeof value !== 'string' ? 'layout' : value),
     );
     const hash = createHash('sha256').update(text).digest('hex');
     pipelines[key] = hash;
@@ -392,7 +465,10 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
   const noted = <T extends object>(pipeline: T, about: ReturnType<typeof describe>) => (known.set(pipeline, about), pipeline);
   // The shot awaits the pipeline's own promise, so the note takes a branch of its own
   const noting = <T extends object>(promise: Promise<T>, about: ReturnType<typeof describe>) => {
-    promise.then((pipeline) => noted(pipeline, about), () => undefined);
+    promise.then(
+      (pipeline) => noted(pipeline, about),
+      () => undefined,
+    );
     return promise;
   };
   device.createComputePipelineAsync = (descriptor) => {
@@ -442,7 +518,8 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       if (marked) {
         for (const { entry, clear } of attached) {
           if (clear) stale.delete(entry);
-          else if (stale.has(entry)) fail(`the marked frames load ${entry.signature}, which ${stale.get(entry)} drew with new WGSL outside them`);
+          else if (stale.has(entry))
+            fail(`the marked frames load ${entry.signature}, which ${stale.get(entry)} drew with new WGSL outside them`);
         }
       }
       const encoded = beginRender(pass);
@@ -468,7 +545,11 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
   const bytesOf = (data: ArrayBufferLike | ArrayBufferView, offset = 0, size?: number) => {
     if (ArrayBuffer.isView(data)) {
       const each = 'BYTES_PER_ELEMENT' in data ? (data.BYTES_PER_ELEMENT as number) : 1;
-      return new Uint8Array(data.buffer, data.byteOffset + offset * each, size === undefined ? data.byteLength - offset * each : size * each);
+      return new Uint8Array(
+        data.buffer,
+        data.byteOffset + offset * each,
+        size === undefined ? data.byteLength - offset * each : size * each,
+      );
     }
     return new Uint8Array(data, offset, size);
   };
@@ -476,7 +557,12 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
     wrote(`buffer ${buffer.size} ${buffer.label} @${at}`, bytesOf(data, offset, size));
     writeBuffer(buffer, at, data, offset, size);
   };
-  queue.writeTexture = ((destination: GPUTexelCopyTextureInfo, data: GPUAllowSharedBufferSource, layout: GPUTexelCopyBufferLayout, size: GPUExtent3DStrict) => {
+  queue.writeTexture = ((
+    destination: GPUTexelCopyTextureInfo,
+    data: GPUAllowSharedBufferSource,
+    layout: GPUTexelCopyBufferLayout,
+    size: GPUExtent3DStrict,
+  ) => {
     const { texture, ...rest } = destination;
     wrote(`texture ${texture.format} ${texture.label} ${JSON.stringify([rest, layout, size])}`, bytesOf(data));
     writeTexture(destination, data, layout, size);
@@ -557,7 +643,9 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       }
       writeFileSync(join(dir, `${file}.bin`), Buffer.concat(parts));
       writeFileSync(join(dir, `${file}.json`), JSON.stringify(saved));
-      process.stderr.write(`[checkpoint] ${file}: ${saved.length} allocations, ${(written / 2 ** 20).toFixed(0)} MiB; left to the frames: ${[...unsaved].join(', ')}\n`);
+      process.stderr.write(
+        `[checkpoint] ${file}: ${saved.length} allocations, ${(written / 2 ** 20).toFixed(0)} MiB; left to the frames: ${[...unsaved].join(', ')}\n`,
+      );
     })();
   }
   const capturing: Promise<void>[] = [];
@@ -589,8 +677,10 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       }
     }
     const left = [...queues.values()].reduce((sum, list) => sum + list.length, 0);
-    if ((unmatched || left) && process.env.REUSE !== '1') fail(`${unmatched} allocations have no saved contents and ${left} saved ones no allocation at mark ${n}`);
-    if (unmatched || left) process.stderr.write(`[checkpoint] mark ${n}: ${unmatched} new allocations drawn from scratch, ${left} saved ones unused\n`);
+    if ((unmatched || left) && process.env.REUSE !== '1')
+      fail(`${unmatched} allocations have no saved contents and ${left} saved ones no allocation at mark ${n}`);
+    if (unmatched || left)
+      process.stderr.write(`[checkpoint] mark ${n}: ${unmatched} new allocations drawn from scratch, ${left} saved ones unused\n`);
   }
 
   /** Names each allocation whose bytes after the restore at mark `n` differ from the recording's. */
@@ -599,8 +689,12 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
     const after = JSON.parse(readFileSync(join(dir, `verify-${n}.json`), 'utf8')) as Saved[];
     const a = readFileSync(join(dir, `gpu-${n}.bin`));
     const b = readFileSync(join(dir, `verify-${n}.bin`));
-    const differ = after.filter((item, k) => !a.subarray(before[k]!.at, before[k]!.at + before[k]!.size).equals(b.subarray(item.at, item.at + item.size)));
-    process.stderr.write(`[checkpoint] verify mark ${n}: ${differ.length} of ${after.length} differ${differ.map((item) => `\n  ${item.signature}`).join('')}\n`);
+    const differ = after.filter(
+      (item, k) => !a.subarray(before[k]!.at, before[k]!.at + before[k]!.size).equals(b.subarray(item.at, item.at + item.size)),
+    );
+    process.stderr.write(
+      `[checkpoint] verify mark ${n}: ${differ.length} of ${after.length} differ${differ.map((item) => `\n  ${item.signature}`).join('')}\n`,
+    );
   }
 
   return {
@@ -627,7 +721,8 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       marked = false;
       if (!replaying) return;
       dropping = true;
-      for (const [entry, key] of stale) fail(`the marked frames never clear ${entry.signature}, which ${key} drew with new WGSL outside them`);
+      for (const [entry, key] of stale)
+        fail(`the marked frames never clear ${entry.signature}, which ${key} drew with new WGSL outside them`);
     },
     /** Runs `read`, whose maps then read the GPU, as reading a saved picture must. */
     real<T>(read: () => Promise<T>) {
@@ -658,7 +753,10 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       Math.random = random;
       if (replaying) {
         if (failure) throw failure;
-        if (reusing && writeAt * 8 !== recordedWrites!.length) throw new Error(`[checkpoint] the replay wrote ${writeAt} times outside the marked frames, the recording ${recordedWrites!.length / 8}; record again without REUSE`);
+        if (reusing && writeAt * 8 !== recordedWrites!.length)
+          throw new Error(
+            `[checkpoint] the replay wrote ${writeAt} times outside the marked frames, the recording ${recordedWrites!.length / 8}; record again without REUSE`,
+          );
         if (ran.size) process.stderr.write(`[checkpoint] new WGSL ran only where the marked frames draw: ${[...ran].join(', ')}\n`);
         return;
       }
@@ -668,7 +766,10 @@ export function checkpoints(root: TgpuRoot, name: string, source: string) {
       writeFileSync(join(dir, 'requests.json'), JSON.stringify(requested));
       writeFileSync(join(dir, 'reads.bin'), Buffer.concat(recordedReads));
       writeFileSync(join(dir, 'writes.bin'), Buffer.concat(writes));
-      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ name, test: relative(ROOT, shot), all: all.hash, each: all.each, marks, pipelines }));
+      writeFileSync(
+        join(dir, 'meta.json'),
+        JSON.stringify({ name, test: relative(ROOT, shot), all: all.hash, each: all.each, marks, pipelines }),
+      );
       // The two newest recordings of a shot stay
       const old = readdirSync(store)
         .filter((other) => other.startsWith(`${slug}-`) && join(store, other) !== dir)

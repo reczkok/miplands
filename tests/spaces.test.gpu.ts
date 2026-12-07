@@ -25,7 +25,8 @@ it('keeps the water a shaft shares with three rooms off it, step by step', async
   for (let y = floor; y < floor + 22; y++) scene.put(x + 1, y, z + 2, Kind.air);
   const rooms = [3, 9, 15];
   for (const over of rooms) {
-    for (let y = floor + over; y < floor + over + 3; y++) for (let i = 2; i < 6; i++) for (let k = 1; k < 4; k++) scene.put(x + i, y, z + k, Kind.air);
+    for (let y = floor + over; y < floor + over + 3; y++)
+      for (let i = 2; i < 6; i++) for (let k = 1; k < 4; k++) scene.put(x + i, y, z + k, Kind.air);
   }
   await shot.run(30);
 
@@ -103,14 +104,18 @@ it('refuses an edit past the window’s spaces and keeps the existing water', as
     const { columns, spaces } = await scene.fluid.cells.read();
     return inner.map(([cx, cz]) => {
       const cell = columns[mod(cz) * VOLUME + mod(cx)]!;
-      const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1);
+      const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => spaces[(cell.shelves & 0x1ffff) + n]!).find(
+        (space) => space.floor === deck + 1,
+      );
       return [cell.water, shelf?.water ?? -1] as const;
     });
   };
   const all = await scene.fluid.cells.read();
   for (const [cx, cz] of inner) {
     const cell = all.columns[mod(cz) * VOLUME + mod(cx)]!;
-    const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1)!;
+    const shelf = Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find(
+      (space) => space.floor === deck + 1,
+    )!;
     shelf.water = 0.5;
   }
   scene.fluid.cells.write(all);
@@ -126,13 +131,18 @@ it('refuses an edit past the window’s spaces and keeps the existing water', as
   const [x0, z0, y0] = [px - 40, pz - 48, scene.blocks.ground(px, pz) + 6];
   const size = [88, 31, 96] as const;
   const bits = new Uint32Array(Math.ceil((size[0] * size[1] * size[2]) / 32));
-  for (let y = 0; y < size[1]; y += 2) for (let k = 0; k < size[2]; k++) for (let i = 0; i < size[0]; i++) {
-    const bit = i + size[0] * (k + size[2] * y);
-    bits[bit >> 5]! |= 1 << (bit & 31);
-  }
+  for (let y = 0; y < size[1]; y += 2)
+    for (let k = 0; k < size[2]; k++)
+      for (let i = 0; i < size[0]; i++) {
+        const bit = i + size[0] * (k + size[2] * y);
+        bits[bit >> 5]! |= 1 << (bit & 31);
+      }
   const [was, revision] = [scene.blocks.get(px, y0, pz), scene.blocks.bricks.revision];
   const heard: Unadmitted[] = [];
-  scene.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, { source: { cause: 'place', edit: 0, stroke: 0 }, told: (answer) => heard.push(answer) });
+  scene.blocks.stamp([{ min: [x0, y0, z0], size, kind: Kind.stone, mode: Mode.all, bits }], undefined, {
+    source: { cause: 'place', edit: 0, stroke: 0 },
+    told: (answer) => heard.push(answer),
+  });
   for (let n = 0; n < 900 && scene.blocks.working; n++) await shot.run(1);
   expect(heard).toEqual([{ kind: 'refused', reason: 'window-spaces' }]);
   expect(scene.blocks.bricks.revision).toBe(revision);
@@ -170,7 +180,9 @@ it('keeps the water standing on a deck as the window leaves it and comes back', 
   const all = await scene.fluid.cells.read();
   for (const [cx, cz] of inner) {
     const cell = all.columns[mod(cz) * VOLUME + mod(cx)]!;
-    Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find((space) => space.floor === deck + 1)!.water = 0.5;
+    Array.from({ length: cell.shelves >>> 17 }, (_, n) => all.spaces[(cell.shelves & 0x1ffff) + n]!).find(
+      (space) => space.floor === deck + 1,
+    )!.water = 0.5;
   }
   scene.fluid.cells.write(all);
   await shot.run(20);

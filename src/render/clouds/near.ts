@@ -4,7 +4,6 @@ import { columnAt } from './columns.ts';
 import { BASE_Y, CUBE, DIMS, Field, heldAt, LAYERS, N, NEAR_LEVEL, SNAP, STRAY } from './field.ts';
 import { Placed } from './listed.ts';
 
-/** The words of four columns' bytes across the field. */
 const WORDS = N / 4;
 /**
  * How near the eye a cube stops being drawn, and how near every cube draws, its far side too, so
@@ -12,25 +11,24 @@ const WORDS = N / 4;
  */
 const NEAR_CUT = 1;
 const CAVE = 160;
-/** How deep in a cloud the eye is looked for, in cells: as deep as the veil of being inside one thickens. */
+/** How deep in a cloud the eye is looked for, in cells: as deep as the veil of being inside one thickens */
 export const VEIL_DEEP = 48;
 const REACH = Math.ceil(VEIL_DEEP / CUBE);
 const AROUND = 2 * REACH + 1;
 
-/**
- * The window of cubes round the eye: each column's layers as bits, the light's volume they fill,
- * and the cubes facing the air within reach of the eye, listed for the drawing.
- */
 export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: number) {
-  /** Each column's layers as bits, a texel column each. */
   const columns = root.createBuffer(d.arrayOf(d.u32, N * N)).$usage('storage');
-  /** The light's volume as bytes, four columns a word, laid out as the volume's texture is, to copy there. */
+  /** Pack four adjacent columns into each word for the buffer-to-texture copy */
   const staged = root.createBuffer(d.arrayOf(d.u32, (N * N * LAYERS) / 4)).$usage('storage');
   const volume = root.createTexture({ size: [N, LAYERS, N], dimension: '3d', format: 'r8unorm' }).$usage('sampled');
   const volumeView = volume.createView(d.texture3d(d.f32));
-  /** Repeats across the window as it wraps, and clamps up and down. */
-  const wrapped = root.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'clamp-to-edge', addressModeW: 'repeat' });
-  /** The cubes facing the air: their texel, packed; how many there are, and the same for the drawing to read. */
+  const wrapped = root.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    addressModeU: 'repeat',
+    addressModeV: 'clamp-to-edge',
+    addressModeW: 'repeat',
+  });
   const list = root.createBuffer(d.arrayOf(d.u32, most)).$usage('storage');
   const counted = root.createBuffer(d.atomic(d.u32)).$usage('storage');
   /**
@@ -48,7 +46,7 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
   const listedIn = listed.as('readonly');
   const nearestOut = listed.as('mutable');
 
-  /** Grows the columns the window has newly taken in, four to a thread, and stages their layers for the light's volume. */
+  /** Grows the columns the window has newly taken in, four to a thread, and stages their layers for the light's volume */
   const grow = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
@@ -60,10 +58,10 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       const z = heldAt(row, at.low.y);
       if (at.all === 0 && x === heldAt(first, at.was.x) && z === heldAt(row, at.was.y)) return;
       const base = id.y * N + id.x * 4;
-      const a = columnAt(d.vec2f(d.f32(x), d.f32(z)));
-      const b = columnAt(d.vec2f(d.f32(x + 1), d.f32(z)));
-      const c = columnAt(d.vec2f(d.f32(x + 2), d.f32(z)));
-      const e = columnAt(d.vec2f(d.f32(x + 3), d.f32(z)));
+      const a = columnAt(d.vec2f(x, z));
+      const b = columnAt(d.vec2f(x + 1, z));
+      const c = columnAt(d.vec2f(x + 2, z));
+      const e = columnAt(d.vec2f(x + 3, z));
       columnsOut.$[base] = a;
       columnsOut.$[base + 1] = b;
       columnsOut.$[base + 2] = c;
@@ -75,7 +73,6 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
     }),
   });
 
-  /** Lists the cubes facing the air within reach of the eye, a column a thread. */
   const gather = root.createComputePipeline({
     compute: tgpu.computeFn({ workgroupSize: [8, 8], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
       'use gpu';
@@ -90,7 +87,7 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       const open = mask & ~shut;
       if (open === 0) return;
       const at = field.$;
-      const middle = (d.vec2f(d.f32(heldAt(d.i32(id.x), at.low.x)), d.f32(heldAt(d.i32(id.y), at.low.y))) + 0.5) * CUBE;
+      const middle = (d.vec2f(heldAt(d.i32(id.x), at.low.x), heldAt(d.i32(id.y), at.low.y)) + 0.5) * CUBE;
       if (std.distance(middle, at.eye.xz) > NEAR_LEVEL + CUBE + (STRAY + SNAP) * CUBE) return;
       let slot = std.atomicAdd(countedOut.$, std.countOneBits(open));
       for (let y = d.u32(0); y < LAYERS; y++) {
@@ -101,18 +98,18 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
           ((((right >>> y) & 1) ^ 1) << 1) |
           ((((back >>> y) & 1) ^ 1) << 2) |
           ((((front >>> y) & 1) ^ 1) << 3) |
-          ((((mask << 1) >>> y) & 1 ^ 1) << 4) |
-          ((((mask >>> 1) >>> y) & 1 ^ 1) << 5);
+          (((((mask << 1) >>> y) & 1) ^ 1) << 4) |
+          (((((mask >>> 1) >>> y) & 1) ^ 1) << 5);
         if (slot < most) listOut.$[slot] = id.x | (y << 9) | (id.y << 13) | (faces << 22);
         slot += 1;
       }
     }),
   });
 
-  /** The field's density at a point in its own cells, from 0 in clear air to 1 deep in a cube: its cubes' texels blended only near their faces, as a finer volume's blur would. */
+  /** The field's density at a point in its own cells, from 0 in clear air to 1 deep in a cube: its cubes' texels blended only near their faces, as a finer volume's blur would */
   const densityAt = (at: d.v3f) => {
     'use gpu';
-    const texel = d.vec3f(at.x, at.y - BASE_Y, at.z) / CUBE - 0.5;
+    const texel = (at - d.vec3f(0, BASE_Y, 0)) / CUBE - 0.5;
     const whole = std.floor(texel);
     const blend = std.smoothstep(d.vec3f(0.125), d.vec3f(0.875), texel - whole);
     return std.textureSampleLevel(volumeView.$, wrapped.$, (whole + 0.5 + blend) / DIMS, 0).x;
@@ -132,7 +129,7 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
     }
     std.workgroupBarrier();
     const eye = field.$.eye;
-    const local = d.vec3f(eye.x, eye.y - BASE_Y, eye.z) / CUBE;
+    const local = (eye - d.vec3f(0, BASE_Y, 0)) / CUBE;
     const middle = d.vec2i(std.floor(local.xz));
     if (lane < AROUND * AROUND) {
       const dz = d.i32(std.floor(d.f32(lane) / AROUND));
@@ -142,13 +139,12 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       let closest = d.f32(1e9);
       let clear = d.f32(VEIL_DEEP);
       for (let y = d.u32(0); y < LAYERS; y++) {
-        // The distance from the eye to this cube, 0 inside it
-        const corner = d.vec3f(d.f32(x), d.f32(y), d.f32(z));
+        const corner = d.vec3f(x, y, z);
         const off = std.length(std.clamp(local, corner, corner + 1) - local) * CUBE;
         if (((mask >>> y) & 1) === 1) closest = std.min(closest, off);
         else clear = std.min(clear, off);
       }
-      // Distances are never negative, so their bits order as they do
+      // Nonnegative float bit patterns preserve order in an unsigned atomic minimum
       std.atomicMin(nearest.$, std.bitcastF32toU32(closest));
       std.atomicMin(clearest.$, std.bitcastF32toU32(clear));
     }
@@ -160,32 +156,30 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       // Over the top layer and under the lowest lies clear air too
       const clear = std.min(std.bitcastU32toF32(std.atomicLoad(clearest.$)), std.min(LAYERS - local.y, local.y) * CUBE);
       nearestOut.$.closest = std.bitcastU32toF32(std.atomicLoad(nearest.$));
-      nearestOut.$.deep = std.select(d.f32(0), clear, inside);
+      nearestOut.$.deep = std.select(0, clear, inside);
     }
   };
 
-  /** Where a listed cube's middle lies in the field's own cells. */
   const middleOf = (packed: number) => {
     'use gpu';
     const at = field.$;
     const x = heldAt(d.i32(packed & (N - 1)), at.low.x);
     const z = heldAt(d.i32((packed >>> 13) & (N - 1)), at.low.y);
     const y = d.f32((packed >>> 9) & (LAYERS - 1));
-    return (d.vec3f(d.f32(x), y, d.f32(z)) + 0.5) * CUBE + d.vec3f(0, BASE_Y, 0);
+    return (d.vec3f(x, y, z) + 0.5) * CUBE + d.vec3f(0, BASE_Y, 0);
   };
   const place = (cell: number) => {
     'use gpu';
     return Placed({ middle: middleOf(listIn.$[cell]) + field.$.drift, size: d.vec3f(CUBE) });
   };
-  /** The height of the floor of a listed cube's heap: its column's lowest layer, which `columnAt` lays on the heap's floor. */
+  /** The height of the floor of a listed cube's heap: its column's lowest layer, which `columnAt` lays on the heap's floor */
   const floorOf = (cell: number, _where: d.Infer<typeof Placed>) => {
     'use gpu';
     const packed = listIn.$[cell];
     const mask = columnsIn.$[((packed >>> 13) & (N - 1)) * N + (packed & (N - 1))];
     return BASE_Y + d.f32(std.countTrailingZeros(mask)) * CUBE;
   };
-  // Nothing about a cube discards its pixels, so each pixel shades once behind the depth test;
-  // past `NEAR_LEVEL` the far levels draw its column instead
+  // The far levels take over cube columns past NEAR_LEVEL
   const visible = (cell: number) => {
     'use gpu';
     if (cell >= listedIn.$.count) return false;
@@ -195,7 +189,6 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
     const off = std.length(std.max(std.abs(toEye) - CUBE / 2, d.vec3f(0)));
     if (off <= NEAR_CUT) return false;
     if (off < CAVE) return true;
-    // Only a cube with an open face turned to the eye shows
     const faces = packed >>> 22;
     const half = CUBE / 2;
     return (
@@ -216,7 +209,6 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
     densityAt,
     wrapped,
     findEye,
-    /** The listed cubes facing the air, drawn out to `NEAR_LEVEL`. */
     drawn: {
       place,
       floorOf,
@@ -232,7 +224,7 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
         },
       },
     },
-    /** How far the eye is from the nearest cube, and how deep inside the cloud it is, in cells. */
+    /** How far the eye is from the nearest cube, and how deep inside the cloud it is, in cells */
     closest: () => {
       'use gpu';
       return listedIn.$.closest;
@@ -241,7 +233,6 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       'use gpu';
       return listedIn.$.deep;
     },
-    /** How many cubes face the air, and how deep in a cloud the eye is, as last read back. */
     get count() {
       return tally.latest ?? 0;
     },
@@ -249,26 +240,28 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       return seen.latest ?? 0;
     },
 
-    /** Grows the columns the window scrolled in. */
     grow(pass: TgpuComputePass) {
       grow.with(pass).dispatchWorkgroups(Math.ceil(WORDS / 8), N / 8);
     },
-    /** Fills the light's volume from what grew, and empties the list for the gather. */
+    /** Fills the light's volume from what grew, and empties the list for the gather */
     grown(encoder: TgpuCommandEncoder) {
-      const raw = root.unwrap(encoder);
-      raw.copyBufferToTexture({ buffer: root.unwrap(staged), bytesPerRow: N, rowsPerImage: LAYERS }, { texture: root.unwrap(volume) }, [N, LAYERS, N]);
-      raw.clearBuffer(root.unwrap(counted));
+      root
+        .unwrap(encoder)
+        .copyBufferToTexture({ buffer: root.unwrap(staged), bytesPerRow: N, rowsPerImage: LAYERS }, { texture: root.unwrap(volume) }, [
+          N,
+          LAYERS,
+          N,
+        ]);
+      counted.clear(encoder);
     },
     gather(pass: TgpuComputePass) {
       gather.with(pass).dispatchWorkgroups(N / 8, N / 8);
     },
-    /** Hands the gather's count to the drawing, and reads it back. */
     gathered(frame: Frame) {
       root.unwrap(frame.encoder).copyBufferToBuffer(root.unwrap(counted), 0, root.unwrap(listed), 0, 4);
       tally.request();
       tally.capture(frame);
     },
-    /** Reads back how deep in a cloud the eye is, once the bakes found it. */
     found(frame: Frame) {
       seen.request();
       seen.capture(frame);

@@ -92,13 +92,31 @@ it('films the cloud field in motion', async () => {
         veiled = Math.max(veiled, shot.scene.banks!.veiled);
       }
       const mean = (values: number[]) => values.reduce((a, b) => a + b, 0) / values.length;
-      const spikes = changes.map((change, n) => ({ n: n + 1, change, over: change - mean(changes.slice(Math.max(0, n - 4), n + 5)) })).sort((a, b) => b.over - a.over).slice(0, 3);
+      const spikes = changes
+        .map((change, n) => ({ n: n + 1, change, over: change - mean(changes.slice(Math.max(0, n - 4), n + 5)) }))
+        .sort((a, b) => b.over - a.over)
+        .slice(0, 3);
       process.stderr.write(
         `\n${run.name}: flicker mean ${(mean(flickers) * 100).toFixed(3)}% max ${(Math.max(...flickers) * 100).toFixed(3)}%, change a frame mean ${(mean(changes) * 100).toFixed(2)}%, ` +
           `largest over its neighbours ${spikes.map(({ n, change, over }) => `#${n} ${(change * 100).toFixed(2)}% (+${(over * 100).toFixed(2)})`).join(', ')}, most veiled ${veiled.toFixed(2)}\n`,
       );
       const folder = outputPath(`clouds-motion/${run.name}`);
-      execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-framerate', '30', '-i', `${folder}/%04d.png`, '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', outputPath(`clouds-motion/${run.name}.mp4`)]);
+      execFileSync('ffmpeg', [
+        '-y',
+        '-loglevel',
+        'error',
+        '-framerate',
+        '30',
+        '-i',
+        `${folder}/%04d.png`,
+        '-c:v',
+        'libx264',
+        '-crf',
+        '14',
+        '-pix_fmt',
+        'yuv420p',
+        outputPath(`clouds-motion/${run.name}.mp4`),
+      ]);
     } finally {
       shot.destroy();
     }

@@ -57,7 +57,18 @@ it('shoots the hand-over as a basin fills past a step', async () => {
       frame += EVERY;
       const [upper, lower] = await tops();
       const edge = edgeOf(d.vec2f(...upper!), d.vec2f(...lower!));
-      lines.push([frame, upper![1].toFixed(3), lower![1].toFixed(3), (upper![0] - lower![1]).toFixed(3), edge.kind, edge.foot.toFixed(3), edge.joined.toFixed(3), scene.stats().falls.listed].join(' '));
+      lines.push(
+        [
+          frame,
+          upper![1].toFixed(3),
+          lower![1].toFixed(3),
+          (upper![0] - lower![1]).toFixed(3),
+          edge.kind,
+          edge.foot.toFixed(3),
+          edge.joined.toFixed(3),
+          scene.stats().falls.listed,
+        ].join(' '),
+      );
       const png = new PNG({ width: WIDTH, height: HEIGHT });
       png.data.set(await shot.pixels());
       writeFileSync(`${dir}${String(k).padStart(3, '0')}.png`, PNG.sync.write(png));

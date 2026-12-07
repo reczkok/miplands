@@ -11,7 +11,13 @@ it("names every template of the library in a tree's word", () => {
 });
 
 it('bakes the far boxes of a crown whose clusters all keep a box of their own', () => {
-  const cluster = (x: number, apart: boolean) => ({ centre: [x, 20, 0] as [number, number, number], half: [2, 2, 2] as [number, number, number], box: false, kind: Kind.leaf, apart });
+  const cluster = (x: number, apart: boolean) => ({
+    centre: [x, 20, 0] as [number, number, number],
+    half: [2, 2, 2] as [number, number, number],
+    box: false,
+    kind: Kind.leaf,
+    apart,
+  });
   const apart = [cluster(0, true), cluster(8, true)];
   const boxes = (far: ReturnType<typeof farBoxesOf>['near']) => far.map(({ centre, half }) => [...centre, ...half]);
   const all = farBoxesOf(apart);

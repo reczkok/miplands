@@ -37,7 +37,8 @@ const HANDOVERS = [
 ];
 const focal = HEIGHT / 2 / Math.tan(FOV / 2);
 /** The row of the picture where the clouds' tops lie `distance` cells off, from the cross flight. */
-const rowAt = (distance: number) => Math.round(HEIGHT / 2 + focal * Math.tan(Math.atan((CROSS.height - CROSS.clouds) / distance) + CROSS.pitch));
+const rowAt = (distance: number) =>
+  Math.round(HEIGHT / 2 + focal * Math.tan(Math.atan((CROSS.height - CROSS.clouds) / distance) + CROSS.pitch));
 const STRIP = { top: rowAt(16000) - 40, bottom: rowAt(1600) + 40, left: 640, width: 1280 };
 /** The rows of each hand-over's 1:1 crop. */
 const CROP = 48;
@@ -96,7 +97,10 @@ async function cross() {
       player.face(SPAWN.yaw, CROSS.pitch);
       await shot.run(1, 1 / 30);
       const strip = region(await shot.pixels(), STRIP.left, STRIP.top, STRIP.width, STRIP.bottom - STRIP.top);
-      if (n % 15 === 0) bands.forEach((band, k) => crops[k]!.push(strip.slice((band.row - CROP / 2) * STRIP.width * 4, (band.row + CROP / 2) * STRIP.width * 4)));
+      if (n % 15 === 0)
+        bands.forEach((band, k) =>
+          crops[k]!.push(strip.slice((band.row - CROP / 2) * STRIP.width * 4, (band.row + CROP / 2) * STRIP.width * 4)),
+        );
       if (last) {
         all.push(changed(last, strip, STRIP.width));
         for (const band of bands) band.changes.push(changed(last, strip, STRIP.width, Math.max(0, band.row - 10), band.row + 10));
@@ -104,9 +108,13 @@ async function cross() {
       last = strip;
       most = most.map((count, level) => Math.max(count, shot.scene.banks!.farCount[level]!));
     }
-    process.stderr.write(`\ncross: rows ${STRIP.top}–${STRIP.bottom}, change a frame mean ${percent(mean(all))}, largest over its neighbours ${spikes(all)}; most far columns listed ${most.join(' / ')}\n`);
+    process.stderr.write(
+      `\ncross: rows ${STRIP.top}–${STRIP.bottom}, change a frame mean ${percent(mean(all))}, largest over its neighbours ${spikes(all)}; most far columns listed ${most.join(' / ')}\n`,
+    );
     for (const band of bands) {
-      process.stderr.write(`  ${band.name} (${band.distance} cells, row ${band.row + STRIP.top}): mean ${percent(mean(band.changes))}, max ${percent(Math.max(...band.changes))}, largest over its neighbours ${spikes(band.changes)}\n`);
+      process.stderr.write(
+        `  ${band.name} (${band.distance} cells, row ${band.row + STRIP.top}): mean ${percent(mean(band.changes))}, max ${percent(Math.max(...band.changes))}, largest over its neighbours ${spikes(band.changes)}\n`,
+      );
     }
     // Each hand-over's band as the flight goes on, a 1:1 crop every half second, one under another
     bands.forEach((band, k) => {

@@ -1,25 +1,25 @@
-import { placeOf, tileKey } from '../world/bricks.ts';
+import { placeOf, SIDE, SIDE_SHIFT, tileKey } from '../world/bricks.ts';
 import { DRAFT, SEA } from '../world/cells.ts';
 
-/**
- * The water the GPU banks for a lake, in units of a cell, each count wrapping as a u32: what
- * crosses the faces in 2⁻¹⁶, up to 32,768 cells a packet, and what joining tiles hold in 2⁻¹²,
- * up to 524,288 cells a packet.
- */
+/** GPU banks count signed transfers modulo 2³². Face flux and joining tile volumes use different scales */
 export const BANKED = { faces: 2 ** 16, joins: 2 ** 12 } as const;
-/** The most tiles a lake's reservoir owns; water joining more is the sea's. */
+/** The most tiles a lake's reservoir owns; water joining more is the sea's */
 export const MOST = 8192;
-/** Columns across a block of the generator's that a survey reads, and the blocks it reads in a frame. */
+/** The generator's still surface over lowland water, as the GPU reads it */
+export const GENERATED = Math.fround(SEA - Math.fround(DRAFT));
+
+/** Columns across a block of the generator's that a survey reads, and the blocks it reads in a frame */
 export const SURVEYED = 64;
 export const SURVEYS = 16;
-/** Of a surveyed column, set where the generator fills it with water at the sea's surface; the bits under it hold its height. */
+const AREA = SURVEYED * SURVEYED;
+/** Of a surveyed column, set where the generator fills it with water at the sea's surface; the bits under it hold its height */
 export const SEA_STILL = 0x8000;
 /**
  * Reads the generator's columns over blocks, each `SURVEYED` across from its corner, at most
  * `SURVEYS` of them: each column as `SEA_STILL` says, x fastest, a block after another.
  */
 export type Survey = (blocks: readonly (readonly [number, number])[]) => Promise<Uint32Array>;
-const AREA = SURVEYED * SURVEYED;
+
 /**
  * How far a lake's level moves from the level its tiles were last drawn at before they are drawn
  * again, the least move a settled lake still redraws for, and the packets in a row it stands
@@ -29,18 +29,20 @@ const RELAY = 1 / 64;
 const REST_RELAY = RELAY / 2;
 const STILLS = 10;
 const STILL = 1e-4;
-/** Steps a settled level takes, as `land.settledTop` packs it. */
+/** Steps a settled level takes, as `land.settledTop` packs it */
 const STEPS = 1024;
-/** How fast, in cells a second, a change of a lake's level is drawn to travel out from the water that moves. */
+/** How fast, in cells a second, a change of a lake's level is drawn to travel out from the water that moves */
 export const FRONT = 22;
-/** The least time, in seconds, between measuring the fronts' paths again once the tiles the reservoir owns change. */
+/** The least time, in seconds, between measuring the fronts' paths again once the tiles the reservoir owns change */
 const REPATH = 0.25;
+
 /**
  * The height `find` gives a member tile's column of another body of water than the lake's, one the
  * lake's level never fills and its water never crosses: past every count of `create`'s histogram.
  */
 export const OTHER = 4095;
-/** The columns of a member tile's `heights` that are `OTHER`, a bit each, x fastest, in 8 words, or undefined where none is. */
+
+/** The columns of a member tile's `heights` that are `OTHER`, a bit each, x fastest, in 8 words, or undefined where none is */
 export function outsideOf(heights: Iterable<number>): Uint32Array | undefined {
   const mask = new Uint32Array(8);
   let n = 0;
@@ -50,77 +52,58 @@ export function outsideOf(heights: Iterable<number>): Uint32Array | undefined {
   }
   return mask.some((word) => word !== 0) ? mask : undefined;
 }
-/** The generator's still surface over lowland water, as the GPU reads it. */
-export const GENERATED = Math.fround(SEA - Math.fround(DRAFT));
 
-/**
- * One lake's calm water past the fine water, held as a reservoir: the tiles it owns, which hold no
- * slot and stand at one level, the water they hold and the level it reaches over their columns. The
- * fine water trades with it across the faces of the tiles it owns, the GPU banking what crosses;
- * a tile that falls asleep at one level joins it, its water banked as its record is kept, and a
- * tile woken, edited or taken into the window leaves it with the water its record holds.
- */
+/** The reservoir owns calm water beyond the live solver. A tile can belong to the lake while its water is simulated */
 export interface Lake {
-  /** The level the fine water trades at. */
   readonly head: number;
-  /** The level the owned tiles' records hold, for the far map to draw. */
+  /** Last level published for far rendering */
   readonly drawn: number;
-  /** The water the owned tiles hold, in cells. */
   readonly water: number;
-  /**
-   * The owned tiles to draw again and the level for each, or undefined while every one stands
-   * where it is drawn: each at the level the head stood at as long ago as a front takes to reach
-   * it along the lake's water from the tiles the reservoir does not own, where the water moves,
-   * and never at an older one than it was drawn at before.
-   */
+  /** Pending changes to rendered levels, keyed by tile */
   readonly wanted: ReadonlyMap<number, number> | undefined;
-  /** The level to draw the tile `key` at now, as `wanted` gives it. */
   levelAt(key: number): number;
-  /** The sides of the tile `key` the lake's water crosses to tiles it owns and has drawn, a bit each as `joinsOf` gives them. */
+  /** The sides of the tile `key` the lake's water crosses to tiles it owns and has drawn, a bit each as `joinsOf` gives them */
   sides(key: number): number;
-  /** The tiles the reservoir owns, by key. */
   readonly owned: ReadonlySet<number>;
-  /** Water crossing the faces, joining, leaving and given back by the window, in cells, since the lake began. */
+  /** Water crossing the faces, joining, leaving and given back by the window, in cells, since the lake began */
   readonly ledger: { faces: number; joined: number; left: number; rejoined: number };
-  /** The lake's tiles, each with its columns' generated heights, x fastest, `OTHER` where another body's water stands. */
+  /** The lake's tiles, each with its columns' generated heights, x fastest, `OTHER` where another body's water stands */
   readonly members: ReadonlyMap<number, Iterable<number>>;
-  /** Whether the tile `key` belongs to the lake. */
   member(key: number): boolean;
-  /** The level the record of the tile `key` holds, as the reservoir last drew it or took it back, if it ever owned the tile. */
+  /** The level the record of the tile `key` holds, as the reservoir last drew it or took it back, if it ever owned the tile */
   levelOf(key: number): number | undefined;
-  /** Whether the reservoir owns the tile `key`, or is taking it in. */
+  /** Whether the reservoir owns the tile `key`, or is taking it in */
   owns(key: number): boolean;
-  /** Takes the tile `key`, whose record will be kept at `drawn` with its water banked, as the reservoir's from now. */
+  /** Takes the tile `key`, whose record will be kept at `drawn` with its water banked, as the reservoir's from now */
   joining(key: number): void;
-  /** Gives back a tile whose record was not kept after all. */
   cancel(key: number): void;
-  /** The tile `key`'s record was dispatched, at `level`, its water banked from this frame. */
+  /** The tile `key`'s record was dispatched, at `level`, its water banked from this frame */
   dispatched(key: number, level: number): void;
-  /** Takes in a tile with no slot whose water stands at its record's level, as the window gives it back. */
+  /** Takes in a tile with no slot whose water stands at its record's level, as the window gives it back */
   rejoin(key: number): void;
-  /** The tile `key` took its record's water into a slot, or into the window, and leaves the reservoir; one still joining keeps its slot's water. */
+  /** The tile `key` took its record's water into a slot, or into the window, and leaves the reservoir; one still joining keeps its slot's water */
   leave(key: number): void;
-  /** The tiles `drawn`, by key, were drawn at the level each gives. */
   redrawn(drawn: ReadonlyMap<number, number>): void;
-  /**
-   * Reads a packet the fluid copied out in frame `frame`: the water banked across the faces and
-   * by joining tiles, as the GPU counted it since the lake began.
-   */
+  /** Read cumulative GPU transfers through the supplied frame. Its timestamp determines which pending joins to count */
   banked(faces: number, joins: number, frame: number): void;
-  /** The last frame the fluid recorded, which it counts: the terrain records a frame before the fluid does. */
+  /** The last frame the fluid recorded, which it counts: the terrain records a frame before the fluid does */
   frame: number;
-  /** The fluid's time in seconds, which the fronts are timed by. */
   seconds: number;
 }
 
-const SIDES = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+const SIDES = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+] as const;
 
 /**
  * Each of the lake's tiles' sides its water crosses, a bit each in `SIDES`' order: where a column
  * on each side of the shared edge lies under the generator's still surface.
  */
-export function joinsOf(members: ReadonlyMap<number, ArrayLike<number>>): Map<number, number> {
-  const wet = (heights: ArrayLike<number>, x: number, z: number) => heights[z * 16 + x]! < GENERATED;
+function joinsOf(members: ReadonlyMap<number, ArrayLike<number>>): Map<number, number> {
+  const wet = (heights: ArrayLike<number>, x: number, z: number) => heights[z * SIDE + x]! < GENERATED;
   const joins = new Map<number, number>();
   for (const [key, here] of members) {
     const [bx, bz] = placeOf(key);
@@ -128,8 +111,9 @@ export function joinsOf(members: ReadonlyMap<number, ArrayLike<number>>): Map<nu
     for (const [side, [dx, dz]] of SIDES.entries()) {
       const there = members.get(tileKey(bx + dx, bz + dz));
       if (!there) continue;
-      for (let k = 0; k < 16; k++) {
-        const [hx, hz, tx, tz] = dx === 1 ? [15, k, 0, k] : dx === -1 ? [0, k, 15, k] : dz === 1 ? [k, 15, k, 0] : [k, 0, k, 15];
+      const last = SIDE - 1;
+      for (let k = 0; k < SIDE; k++) {
+        const [hx, hz, tx, tz] = dx === 1 ? [last, k, 0, k] : dx === -1 ? [0, k, last, k] : dz === 1 ? [k, last, k, 0] : [k, 0, k, last];
         if (!wet(here, hx, hz) || !wet(there, tx, tz)) continue;
         bits |= 1 << side;
         break;
@@ -144,12 +128,12 @@ export function joinsOf(members: ReadonlyMap<number, ArrayLike<number>>): Map<nu
  * The distance in columns to each of the lake's tiles along its water from the edges of the tiles
  * `sources`, as `joinsOf` joins them: 0 for a source and the tiles beside it, then a tile's side a step.
  */
-export function pathsFrom(joins: ReadonlyMap<number, number>, sources: Iterable<number>): Map<number, number> {
+function pathsFrom(joins: ReadonlyMap<number, number>, sources: Iterable<number>): Map<number, number> {
   const distances = new Map<number, number>();
   let queue: number[] = [];
   for (const key of sources) {
     if (!joins.has(key) || distances.has(key)) continue;
-    distances.set(key, -16);
+    distances.set(key, -SIDE);
     queue.push(key);
   }
   while (queue.length) {
@@ -157,7 +141,7 @@ export function pathsFrom(joins: ReadonlyMap<number, number>, sources: Iterable<
     for (const key of queue) {
       const [bx, bz] = placeOf(key);
       const bits = joins.get(key)!;
-      const far = distances.get(key)! + 16;
+      const far = distances.get(key)! + SIDE;
       for (const [side, [dx, dz]] of SIDES.entries()) {
         const near = tileKey(bx + dx, bz + dz);
         if ((bits & (1 << side)) === 0 || distances.has(near)) continue;
@@ -172,54 +156,61 @@ export function pathsFrom(joins: ReadonlyMap<number, number>, sources: Iterable<
 }
 
 /**
- * Begins a lake in frame `frame` over the tiles `members`, each by key with its columns' generated
+ * Begins a lake in frame `began` over the tiles `members`, each by key with its columns' generated
  * heights, x fastest, owning those `free` says hold no water of their own, each at the level
  * `levels` gives its record or else the generator's still level. The GPU's bank starts from 0 in
  * that frame.
  */
-export function create(members: ReadonlyMap<number, Iterable<number>>, free: (key: number) => boolean, frame: number, levels: (key: number) => number | undefined = () => undefined): Lake {
+export function create(
+  members: ReadonlyMap<number, Iterable<number>>,
+  free: (key: number) => boolean,
+  began: number,
+  levels: (key: number) => number | undefined = () => undefined,
+): Lake {
   const counts = new Float64Array(OTHER + 1);
   const owned = new Set<number>();
-  /** Each owned or left tile's record level, as the GPU last wrote it or the generator left it. */
   const recordAt = new Map<number, number>();
-  /** Tiles taken in whose water the bank holds from the frame given, not yet counted in `counts`. */
+  /** Join volume is pending until a packet covers its dispatch frame */
   const pending = new Map<number, number>();
-  /** Tiles taken in whose records are not yet dispatched. */
+  /** Tiles taken in whose records are not yet dispatched */
   const waiting = new Set<number>();
   const ledger = { faces: 0, joined: 0, left: 0, rejoined: 0 };
   let water = 0;
   const last = { faces: 0, joins: 0 };
+
   let head = GENERATED;
   let drawn = GENERATED;
   let stillHead = GENERATED;
   let changed = true;
   let still = 0;
-  /** The head at each packet, seconds then level, back to the oldest time a tile is drawn at. */
+  /** Head samples alternate between simulation time and level */
   const history: number[] = [];
-  /** Each tile's front's delay in seconds, measured again once the owned tiles changed, at most every `REPATH`. */
+
+  const heights = new Map<number, Int16Array>();
+  for (const [key, of] of members) heights.set(key, Int16Array.from(of));
+  /** Each tile's front's delay in seconds, measured again once the owned tiles changed, at most every `REPATH` */
   let joins: Map<number, number> | undefined;
   let delays = new Map<number, number>();
   let pathed = -Infinity;
   let repath = true;
-  /** The time whose head each owned tile is drawn at, which only moves on. */
+  /** The time whose head each owned tile is drawn at, which only moves on */
   const shown = new Map<number, number>();
-  /** When the head last moved, and the tiles to draw again with their levels. */
   let moved = 0;
   let wanted: Map<number, number> | undefined;
-  /** Tiles whose records were dispatched, or that left, since the last plan, whose neighbours' columns blend them or no more. */
+  /** Tiles whose records were dispatched, or that left, since the last plan, whose neighbours' columns blend them or no more */
   const joined = new Set<number>();
-  const heights = new Map<number, Int16Array>();
-  for (const [key, of] of members) heights.set(key, Int16Array.from(of));
 
   const add = (key: number, sign: number) => {
     for (const h of members.get(key)!) counts[h]! += sign;
   };
+
   const waterOf = (key: number, level: number) => {
     let sum = 0;
     for (const h of members.get(key)!) sum += Math.max(Math.fround(Math.fround(level) - h), 0);
     return sum;
   };
-  /** The level at which the owned tiles' columns hold `water`. */
+
+  /** The level at which the owned tiles' columns hold `water` */
   const solve = () => {
     let below = 0;
     let held = 0;
@@ -245,11 +236,10 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
   stillHead = head;
 
   const quantized = (level: number) => Math.round(level * STEPS) / STEPS;
-  /** The head as it stood at the time `at`. */
+
   const headAt = (at: number) => {
     if (history.length < 4 || at >= history[history.length - 2]!) return head;
     if (at <= history[0]!) return history[1]!;
-    // The last sample at or before `at`, by halves
     let [lo, hi] = [0, history.length / 2 - 1];
     while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
@@ -259,17 +249,21 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
     const [t0, t1] = [history[lo * 2]!, history[hi * 2]!];
     return history[lo * 2 + 1]! + ((history[hi * 2 + 1]! - history[lo * 2 + 1]!) * (at - t0)) / Math.max(t1 - t0, 1e-6);
   };
-  /** The time whose head the tile `key` is drawn at by `now`: as long ago as its front takes, and never older than before. */
+
+  /** The time whose head the tile `key` is drawn at by `now`: as long ago as its front takes, and never older than before */
   const shownAt = (key: number, now: number) => Math.max(shown.get(key) ?? -Infinity, now - (delays.get(key) ?? 0));
   const levelAt = (key: number) => quantized(headAt(shownAt(key, history[history.length - 2] ?? 0)));
+
   /** Finds the owned tiles to draw again: those a front moved a step from their records, those whose front has come to rest, and every one after a change of tiles. */
   const plan = (now: number) => {
     if (repath && now - pathed >= REPATH) {
       joins ??= joinsOf(heights);
       delays = new Map();
-      for (const [key, columns] of pathsFrom(joins, [...members.keys()].filter((key) => !owned.has(key)))) delays.set(key, columns / FRONT);
+      const sources = [...members.keys()].filter((key) => !owned.has(key));
+      for (const [key, columns] of pathsFrom(joins, sources)) delays.set(key, columns / FRONT);
       [pathed, repath] = [now, false];
     }
+
     const due = new Map<number, number>();
     let oldest = now;
     for (const key of owned) {
@@ -282,9 +276,9 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       const rested = still >= STILLS && at > moved;
       if (changed || Math.abs(level - record) >= RELAY || (rested && Math.abs(level - record) >= REST_RELAY)) due.set(key, level);
     }
-    // Only as far back as the oldest time a tile is drawn at
     while (history.length > 4 && history[2]! < oldest - 1) history.splice(0, 2);
-    // A tile's columns blend its neighbours' levels, so the neighbours of those drawn again, and of those that joined, are drawn again at their records
+
+    // Redraw adjacent tiles too because their columns interpolate neighbouring levels
     for (const key of [...due.keys(), ...joined]) {
       const [bx, bz] = placeOf(key);
       for (let n = 0; n < 9; n++) {
@@ -310,6 +304,7 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       if ((changed || joined.size > 0) && !wanted) plan(this.seconds);
       return wanted;
     },
+
     levelAt,
     sides(key) {
       // Only toward tiles it owns and has drawn: a woken or waiting tile's record holds a level its water left
@@ -321,14 +316,17 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       }
       return bits;
     },
+
     owned,
     ledger,
-    frame,
+    frame: began,
     seconds: 0,
     members,
+
     member: (key) => members.has(key),
     levelOf: (key) => recordAt.get(key),
     owns: (key) => owned.has(key),
+
     joining(key) {
       owned.add(key);
       waiting.add(key);
@@ -362,7 +360,6 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
     leave(key) {
       if (!owned.delete(key)) return;
       shown.delete(key);
-      // Its neighbours blend it no more
       joined.add(key);
       repath = true;
       // Its record not yet dispatched, its water stays in its slot
@@ -374,6 +371,7 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       if (!pending.delete(key)) add(key, -1);
       solve();
     },
+
     redrawn(levels) {
       drawn = quantized(head);
       changed = false;
@@ -381,19 +379,21 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
       wanted = undefined;
     },
     banked(faces, joins, at) {
-      // A packet copied before the lake began counts nothing
-      if (at < frame) return;
+      // Packets from before the lake began cover none of its transfers
+      if (at < began) return;
       const crossed = ((faces - last.faces) | 0) / BANKED.faces;
       const joined = ((joins - last.joins) | 0) / BANKED.joins;
       [last.faces, last.joins] = [faces, joins];
       water += crossed + joined;
       ledger.faces += crossed;
       ledger.joined += joined;
+
       for (const [key, since] of pending) {
         if (since > at) continue;
         pending.delete(key);
         add(key, 1);
       }
+
       solve();
       if (Math.abs(head - stillHead) < STILL) still++;
       else {
@@ -408,17 +408,17 @@ export function create(members: ReadonlyMap<number, Iterable<number>>, free: (ke
 }
 
 /**
- * Finds the lake of water at the sea's surface nearest the column `x, z`, within a block's width,
- * reading the generator's blocks of columns with `survey` as the lake reaches them, a frame's at a
- * time: its tiles, each with its columns' generated heights, x fastest, as `create` takes them, or
- * undefined where no such water lies near. A column of water at the sea's surface the lake does not
- * reach, another body's in one of its tiles, is `OTHER`. Water that joins more than `MOST` tiles is
- * the sea's, and gives the tiles it reached by then as `sea`.
+ * Flood-fill sea-level water from the nearest wet column, surveying new blocks a frame at a time.
+ * OTHER marks disconnected water in a member tile. More than MOST connected tiles classifies the body as sea
  */
-export async function find(survey: Survey, x: number, z: number): Promise<{ members: Map<number, Int16Array> } | { sea: Set<number> } | undefined> {
+export async function find(
+  survey: Survey,
+  x: number,
+  z: number,
+): Promise<{ members: Map<number, Int16Array> } | { sea: Set<number> } | undefined> {
   const blocks = new Map<number, Uint32Array>();
   const filled = new Map<number, Uint8Array>();
-  /** Columns the lake reaches in blocks not yet read, two numbers each. */
+  /** Columns the lake reaches in blocks not yet read, two numbers each */
   const waiting = new Map<number, number[]>();
   const read = async (keys: number[]) => {
     const got = await survey(keys.map((key) => placeOf(key).map((along) => along * SURVEYED) as [number, number]));
@@ -427,14 +427,16 @@ export async function find(survey: Survey, x: number, z: number): Promise<{ memb
       filled.set(key, new Uint8Array(AREA));
     });
   };
+
   const blockOf = (gx: number, gz: number) => tileKey(Math.floor(gx / SURVEYED), Math.floor(gz / SURVEYED));
-  const indexOf = (gx: number, gz: number) => (gz - Math.floor(gz / SURVEYED) * SURVEYED) * SURVEYED + gx - Math.floor(gx / SURVEYED) * SURVEYED;
+  const indexOf = (gx: number, gz: number) =>
+    (gz - Math.floor(gz / SURVEYED) * SURVEYED) * SURVEYED + gx - Math.floor(gx / SURVEYED) * SURVEYED;
   const seaAt = (gx: number, gz: number) => ((blocks.get(blockOf(gx, gz))?.[indexOf(gx, gz)] ?? 0) & SEA_STILL) !== 0;
+
   const [cx, cz] = [Math.floor(x / SURVEYED), Math.floor(z / SURVEYED)];
   const near: number[] = [];
   for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) near.push(tileKey(cx + dx, cz + dz));
   await read(near);
-  // The lake's column nearest the one asked about
   let seed: [number, number] | undefined;
   for (let r = 0; r < SURVEYED && !seed; r++) {
     for (let dz = -r; dz <= r && !seed; dz++) {
@@ -447,6 +449,7 @@ export async function find(survey: Survey, x: number, z: number): Promise<{ memb
     }
   }
   if (!seed) return undefined;
+
   const tiles = new Set<number>();
   const stack: number[] = [];
   const enter = (gx: number, gz: number) => {
@@ -485,14 +488,15 @@ export async function find(survey: Survey, x: number, z: number): Promise<{ memb
       for (let n = 0; n < list.length; n += 2) enter(list[n]!, list[n + 1]!);
     }
   }
+
   const members = new Map<number, Int16Array>();
   for (const key of tiles) {
     const [tx, tz] = placeOf(key);
-    const columns = blocks.get(blockOf(tx * 16, tz * 16))!;
-    const done = filled.get(blockOf(tx * 16, tz * 16))!;
-    const heights = new Int16Array(256);
-    for (let n = 0; n < 256; n++) {
-      const i = indexOf(tx * 16 + (n & 15), tz * 16 + (n >> 4));
+    const columns = blocks.get(blockOf(tx * SIDE, tz * SIDE))!;
+    const done = filled.get(blockOf(tx * SIDE, tz * SIDE))!;
+    const heights = new Int16Array(SIDE * SIDE);
+    for (let n = 0; n < SIDE * SIDE; n++) {
+      const i = indexOf(tx * SIDE + (n & (SIDE - 1)), tz * SIDE + (n >> SIDE_SHIFT));
       heights[n] = (columns[i]! & SEA_STILL) !== 0 && !done[i] ? OTHER : columns[i]! & (SEA_STILL - 1);
     }
     members.set(key, heights);

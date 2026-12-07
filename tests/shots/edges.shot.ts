@@ -98,16 +98,23 @@ async function one(name: keyof typeof LAKE) {
     stand(scene, eye, look);
     await shot.run(1);
   }
-  const way = Array.from({ length: Math.ceil((lake.across + 40) / 2) }, (_, k) => [hole[0]! + out[0]! * (12 - k * 2), hole[1]! + out[1]! * (12 - k * 2)]);
+  const way = Array.from({ length: Math.ceil((lake.across + 40) / 2) }, (_, k) => [
+    hole[0]! + out[0]! * (12 - k * 2),
+    hole[1]! + out[1]! * (12 - k * 2),
+  ]);
   const read = async (when: string) => {
     const maps = await scene.terrain.maps.read();
     const awake = new Set(scene.fluid.awakeSlots().map(([x, z]) => `${x},${z}`));
     note(`${name} ${when} surface from 12 past the hole across, every 2: ${way.map(([x, z]) => waterOf(scene, maps, x!, z!)).join(' ')}`);
-    note(`${name} ${when} tiles along the way: ${way.map(([x, z]) => holderOf(scene, awake, x!, z!)).join('')}; ${JSON.stringify(scene.fluid.pooled)}`);
+    note(
+      `${name} ${when} tiles along the way: ${way.map(([x, z]) => holderOf(scene, awake, x!, z!)).join('')}; ${JSON.stringify(scene.fluid.pooled)}`,
+    );
   };
   await read('before');
   const at = [Math.floor(hole[0]!) + 0.5, ground(hole[0]!, hole[1]!), Math.floor(hole[1]!) + 0.5];
-  note(`${name}: lake at ${centre.join(',')} surface ${lake.surface}, bank ${bank} along ${out.map((v) => v.toFixed(2)).join(',')}, hole at ${at.join(',')}, ${CHARGE}`);
+  note(
+    `${name}: lake at ${centre.join(',')} surface ${lake.surface}, bank ${bank} along ${out.map((v) => v.toFixed(2)).join(',')}, hole at ${at.join(',')}, ${CHARGE}`,
+  );
   if (CHARGE === 'big') scene.blocks.stamp(blastsOf.crater(at, 48, 1, blastsOf.HEAVY));
   else scene.blast(at, 8);
   // How far under and over the body's level the crater's water stands at worst, every half
@@ -163,7 +170,10 @@ async function one(name: keyof typeof LAKE) {
   if (process.env.AROUND) {
     const [ax, az] = process.env.AROUND.split(',').map(Number);
     const maps = await scene.terrain.maps.read();
-    for (let dz = -5; dz <= 5; dz++) note(`  ${Array.from({ length: 11 }, (_, k) => `${ground(ax! + k - 5, az! + dz)}/${waterOf(scene, maps, ax! + k - 5, az! + dz)}`.padEnd(11)).join(' ')}`);
+    for (let dz = -5; dz <= 5; dz++)
+      note(
+        `  ${Array.from({ length: 11 }, (_, k) => `${ground(ax! + k - 5, az! + dz)}/${waterOf(scene, maps, ax! + k - 5, az! + dz)}`.padEnd(11)).join(' ')}`,
+      );
   }
   note(`${name} ${CHARGE} crater under the body's level at worst, and over it, by second: ${fills.join(' ')}`);
   note(`${name} ${CHARGE} filled to within a cell at ${filled < 0 ? 'never' : `${filled} s`}`);

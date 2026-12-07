@@ -70,7 +70,13 @@ it('times brush feedback under load', async () => {
   const load = () => {
     if (LOAD !== 'busy') return;
     if (frames % 900 === 0) scene.setOffBig([x + 90.5, ground, z + 0.5]);
-    if (frames % 600 === 0) for (const [dx, dz] of [[-6, -10], [6, -10], [0, -16]]) scene.fluid.pour(x + dx, z + dz, { water: 6, reach: 3, seconds: 20 });
+    if (frames % 600 === 0)
+      for (const [dx, dz] of [
+        [-6, -10],
+        [6, -10],
+        [0, -16],
+      ])
+        scene.fluid.pour(x + dx, z + dz, { water: 6, reach: 3, seconds: 20 });
     if (frames % 40 === 20) {
       const turn = ++blasts * 2.4;
       const [bx, bz] = [x + Math.round(Math.cos(turn) * 40), z + Math.round(Math.sin(turn) * 40)];
@@ -109,7 +115,9 @@ it('times brush feedback under load', async () => {
   const ghosted = () => !brushes.laying && brushes.ghostFaces > 0;
   const rows: string[] = [];
   const row = (name: string, { frames: count, ms, blank }: Awaited<ReturnType<typeof until>>) =>
-    rows.push(`${name.padEnd(26)} ghost back ${ms.toFixed(0).padStart(5)} ms in ${String(count).padStart(3)} frames · blank ${blank.toFixed(0).padStart(5)} ms`);
+    rows.push(
+      `${name.padEnd(26)} ghost back ${ms.toFixed(0).padStart(5)} ms in ${String(count).padStart(3)} frames · blank ${blank.toFixed(0).padStart(5)} ms`,
+    );
 
   // The load warms up before anything is timed
   for (let n = 0; n < 120; n++) await frame();
@@ -159,7 +167,9 @@ it('times brush feedback under load', async () => {
     if (pressed < 3) brushes.lift();
     const landed = stamped[0]! - began;
     await frame();
-    rows.push(`tap ${tap}                      stamped ${landed.toFixed(0).padStart(5)} ms after the press, in frame ${pressed} · drawn ${(performance.now() - began).toFixed(0)} ms`);
+    rows.push(
+      `tap ${tap}                      stamped ${landed.toFixed(0).padStart(5)} ms after the press, in frame ${pressed} · drawn ${(performance.now() - began).toFixed(0)} ms`,
+    );
   }
 
   // A held sweep for two seconds by the wall clock: ticks due, asked for and stamped, and the
@@ -191,7 +201,9 @@ it('times brush feedback under load', async () => {
       `${waited} of ${heldFrames} frames asked none · worst gap ${Math.max(...gaps).toFixed(0)} ms · last stamp ${drained.ms.toFixed(0)} ms after the lift`,
   );
   const sorted = [...durations].sort((a, b) => a - b);
-  rows.unshift(`${process.env.LABEL ?? ''} · load ${LOAD}${LOAD === 'slow' ? ` ${PAD} ms` : ''} · frame median ${sorted[sorted.length >> 1]!.toFixed(1)} ms, p95 ${sorted[Math.floor(sorted.length * 0.95)]!.toFixed(1)} ms over ${frames}`);
+  rows.unshift(
+    `${process.env.LABEL ?? ''} · load ${LOAD}${LOAD === 'slow' ? ` ${PAD} ms` : ''} · frame median ${sorted[sorted.length >> 1]!.toFixed(1)} ms, p95 ${sorted[Math.floor(sorted.length * 0.95)]!.toFixed(1)} ms over ${frames}`,
+  );
   writeFileSync(process.env.LOAD_OUT ?? 'brushload.txt', `${rows.join('\n')}\n\n`, { flag: 'a' });
   shot.destroy();
 }, 900_000);

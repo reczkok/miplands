@@ -23,12 +23,16 @@ async function land() {
 }
 
 /** A land oak by the spawn, its bark's foot at `OAK`, and a grove's birch further off. */
-const [OAK, BIRCH] = [[3828, 41, -2764], [3849, 43, -2716]] as const;
+const [OAK, BIRCH] = [
+  [3828, 41, -2764],
+  [3849, 43, -2716],
+] as const;
 
 /** A land oak's wood and leaves from `rise` cells over its foot up. */
 function oakOf(blocks: { get(x: number, y: number, z: number): number }, [x, y, z]: Place, rise = -2) {
   let count = 0;
-  for (let dy = rise; dy < 24; dy++) for (let dz = -5; dz <= 5; dz++) for (let dx = -5; dx <= 5; dx++) if (woody(blocks.get(x + dx, y + dy, z + dz))) count++;
+  for (let dy = rise; dy < 24; dy++)
+    for (let dz = -5; dz <= 5; dz++) for (let dx = -5; dx <= 5; dx++) if (woody(blocks.get(x + dx, y + dy, z + dz))) count++;
   return count;
 }
 
@@ -37,25 +41,29 @@ function oakOf(blocks: { get(x: number, y: number, z: number): number }, [x, y, 
  * crumbling over half a second, not in one frame, and is felled for good: its square reads
  * felled and the rings' word for it is 0. An oak further off stays.
  */
-it.each(['dig', 'charge'] as const)('takes away a land oak whose foot a %s takes', async (how) => {
-  const { shot, scene, blocks, settle } = await land();
-  const [x, y, z] = OAK;
-  const [whole, kept] = [oakOf(blocks, OAK), oakOf(blocks, BIRCH)];
-  expect([blocks.get(x, y, z), whole > 200, kept > 50]).toEqual([Kind.oakBark, true, true]);
-  const command: Command = how === 'dig' ? { command: 'dig', cell: [x, y - 1, z] } : { command: 'set', cell: [x + 2, y, z] };
-  expect(scene.apply(command)).toBe(true);
-  // A charge's fuse burns a few seconds first
-  for (let n = 0; n < 900 && oakOf(blocks, OAK) >= whole - 2; n++) await shot.run(1);
-  expect(oakOf(blocks, OAK)).toBeGreaterThan(0);
-  await settle(30);
-  await settle(30);
-  await settle(30);
-  expect([oakOf(blocks, OAK), oakOf(blocks, BIRCH)]).toEqual([0, kept]);
-  const asked = scene.trees.ask([[Math.floor(x / 8), Math.floor(z / 8)]]);
-  await shot.run(6);
-  expect([scene.terrain.recipes.felled(x, z), (await asked)[0]!.word]).toEqual([true, 0]);
-  shot.destroy();
-}, 120_000);
+it.each(['dig', 'charge'] as const)(
+  'takes away a land oak whose foot a %s takes',
+  async (how) => {
+    const { shot, scene, blocks, settle } = await land();
+    const [x, y, z] = OAK;
+    const [whole, kept] = [oakOf(blocks, OAK), oakOf(blocks, BIRCH)];
+    expect([blocks.get(x, y, z), whole > 200, kept > 50]).toEqual([Kind.oakBark, true, true]);
+    const command: Command = how === 'dig' ? { command: 'dig', cell: [x, y - 1, z] } : { command: 'set', cell: [x + 2, y, z] };
+    expect(scene.apply(command)).toBe(true);
+    // A charge's fuse burns a few seconds first
+    for (let n = 0; n < 900 && oakOf(blocks, OAK) >= whole - 2; n++) await shot.run(1);
+    expect(oakOf(blocks, OAK)).toBeGreaterThan(0);
+    await settle(30);
+    await settle(30);
+    await settle(30);
+    expect([oakOf(blocks, OAK), oakOf(blocks, BIRCH)]).toEqual([0, kept]);
+    const asked = scene.trees.ask([[Math.floor(x / 8), Math.floor(z / 8)]]);
+    await shot.run(6);
+    expect([scene.terrain.recipes.felled(x, z), (await asked)[0]!.word]).toEqual([true, 0]);
+    shot.destroy();
+  },
+  120_000,
+);
 
 /** A cut through a land oak's trunk takes the trunk over the cut and the whole crown; the stump stays, felled or not. */
 it("takes a land oak's crown and the trunk over a cut through it", async () => {
@@ -118,7 +126,8 @@ it("keeps a land oak's crown when one of its leaves is dug", async () => {
   const [x, y, z] = OAK;
   const leaves = () => {
     let count = 0;
-    for (let dy = 5; dy < 24; dy++) for (let dz = -5; dz <= 5; dz++) for (let dx = -5; dx <= 5; dx++) if (blocks.get(x + dx, y + dy, z + dz) === Kind.leaf) count++;
+    for (let dy = 5; dy < 24; dy++)
+      for (let dz = -5; dz <= 5; dz++) for (let dx = -5; dx <= 5; dx++) if (blocks.get(x + dx, y + dy, z + dz) === Kind.leaf) count++;
     return count;
   };
   const crown = leaves();
@@ -155,7 +164,8 @@ it('stamps a land oak on the CPU as the GPU does', async () => {
       compute: tgpu.computeFn({ workgroupSize: [64], in: { id: d.builtin.globalInvocationId } })(({ id }) => {
         'use gpu';
         if (id.x >= across * up * along) return;
-        const cell = LOW.$ + d.vec3i(d.i32(id.x % across) * 4, d.i32(std.intdiv(id.x, across * along)), d.i32(std.intdiv(id.x, across) % along));
+        const cell =
+          LOW.$ + d.vec3i(d.i32(id.x % across) * 4, d.i32(std.intdiv(id.x, across * along)), d.i32(std.intdiv(id.x, across) % along));
         out.$[id.x] = kindsAt(cell);
       }),
     })
@@ -165,7 +175,11 @@ it('stamps a land oak on the CPU as the GPU does', async () => {
   let [cells, dents] = [0, 0];
   for (let n = 0; n < gpu.length; n++) {
     for (let k = 0; k < 4; k++) {
-      const cell = [low[0] + (n % across) * 4 + k, low[1] + Math.floor(n / (across * along)), low[2] + (Math.floor(n / across) % along)] as const;
+      const cell = [
+        low[0] + (n % across) * 4 + k,
+        low[1] + Math.floor(n / (across * along)),
+        low[2] + (Math.floor(n / across) % along),
+      ] as const;
       const [g, c] = [gpu[n]![k]!, tree.kindAt(...cell)];
       if (c !== 0) cells++;
       if (g === 0 && leafy(c)) dents++;

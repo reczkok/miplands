@@ -29,7 +29,8 @@ async function plain() {
 }
 
 /** A slab of stone four by four, a cell thick, whose least corner is at `x, y, z`. */
-const slab = (x: number, y: number, z: number): Cell[] => Array.from({ length: 16 }, (_, n) => [x + (n % 4), y, z + Math.floor(n / 4), Kind.stone]);
+const slab = (x: number, y: number, z: number): Cell[] =>
+  Array.from({ length: 16 }, (_, n) => [x + (n % 4), y, z + Math.floor(n / 4), Kind.stone]);
 
 it('drops an edit waiting for room once the player asks for another, which goes in as room frees', async () => {
   const { shot, blocks, full, x, y, z } = await plain();
@@ -48,7 +49,12 @@ it('drops an edit waiting for room once the player asks for another, which goes 
 
   full(false);
   await shot.run(12);
-  expect([blocks.get(x, y + 4, z), blocks.get(x + 8, y + 4, z), blocks.bricks.revision - revision, blocks.working]).toEqual([Kind.stone, Kind.air, 1, false]);
+  expect([blocks.get(x, y + 4, z), blocks.get(x + 8, y + 4, z), blocks.bricks.revision - revision, blocks.working]).toEqual([
+    Kind.stone,
+    Kind.air,
+    1,
+    false,
+  ]);
   expect(heard).toEqual(['waiting', 'superseded', 'waiting']);
 });
 
@@ -56,7 +62,14 @@ it('takes back with an undo a stroke whose ticks wait for room, before they go i
   const { shot, scene, blocks, full, x, y, z } = await plain();
   const { brushes } = scene;
   /** A ball of stone in the air over the plain, which leaves water a space under it. */
-  const ball = (at: number) => ({ brush: 'sphere', target: { x: at, y: y + 8, z, nx: 0, ny: 1, nz: 0 }, radius: 3, strength: 1, inverse: false, kind: Kind.stone });
+  const ball = (at: number) => ({
+    brush: 'sphere',
+    target: { x: at, y: y + 8, z, nx: 0, ny: 1, nz: 0 },
+    radius: 3,
+    strength: 1,
+    inverse: false,
+    kind: Kind.stone,
+  });
   const [east, west] = [x + 20, x - 20];
   const stone = (at: number) => [-1, 0, 1, 2].some((dy) => blocks.get(at, y + 8 + dy, z) === Kind.stone);
   brushes.apply(ball(east));
@@ -91,4 +104,3 @@ it('drops a refused edit whole', async () => {
   await shot.run(4);
   expect([blocks.bricks.revision, blocks.get(x, y, z), blocks.working]).toEqual([revision, Kind.air, false]);
 });
-

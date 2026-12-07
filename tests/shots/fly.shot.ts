@@ -106,9 +106,14 @@ it('measures pop along a flight', async () => {
           totals.shade += counts.shade;
           const score = counts.vanished + counts.appeared + counts.shade;
           perFrame.push(`${n}:${counts.vanished}/${counts.appeared}/${counts.shade}@${now.eye[1].toFixed(2)}`);
-          const rings = [...counts.square.entries()].filter(([, c]) => c > 200).sort((a, b) => a[0] - b[0]).map(([k, c]) => `${k}:${c}`).join(' ');
+          const rings = [...counts.square.entries()]
+            .filter(([, c]) => c > 200)
+            .sort((a, b) => a[0] - b[0])
+            .map(([k, c]) => `${k}:${c}`)
+            .join(' ');
           if (rings) appendFileSync(ringsFile, `${route.name} ${n} ${rings}\n`);
-          if (n > 12 || kept.includes(n)) worst.push({ n, score: kept.includes(n) ? Infinity : score, marks, pixels: now.pixels, before: last.pixels });
+          if (n > 12 || kept.includes(n))
+            worst.push({ n, score: kept.includes(n) ? Infinity : score, marks, pixels: now.pixels, before: last.pixels });
           worst.sort((a, b) => b.score - a.score);
           worst.length = Math.min(worst.length, keep);
         }

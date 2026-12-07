@@ -45,7 +45,10 @@ it('lays every column of still water at rest beside its neighbours', async () =>
     }),
   });
   let [still, unrested] = [0, 0];
-  for (const [x0, z0, side] of [[-5120, -7168, 4096], [2816, -3584, 2048]] as const) {
+  for (const [x0, z0, side] of [
+    [-5120, -7168, 4096],
+    [2816, -3584, 2048],
+  ] as const) {
     for (let z = z0; z < z0 + side; z += BLOCK) {
       for (let x = x0; x < x0 + side; x += BLOCK) {
         corner.write(d.vec2i(x, z));

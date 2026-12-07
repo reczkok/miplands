@@ -37,7 +37,7 @@ type LeaseEvent =
 
 const awake = (lease: Lease | undefined): lease is AwakeLease => lease?.state === 'requested' || lease?.state === 'active';
 
-/** Each tile's slot among the `POOLS`, and its awake index while it steps, as a state machine over `LeaseEvent`s. */
+/** Each tile's slot among the `POOLS`, and its awake index while it steps, as a state machine over `LeaseEvent`s */
 function leasesOver(retire: (slot: number, key: number) => void, changed: () => void) {
   const rows = new Map<number, Lease>();
   const indices = Array.from({ length: AWAKE }, (): AwakeLease | undefined => undefined);
@@ -62,8 +62,16 @@ function leasesOver(retire: (slot: number, key: number) => void, changed: () => 
         if (!row || awake(row)) return row;
         const bedKey = ++generation;
         row = {
-          ...row, state: 'requested', generation, index: event.index, bedKey,
-          attempt: 0, encoded: false, handed: false, quiet: 0, sinceLaid: 0,
+          ...row,
+          state: 'requested',
+          generation,
+          index: event.index,
+          bedKey,
+          attempt: 0,
+          encoded: false,
+          handed: false,
+          quiet: 0,
+          sinceLaid: 0,
         };
         indices[event.index] = row;
         stepping++;
@@ -94,8 +102,12 @@ function leasesOver(retire: (slot: number, key: number) => void, changed: () => 
           stepping--;
         }
         row = {
-          key, slot: row.slot, filled: row.filled, generation: ++generation,
-          state: event.kind === 'window' ? 'window' : 'sleeping', calm: 0,
+          key,
+          slot: row.slot,
+          filled: row.filled,
+          generation: ++generation,
+          state: event.kind === 'window' ? 'window' : 'sleeping',
+          calm: 0,
         };
         break;
       }
@@ -129,9 +141,15 @@ function leasesOver(retire: (slot: number, key: number) => void, changed: () => 
     byIndex: (index: number) => indices[index],
     freeIndex: () => indices.indexOf(undefined),
     packetGenerations: () => Uint32Array.from(indices, (row) => row?.generation ?? 0),
-    get size() { return rows.size; },
-    get awake() { return stepping; },
-    get free() { return free(); },
+    get size() {
+      return rows.size;
+    },
+    get awake() {
+      return stepping;
+    },
+    get free() {
+      return free();
+    },
     reserveSlots(keys: Iterable<number>) {
       const missing = [...keys].filter((key) => !rows.has(key));
       if (missing.length > Math.max(0, free() - WINDOW_TILES)) return undefined;
@@ -141,7 +159,9 @@ function leasesOver(retire: (slot: number, key: number) => void, changed: () => 
           heldSlots -= missing.length;
           for (const key of missing) transition(key, { kind: 'claim', window: window.has(key) });
         },
-        cancel() { heldSlots -= missing.length; },
+        cancel() {
+          heldSlots -= missing.length;
+        },
       };
     },
     recycle: (slot: number) => freeSlots.push(slot),
@@ -150,18 +170,22 @@ function leasesOver(retire: (slot: number, key: number) => void, changed: () => 
 }
 export type Leases = ReturnType<typeof leasesOver>;
 
-/**
- * The leases, with their directory on the GPU: a copy sorted by tile that `uploadLeases` writes
- * when a lease came or went or changed its awake index, and `leaseAt`, a tile's slot and awake
- * index from it, -1 each where it holds none.
- */
-export function createLeases(root: TgpuRoot, raw: GPUBuffer, pool: TgpuMutable<typeof PoolData>, retire: (slot: number, key: number) => void) {
+/** Upload the tile directory in coordinate order so shaders can binary-search it */
+export function createLeases(
+  root: TgpuRoot,
+  raw: GPUBuffer,
+  pool: TgpuMutable<typeof PoolData>,
+  retire: (slot: number, key: number) => void,
+) {
   let directoryChanged = false;
-  const leases = leasesOver(retire, () => { directoryChanged = true; });
+  const leases = leasesOver(retire, () => {
+    directoryChanged = true;
+  });
   const directoryOffset = d.memoryLayoutOf(PoolData, (data) => data.directory).offset;
   const directoryHeader = d.memoryLayoutOf(LeaseDirectory, (data) => data.tiles).offset / 4;
   const directoryWords = new Int32Array(d.sizeOf(LeaseDirectory) / 4);
   const place: [number, number] = [0, 0];
+
   function uploadLeases() {
     if (!directoryChanged) return;
     directoryChanged = false;
@@ -178,6 +202,7 @@ export function createLeases(root: TgpuRoot, raw: GPUBuffer, pool: TgpuMutable<t
     }
     root.device.queue.writeBuffer(raw, directoryOffset, directoryWords, 0, at);
   }
+
   const leaseAt = (tile: d.v2i) => {
     'use gpu';
     let first = d.u32(0);

@@ -24,7 +24,8 @@ it('times brush frames', async () => {
   await shot.run(60);
   // The rc tree sizes by the wheel's travel, this one by steps
   const sized = brushes as unknown as { setRadius?: (radius: number) => void; turn: (delta: number, which: 'radius') => void };
-  const size = (radius: number) => (sized.setRadius ? sized.setRadius(radius) : (sized.turn(-1e5, 'radius'), sized.turn(Math.log(48 / radius) / 0.002, 'radius')));
+  const size = (radius: number) =>
+    sized.setRadius ? sized.setRadius(radius) : (sized.turn(-1e5, 'radius'), sized.turn(Math.log(48 / radius) / 0.002, 'radius'));
   const rows: string[] = [];
   const phase = async (name: string, frames: number, each: (n: number) => void) => {
     const [cpu, gpu]: number[][] = [[], []];
@@ -35,12 +36,17 @@ it('times brush frames', async () => {
       gpu.push(waited);
     }
     const at = (values: number[], share: number) => [...values].sort((a, b) => a - b)[Math.floor(values.length * share)]!.toFixed(2);
-    rows.push(`${name.padEnd(22)} main ${at(cpu, 0.5)} ms median, ${at(cpu, 0.95)} p95 · GPU wait ${at(gpu, 0.5)} median, ${at(gpu, 0.95)} p95`);
+    rows.push(
+      `${name.padEnd(22)} main ${at(cpu, 0.5)} ms median, ${at(cpu, 0.95)} p95 · GPU wait ${at(gpu, 0.5)} median, ${at(gpu, 0.95)} p95`,
+    );
   };
   const drift = (n: number) => player.face(Math.sin(n / 40) * 0.25, pitch);
   await phase('off, still', 90, () => {});
   brushes.toggle();
-  for (const [brush, radius] of [['sphere', 16], ['raise', 16]] as const) {
+  for (const [brush, radius] of [
+    ['sphere', 16],
+    ['raise', 16],
+  ] as const) {
     brushes.choose(brush);
     size(radius);
     player.face(0, pitch);

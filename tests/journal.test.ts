@@ -30,7 +30,7 @@ function contents(store: Pick<ReturnType<typeof bricksOf.create>, 'tiles' | 'rul
 
 it('replays its journal onto an empty store as the same bricks, and hands two readers every revision once, whole', () => {
   let seed = 7;
-  const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+  const random = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
   const blocks = blocksOf.create();
   blocks.adopt(new Uint8Array(VOLUME * VOLUME * STOREYS).fill(Kind.soil, 0, VOLUME * VOLUME * 40), 0, 0, 0);
   const [first, second] = [blocks.bricks.reader(), blocks.bricks.reader()];
@@ -42,11 +42,18 @@ it('replays its journal onto an empty store as the same bricks, and hands two re
     const [x, y, z] = [Math.floor(random() * 120), 20 + Math.floor(random() * 30), Math.floor(random() * 120)];
     const pick = random();
     if (pick < 0.4) blocks.place([[x, y, z, [Kind.air, Kind.stone, Kind.lamp, Kind.wood][Math.floor(random() * 4)]!]]);
-    else if (pick < 0.6) blocks.stamp(blastsOf.crater([x + 0.5, y, z + 0.5], 2 + random() * 6, n, random() < 0.5 ? blastsOf.HEAVY : undefined));
+    else if (pick < 0.6)
+      blocks.stamp(blastsOf.crater([x + 0.5, y, z + 0.5], 2 + random() * 6, n, random() < 0.5 ? blastsOf.HEAVY : undefined));
     else if (pick < 0.8) blocks.stamp([mound([x + 0.5, y, z + 0.5], 2 + random() * 4, Kind.sand)]);
     else if (pick < 0.9) {
       const [bx, by, bz] = [Math.floor(x / SIDE), Math.floor(y / SIDE), Math.floor(z / SIDE)];
-      kept.push([bx, by, bz, every, every.map((cell) => blocks.bricks.ruleAt(bx * SIDE + (cell % SIDE), by * SIDE + (cell >> 8), bz * SIDE + ((cell >> 4) % SIDE)))]);
+      kept.push([
+        bx,
+        by,
+        bz,
+        every,
+        every.map((cell) => blocks.bricks.ruleAt(bx * SIDE + (cell % SIDE), by * SIDE + (cell >> 8), bz * SIDE + ((cell >> 4) % SIDE))),
+      ]);
     } else if (kept.length) {
       const back = kept[Math.floor(random() * kept.length)]!;
       blocks.rewrite(() => [back]);
@@ -82,7 +89,17 @@ it('publishes only the cells a change changes, with their rules before and after
   reader.take((revision) => void taken.push(...revision));
   const lamp = bricksOf.ruleOf(Kind.lamp, bricksOf.Mode.all);
   const air = bricksOf.ruleOf(Kind.air, bricksOf.Mode.all);
-  expect(taken.map(({ revision, cause, edit, laid, cells, before, after }) => [revision, cause, edit, laid, [...cells], [...before], [...after]])).toEqual([
+  expect(
+    taken.map(({ revision, cause, edit, laid, cells, before, after }) => [
+      revision,
+      cause,
+      edit,
+      laid,
+      [...cells],
+      [...before],
+      [...after],
+    ]),
+  ).toEqual([
     [1, 'place', 4, 'cell', [3 + SIDE * (5 + SIDE * 4)], [bricksOf.IDENTITY], [lamp]],
     [2, 'dig', 5, 'cell', [3 + SIDE * (5 + SIDE * 4)], [lamp], [air]],
   ]);

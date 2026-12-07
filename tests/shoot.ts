@@ -52,8 +52,7 @@ export function changeOf(before: Uint8Array, after: Uint8Array, marks?: Uint8Arr
 }
 
 /** A picture darkened, with the pixels `marks` has red in red, as `changeOf` marks them. */
-export const marked = (pixels: Uint8Array, marks: Uint8Array) =>
-  pixels.map((v, at) => (at % 4 === 3 ? 255 : Math.max(marks[at]!, v >> 2)));
+export const marked = (pixels: Uint8Array, marks: Uint8Array) => pixels.map((v, at) => (at % 4 === 3 ? 255 : Math.max(marks[at]!, v >> 2)));
 
 /**
  * The share of pixels, of those `mask` has set or of all, that flicker over three pictures:
@@ -61,7 +60,14 @@ export const marked = (pixels: Uint8Array, marks: Uint8Array) =>
  * each time, each marked in the green channel of `marks` if given. An edge that moves on changes a
  * pixel once; one that crawls changes it back.
  */
-export function flickerShare(first: Uint8Array, second: Uint8Array, third: Uint8Array, threshold = 6, mask?: Uint8Array, marks?: Uint8Array) {
+export function flickerShare(
+  first: Uint8Array,
+  second: Uint8Array,
+  third: Uint8Array,
+  threshold = 6,
+  mask?: Uint8Array,
+  marks?: Uint8Array,
+) {
   let [flickered, count] = [0, 0];
   for (let at = 0; at < first.length; at += 4) {
     if (mask && !mask[at / 4]) continue;
@@ -191,8 +197,13 @@ export function paceDawnPolls() {
   }
   function schedule(callback: (...args: unknown[]) => void, ...args: unknown[]) {
     // Dawn schedules an unnamed native callback and ignores the returned handle.
-    if (pending || args.length || typeof callback !== 'function' || callback.name ||
-        Function.prototype.toString.call(callback) !== 'function () { [native code] }') {
+    if (
+      pending ||
+      args.length ||
+      typeof callback !== 'function' ||
+      callback.name ||
+      Function.prototype.toString.call(callback) !== 'function () { [native code] }'
+    ) {
       return immediate(callback, ...args);
     }
     polls++;
@@ -229,14 +240,18 @@ function seedStage() {
   performance.now = () => (now += 0.05);
 }
 
-export async function stage(width: number, height: number, options?: Options & {
-  seeded?: boolean;
-  /** Runs frames at once, before what compiles behind them has. */
-  early?: boolean;
-  frameTiming?(began: number, recorded: number, completed: number): void;
-  /** The shot's name for its checkpoints under `FAST=1`, and its test's `import.meta.url`: see `checkpoint.ts`. */
-  checkpoint?: { name: string; source: string };
-}) {
+export async function stage(
+  width: number,
+  height: number,
+  options?: Options & {
+    seeded?: boolean;
+    /** Runs frames at once, before what compiles behind them has. */
+    early?: boolean;
+    frameTiming?(began: number, recorded: number, completed: number): void;
+    /** The shot's name for its checkpoints under `FAST=1`, and its test's `import.meta.url`: see `checkpoint.ts`. */
+    checkpoint?: { name: string; source: string };
+  },
+) {
   const { seeded = process.env.SEEDED === '1', frameTiming, early = false, checkpoint, ...sceneOptions } = options ?? {};
   if (seeded) seedStage();
   // DAWN_FLAGS, `;`-separated, reaches dawn.node, such as labels for a Metal capture; BUDGET, in

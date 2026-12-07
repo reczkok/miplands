@@ -91,7 +91,7 @@ export const standing = (kind: number) => {
 /** How far a crown of `kind` turns gold with its stand. */
 export const broadleafOf = (kind: number) => {
   'use gpu';
-  return std.select(d.f32(0), d.f32(1), kind === Kind.leaf || kind === Kind.birch);
+  return std.select(d.f32(0), 1, kind === Kind.leaf || kind === Kind.birch);
 };
 /** A tree part's colour before its stand's, as `treeColorOf` starts from it. */
 export const tonedTreeColorOf = (kind: number, square: d.v2f) => {
@@ -100,6 +100,6 @@ export const tonedTreeColorOf = (kind: number, square: d.v2f) => {
   randf.seed2(square + 0.5);
   const value = 1 + (randf.sample() - 0.5) * 0.24;
   const tone = perlin.sample((square * GROVE + SEED) / 160 + 7.7) * 0.12;
-  const color = LEAVES.$[std.select(leafPlaceOf(kind), d.u32(GROVE_LEAVES.length), kind === Kind.wood)];
+  const color = LEAVES.$[std.select(leafPlaceOf(kind), GROVE_LEAVES.length, kind === Kind.wood)];
   return color * value * d.vec3f(1 + tone, 1, 1 - tone);
 };

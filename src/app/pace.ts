@@ -1,21 +1,10 @@
-/**
- * A frame schedule capped at a rate: it lets through the display's refreshes on the rate's beat
- * and skips the rest, so the GPU idles between frames, and the loop's `dt` comes from the
- * refreshes it gets, as ever. 60 on a 120 Hz display runs every other refresh, 30 every fourth.
- */
-
 import * as web from '@typegpu/kit/web';
 
-/** A frame schedule, as `web.host` takes one. */
 type Schedule = ReturnType<typeof web.paced>;
 
-/** How early a refresh may come and still count as on the beat, in milliseconds, for a display's jitter. */
+// Allow for refresh timestamp jitter, in milliseconds
 const EARLY = 2;
 
-/**
- * A schedule for `web.host` that runs at most `rate()` frames a second, read anew each refresh,
- * and when given `queue` keeps at most `inFlight` frames unfinished on the GPU at once.
- */
 export function paced(rate: () => number, queue?: Pick<GPUQueue, 'onSubmittedWorkDone'>, inFlight = 2): Schedule {
   const inner = queue ? web.paced(queue, { inFlight }) : undefined;
   const pending = new Map<number, { inner?: number; skip?: number }>();
@@ -37,7 +26,7 @@ export function paced(rate: () => number, queue?: Pick<GPUQueue, 'onSubmittedWor
           return;
         }
         pending.delete(id);
-        // On the beat, or the first refresh after a stall, which starts the beat again
+        // Restart the cadence after a stall
         last = milliseconds - last < beat * 1.5 ? last + beat : milliseconds;
         callback(milliseconds);
       };

@@ -54,7 +54,7 @@ it('shoots the tall fall as its column comes back into the window', async () => 
     for (let away = AWAY; away > NEAR; away -= SPEED / 60) {
       standAt(away);
       await shot.run(1);
-      if (Math.round(away * 60 / SPEED) % 2 === 0) await shot.shoot(`entry/${LABEL}/${String(frame++).padStart(3, '0')}`);
+      if (Math.round((away * 60) / SPEED) % 2 === 0) await shot.shoot(`entry/${LABEL}/${String(frame++).padStart(3, '0')}`);
     }
     for (let n = 0; n < 60; n++) {
       standAt(NEAR);

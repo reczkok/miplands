@@ -29,12 +29,14 @@ async function world(tops = height, cells = generated()) {
   const bytes = new Uint8Array(VOLUME * VOLUME * STOREYS);
   const volume = root.createBuffer(d.arrayOf(d.u32, bytes.length / 4)).$usage('storage');
   const upload = () => {
-    for (let y = 0; y < STOREYS; y++) for (let z = 0; z < VOLUME; z++) for (let x = 0; x < VOLUME; x++) bytes[x + VOLUME * (z + VOLUME * y)] = blocks.get(x, y, z);
+    for (let y = 0; y < STOREYS; y++)
+      for (let z = 0; z < VOLUME; z++) for (let x = 0; x < VOLUME; x++) bytes[x + VOLUME * (z + VOLUME * y)] = blocks.get(x, y, z);
     root.device.queue.writeBuffer(root.unwrap(volume), 0, bytes);
   };
   upload();
   const mappedTops = new Int32Array(MAPPED.side ** 2);
-  for (let z = 0; z < MAPPED.side; z++) for (let x = 0; x < MAPPED.side; x++) mappedTops[x + MAPPED.side * z] = tops(x + MAPPED.from, z + MAPPED.from);
+  for (let z = 0; z < MAPPED.side; z++)
+    for (let x = 0; x < MAPPED.side; x++) mappedTops[x + MAPPED.side * z] = tops(x + MAPPED.from, z + MAPPED.from);
   const mapped = root.createBuffer(d.arrayOf(d.i32, mappedTops.length)).$usage('storage');
   root.device.queue.writeBuffer(root.unwrap(mapped), 0, mappedTops);
   const [voxels, heights] = [volume.as('readonly'), mapped.as('readonly')];
@@ -82,7 +84,8 @@ async function world(tops = height, cells = generated()) {
       floor = topOf(xz);
       if (floor === ghostOf.NONE || d.f32(floor) > y) return d.vec3f(0, 0, -1);
       return d.vec3f(d.f32(floor), water, 0);
-    },    tiles: 0,
+    },
+    tiles: 0,
     tileOf: () => {
       'use gpu';
       return d.vec3i();
@@ -109,7 +112,10 @@ async function facesOf({ root, ghost }: Awaited<ReturnType<typeof world>>, plan:
 /** How the faces drawn differ from those expected: missing and extra, a face drawn twice extra. */
 function compared(expected: readonly string[], drawn: readonly string[]) {
   const [want, got] = [new Set(expected), new Set(drawn)];
-  return { missing: expected.filter((face) => !got.has(face)).length, extra: drawn.filter((face) => !want.has(face)).length + drawn.length - got.size };
+  return {
+    missing: expected.filter((face) => !got.has(face)).length,
+    extra: drawn.filter((face) => !want.has(face)).length + drawn.length - got.size,
+  };
 }
 
 it('builds the ghost the CPU laid, face for face', async () => {
@@ -136,7 +142,9 @@ it('builds the ghost the CPU laid, face for face', async () => {
           const tick: Tick = { brush, target: at[name], radius, strength: 1, inverse, kind: Kind.stone, times: 1 };
           const expected = (brush === 'water' ? sheetFaces(tick, spaceOf(made.blocks)) : laidFaces(tick, land)).sort();
           const { missing, extra } = compared(expected, await facesOf(made, brushesOf.planOf([tick], land.player())));
-          rows.push(`${brush} ${name} r${radius} ${inverse ? 'inverse' : 'forward'}: ${expected.length} faces, ${missing} missing, ${extra} extra`);
+          rows.push(
+            `${brush} ${name} r${radius} ${inverse ? 'inverse' : 'forward'}: ${expected.length} faces, ${missing} missing, ${extra} extra`,
+          );
         }
       }
     }
@@ -144,7 +152,11 @@ it('builds the ghost the CPU laid, face for face', async () => {
   expect(rows).toEqual(rows.map((row) => row.replace(/\d+ missing, \d+ extra/, '0 missing, 0 extra')));
   // Every brush shows faces at every spot one way or the other
   const shown = new Set(rows.filter((row) => !/ 0 faces/.test(row)).map((row) => row.split(' r')[0]));
-  expect(Object.entries(spots).flatMap(([brush, names]) => names.map((name) => `${brush} ${name}`)).filter((spot) => !shown.has(spot))).toEqual([]);
+  expect(
+    Object.entries(spots)
+      .flatMap(([brush, names]) => names.map((name) => `${brush} ${name}`))
+      .filter((spot) => !shown.has(spot)),
+  ).toEqual([]);
   made.destroy();
 }, 300_000);
 
@@ -190,9 +202,19 @@ async function complete(made: Awaited<ReturnType<typeof world>>, tick: Tick) {
 it('shows every face of a carve through stone on every other storey', async () => {
   // Stone on every other storey through a cube about the carve
   const cells = generated();
-  for (let y = 12; y < 109; y++) for (let z = 16; z < 113; z++) for (let x = 16; x < 113; x++) cells[x + VOLUME * (z + VOLUME * y)] = y % 2 === 0 ? Kind.stone : Kind.air;
+  for (let y = 12; y < 109; y++)
+    for (let z = 16; z < 113; z++)
+      for (let x = 16; x < 113; x++) cells[x + VOLUME * (z + VOLUME * y)] = y % 2 === 0 ? Kind.stone : Kind.air;
   const made = await world(height, cells);
-  const tick: Tick = { brush: 'sphere', target: { x: 64, y: 59, z: 64, nx: 0, ny: 1, nz: 0 }, radius: 48, strength: 1, inverse: true, kind: Kind.stone, times: 1 };
+  const tick: Tick = {
+    brush: 'sphere',
+    target: { x: 64, y: 59, z: 64, nx: 0, ny: 1, nz: 0 },
+    radius: 48,
+    strength: 1,
+    inverse: true,
+    kind: Kind.stone,
+    times: 1,
+  };
   expect(await complete(made, tick)).toEqual({ faces: 477_398, missing: 0, extra: 0 });
   made.destroy();
 }, 300_000);
@@ -201,17 +223,34 @@ it('lists every face of carves whose records meet at the end of the list, run af
   // Stone on every other storey, carved by balls whose faces pass the list's room a little, so
   // many records take room as the list fills: none may land past its count or be lost
   const cells = generated();
-  for (let y = 12; y < 109; y++) for (let z = 16; z < 113; z++) for (let x = 16; x < 113; x++) cells[x + VOLUME * (z + VOLUME * y)] = y % 2 === 0 ? Kind.stone : Kind.air;
+  for (let y = 12; y < 109; y++)
+    for (let z = 16; z < 113; z++)
+      for (let x = 16; x < 113; x++) cells[x + VOLUME * (z + VOLUME * y)] = y % 2 === 0 ? Kind.stone : Kind.air;
   const made = await world(height, cells);
   const rows: string[] = [];
-  for (const [x, y, z, radius] of [[64, 59, 64, 34], [60, 61, 66, 36], [66, 58, 62, 38], [63, 60, 63, 40]] as const) {
-    const tick: Tick = { brush: 'sphere', target: { x, y, z, nx: 0, ny: 1, nz: 0 }, radius, strength: 1, inverse: true, kind: Kind.stone, times: 1 };
+  for (const [x, y, z, radius] of [
+    [64, 59, 64, 34],
+    [60, 61, 66, 36],
+    [66, 58, 62, 38],
+    [63, 60, 63, 40],
+  ] as const) {
+    const tick: Tick = {
+      brush: 'sphere',
+      target: { x, y, z, nx: 0, ny: 1, nz: 0 },
+      radius,
+      strength: 1,
+      inverse: true,
+      kind: Kind.stone,
+      times: 1,
+    };
     const expected = laidFaces(tick, made.land);
     const plan = brushesOf.planOf([tick], made.land.player());
     for (let run = 0; run < 4; run++) {
       const drawn = await facesOf(made, plan);
       const { faces, walked } = await made.ghost.drawn();
-      rows.push(`r${radius} at ${x},${y},${z} run ${run}: ${expected.length} faces, ${faces} listed, ${walked} records, ${JSON.stringify(compared(expected, drawn))}`);
+      rows.push(
+        `r${radius} at ${x},${y},${z} run ${run}: ${expected.length} faces, ${faces} listed, ${walked} records, ${JSON.stringify(compared(expected, drawn))}`,
+      );
     }
   }
   // Every carve has more faces than the list holds
@@ -221,7 +260,13 @@ it('lists every face of carves whose records meet at the end of the list, run af
 }, 300_000);
 
 /** The ghost a plan builds, drawn from `eye` towards `at` into a picture 256 pixels square: each pixel's coverage, its alpha. */
-async function pictureOf(root: Awaited<ReturnType<typeof world>>['root'], ghost: ReturnType<typeof ghostOf.create>, plan: ghostOf.Plan, eye: readonly number[], at: readonly number[]) {
+async function pictureOf(
+  root: Awaited<ReturnType<typeof world>>['root'],
+  ghost: ReturnType<typeof ghostOf.create>,
+  plan: ghostOf.Plan,
+  eye: readonly number[],
+  at: readonly number[],
+) {
   const side = 256;
   const surface = offscreenSurface(root, { width: side, height: side, format: 'rgba8unorm' });
   const camera = cameras.custom(root);

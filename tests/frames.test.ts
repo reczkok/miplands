@@ -4,6 +4,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import * as blocksOf from '../src/world/blocks.ts';
 import { Kind, STOREYS, VOLUME } from '../src/world/cells.ts';
 import * as editorOf from '../src/terrain/editor.ts';
+import { PHONE } from '../src/app/reach.ts';
 import { createScene, QUALITY, type Options } from '../src/app/scene.ts';
 import * as terrainOf from '../src/terrain/terrain.ts';
 import { settled } from '../src/app/rows.ts';
@@ -70,7 +71,8 @@ it('creates no GPU objects in a steady frame, nor in one that rebuilds the land'
   expect(log.blocking).toBe(8);
 });
 
-it('creates no GPU objects in steady frames, edits, moves, or hour skips with multi-bounce GI enabled', async () => {
+// Phones allocate no multi-bounce volume
+it.skipIf(PHONE)('creates no GPU objects in steady frames, edits, moves, or hour skips with multi-bounce GI enabled', async () => {
   const stage = await recordedScene({ gi: 'multi' });
   const { scene, log, run } = stage;
   await scene.rows.gi.settled;
@@ -219,7 +221,11 @@ it('records the brush ghost only while brush mode shows it', async () => {
     return Object.fromEntries([...kinds].map((kind) => [kind, Math.min(...tallies.map((tally) => tally[kind] ?? 0))]));
   };
   const more = (then: Record<string, number>, now: Record<string, number>) =>
-    Object.fromEntries(Object.keys({ ...then, ...now }).flatMap((kind) => ((now[kind] ?? 0) !== (then[kind] ?? 0) ? [[kind, (now[kind] ?? 0) - (then[kind] ?? 0)]] : [])));
+    Object.fromEntries(
+      Object.keys({ ...then, ...now }).flatMap((kind) =>
+        (now[kind] ?? 0) !== (then[kind] ?? 0) ? [[kind, (now[kind] ?? 0) - (then[kind] ?? 0)]] : [],
+      ),
+    );
   const down = () => player.face(0, -Math.PI / 2 + 0.01);
   down();
   run(4);
@@ -234,7 +240,15 @@ it('records the brush ghost only while brush mode shows it', async () => {
   const live = recorded();
   // Off and aimed at the sky, nothing of brush mode; at the land, the overlay pass with its ring, and the ghost's compute pass and draws
   expect(more(off, aimless)).toEqual({});
-  expect(more(aimless, live)).toEqual({ 'begin-compute': 1, dispatch: 3, 'end-compute': 1, 'begin-render': 1, 'draw-indirect': 2, draw: 1, 'end-render': 1 });
+  expect(more(aimless, live)).toEqual({
+    'begin-compute': 1,
+    dispatch: 3,
+    'end-compute': 1,
+    'begin-render': 1,
+    'draw-indirect': 2,
+    draw: 1,
+    'end-render': 1,
+  });
   // A tick still going in keeps the ghost as it was, drawn but not built again, and the stroke's next
   // ticks, a new stroke's too, wait on it; once in, they come folded into one
   brushes.press(false);
@@ -247,10 +261,12 @@ it('records the brush ghost only while brush mode shows it', async () => {
   brushes.press(false);
   expect([brushes.ticks(1, Kind.stone), more(live, recorded())]).toEqual([[], { 'begin-compute': -1, dispatch: -3, 'end-compute': -1 }]);
   blocks.work = work;
-  // The tick, held from its admission while the work stood still, asks it in a frame and goes in
-  // in the next, the water answering in between
-  run(1);
-  await Promise.resolve();
-  run(1);
+  // The tick, held from its admission while the work stood still, finishes once work resumes
+  // and the water answers, regardless of the per-frame wall-clock budget
+  for (let n = 0; n < 20 && blocks.working; n++) {
+    run(1);
+    await Promise.resolve();
+  }
+  expect(blocks.working).toBe(false);
   expect(brushes.ticks(0, Kind.stone).map((tick) => tick.times)).toEqual([20]);
 });

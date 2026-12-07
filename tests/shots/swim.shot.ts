@@ -28,7 +28,16 @@ it('films a swim out of the sea onto a bank', { timeout: 900_000 }, async () => 
   for (let r = 0; r <= 400 && !sea; r += 4) {
     for (let a = 0; a < 64 && !sea; a++) {
       const [x, z] = [Math.round(sx + Math.cos((a / 64) * Math.PI * 2) * r), Math.round(sz + Math.sin((a / 64) * Math.PI * 2) * r)];
-      if ([[0, 0], [10, 0], [-10, 0], [0, 10], [0, -10]].every(([dx, dz]) => deep(x + dx!, z + dz!))) sea = [x, z];
+      if (
+        [
+          [0, 0],
+          [10, 0],
+          [-10, 0],
+          [0, 10],
+          [0, -10],
+        ].every(([dx, dz]) => deep(x + dx!, z + dz!))
+      )
+        sea = [x, z];
     }
   }
   if (!sea) throw new Error('No sea near spawn');
@@ -53,7 +62,30 @@ it('films a swim out of the sea onto a bank', { timeout: 900_000 }, async () => 
   await shot.run(30, 1 / 30);
   player.position.splice(0, 3, startX, SEA - 2.5, startZ);
 
-  const recording = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${WIDTH}x${HEIGHT}`, '-r', '30', '-i', '-', '-c:v', 'libx264', '-crf', '18', '-preset', 'slow', '-pix_fmt', 'yuv420p', outputPath(`swim/out-${HIGH}-${TAG}.mp4`)]);
+  const recording = spawn('ffmpeg', [
+    '-y',
+    '-loglevel',
+    'error',
+    '-f',
+    'rawvideo',
+    '-pix_fmt',
+    'rgba',
+    '-s',
+    `${WIDTH}x${HEIGHT}`,
+    '-r',
+    '30',
+    '-i',
+    '-',
+    '-c:v',
+    'libx264',
+    '-crf',
+    '18',
+    '-preset',
+    'slow',
+    '-pix_fmt',
+    'yuv420p',
+    outputPath(`swim/out-${HIGH}-${TAG}.mp4`),
+  ]);
   const trace: string[] = [];
   let n = 0;
   const frames = async (count: number) => {
@@ -63,7 +95,9 @@ it('films a swim out of the sea onto a bank', { timeout: 900_000 }, async () => 
       recording.stdin!.write(pixels);
       if (n % 30 === 0) savePng(`swim/out-${HIGH}-${TAG}-${String(n).padStart(3, '0')}`, WIDTH, HEIGHT, pixels);
       const [px, py, pz] = player.position;
-      trace.push(`${(n / 30).toFixed(2)} feet ${py!.toFixed(3)} along ${((px! - x - 0.5) * out[0] + (pz! - z - 0.5) * out[1]).toFixed(2)} swimming ${player.swimming} grounded ${player.grounded}`);
+      trace.push(
+        `${(n / 30).toFixed(2)} feet ${py!.toFixed(3)} along ${((px! - x - 0.5) * out[0] + (pz! - z - 0.5) * out[1]).toFixed(2)} swimming ${player.swimming} grounded ${player.grounded}`,
+      );
     }
   };
   player.keys.add('Space');

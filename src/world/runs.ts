@@ -86,8 +86,22 @@ export interface Store extends Runs {
  * on the GPU; a block given back waits for `recycle`, so a kernel that takes never meets one it
  * gives in the same dispatch.
  */
-export function create(root: TgpuRoot, buffer: TgpuBuffer<d.AnyWgslData> & StorageFlag, runs: Words, at: number, count: number, shape?: Shape): Store;
-export function create(root: TgpuRoot, buffer: TgpuBuffer<d.AnyWgslData> & StorageFlag, runs: Words, at: number, count: number, options: Shape & Within): Runs;
+export function create(
+  root: TgpuRoot,
+  buffer: TgpuBuffer<d.AnyWgslData> & StorageFlag,
+  runs: Words,
+  at: number,
+  count: number,
+  shape?: Shape,
+): Store;
+export function create(
+  root: TgpuRoot,
+  buffer: TgpuBuffer<d.AnyWgslData> & StorageFlag,
+  runs: Words,
+  at: number,
+  count: number,
+  options: Shape & Within,
+): Runs;
 export function create(
   root: TgpuRoot,
   buffer: TgpuBuffer<d.AnyWgslData> & StorageFlag,
@@ -121,8 +135,7 @@ export function create(
     root.device.queue.writeBuffer(raw, heapAt, first);
     tally = counters;
   } else {
-    heap = root.createBuffer(heapOf(CLASSES)).$usage('storage');
-    heap.write({ tops: [...blocks], freed: 0, failed: 0 });
+    heap = root.createBuffer(heapOf(CLASSES), (made) => made.patch({ tops: blocks })).$usage('storage');
     tally = heap.as('mutable');
   }
   const STACK_AT = tgpu.const(d.arrayOf(d.u32, CLASSES), stackAt);

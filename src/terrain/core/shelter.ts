@@ -6,42 +6,53 @@ import { HANDLES, MARGIN, SPAN, type Where } from './layout.ts';
 import type { Maps } from './maps.ts';
 import type { TerrainVolume } from './volume.ts';
 
-/** The shelter field's texels: one to every second column, and to every fourth cell up. */
+/** One texel per two columns and per four cells up */
 const SHELTER = VOLUME / 2;
 const RISE = 4;
 const LAYERS = STOREYS / RISE;
 /**
- * Points this near the eye, by the largest of their three ways, read the field, easing to the
- * land's look over the last 8 cells: the volume's centre strays 12 cells from the eye, so the
- * field's texels there look 14 columns out without reaching its side, and read the same however
- * it moves.
+ * Chebyshev distance from the eye inside which points read the field, easing out over the last 8
+ * cells. The volume centre strays up to 12 cells from the eye and texels look 14 columns out, so
+ * reads stay inside the volume however it moves
  */
 const SHELTERED = VOLUME / 2 - 12 - 14;
-/** How much of the sky leaves overhead hide. */
+/** Sky share hidden by leaves overhead */
 const LEAVES = 0.5;
-/** A run list's header holds its count of runs in its low 16 bits. */
+/** Run count in the low 16 bits of a run list header */
 const RUN_COUNT = 0xffff;
 
-/** How far out, in columns, a point's air looks for what hides the sky, in eight directions. */
+/** Horizon probe distances in columns, sampled in eight directions */
 export const LOOKS = tgpu.const(d.arrayOf(d.f32, 4), [2, 4, 8, 14]);
+const DIAGONAL = Math.SQRT1_2;
+/** Eight ways round from +x, an eighth turn apart */
+const COMPASS = tgpu.const(d.arrayOf(d.vec2f, 8), [
+  d.vec2f(1, 0),
+  d.vec2f(DIAGONAL, DIAGONAL),
+  d.vec2f(0, 1),
+  d.vec2f(-DIAGONAL, DIAGONAL),
+  d.vec2f(-1, 0),
+  d.vec2f(-DIAGONAL, -DIAGONAL),
+  d.vec2f(0, -1),
+  d.vec2f(DIAGONAL, -DIAGONAL),
+]);
+/** Column neighbours: -x, +x, -z, +z */
+const SIDES = tgpu.const(d.arrayOf(d.vec2i, 4), [d.vec2i(-1, 0), d.vec2i(1, 0), d.vec2i(0, -1), d.vec2i(0, 1)]);
 /**
- * The sky one look `far` columns out hides from air at height `eye`, by the rock there: `cover`'s
- * highest top under the eye, its lowest bottom over it (1e4 for none) and its top. A top hides
- * the cosine-weighted sky under it, the square of its sine; a stretch over the eye, its band.
+ * Cosine-weighted sky hidden by one probe `far` columns out. `cover` is (highest top below the eye,
+ * lowest bottom above it or 1e4, roof). A wall hides sin² of its elevation, an overhang its band
  */
 export const hiddenBy = (cover: d.v3f, eye: number, far: number) => {
   'use gpu';
-  const over = std.max(d.vec3f(cover.x, cover.z, cover.y) - eye, d.vec3f());
+  const over = std.max(cover.xzy - eye, d.vec3f());
   const hidden = (over * over) / (over * over + far * far);
-  return std.max(hidden.x, std.select(d.f32(0), hidden.y - hidden.z, cover.y < 1e4));
+  return std.max(hidden.x, std.select(0, hidden.y - hidden.z, cover.y < 1e4));
 };
-/** The sky rock `rise` over the eye hides one way, reaching `reach` columns out that way. */
+/** Sky hidden in one direction by a ceiling `rise` above the eye extending `reach` columns */
 export const overhead = (reach: number, rise: number) => {
   'use gpu';
   return (reach * reach) / (reach * reach + rise * rise);
 };
 
-/** What the shelter field reads: the terrain's uniform, the maps' run lists and the volume's cells and roofs. */
 export interface ShelterInputs {
   readonly where: TgpuUniform<typeof Where>;
   readonly maps: Maps;
@@ -49,8 +60,8 @@ export interface ShelterInputs {
 }
 
 /**
- * 4-channel 3D shelter field over the volume (`rgba8unorm`):
- * `x` open sky visibility, `y` foliage canopy cover, `z` 1-bounce daylight GI, `w` rock enclosure.
+ * 3D `rgba8unorm` field over the volume: `x` sky visibility, `y` canopy cover, `z` single-bounce
+ * daylight, `w` rock enclosure
  */
 export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
   const { map } = maps;
@@ -70,9 +81,8 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
   };
 
   /**
-   * The rock a volume column holds against a point of air at height `eye`: the highest top of the
-   * stretches that start under the eye, the bottom of the lowest one over it, 1e4 for none, and
-   * its roof. A column without stretches is solid to its roof, its trees too.
+   * `(highest top below the eye, lowest bottom above it or 1e4, roof)` from the column's runs.
+   * Columns without runs are solid up to the roof, trees included
    */
   const coverAt = (at: d.v2i, eye: number) => {
     'use gpu';
@@ -92,9 +102,8 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
   };
 
   /**
-   * Fills the 4-channel shelter & indirect-bounce field from the volume's cells and column runs.
-   * Texels inside solid rock search only locally (±3 cells vertically or ±1 horizontally) so
-   * surfaces read their adjacent air without cave ceilings/walls ever leaking mountaintop sky.
+   * Solid texels search only locally (±3 cells vertically, ±1 horizontally) for adjacent air, so
+   * cave ceilings and walls never leak mountaintop sky
    */
   const shelter = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -106,7 +115,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
       let col = d.vec2i(id.xy * 2);
       let y = d.i32(id.z * RISE);
       let found = isAir(d.vec3i(col.x, y, col.y));
-      // Solid texels search locally; when rock sits overhead, check cave air below first so surface sky cannot leak through a roof
+      // With rock overhead, check below first so surface sky cannot leak through a roof
       if (!found && !isAir(d.vec3i(col.x, y + 1, col.y))) {
         for (let dy = d.i32(1); dy <= 3; dy++) {
           if (isAir(d.vec3i(col.x, y - dy, col.y))) {
@@ -126,28 +135,16 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
         }
       }
       if (!found) {
-        for (let dy = d.i32(1); dy <= 3; dy++) {
-          if (isAir(d.vec3i(col.x, y - dy, col.y))) {
-            y -= dy;
-            found = true;
-            break;
-          }
-        }
-      }
-      if (!found) {
-        // Prefer adjacent roofed air so 1-block walls do not pull outdoor sky indoors
+        // Prefer roofed neighbours so 1-block walls do not pull outdoor sky indoors
         const eye0 = d.f32(where.$.floor + y) + 0.5;
         let pick = d.vec2i(col);
         let pickedRoof = false;
-        for (let d4 = 0; d4 < 4; d4++) {
-          const dx = std.select(std.select(d.i32(0), d.i32(1), d4 === 1), d.i32(-1), d4 === 0);
-          const dz = std.select(std.select(d.i32(0), d.i32(1), d4 === 3), d.i32(-1), d4 === 2);
-          const nx = col.x + dx;
-          const nz = col.y + dz;
-          if (isAir(d.vec3i(nx, y, nz))) {
-            const roofed = d.f32(roof.$[nz * VOLUME + nx].x) > eye0;
+        for (let side = 0; side < 4; side++) {
+          const next = col + SIDES.$[side];
+          if (isAir(d.vec3i(next.x, y, next.y))) {
+            const roofed = d.f32(roof.$[next.y * VOLUME + next.x].x) > eye0;
             if (!found || (roofed && !pickedRoof)) {
-              pick = d.vec2i(nx, nz);
+              pick = d.vec2i(next);
               pickedRoof = roofed;
               found = true;
             }
@@ -169,7 +166,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
       let sealedWays = d.f32(0);
 
       if (hung) {
-        // Under solid rock or a built roof: find exact local ceiling height in voxels
+        // Under a roof: find the local ceiling height
         let ceilDy = d.f32(16);
         for (let dy = d.i32(1); dy <= 16; dy++) {
           if (y + dy >= STOREYS || !isAir(d.vec3i(col.x, y + dy, col.y))) {
@@ -177,10 +174,9 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
             break;
           }
         }
-        // Walk 8 horizontal voxel rays up to 16 cells; solid blocks stop immediately while openings admit sky and bounce
+        // March 8 horizontal rays up to 16 cells. Solid stops a ray, openings to sky admit light and bounce
         for (let way = 0; way < 8; way++) {
-          const angle = (d.f32(way) * Math.PI) / 4;
-          const toward = d.vec2f(std.cos(angle), std.sin(angle));
+          const toward = COMPASS.$[way];
           let exitFar = d.f32(0);
           let extRock = d.f32(0);
           let extLeaves = d.f32(0);
@@ -197,12 +193,12 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
             if (d.f32(colOver.x) <= eye + 1.5) {
               exitFar = far;
               const crown = std.max(d.f32(colOver.y) - eye, 0);
-              extLeaves = (crown * crown) / (crown * crown + far * far);
+              extLeaves = overhead(crown, far);
               const outFar = far + 4;
               const outAt = std.clamp(col + d.vec2i(std.round(toward * outFar)), d.vec2i(), d.vec2i(VOLUME - 1));
               extRock = hiddenBy(coverAt(outAt, eye), eye, outFar);
               const outCrown = std.max(d.f32(roof.$[outAt.y * VOLUME + outAt.x].y) - eye, 0);
-              extLeaves = std.max(extLeaves, (outCrown * outCrown) / (outCrown * outCrown + outFar * outFar));
+              extLeaves = std.max(extLeaves, overhead(outCrown, outFar));
               break;
             }
           }
@@ -218,10 +214,9 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
         open = std.pow(std.saturate(open / 3.0), 0.66);
         bounce = std.saturate(bounce / 2.6);
       } else {
-        // Open sky overhead: fast 4-step horizon & foliage canopy occlusion + sunlit cliff bounce GI
+        // Open sky: 4-probe horizon and canopy occlusion plus sunlit cliff bounce
         for (let way = 0; way < 8; way++) {
-          const angle = (d.f32(way) * Math.PI) / 4;
-          const toward = d.vec2f(std.cos(angle), std.sin(angle));
+          const toward = COMPASS.$[way];
           let rock = d.f32(0);
           let leaves = d.f32(0);
           let cliffBounce = d.f32(0);
@@ -232,7 +227,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
             const hid = hiddenBy(cover, eye, far);
             rock = std.max(rock, hid);
             const crown = std.max(d.f32(roof.$[at.y * VOLUME + at.x].y) - eye, 0);
-            leaves = std.max(leaves, (crown * crown) / (crown * crown + far * far));
+            leaves = std.max(leaves, overhead(crown, far));
             if (cover.y >= 1e4 && cover.x > eye + 2.0) {
               cliffBounce = std.max(cliffBounce, hid * (1 / (1 + far * 0.14)));
             }
@@ -250,32 +245,31 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
         }
       }
       const shaftEnclosed = std.smoothstep(0.8, 0.95, 1 - open) * (1 - canopy);
-      const enclosed = std.select(shaftEnclosed, std.saturate(sealedWays / 8 + std.select(d.f32(0), d.f32(0.15), sealedWays >= 6)), hung);
+      const enclosed = std.select(shaftEnclosed, std.saturate(sealedWays / 8 + std.select(0, 0.15, sealedWays >= 6)), hung);
       std.textureStore(sheltering.$, id, d.vec4f(open, canopy, bounce, enclosed));
     }),
   });
 
-  /** How much a point reads the shelter field rather than its own sky, from 1 near the eye to 0. */
+  /** Field weight: 1 near the eye, 0 outside `SHELTERED` */
   const fieldIn = (point: d.v3f) => {
     'use gpu';
     const off = std.abs(point - cameras.current.$.position);
     return std.saturate((SHELTERED - std.max(std.max(off.x, off.y), off.z)) / 8);
   };
 
-  /** Full 4-channel shelter info `(open, canopy, bounce, enclosed)` at `point`, easing to open outside. */
+  /** `(open, canopy, bounce, enclosed)`, easing to `(outside, 0, 0, 0)` away from the eye */
   const shelterInfoAt = (point: d.v3f, outside: number) => {
     'use gpu';
     const fallback = d.vec4f(outside, 0, 0, 0);
     const inside = fieldIn(point);
     if (inside <= 0) return fallback;
     const local = point.xz - d.vec2f(where.$.levels[0].xy + MARGIN);
-    // A texel stands for the cell at its corner, the first of its two columns and four cells up
-    const texel = (d.vec3f(local.x, local.y, point.y - d.f32(where.$.floor)) - 0.5) / d.vec3f(2, 2, RISE);
+    // Texels sample the cell at their low corner
+    const texel = (d.vec3f(local, point.y - d.f32(where.$.floor)) - 0.5) / d.vec3f(2, 2, RISE);
     const uvw = (texel + 0.5) / d.vec3f(SHELTER, SHELTER, LAYERS);
     return std.mix(fallback, std.textureSampleLevel(sheltered.$, blend.$, uvw, 0), inside);
   };
 
-  /** How much of the sky a point near the eye sees, from 0 to 1, easing to `outside` further out. */
   const shelterAt = (point: d.v3f, outside: number) => {
     'use gpu';
     return shelterInfoAt(point, outside).x;
@@ -288,7 +282,6 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
     shelterAt,
     shelterInfoAt,
 
-    /** Fills the shelter field from the volume's cells and roofs. */
     fill(pass: TgpuComputePass) {
       shelter.with(pass).dispatchWorkgroups(SHELTER / 4, SHELTER / 4, LAYERS / 4);
     },

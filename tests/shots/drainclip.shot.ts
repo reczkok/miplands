@@ -78,12 +78,24 @@ it('films a lake draining', async () => {
   }
   await run(240);
   lift();
-  for (let n = 0; n < 600 && !(blocks.ready && blocks.holds(hx - RADIUS - 4, hz - RADIUS - 4) && blocks.holds(hx + RADIUS + 4, hz + RADIUS + 4)); n++) await run(1);
+  for (
+    let n = 0;
+    n < 600 && !(blocks.ready && blocks.holds(hx - RADIUS - 4, hz - RADIUS - 4) && blocks.holds(hx + RADIUS + 4, hz + RADIUS + 4));
+    n++
+  )
+    await run(1);
   for (let n = 0; n < 600 && fluid.pooled.awake > 0; n++) await run(1);
   if (RESERVOIR) fluid.startLake((await lakeNear(LAKE, SPAN)).members);
   await run(120);
   await shot.shoot(`${dir}/before`);
-  const tick: Tick = { brush: 'sphere', target: { x: AT[0], y: AT[1], z: AT[2], nx: 0, ny: 1, nz: 0 }, radius: RADIUS, strength: 0.5, inverse: true, kind: Kind.soil };
+  const tick: Tick = {
+    brush: 'sphere',
+    target: { x: AT[0], y: AT[1], z: AT[2], nx: 0, ny: 1, nz: 0 },
+    radius: RADIUS,
+    strength: 0.5,
+    inverse: true,
+    kind: Kind.soil,
+  };
   if (POUR.length) fluid.pour(AT[0] + 0.5, AT[2] + 0.5, { water: POUR[0]!, seconds: POUR[1]!, reach: POUR[2]! });
   else {
     scene.brushes.apply(tick);
@@ -97,7 +109,8 @@ it('films a lake draining', async () => {
   for (let frame = 0; frame <= count; frame++) {
     await film();
     if (stills.has(frame)) await shot.shoot(`${dir}/at-${Math.round((frame * step) / 60)}s`);
-    if (frame % Math.max(Math.round(60 / step) * 10, 1) === 0) process.stdout.write(`${((frame * step) / 60).toFixed(0)}s awake ${fluid.pooled.awake} settled ${fluid.pooled.settled}\n`);
+    if (frame % Math.max(Math.round(60 / step) * 10, 1) === 0)
+      process.stdout.write(`${((frame * step) / 60).toFixed(0)}s awake ${fluid.pooled.awake} settled ${fluid.pooled.settled}\n`);
     await run(step);
   }
   if (PAN) {
@@ -116,6 +129,21 @@ it('films a lake draining', async () => {
   }
   shot.destroy();
   const frames = outputPath(`${dir}/frames`);
-  execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-framerate', String(FPS), '-i', `${frames}/%05d.png`, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', outputPath(`${dir}/${LABEL}.mp4`)]);
+  execFileSync('ffmpeg', [
+    '-y',
+    '-loglevel',
+    'error',
+    '-framerate',
+    String(FPS),
+    '-i',
+    `${frames}/%05d.png`,
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-crf',
+    '20',
+    outputPath(`${dir}/${LABEL}.mp4`),
+  ]);
   rmSync(frames, { recursive: true, force: true });
 }, 3_600_000);

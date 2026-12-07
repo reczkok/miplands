@@ -23,7 +23,14 @@ export async function start(file: string, at: number[], sink: string, tag: strin
     shot.getContext('2d')!.drawImage(held, 0, 0);
     grabs.push(
       new Promise<Blob>((done) => shot.toBlob((blob) => done(blob!), 'image/png'))
-        .then((blob) => new Promise<string>((done) => { const reader = new FileReader(); reader.onload = () => done(String(reader.result)); reader.readAsDataURL(blob); }))
+        .then(
+          (blob) =>
+            new Promise<string>((done) => {
+              const reader = new FileReader();
+              reader.addEventListener('load', () => done(String(reader.result)));
+              reader.readAsDataURL(blob);
+            }),
+        )
         .then((body) => fetch(`${sink}${tag}-${name}.png`, { method: 'POST', body })),
     );
   };

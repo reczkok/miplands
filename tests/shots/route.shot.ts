@@ -122,7 +122,12 @@ it('levels a lakebed from the shore and from under the water, and tells why an o
   let rim: [number, number] | undefined;
   for (let d = 2; d < 60 && !rim; d++) {
     for (let k = -d; k <= d && !rim; k++) {
-      for (const [x, z] of [[lx + k, lz - d], [lx + k, lz + d], [lx - d, lz + k], [lx + d, lz + k]] as const) {
+      for (const [x, z] of [
+        [lx + k, lz - d],
+        [lx + k, lz + d],
+        [lx - d, lz + k],
+        [lx + d, lz + k],
+      ] as const) {
         if (!rim && blocks.holds(x, z) && waterAt(x, z) === 0 && bedOf(x, z) >= surface + 3) rim = [x, z];
       }
     }

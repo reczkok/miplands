@@ -7,53 +7,48 @@ import type { Box } from '../world/bricks.ts';
 import { Kind, SEA } from '../world/cells.ts';
 import type { Terrain } from '../terrain/terrain.ts';
 
-/**
- * One wisp at most over each square of land this many cells wide, the squares this far around
- * shown. Each square looks for the best of `TRIES` spots on a glide route: a ridge's crest, a
- * canyon's floor, the rock of a landmark; a square with none keeps a wisp high over it now and then.
- */
+/** Each square tries deterministic spots along ridges, canyon floors and landmarks, with at most one wisp */
 export const SQUARE = 176;
 const AROUND = 5;
 const ACROSS = AROUND * 2 + 1;
 const SHOWN = ACROSS ** 2;
 const TRIES = 12;
-/** How far around a spot the land is read to say whether it stands out or sinks in. */
+/** Radius for comparing a candidate spot to its surroundings */
 const RING = 36;
-/** How high a stray wisp floats over plain land, at least and at most, and how near a body catches it. */
+
 const FLOAT = [36, 70] as const;
 const CATCH = 3.2;
 const CATCH_GLIDE = 4.4;
-/** While gliding within `SLIPSTREAM` cells, a wisp playfully curves into the glider's path. */
 const SLIPSTREAM = 14;
-/** Consecutive wisp catches within `CHAIN_WINDOW` seconds escalate glide flow and tint the aurora. */
 const CHAIN_WINDOW = 16;
-/** How long the next corridor wisp pulses as a visual beacon after a catch. */
 const BEACON_TIME = 10;
-/** Gentle buoyant updraft radiated beneath uncollected wisps so gliders can climb into them cleanly. */
 const UPDRAFT = { radius: 18, below: 28, above: 4, rise: 5.5 };
-/** Spots read from the coarse far levels are read again once the body comes this near, and then stay. */
+
+/** Resample coarse terrain inside this distance and keep that placement permanently */
 const FIXES = 420;
-/** The most spots kept that are not fixed, the oldest let go first: one read again comes out the same. */
+/** Evict rough samples oldest first. Their deterministic seeds give the same candidates on a retry */
 const KEPT = 1024;
-/** Wisps fade in over this many cells inward of the shown squares' nearest edge. */
+/** Fade distance from the edge of the visible squares */
 const FADING = 90;
-const CLIMB = [[4, 0], [-4, 0], [0, 4], [0, -4]] as const;
-const BELOW = [[0, 0], [2, 0], [-2, 0], [0, 2], [0, -2]] as const;
-/** How far around a square's spots its reads reach: the ring, a crest's four steps of climb and the ground under the wisp. */
+const CLIMB = [
+  [4, 0],
+  [-4, 0],
+  [0, 4],
+  [0, -4],
+] as const;
+const BELOW = [
+  [0, 0],
+  [2, 0],
+  [-2, 0],
+  [0, 2],
+  [0, -2],
+] as const;
+/** Invalidation radius includes the terrain ring, four uphill steps and the final ground samples */
 const READS = RING + 4 * 4 + 2;
 
 const toM4 = (m: Float32Array) =>
-  d.mat4x4f(
-    m[0]!, m[1]!, m[2]!, m[3]!,
-    m[4]!, m[5]!, m[6]!, m[7]!,
-    m[8]!, m[9]!, m[10]!, m[11]!,
-    m[12]!, m[13]!, m[14]!, m[15]!,
-  );
+  d.mat4x4f(m[0]!, m[1]!, m[2]!, m[3]!, m[4]!, m[5]!, m[6]!, m[7]!, m[8]!, m[9]!, m[10]!, m[11]!, m[12]!, m[13]!, m[14]!, m[15]!);
 
-/**
- * Sky-spirit material: warm sunlit ivory-gold star heart transitioning via Fresnel rim to glacial
- * aquamarine/aurora, shifting toward golden radiance as the player's glide flow chain climbs.
- */
 const Wisp = instances.define('Wisp', {
   host: { glow: d.f32, part: d.f32, chain: d.f32 },
   material: (pixel) => {
@@ -62,16 +57,11 @@ const Wisp = instances.define('Wisp', {
     const core = d.vec3f(1.0, 0.88, 0.56);
     const aqua = std.mix(d.vec3f(0.14, 0.86, 1.0), d.vec3f(1.0, 0.72, 0.24), pixel.instance.chain);
     const petal = std.mix(d.vec3f(0.24, 0.92, 1.0), d.vec3f(1.0, 0.82, 0.36), pixel.instance.chain);
-    const shade = std.select(
-      std.mix(core, aqua, 0.28 + 0.72 * fresnel),
-      std.mix(petal, core, fresnel * 0.55),
-      pixel.instance.part > 0.5,
-    );
+    const shade = std.select(std.mix(core, aqua, 0.28 + 0.72 * fresnel), std.mix(petal, core, fresnel * 0.55), pixel.instance.part > 0.5);
     return materials.glow(shade, pixel.instance.glow * (0.75 + 0.65 * fresnel));
   },
 });
 
-/** Builds the two crafted sky-spirit meshes: an elongated faceted crystal diamond heart and a crown of swept orbital shards. */
 function buildSpiritMeshes() {
   const unitCrystal = meshes.sphere({ radius: 1, segments: 6, rings: 2 });
   const shardBase = meshes.sphere({ radius: 1, segments: 4, rings: 2 });
@@ -90,7 +80,6 @@ function buildSpiritMeshes() {
     mat4.scale(m, [0.15, 0.72, 0.085], m);
     parts.push(meshes.transform(shardBase, toM4(m)));
 
-    // Smaller interleaved spark-crystals hovering slightly higher around the outer crown
     const s = mat4.identity();
     mat4.rotateY(s, angle + Math.PI / 3, s);
     mat4.translate(s, [1.5, 0.34, 0], s);
@@ -102,12 +91,6 @@ function buildSpiritMeshes() {
   return { heart, petals };
 }
 
-/**
- * Creates the wisps: luminous sky-spirits strung along glide routes, skimming ridges, down canyons
- * and over volcanic and mesa landmarks. Each is a faceted crystal diamond surrounded by individually
- * phased orbital shards, with magnetic slipstream catch, flow chains, next-wisp corridor beacons,
- * and a gentle buoyant updraft underneath.
- */
 export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'heightAt' | 'mapsRevision'>) {
   const { surfaceAt, heightAt } = land;
   const { heart, petals } = buildSpiritMeshes();
@@ -125,16 +108,13 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
   const keys = Array.from({ length: SHOWN }, () => '');
   let lastX = NaN;
   let lastZ = NaN;
-  /**
-   * The squares whose wisp was caught; each square's wisp as last read, or undefined for none,
-   * `fixed` once read near the body and so kept, `rough` while read from afar; and the revision the
-   * maps must reach before a rough square the land changed under is read again.
-   */
+
+  /** Fixed samples survive terrain changes. Rough samples wait for the edited map revision before resampling */
   const caught = new Set<string>();
   const fixed = new Map<string, [number, number, number] | undefined>();
   const rough = new Map<string, [number, number, number] | undefined>();
   const stale = new Map<string, number>();
-  /** Where each shown wisp floats now, easing towards its spot (or curving toward a nearby glider). */
+
   const floating = new Map<string, [number, number, number]>();
   let time = 0;
   let chain = 0;
@@ -144,7 +124,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
   let nearest: { readonly position: [number, number, number]; readonly distance: number } | undefined;
 
   const judged = { score: 0, over: 0 };
-  /** How a spot serves a glide route, and where over it the wisp floats. */
   function judge(x: number, z: number) {
     const surface = surfaceAt(x, z);
     if (surface === undefined) return undefined;
@@ -153,14 +132,13 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
     for (let n = 0; n < 8; n++) ring += heightAt(x + Math.cos(n * 0.785) * RING, z + Math.sin(n * 0.785) * RING) ?? height;
     ring /= 8;
     const landmark = kind === Kind.ash || kind === Kind.clay ? 10 : 0;
-    // A crest stands out of the land around it: the wisp skims it, low enough to reach on foot
+
     const crest = height - ring;
     const sunk = ring - height;
     if (height > SEA + 20 && crest > 5) {
       judged.score = crest + landmark + (height - SEA) * 0.04;
       judged.over = 3;
     } else if (sunk > 16 && height > SEA) {
-      // A canyon sinks into high land: the wisp hangs between its walls
       judged.score = sunk * 0.9 + landmark;
       judged.over = Math.min(16, sunk * 0.45);
     } else {
@@ -170,7 +148,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
     return judged;
   }
 
-  /** The wisp of a square, if it has one: where it floats, or undefined until the land is known. */
   function wispOf(key: string, x: number, z: number, body: readonly number[]) {
     if (fixed.has(key)) return fixed.get(key);
     const known = rough.has(key);
@@ -180,6 +157,7 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
     const near = Math.hypot((x + 0.5) * SQUARE - body[0]!, (z + 0.5) * SQUARE - body[2]!) < FIXES;
     if (known && !near && until === undefined) return was;
     const roll = rolls(x, z);
+
     let best: number | undefined;
     let over = 0;
     let bestX = 0;
@@ -198,21 +176,22 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
     }
     let at: [number, number, number] | undefined;
     if (best !== undefined && best > 7) {
-      // Climb to the top of the crest, then float over the highest ground under the wisp
-      for (let n = 0; n < 4 && over === 3; n++) {
-        let top = heightAt(bestX, bestZ)!;
-        let stepX = 0;
-        let stepZ = 0;
-        for (const [dx, dz] of CLIMB) {
-          const there = heightAt(bestX + dx, bestZ + dz) ?? 0;
-          if (there > top) {
-            top = there;
-            stepX = dx;
-            stepZ = dz;
+      if (over === 3) {
+        for (let n = 0; n < 4; n++) {
+          let top = heightAt(bestX, bestZ)!;
+          let stepX = 0;
+          let stepZ = 0;
+          for (const [dx, dz] of CLIMB) {
+            const there = heightAt(bestX + dx, bestZ + dz) ?? 0;
+            if (there > top) {
+              top = there;
+              stepX = dx;
+              stepZ = dz;
+            }
           }
+          bestX += stepX;
+          bestZ += stepZ;
         }
-        bestX += stepX;
-        bestZ += stepZ;
       }
       let under = 0;
       for (const [dx, dz] of BELOW) under = Math.max(under, heightAt(bestX + dx, bestZ + dz) ?? 0);
@@ -232,7 +211,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
     return at;
   }
 
-  /** Picks the best uncollected wisp ahead along `heading` to pulse as a corridor beacon after a catch. */
   function pickBeacon(body: readonly number[], heading: readonly [number, number]) {
     const [squareX, squareZ] = [Math.floor(body[0]! / SQUARE), Math.floor(body[2]! / SQUARE)];
     let bestKey: string | undefined;
@@ -262,7 +240,7 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
 
   return {
     renderer: set.renderer(),
-    /** Reads again, once the maps reach `revision`, the spots not yet fixed whose land a change in `box` reached. */
+    /** Invalidate rough placements when the CPU maps reach this revision */
     forget(box: Box, revision: number) {
       for (let sz = Math.floor((box[2] - READS) / SQUARE); sz <= Math.floor((box[5] - 1 + READS) / SQUARE); sz++) {
         for (let sx = Math.floor((box[0] - READS) / SQUARE); sx <= Math.floor((box[3] - 1 + READS) / SQUARE); sx++) {
@@ -272,28 +250,22 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
       }
     },
 
-    /** How many wisps have been caught. */
     get found() {
       return caught.size;
     },
-    /** Active consecutive wisp glide-flow chain count. */
     get chain() {
       return chain;
     },
-    /** The closest visible uncollected wisp and its distance from the player, for dynamic lighting and spirit motes. */
     get nearest() {
       return nearest;
     },
-    /** The squares whose wisp was caught, by key, which a world built again takes back with `recall`. */
     get caught(): ReadonlySet<string> {
       return caught;
     },
-    /** Counts the wisps of the squares `keys` as caught, as the last world caught them. */
     recall(keys: Iterable<string>) {
       for (const key of keys) caught.add(key);
     },
 
-    /** Gentle localized updraft beneath uncollected nearby wisps so gliders buoyantly climb into them. */
     updraft(x: number, y: number, z: number) {
       const [sx, sz] = [Math.floor(x / SQUARE), Math.floor(z / SQUARE)];
       let lift = 0;
@@ -314,7 +286,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
       return lift;
     },
 
-    /** The wisps still to catch around a body, where they float. */
     around(body: readonly number[]) {
       const [squareX, squareZ] = [Math.floor(body[0]! / SQUARE), Math.floor(body[2]! / SQUARE)];
       const found: [number, number, number][] = [];
@@ -328,10 +299,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
       return found;
     },
 
-    /**
-     * Turns the wisps around a body with individual phases, pulls nearby wisps gently into a
-     * glider's slipstream, and catches any the body meets. Returns where a wisp was caught.
-     */
     update(dt: number, body: readonly number[], flow?: { readonly gliding?: boolean; readonly heading?: readonly [number, number] }) {
       time += dt;
       if (chainLeft > 0) {
@@ -389,7 +356,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
           continue;
         }
 
-        // Magnetic slipstream pull: while gliding within SLIPSTREAM cells, the wisp darts playfully into your path
         if (gliding && dist3 < SLIPSTREAM) {
           const grab = 1 - dist3 / SLIPSTREAM;
           const k = pullEase * (0.35 + 0.65 * grab);
@@ -400,7 +366,6 @@ export function create(root: TgpuRoot, land: Pick<Terrain, 'surfaceAt' | 'height
           for (let i = 0; i < 3; i++) now[i]! += (at[i]! - now[i]!) * ease;
         }
 
-        // Individual deterministic phase & gentle tilt per square so wisps never spin in lockstep
         const roll = rolls(x, z, 11);
         const phase = roll() * Math.PI * 2;
         const tilt = (roll() - 0.5) * 0.45;

@@ -32,7 +32,7 @@ it('shows the far shore across the sea', { timeout: 900_000 }, async () => {
         let open = true;
         for (let d = 4; d <= 200 && open; d += 4) open = along(d) <= SEA - 2;
         let shore = false;
-        for (let d = 200; d <= 600 && open && !shore; d += 8) shore = along(d) >= SEA + 6;
+        if (open) for (let d = 200; d <= 600 && !shore; d += 8) shore = along(d) >= SEA + 6;
         if (open && shore) found = { at: [x, z], way: Math.atan2(-dx, -dz) };
       }
     }
@@ -43,8 +43,14 @@ it('shows the far shore across the sea', { timeout: 900_000 }, async () => {
   let sunset = 12;
   while (sunHeightAt(sunset) > 0.05) sunset += 0.05;
   player.toggleFlying();
-  for (const [name, hour] of [['noon', 12], ['sunset', sunset]] as const) {
-    for (const [held, over] of [['float', 0.2], ['stand', 1.5]] as const) {
+  for (const [name, hour] of [
+    ['noon', 12],
+    ['sunset', sunset],
+  ] as const) {
+    for (const [held, over] of [
+      ['float', 0.2],
+      ['stand', 1.5],
+    ] as const) {
       day.hour = hour;
       for (let n = 0; n < 400 && !(blocks.ready && blocks.holds(Math.floor(x), Math.floor(z))); n++) await shot.run(1, 1 / 30);
       for (let n = 0; n < 120; n++) {

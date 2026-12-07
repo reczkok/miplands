@@ -35,10 +35,10 @@ export const sample = (pos: d.v2f) => {
     else if (k === 2) gc = d.vec2f(g);
     else gd = d.vec2f(g);
   }
-  const va = std.dot(ga, f - d.vec2f(0, 0));
+  const va = std.dot(ga, f);
   const vb = std.dot(gb, f - d.vec2f(1, 0));
   const vc = std.dot(gc, f - d.vec2f(0, 1));
-  const vd = std.dot(gd, f - d.vec2f(1, 1));
+  const vd = std.dot(gd, f - 1);
   return va + u.x * (vb - va) + u.y * (vc - va) + u.x * u.y * (va - vb - vc + vd);
 };
 
@@ -60,11 +60,12 @@ export const sampleWithGradient = (pos: d.v2f) => {
     else if (k === 2) gc = d.vec2f(g);
     else gd = d.vec2f(g);
   }
-  const va = std.dot(ga, f - d.vec2f(0, 0));
+  const va = std.dot(ga, f);
   const vb = std.dot(gb, f - d.vec2f(1, 0));
   const vc = std.dot(gc, f - d.vec2f(0, 1));
-  const vd = std.dot(gd, f - d.vec2f(1, 1));
+  const vd = std.dot(gd, f - 1);
   const noise = va + u.x * (vb - va) + u.y * (vc - va) + u.x * u.y * (va - vb - vc + vd);
-  const grad = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd) + du * (u.yx * (va - vb - vc + vd) + d.vec2f(vb, vc) - va);
+  const grad =
+    ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd) + du * (u.yx * (va - vb - vc + vd) + d.vec2f(vb, vc) - va);
   return d.vec3f(noise, grad);
 };
