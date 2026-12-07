@@ -28,6 +28,7 @@ import * as torchesOf from '../effects/torches.ts';
 import * as boxesOf from '../render/boxes.ts';
 import * as cloudsOf from '../render/clouds.ts';
 import * as facesOf from '../render/faces.ts';
+import { METAL_PRESETS, STAIN_PRESETS } from '../world/stain.ts';
 import * as foliage from '../render/foliage.ts';
 import * as grassOf from '../render/grass.ts';
 import * as pebblesOf from '../render/pebbles.ts';
@@ -55,7 +56,7 @@ import * as fluidOf from '../water/fluid.ts';
 import * as waterOf from '../water/water.ts';
 import * as blocksOf from '../world/blocks.ts';
 import { boxOf } from '../world/bricks.ts';
-import { Kind, LEVEL, NEAR, SEA, woody } from '../world/cells.ts';
+import { glassy, Kind, LEVEL, NEAR, SEA, woody } from '../world/cells.ts';
 import { surfaceOf, wetOf } from '../world/land.ts';
 import * as recipesOf from '../world/recipes.ts';
 import * as sourcesOf from '../world/sources.ts';
@@ -543,7 +544,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   // What the main pass fills, for the grass's kernel to read alike
   const drawnBy = (cfg: Configurable) => light.inject()(cfg).pipe(view.inject()).with(foliage.crownSun, crownSun).with(foliage.pointSun, pointSun).pipe(gradients.inject());
   const grass = own(grassOf.create(root, terrain, drawnBy, time, shown, faces.lawnInk));
-  const pebbles = pebblesOf.create(terrain, faces.propInk);
+  const pebbles = pebblesOf.create(terrain, faces.propInk, shown);
   const effects = own(effectsOf.create(root, view, boxes));
   const charges = own(chargesOf.create(root));
   const torches = own(torchesOf.create(root));
@@ -763,7 +764,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
+  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), aloft.add(faces.glass), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
   /** What the first frames do without, each compiled behind them once the rows may start. */
   const rows: Rows = {
     edits: terrain.rows.edits!,
@@ -835,7 +836,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           const kind = blocks.get(x + dx, y + up, z + dz);
           if (kind === Kind.air) continue;
           if (woody(kind)) sawLeaf = true;
-          else if (kind !== Kind.lamp) {
+          else if (kind !== Kind.lamp && !glassy(kind)) {
             sawRock = true;
             break;
           }
@@ -950,7 +951,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           origins: terrain.origins,
           floorOf: () => terrain.floor,
           voxelAt: terrain.voxelAt,
-          clearTo: terrain.clearTo,
+          clearTintTo: terrain.clearTintTo,
           roofs: terrain.roofs,
           view,
           light,
@@ -959,6 +960,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           pointSun,
         }),
       );
+      const preset = STAIN_PRESETS[stainIndex]!;
+      giSolver.setStain(preset.rgb[0], preset.rgb[1], preset.rgb[2], preset.prism);
     }
     return rows.gi.start(() => gate.then(() => giSolver!.initAsync()));
   };
@@ -1012,6 +1015,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const calm = [0, 0, 0] as const;
   /** The direction towards the light at an hour, the frame's own from the day's last update. */
   const towardsAt = (hour: number) => (hour === day.hour ? day.towards : skyOf.towards(hour));
+  let stainIndex = 0;
+  let metalIndex = 0;
   const showing = {
     levels: 0,
     frame: 0,
@@ -1023,6 +1028,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     world: 1,
     gi: 0,
     giFrom: 0,
+    stain: d.vec4f(...STAIN_PRESETS[0].rgb, STAIN_PRESETS[0].prism),
+    metal: d.vec4f(...METAL_PRESETS[0].rgb, METAL_PRESETS[0].rough),
   };
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline'] } } as const;
   /**
@@ -1523,6 +1530,35 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       return { standing: wells, pouring };
     },
 
+    /** Active stained-glass colour preset index (`0..STAIN_PRESETS.length - 1`). */
+    get stain() {
+      return stainIndex;
+    },
+    /** Live-switches the stained-glass cathedral jewel tint in both glass rendering and multi-bounce GI. */
+    setStain(index: number) {
+      stainIndex = ((index % STAIN_PRESETS.length) + STAIN_PRESETS.length) % STAIN_PRESETS.length;
+      const preset = STAIN_PRESETS[stainIndex]!;
+      showing.stain.x = preset.rgb[0];
+      showing.stain.y = preset.rgb[1];
+      showing.stain.z = preset.rgb[2];
+      showing.stain.w = preset.prism;
+      giSolver?.setStain(preset.rgb[0], preset.rgb[1], preset.rgb[2], preset.prism);
+      return preset;
+    },
+    /** Active architectural metal alloy preset index (`0..METAL_PRESETS.length - 1`). */
+    get metal() {
+      return metalIndex;
+    },
+    /** Live-switches the Studio metal block alloy (`Gold` / `Iron` / `Chrome` / `Copper`) and roughness. */
+    setMetal(index: number) {
+      metalIndex = ((index % METAL_PRESETS.length) + METAL_PRESETS.length) % METAL_PRESETS.length;
+      const preset = METAL_PRESETS[metalIndex]!;
+      showing.metal.x = preset.rgb[0];
+      showing.metal.y = preset.rgb[1];
+      showing.metal.z = preset.rgb[2];
+      showing.metal.w = preset.rough;
+      return preset;
+    },
     /** Chooses the kind that `place` puts down, one of the hotbar's. */
     select: actions.select,
 

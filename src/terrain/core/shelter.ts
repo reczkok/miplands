@@ -1,6 +1,6 @@
 import { cameras } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { Kind, leafy, STOREYS, VOLUME } from '../../world/cells.ts';
+import { glassy, Kind, leafy, STOREYS, VOLUME } from '../../world/cells.ts';
 import { bottomOf, topOf } from '../../world/runs.ts';
 import { HANDLES, MARGIN, SPAN, type Where } from './layout.ts';
 import type { Maps } from './maps.ts';
@@ -69,7 +69,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
     'use gpu';
     if (p.x < 0 || p.x >= VOLUME || p.y < 0 || p.y >= STOREYS || p.z < 0 || p.z >= VOLUME) return false;
     const kind = voxelAt(p);
-    return kind === Kind.air || leafy(kind);
+    return kind === Kind.air || kind === Kind.lamp || leafy(kind) || glassy(kind);
   };
 
   /**

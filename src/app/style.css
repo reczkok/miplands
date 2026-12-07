@@ -348,7 +348,7 @@ body:has(#book:not([hidden])) :is(#esc, #tab) {
 }
 /* The block or brush in hand, named over the bar while it is in hand */
 #label {
-  bottom: calc(var(--bottom) + var(--u) * 66);
+  bottom: calc(var(--bottom) + var(--u) * 90);
   left: 50%;
   translate: -50%;
   display: grid;
@@ -368,26 +368,183 @@ body:has(#book:not([hidden])) :is(#esc, #tab) {
 }
 /* By thumb the block's name under the hotbar, which stands on the top edge */
 body.touch #label {
-  top: calc(var(--et) + 56px);
+  top: calc(var(--et) + 78px);
   bottom: auto;
 }
-/* Blocks as cubes */
+/* Unified architectural blocks dock: crisp pixel-bevel plate, Land/Studio switcher, and contextual glass tint bar */
 #hotbar {
-  bottom: calc(var(--bottom) + var(--u) * 16);
+  bottom: calc(var(--bottom) + var(--u) * 12);
   left: 50%;
   translate: -50%;
   display: flex;
-  align-items: flex-end;
-  gap: calc(var(--u) * 6);
-  transition: opacity 0.8s;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(var(--u) * 4);
+  transition: opacity 0.6s;
+}
+#hotbar:not(.brushing) {
+  filter: none;
 }
 #hotbar.idle {
-  opacity: 0.8;
+  opacity: 0.86;
 }
-/* While brushes are on, a numbered tile for each brush in place of the cubes */
-#hotbar.brushing .cube,
+#hotbar.brushing {
+  flex-direction: row;
+  align-items: flex-end;
+  gap: calc(var(--u) * 6);
+}
+/* While brushes are on, a numbered tile for each brush in place of the dock */
+#hotbar.brushing .bar-head,
+#hotbar.brushing .dock,
 #hotbar:not(.brushing) .tile {
   display: none;
+}
+.bar-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(var(--u) * 6);
+  pointer-events: none;
+}
+.palettes {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--u) * 1);
+  padding: calc(var(--u) * 2);
+  border: calc(var(--u) * 1.5) solid rgb(0 0 0 / 0.72);
+  background: rgb(12 16 24 / 0.68);
+  box-shadow: var(--bevel), 0 calc(var(--u) * 2) calc(var(--u) * 6) rgb(0 0 0 / 0.38);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+.pal {
+  padding: calc(var(--u) * 2.5) calc(var(--u) * 6.5);
+  border: 0;
+  background: transparent;
+  color: rgb(255 255 255 / 0.68);
+  text-shadow: 0 1px 0 rgb(0 0 0 / 0.85);
+  font: inherit;
+  --ft: round(max(1px, calc(var(--u) * 0.95)), var(--dp, 1px));
+  font-size: calc(var(--ft) * 10);
+  line-height: 1.1;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.pal:hover {
+  color: #fff;
+  background: rgb(255 255 255 / 0.08);
+}
+.pal.on {
+  color: var(--glow);
+  background: rgb(255 226 122 / 0.18);
+  box-shadow: inset 0 1px 0 rgb(255 226 122 / 0.38);
+}
+.pal-key {
+  padding: calc(var(--u) * 1) calc(var(--u) * 4);
+  margin-left: calc(var(--u) * 2);
+  border-left: 1px solid rgb(255 255 255 / 0.18);
+  color: rgb(255 255 255 / 0.54);
+  text-shadow: 0 1px 0 rgb(0 0 0 / 0.85);
+  --ft: round(max(1px, calc(var(--u) * 0.85)), var(--dp, 1px));
+  font-size: calc(var(--ft) * 10);
+  line-height: 1;
+}
+.swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(var(--u) * 3.5);
+  padding: calc(var(--u) * 3) calc(var(--u) * 4.5);
+  border: calc(var(--u) * 1.5) solid rgb(0 0 0 / 0.72);
+  background: rgb(12 16 24 / 0.68);
+  box-shadow: var(--bevel), 0 calc(var(--u) * 2) calc(var(--u) * 6) rgb(0 0 0 / 0.38);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+.swatches[hidden] {
+  display: none;
+}
+.swatch {
+  width: calc(var(--u) * 11);
+  height: calc(var(--u) * 11);
+  padding: 0;
+  border: calc(var(--u) * 1.5) solid rgb(0 0 0 / 0.75);
+  background: var(--c, #fff);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.45);
+  cursor: pointer;
+  transition: transform 0.12s, border-color 0.12s;
+}
+.swatch.prism {
+  background: conic-gradient(from 45deg, #e62638, #f2981a, #18c264, #1f6ff2, #a434f2, #e62638);
+}
+.swatch:hover {
+  transform: scale(1.15);
+}
+.swatch.on {
+  border-color: #fff;
+  transform: scale(1.18);
+  box-shadow: 0 0 calc(var(--u) * 4) rgb(255 255 255 / 0.65), inset 0 1px 0 rgb(255 255 255 / 0.6);
+}
+.dock {
+  display: flex;
+  align-items: stretch;
+  gap: calc(var(--u) * 2.5);
+  padding: calc(var(--u) * 3.5);
+  border: calc(var(--u) * 2) solid rgb(0 0 0 / 0.74);
+  background: rgb(12 16 24 / 0.58);
+  box-shadow: var(--bevel), 0 calc(var(--u) * 4) calc(var(--u) * 12) rgb(0 0 0 / 0.42);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+.dock .slot {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: calc(var(--u) * 38);
+  height: calc(var(--u) * 38);
+  padding: 0;
+  border: calc(var(--u) * 1.5) solid rgb(255 255 255 / 0.1);
+  background: rgb(6 10 16 / 0.44);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08), inset 0 -1px 0 rgb(0 0 0 / 0.42);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.dock .slot:hover {
+  border-color: rgb(255 255 255 / 0.28);
+  background: rgb(255 255 255 / 0.08);
+}
+.dock .slot.chosen {
+  border-color: var(--glow);
+  background: rgb(255 226 122 / 0.15);
+  box-shadow: inset 0 0 calc(var(--u) * 7) rgb(255 226 122 / 0.24), 0 0 calc(var(--u) * 5) rgb(255 226 122 / 0.25);
+}
+.dock .slot.glowing .cube {
+  filter: drop-shadow(0 0 calc(var(--u) * 4) #ff9a3c);
+}
+.dock .slot .cube {
+  width: calc(var(--u) * 27);
+  height: calc(var(--u) * 30.5);
+  image-rendering: pixelated;
+  transition: transform 0.14s;
+}
+.dock .slot.chosen .cube {
+  transform: translateY(calc(var(--u) * -1.5)) scale(1.1);
+}
+.slot-num {
+  position: absolute;
+  right: calc(var(--u) * 2.5);
+  bottom: calc(var(--u) * 1);
+  color: rgb(255 255 255 / 0.62);
+  text-shadow: 1px 0 0 #000, -1px 0 0 #000, 0 1px 0 #000, 0 -1px 0 #000;
+  --ft: round(max(1px, calc(var(--u) * 0.85)), var(--dp, 1px));
+  font-size: calc(var(--ft) * 10);
+  line-height: 1;
+  pointer-events: none;
+}
+.dock .slot.chosen .slot-num {
+  color: var(--glow);
 }
 .tile {
   position: relative;
@@ -399,6 +556,7 @@ body.touch #label {
   background: var(--plate);
   box-shadow: var(--bevel);
   opacity: 0.7;
+  pointer-events: auto;
 }
 .tile.chosen {
   opacity: 1;
@@ -412,57 +570,35 @@ body.touch #label {
   --ft: round(max(1px, calc(var(--u) * 0.9)), var(--dp, 1px));
   font-size: calc(var(--ft) * 10);
 }
-/* Pixel cubes on whole cells: the chosen one lifted and bobbing, the rest sunk a little */
-.cube {
-  width: calc(var(--u) * 32);
-  height: calc(var(--u) * 36);
-  image-rendering: pixelated;
-  translate: 0 calc(var(--u) * 2);
-  scale: 0.92;
-  transform-origin: 50% 100%;
-  transition: translate 0.15s, scale 0.15s;
-}
-.cube.chosen {
-  scale: 1.22;
-  translate: 0 calc(var(--u) * -4);
-  animation: lifted 1.2s steps(2, end) infinite;
-}
-.cube.glowing {
-  filter: drop-shadow(0 0 calc(var(--u) * 5) #ffb347);
-}
-@keyframes lifted {
-  50% {
-    translate: 0 calc(var(--u) * -6);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .cube.chosen {
-    animation: none;
+  .dock .slot .cube {
+    transition: none;
   }
 }
-/* By thumb the hotbar is a strip of slots on shared edges along the top edge, between the chips and the day, the chosen one lit */
+/* By thumb the hotbar sits cleanly along the top edge, between the chips and the day */
 body.touch #hotbar {
   top: var(--et);
   bottom: auto;
+  gap: 4px;
+}
+body.touch .pal-key,
+body.touch .slot-num {
+  display: none;
+}
+body.touch .dock {
   gap: 0;
-  padding-left: var(--wall);
+  padding: 2px;
 }
-body.touch :is(.cube, .tile) {
+body.touch .dock .slot,
+body.touch .tile {
   box-sizing: border-box;
-  width: round(46px, var(--dp, 1px));
-  height: round(50px, var(--dp, 1px));
-  padding: 6px;
-  margin-left: calc(var(--wall) * -1);
-  background: var(--plate);
-  box-shadow: var(--bevel);
-  opacity: 1;
-  scale: none;
-  translate: none;
-  animation: none;
+  width: round(42px, var(--dp, 1px));
+  height: round(44px, var(--dp, 1px));
+  padding: 4px;
 }
-body.touch :is(.cube, .tile).chosen {
-  position: relative;
-  background-color: rgb(255 226 122 / 0.22);
+body.touch .dock .slot .cube {
+  width: 28px;
+  height: 31.5px;
 }
 /* The settings and the book, chips on a shared edge in the top left, each its key or picture and its word */
 #corner {
@@ -1193,10 +1329,10 @@ body.touch :is(#touch, #hotbar, #corner) {
   --plate: rgb(60 42 29 / 0.82);
   --glow: #f0c75e;
 }
-body.touch :is(#touch button, #panel .slot, #tab, #esc, .cube, .tile) {
+body.touch :is(#touch button, #panel .slot, #tab, #esc, .dock .slot, .tile) {
   border: var(--wall) solid var(--wall-ink);
 }
-body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #tab:active, #esc:active, .cube.chosen, .tile.chosen) {
+body.touch :is(#touch button:is(.held, .moment), #panel .slot:is(.hot, .lit), #tab:active, #esc:active, .dock .slot.chosen, .tile.chosen) {
   z-index: 1;
   border-color: var(--glow);
 }

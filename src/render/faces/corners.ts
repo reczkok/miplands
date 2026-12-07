@@ -1,7 +1,7 @@
 import { cameras } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
 import { d, std, type TgpuRoot } from 'typegpu';
-import { leafy, woody } from '../../world/cells.ts';
+import { glassy, leafy, woody } from '../../world/cells.ts';
 import { GROVE, heightOf } from '../../world/land.ts';
 import { bottomOf } from '../../world/runs.ts';
 import { levelReach } from '../../terrain/terrain.ts';
@@ -157,39 +157,48 @@ export function createCorners(root: TgpuRoot, list: Mesher['list'], eye: cameras
     'use gpu';
     return instanceIndex * CHUNK + (vertexIndex >>> 2);
   };
-  /** A corner of every face of the volume. */
+  /** A corner of every opaque/leafy face of the volume (skipping transparent glass so sun shadows pass through it). */
   const volumeCorner = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
     const index = volumeFace(vertexIndex, instanceIndex);
-    if (listed.$[index].shape === PAST) return nowhere();
+    const face = listed.$[index];
+    if (face.shape === PAST || glassy(faceKindOf(face.shade))) return nowhere();
     return cornerAt(index, runUv(vertexIndex));
   };
   /**
    * The volume's corners, of the faces nearer than the hand-over, of those in and past it, or of
-   * every face, as `band`; of the faces whose leaves' holes may cut pixels out, the rest, or both,
-   * as `cut`. A face the drawing leaves out is dropped before its corners are placed, and so is
-   * one wholly out of the eye's view: a volume face's corners stay on its rectangle, as nothing
-   * of the volume smooths, slides or sinks, so the sphere round it, a cell wider, holds it all.
+   * every face, as `band`; of the faces whose leaves' holes may cut pixels out, the rest, both, or
+   * transparent glass alone, as `cut`. A face the drawing leaves out is dropped before its corners
+   * are placed, and so is one wholly out of the eye's view: a volume face's corners stay on its
+   * rectangle, as nothing of the volume smooths, slides or sinks, so the sphere round it, a cell
+   * wider, holds it all.
    */
-  const volumeAt = (band: 'near' | 'handing' | 'every', cut: 'holed' | 'whole' | 'both' = 'both') => {
+  const volumeAt = (band: 'near' | 'handing' | 'every', cut: 'holed' | 'whole' | 'both' | 'glass' = 'both') => {
     const [near, far] = [band !== 'handing', band !== 'near'];
+    const glassOnly = cut === 'glass';
     const [holed, whole] = [cut !== 'whole', cut !== 'holed'];
     return (vertexIndex: number, instanceIndex: number) => {
       'use gpu';
-      const face = listed.$[volumeFace(vertexIndex, instanceIndex)];
+      const index = volumeFace(vertexIndex, instanceIndex);
+      const face = listed.$[index];
+      if (face.shape === PAST) return nowhere();
+      const kind = faceKindOf(face.shade);
+      const isGlass = glassy(kind);
+      if (glassOnly !== isGlass) return nowhere();
       const least = d.vec3i(face.x, d.i32(baseOf(face.shade)), face.z);
       const reach = handReachFrom(d.vec3f(least) + 0.5);
-      const kind = faceKindOf(face.shade);
       const depth = depthOf(face.shape, face.shade, kind);
       // A face behind leaves shows only through their holes, which have closed past `CUT`
       const behind = depth > 0 && reach >= CUT[1] + 1;
-      if (face.shape === PAST || behind || (!near && reach < HANDOVER[0] - 2) || (!far && reach >= HANDOVER[0])) return nowhere();
+      if (behind || (!near && reach < HANDOVER[0] - 2) || (!far && reach >= HANDOVER[0])) return nowhere();
       // Only a crown's outer leaves cut holes, as the material's `holeIn` reads them
-      const holes = leafy(kind) && depth < INNER;
-      if ((holes && !holed) || (!holes && !whole)) return nowhere();
+      if (!glassOnly) {
+        const holes = leafy(kind) && depth < INNER;
+        if ((holes && !holed) || (!holes && !whole)) return nowhere();
+      }
       const extent = d.vec3f(extentOf(face.shape));
       if (!cameras.sees(cameras.current.$, d.vec3f(least) + extent * 0.5, std.length(extent) * 0.5 + 1)) return nowhere();
-      return volumeCorner(vertexIndex, instanceIndex);
+      return cornerAt(index, runUv(vertexIndex));
     };
   };
 

@@ -41,6 +41,16 @@ const together = <P>(...drawings: readonly passes.Drawing<typeof Corner, P>[]): 
 });
 /** Blends a coverage probe's marks, the largest of each channel. */
 const MAX_BLEND = { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } } as const;
+/** Pass 1 of physical optical glass: hardware Beer–Lambert multiplicative transmission (`dst * src`). */
+const GLASS_TINT_BLEND = {
+  color: { operation: 'add', srcFactor: 'zero', dstFactor: 'src' },
+  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+} as const;
+/** Pass 2 of physical optical glass: additive Fresnel specular, sky/world reflections, and opaque outer iron frame. */
+const GLASS_REFLECT_BLEND = {
+  color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
+} as const;
 
 /**
  * Creates the terrain's faces: kernels that list every exposed rectangle of the volume and of
@@ -86,8 +96,8 @@ export function create(
   const woods = createWoods(root, terrain, columns, shown);
   const fades = createFades(shown);
   const material = createMaterial(root, terrain, columns, shown, eye, stands, blocks, options?.anisotropy, options?.time);
-  const { pixelOf, twigPixelOf } = material;
-  const volumeShaded = (): Inject => (cfg) => volumeAlone()(cfg).with(shading.attenuation, material.pointReach);
+  const { pixelOf, twigPixelOf, glassTintPixelOf, glassReflectPixelOf } = material;
+  const volumeShaded = (): Inject => (cfg) => volumeAlone()(cfg).with(shading.attenuation, material.pointReach).with(shading.reflect, material.stainedReflect);
   const laid = Nearest.bind({ nearest }, { unshared: 'The fades read the nearest depth: give their passes `shared: { nearest: faces.nearest }`.' });
 
   const volumeGeometry = { Vertex: Corner, primitive, indices: corners.chunkIndices, draw: (pass: TgpuRenderCommands) => pass.drawIndexedIndirect(mesher.volumeRuns, 0) };
@@ -168,6 +178,29 @@ export function create(
       inject: volumeShaded,
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     }),
+    /** Physically-based 2-pass optical architectural glass (`Kind.glass`, `Kind.stained`): Beer–Lambert tint + additive Fresnel reflections. */
+    glass: together(
+      passes.drawing({
+        label: 'glass tint',
+        ...volumeGeometry,
+        at: corners.volumeAt('every', 'glass'),
+        pixelOf: glassTintPixelOf,
+        color: passes.shaded,
+        blend: GLASS_TINT_BLEND,
+        inject: volumeShaded,
+        depthStencil: { depthWriteEnabled: false, depthCompare: 'greater' },
+      }),
+      passes.drawing({
+        label: 'glass reflect',
+        ...volumeGeometry,
+        at: corners.volumeAt('every', 'glass'),
+        pixelOf: glassReflectPixelOf,
+        color: passes.shaded,
+        blend: GLASS_REFLECT_BLEND,
+        inject: volumeShaded,
+        depthStencil: { depthWriteEnabled: false, depthCompare: 'greater' },
+      }),
+    ),
     /** The recipes' thin wood near the eye, as the volume's wood. */
     twigs: passes.drawing({ label: 'twigs', ...woods.bench, pixelOf: twigPixelOf, color: passes.shaded, inject: plainly }),
     /** The world's recipe trees' thin wood where the volume reaches them. */

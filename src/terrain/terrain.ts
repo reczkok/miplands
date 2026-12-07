@@ -86,6 +86,7 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, reci
     origins,
     voxelAt: volume.voxelAt,
     clearTo: volume.clearTo,
+    clearTintTo: volume.clearTintTo,
     roofs: volume.roofs,
     uneditedAt: maps.uneditedAt,
     shelterAt: shelter.shelterAt,

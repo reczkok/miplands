@@ -6,6 +6,7 @@ import { Kind, TREE_SHIFT } from '../world/cells.ts';
 import { pigment } from '../world/pigment.ts';
 import type { Shown } from './lod.ts';
 import { bladeOf, BLOOMING, bloomOf, clumpOf, dryOf, heightOf, kindOf, LAWN, unpackLook } from '../world/land.ts';
+import { GAIN as GI_GAIN, PLANE as GI_PLANE } from '../terrain/core/gi.ts';
 import { SPAN, type Terrain } from '../terrain/terrain.ts';
 import * as foliage from './foliage.ts';
 
@@ -174,7 +175,7 @@ export function create(
 ) {
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
-  const { where, shelterAt } = terrain;
+  const { where, shelterAt, clearTo, bounceAt, fieldIn } = terrain;
   // What each growing blade holds for its vertices, written as the kernel lists it
   const grown = root.createBuffer(d.arrayOf(Grown, ALL)).$usage('storage').$name('grass blades');
   const grownRead = grown.as('readonly');
@@ -328,8 +329,25 @@ export function create(
     material.occlusion = (0.25 + 0.75 * open) * lit.y;
     bladeSunlit.$ = sunlit;
     let shaded = shadeBlade(material, point) + color * air.sunColor * (air.sunIntensity * through * 0.22);
+    if (shown.$.gi > 0) {
+      const bounced = shown.$.gi * fieldIn(blade.world);
+      if (bounced > 0) {
+        const own = air.sunColor * (air.sunIntensity * std.max(sun.y, 0) * sunlit);
+        const around = std.max(bounceAt(blade.world, d.vec3f(0, 1, 0), shown.$.giFrom) - color * own * GI_PLANE, d.vec3f());
+        shaded += color * around * (GI_GAIN * bounced * (0.45 + 0.55 * open));
+      }
+    }
     if (shown.$.levels === 1) shaded = d.vec3f(0.9 * (0.3 + 0.7 * blade.up));
     return Seen({ color: d.vec4f(shaded, 1) });
+  };
+
+  /** Voxel-occluded point light attenuation on grass, gated behind Multi-bounce GI to keep Standard mode lean. */
+  const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
+    'use gpu';
+    const fall = shading.falloff(distance, range);
+    if (fall <= 0) return d.f32(0);
+    if (shown.$.gi <= 0 || distance <= 0.35 || range > 40) return fall;
+    return fall * clearTo(point.position + d.vec3f(0, 0.14, 0), toLight, std.max(distance - 0.04, 0), d.f32(0));
   };
 
   // The lawn's and the band's blades draw as strips, the rings' as triangles
@@ -400,6 +418,7 @@ export function create(
       ...geometry(group, first),
       pixelOf,
       color: passes.shaded,
+      inject: () => (cfg) => cfg.with(shading.attenuation, pointReach),
       depthStencil: { depthWriteEnabled: false, depthCompare: 'equal' },
     });
 

@@ -81,4 +81,8 @@ export const Shown = d.struct({
   world: d.f32,
   gi: d.f32,
   giFrom: d.u32,
+  /** Live stained-glass jewel tint `(r, g, b, prismMode)`. */
+  stain: d.vec4f,
+  /** Live architectural metal alloy `(r, g, b, roughness)` for `Kind.gold` (Gold / Iron / Chrome / Copper). */
+  metal: d.vec4f,
 });

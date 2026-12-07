@@ -1,7 +1,8 @@
 import { cameras, images, materials, shading } from '@typegpu/kit';
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std, tgpu, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { barky, floored, Kind, layered, leafy, rocky, woody } from '../../world/cells.ts';
+import { barky, floored, Kind, layered, leafy, luminous, metallic, rocky, STOREYS, VOLUME, woody } from '../../world/cells.ts';
+import { MARGIN } from '../../terrain/core/layout.ts';
 import { GAIN as GI_GAIN, PLANE as GI_PLANE } from '../../terrain/core/gi.ts';
 import {
   alpineToneOf,
@@ -29,9 +30,10 @@ import * as foliage from '../foliage.ts';
 import { bladesAt, FAR_BLADES } from '../grass.ts';
 import { CROWN_CLOSING_TEXELS } from '../leaftile.ts';
 import { FADE, KEPT, REGIONS, Shown, SLIDING } from '../lod.ts';
+import { stainColorAt, stainRadiance } from '../../world/stain.ts';
 import { COVER, REACH as PEBBLES } from '../pebbles.ts';
 import type { Stands } from '../stands.ts';
-import { bounceShare, surfaceSun } from '../surface.ts';
+import { bounceShare, lightTint, surfaceSun } from '../surface.ts';
 import type { Columns } from './columns.ts';
 import { fadedOf, handing, handReachFrom, PARENT, reachFrom, smoothedIn } from './fades.ts';
 import { CROWNS, farCrownsLit, farLandOf } from './farland.ts';
@@ -74,7 +76,7 @@ const PLAIN = Array.from({ length: PATTERNS }, (_, i) => ({ width: 1, height: 1,
 /** How far each ground block's tone strays from the next. */
 const FACE_VARIATION = 0.22;
 /** How far, in cells, a face's pattern stands out of it up close. */
-const BUMP = 0.006;
+const BUMP = 0.014;
 /** Minimum light on bedrock. */
 const BEDROCK_LIGHT = 0.6;
 /** A riser shades as the slope it makes as it narrows from this many pixels tall to one. */
@@ -170,7 +172,7 @@ export function createMaterial(
   anisotropy = 8,
   time: TgpuUniform<d.F32> = root.createUniform(d.f32, 0),
 ) {
-  const { bounceAt, clearTo, fieldIn, shelterAt, shelterInfoAt } = terrain;
+  const { bounceAt, clearTintTo, fieldIn, shelterAt, shelterInfoAt, voxelAt, where } = terrain;
   const { lookSmoothed, coarserShadeAt, skyUnder } = columns;
   const texture = images.array(root, blocks, { color: 'linear', mips: blocks !== PLAIN });
   const patterns = texture.createView(d.texture2dArray(d.f32));
@@ -263,6 +265,96 @@ export function createMaterial(
     'use gpu';
     const toward = std.max(0.35, std.dot(facing, std.normalize(d.vec3f(0.4, 0.8, 0.45))));
     return TINTS.$[region] * ((0.2 + 0.8 * open) * toward);
+  };
+
+  /**
+   * Short 18-step Amanatides–Woo voxel reflection trace inside the `128³` volume (GI-mode only):
+   * reflects nearby torches, molten magma, tinted stained windows, and GI-bounced stone/gold rooms
+   * even behind the camera, returning `(radiance, hitMask)` with zero extra bindings.
+   */
+  const traceReflect = (start: d.v3f, dir: d.v3f, from: number) => {
+    'use gpu';
+    const origin = d.vec3i(where.$.levels[0].xy.x + MARGIN, where.$.floor, where.$.levels[0].xy.y + MARGIN);
+    let cell = d.vec3i(std.floor(start));
+    const stepDir = d.vec3i(
+      std.select(d.i32(-1), d.i32(1), dir.x >= 0),
+      std.select(d.i32(-1), d.i32(1), dir.y >= 0),
+      std.select(d.i32(-1), d.i32(1), dir.z >= 0),
+    );
+    const inv = d.vec3f(
+      std.select(d.f32(1e9), 1 / std.abs(dir.x), std.abs(dir.x) > 1e-5),
+      std.select(d.f32(1e9), 1 / std.abs(dir.y), std.abs(dir.y) > 1e-5),
+      std.select(d.f32(1e9), 1 / std.abs(dir.z), std.abs(dir.z) > 1e-5),
+    );
+    const nextEdge = d.vec3f(
+      std.select(d.f32(cell.x), d.f32(cell.x + 1), dir.x >= 0),
+      std.select(d.f32(cell.y), d.f32(cell.y + 1), dir.y >= 0),
+      std.select(d.f32(cell.z), d.f32(cell.z + 1), dir.z >= 0),
+    );
+    let tMax = std.abs(nextEdge - start) * inv;
+    let hitNorm = d.vec3f(0, 1, 0);
+    for (let step = d.i32(0); step < 18; step++) {
+      let t = d.f32(0);
+      if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+        t = tMax.x;
+        tMax.x += inv.x;
+        cell.x += stepDir.x;
+        hitNorm = d.vec3f(-d.f32(stepDir.x), 0, 0);
+      } else if (tMax.y <= tMax.z) {
+        t = tMax.y;
+        tMax.y += inv.y;
+        cell.y += stepDir.y;
+        hitNorm = d.vec3f(0, -d.f32(stepDir.y), 0);
+      } else {
+        t = tMax.z;
+        tMax.z += inv.z;
+        cell.z += stepDir.z;
+        hitNorm = d.vec3f(0, 0, -d.f32(stepDir.z));
+      }
+      const v = cell - origin;
+      if (v.x < 0 || v.x >= VOLUME || v.y < 0 || v.y >= STOREYS || v.z < 0 || v.z >= VOLUME) break;
+      const hit = voxelAt(v);
+      if (hit === Kind.air || hit === Kind.glass) continue;
+      if (hit === Kind.lamp) {
+        // Analytical 3D sculpted torch silhouette inside the 1x1x1 voxel cell (teardrop flame + brazier + timber shaft)
+        const cellOrigin = d.vec3f(cell);
+        const flameCenter = cellOrigin + d.vec3f(0.5, 0.78, 0.5);
+        const tFlame = std.max(std.dot(flameCenter - start, dir), t);
+        const pFlame = start + dir * tFlame - flameCenter;
+        const fDist = std.length(pFlame * d.vec3f(1 / 0.105, 1 / 0.175, 1 / 0.105));
+        if (fDist < 1) {
+          const core = std.smoothstep(0.95, 0.15, fDist);
+          const flameCol = std.mix(d.vec3f(3.4, 1.15, 0.16), d.vec3f(5.2, 3.6, 1.4), core);
+          return d.vec4f(flameCol, 1);
+        }
+        const ox = start.x - (cellOrigin.x + 0.5);
+        const oz = start.z - (cellOrigin.z + 0.5);
+        const a2 = dir.x * dir.x + dir.z * dir.z;
+        const tAxis = std.select(t, std.max(-(ox * dir.x + oz * dir.z) / std.max(a2, 1e-5), t), a2 > 1e-5);
+        const pAxis = start + dir * tAxis - cellOrigin;
+        const rAxis = std.length(pAxis.xz - d.vec2f(0.5, 0.5));
+        if (pAxis.y >= 0.48 && pAxis.y <= 0.64 && rAxis < 0.092) return d.vec4f(0.36, 0.16, 0.05, 1);
+        if (pAxis.y >= 0.02 && pAxis.y < 0.48 && rAxis < 0.055) return d.vec4f(0.14, 0.09, 0.05, 1);
+        continue;
+      }
+      if (hit === Kind.magma) return d.vec4f(2.2, 0.44, 0.04, 1);
+      if (hit === Kind.stained) {
+        const hitAt = start + dir * t;
+        const rad = bounceAt(hitAt, hitNorm, from) * GI_GAIN;
+        const tint = stainColorAt(cell, shown.$.stain);
+        return d.vec4f(tint * (0.55 + rad * 0.9), 0.85);
+      }
+      const hitAt = start + dir * t;
+      const rad = bounceAt(hitAt, hitNorm, from) * GI_GAIN;
+      const hitSky = shelterAt(hitAt + hitNorm * 0.5, d.f32(1));
+      const air = shading.settings();
+      const sunDot = std.max(std.dot(hitNorm, shading.towardsSun()), 0);
+      const directEst = air.sunColor * (air.sunIntensity * sunDot * hitSky * 0.32);
+      const fade = 1 - std.smoothstep(12, 18, t);
+      const hitColor = std.select(colorOf(hit), shown.$.metal.xyz, hit === Kind.gold);
+      return d.vec4f(hitColor * (rad + directEst), fade);
+    }
+    return d.vec4f();
   };
 
   /**
@@ -482,15 +574,61 @@ export function createMaterial(
     const bark = barky(kind);
     if (bark) sky = barkSkyOf(sky, seen);
     if (crowned) color *= std.mix(0.7, 1, sky);
-    const material = materials.matte(color * (0.78 + 0.22 * creased));
-    // Up close the pattern stands out of the face a little, fading before its grain is finer than
+    const isMetal = metallic(kind);
+    const isMirror = kind === Kind.drain;
+    const isMagma = luminous(kind);
+    const baseColor = color * (0.78 + 0.22 * creased);
+    let material = materials.matte(baseColor);
+    if (isMetal) {
+      // Neutral luminance modulation lets Gold / Iron / Chrome / Copper preserve crisp hammered ashlar masonry with zero yellow bleed
+      const lumaWeights = d.vec3f(0.2126, 0.7152, 0.0722);
+      const metalLuma = std.dot(pigment, lumaWeights) / std.max(std.dot(reference, lumaWeights), 0.001);
+      material = materials.metal(shown.$.metal.xyz * (metalLuma * (0.88 + 0.12 * creased)), shown.$.metal.w);
+    } else if (isMirror) {
+      material = materials.metal(color * (1.15 + 0.18 * creased), 0.16);
+    }
+    // Up close the pattern stands out of the face cleanly, fading before its grain is finer than
     // a pixel; the roughness widens where the normal changes faster than a pixel can show
-    const relief = (detail - 1) * BUMP * bumping * std.select(d.f32(1), d.f32(0), kind === Kind.lamp || leaves) + farRelief;
+    const bumpScale = std.select(std.select(d.f32(1), d.f32(0.5), isMetal), d.f32(0), kind === Kind.lamp || leaves);
+    const relief = (detail - 1) * BUMP * bumping * bumpScale + farRelief;
     const shaded = std.normalize(bumped(dx, dy, normal, relief) - bent);
     const changing = (std.dot(std.dpdx(shaded), std.dpdx(shaded)) + std.dot(std.dpdy(shaded), std.dpdy(shaded))) * resolved * resolved;
-    const rough = std.mix(roughnessOf(kind), 0.9, smoothing);
+    let rough = std.mix(roughnessOf(kind), 0.9, smoothing);
+    if (isMetal) {
+      rough = std.clamp(shown.$.metal.w * std.mix(0.74, 1.36, std.saturate(1 - (detail - 0.5) * 0.7)), 0.04, 0.34);
+    } else if (isMirror) {
+      rough = std.clamp(0.14 + 0.12 * std.abs(detail - 1), 0.10, 0.24);
+    } else if (!leaves && kind !== Kind.lamp && !isMagma) {
+      // Spatially varying mineral/grain roughness: crevices stay velvety matte while raised rock facets catch subtle raking light
+      const ridge = std.clamp((detail - 0.95) * 0.55, -0.14, 0.14) * bumping;
+      rough = std.clamp(rough - ridge, 0.62, 0.96);
+    }
     material.roughness = std.sqrt(std.min(rough * rough + std.min(changing * 0.5, 0.18), 1));
-    material.occlusion = (0.22 + 0.78 * creased * creased) * sky;
+    const cavity = std.mix(d.f32(1), std.mix(0.80, 1.08, std.saturate((detail - 0.55) / 0.7)), bumping * std.select(d.f32(1), d.f32(0), leaves || isMagma || kind === Kind.lamp));
+    material.occlusion = (0.22 + 0.78 * creased * creased) * sky * cavity;
+    let magmaMask = d.f32(0);
+    if (isMagma) {
+      // Charred matte volcanic basalt plates stay dark rough rock while incandescent magma fissures churn in world space
+      const lavaMask = std.smoothstep(0.11, 0.34, pigment.x - pigment.z * 0.85);
+      magmaMask = lavaMask;
+      const t = time.$;
+      const flowUv = std.select(
+        d.vec2f(uv.x * 1.15, at.y * 0.65) + d.vec2f(0, -t * 0.32),
+        at.xz * 0.52 + d.vec2f(t * 0.12, t * 0.09),
+        axis === 1,
+      );
+      const rawChurn = std.saturate(0.5 + 0.5 * (perlin2d.sample(flowUv) * 0.68 + perlin2d.sample(flowUv * 2.1 - d.vec2f(t * 0.16, -t * 0.11)) * 0.32));
+      const churn = std.smoothstep(0.18, 0.84, rawChurn);
+      const pulse = 0.86 + 0.14 * std.sin(t * 1.5 + rawChurn * 4.2);
+      const core = std.saturate(pigment.y / std.max(pigment.x, 0.001));
+      const heat = std.saturate((core * 0.52 + churn * 0.56) * lavaMask * pulse);
+      const crimson = std.mix(d.vec3f(0.68, 0.025, 0.002), d.vec3f(1.0, 0.22, 0.006), std.smoothstep(0.08, 0.44, heat));
+      const gold = std.mix(crimson, d.vec3f(1.0, 0.66, 0.06), std.smoothstep(0.42, 0.78, heat));
+      const hot = std.mix(gold, d.vec3f(1.0, 0.92, 0.42), std.smoothstep(0.76, 0.95, heat));
+      material.color = std.mix(d.vec3f(0.022, 0.018, 0.020) * (0.65 + 0.65 * detail), d.vec3f(0.02, 0.004, 0.001), lavaMask);
+      material.emission = hot * (lavaMask * (0.22 + 2.35 * heat * heat));
+      material.roughness = std.mix(0.94, 0.55, lavaMask);
+    }
     if (kind === Kind.lamp) {
       const lampCell = std.floor(at - facing * 0.5);
       randf.seed3(lampCell);
@@ -522,7 +660,21 @@ export function createMaterial(
         const narrowest = std.min(std.length(dx), std.length(dy)) * resolved;
         crownBlend = std.saturate((size / narrowest) * 0.5 - 1) * (1 - smoothing);
       }
-      if (crownBlend < 1) lit = shading.shade(material, shading.pointAt(at, shaded));
+      if (crownBlend < 1) {
+        lightTint.$ = d.vec4f(1);
+        if (volumeOnly() && (sky < 0.99 || shown.$.gi > 0)) {
+          const sunDir = shading.towardsSun();
+          if (shading.settings().sunIntensity > 0) {
+            if (std.dot(facing, sunDir) > 0.001) {
+              const sunTrace = clearTintTo(at + facing * 0.03, sunDir, d.f32(22), d.f32(0), shown.$.stain);
+              lightTint.$ = d.vec4f(sunTrace);
+            } else {
+              lightTint.$ = d.vec4f(1, 1, 1, 0);
+            }
+          }
+        }
+        lit = shading.shade(material, shading.pointAt(at, shaded));
+      }
       if (crownBlend > 0) {
         const canopy = std.select(look.canopy, d.f32(1), leaves);
         const crowns = farCrownsLit(at, std.normalize(std.neg(corner.near)), size, canopy, leaves, crown, material.color, material.roughness, material.occlusion);
@@ -533,7 +685,24 @@ export function createMaterial(
         const air = shading.settings();
         const own = air.sunColor * (air.sunIntensity * std.max(std.dot(facing, shading.towardsSun()), 0) * std.max(surfaceSun.$, 0));
         const around = std.max(bounceAt(at, facing, shown.$.giFrom) - colorOf(kind) * own * GI_PLANE, d.vec3f());
-        lit += material.color * around * (GI_GAIN * bounced * (0.45 + 0.55 * creased));
+        // Burnished metals catch rich warm GI environment specular in caves; magma crust damps self-washout
+        let diffuseShare = std.select(d.f32(1), std.select(d.f32(0.65), d.f32(0.92), isMetal), isMetal || isMirror);
+        if (isMagma) diffuseShare = 0.18 * (1 - magmaMask);
+        lit += material.color * around * (GI_GAIN * bounced * diffuseShare * (0.45 + 0.55 * creased));
+        // GI-gated real-time voxel-traced world reflections on polished metal (`gold`) and brushed iron (`drain`)
+        if (isMetal || isMirror) {
+          const viewDir = std.normalize(std.neg(corner.near));
+          const reflDir = std.reflect(std.neg(viewDir), shaded);
+          const hit = traceReflect(at + facing * 0.08, reflDir, shown.$.giFrom);
+          if (hit.w > 0) {
+            const ndotv = std.saturate(std.dot(shaded, viewDir));
+            const f0 = std.select(d.vec3f(0.52, 0.55, 0.60), material.color, isMetal);
+            const fresnel = f0 + (d.vec3f(1) - f0) * std.pow(1 - ndotv, 5);
+            const clarity = std.saturate(1 - material.roughness * 1.55);
+            const reflTint = std.select(hit.xyz, std.mix(hit.xyz, hit.xyz * (material.color * 1.2), 0.35), isMetal);
+            lit += reflTint * fresnel * (hit.w * bounced * clarity * 0.85);
+          }
+        }
       }
       // 1-bounce warm daylight GI fallback around cave mouths, stone archways, and canyon alcoves
       const fallbackShare = 1 - bounced;
@@ -635,22 +804,174 @@ export function createMaterial(
   };
 
   /**
-   * Point-light attenuation with exact 3D Amanatides-Woo voxel DDA occlusion inside the editable
-   * volume: torches and small blasts cast crisp straight-edged shadows behind walls without
-   * staircase stepping or corner leaks, while broad nuke flashes (`range > 40`) stay unclipped.
+   * Point-light attenuation with exact 3D Amanatides-Woo voxel DDA occlusion and stained-glass
+   * colour transmission inside the editable volume: torches behind walls cast crisp shadows, and
+   * torches behind `Kind.stained` filter their light into vibrant jewel colours via `stainedReflect`.
    */
   const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
     'use gpu';
+    lightTint.$ = d.vec4f(1);
     const fall = shading.falloff(distance, range);
     if (fall <= 0) return d.f32(0);
-    if (distance <= 0.85 || range > 40) return fall;
-    return fall * clearTo(point.position + point.normal * 0.06, toLight, std.max(distance - 0.45, 0), 0.04 * (1 - bounceShare.$));
+    if (distance <= 0.35 || range > 40) return fall;
+    const traced = clearTintTo(point.position + point.normal * 0.04, toLight, std.max(distance - 0.04, 0), d.f32(0), shown.$.stain);
+    lightTint.$ = d.vec4f(traced.xyz, 1);
+    return fall * traced.w;
+  };
+
+  /**
+   * PBR reflection hook for the near editable volume: applies the stained-glass transmittance and
+   * exact voxel solid occlusion recorded by `pointReach` or the sun trace before delegating to `pbr`.
+   */
+  const stainedReflect: shading.ReflectHook = (material, point, direction, radiance) => {
+    'use gpu';
+    const tint = d.vec4f(lightTint.$);
+    lightTint.$ = d.vec4f(1);
+    return shading.pbr(material, point, direction, stainRadiance(radiance, tint.xyz) * tint.w);
+  };
+
+  /** Returns true when a neighbour cell inside the editable volume holds another glass pane of `matchKind`. */
+  const sameGlassAt = (cell: d.v3i, off: d.v3i, originI: d.v3i, matchKind: number) => {
+    'use gpu';
+    const v = cell + off - originI;
+    if (v.x < 0 || v.x >= VOLUME || v.y < 0 || v.y >= STOREYS || v.z < 0 || v.z >= VOLUME) return false;
+    return voxelAt(v) === matchKind;
+  };
+
+  /** Returns true when pixel `fuv` sits on the unshared 1 px outer perimeter border of a connected glass block. */
+  const onGlassFrame = (glassCell: d.v3i, axis: number, fuv: d.v2f, originI: d.v3i, kind: number) => {
+    'use gpu';
+    const uAxis = std.select(std.select(d.vec3i(1, 0, 0), d.vec3i(1, 0, 0), axis === 1), d.vec3i(0, 0, 1), axis === 0);
+    const vAxis = std.select(d.vec3i(0, -1, 0), d.vec3i(0, 0, 1), axis === 1);
+    const border = d.f32(1.25 / 32);
+    const keepL = fuv.x < border && !sameGlassAt(glassCell, uAxis * -1, originI, kind);
+    const keepR = fuv.x > 1 - border && !sameGlassAt(glassCell, uAxis, originI, kind);
+    const keepT = fuv.y < border && !sameGlassAt(glassCell, vAxis * -1, originI, kind);
+    const keepB = fuv.y > 1 - border && !sameGlassAt(glassCell, vAxis, originI, kind);
+    return keepL || keepR || keepT || keepB;
+  };
+
+  /**
+   * Pass 1 of physical optical glass (`dstFactor: 'src'`): multiplies the HDR background behind
+   * each glass pane by Beer–Lambert crystal transmission (and masks out the 1 px outer iron frame
+   * to `0` so Pass 2 paints crisp opaque iron). Dark objects behind glass stay transparent instead
+   * of turning into flat opaque paint.
+   */
+  const glassTintPixelOf = (corner: d.Infer<typeof Corner>) => {
+    'use gpu';
+    const direction = directionOf(corner.shape);
+    const axis = axisOf(direction);
+    const kind = faceKindOf(corner.shade);
+    const at = worldOf(corner);
+    const facing = d.vec3f(towards(direction));
+    const resolved = shown.$.resolved;
+    const uv = planeOf(at, axis);
+    const across = std.dpdx(uv) * (resolved * 0.5);
+    const down = std.dpdy(uv) * (resolved * 0.5);
+    const isStained = kind === Kind.stained;
+    const glassCell = d.vec3i(std.floor(at - facing * 0.5));
+    const originI = d.vec3i(where.$.levels[0].xy.x + MARGIN, where.$.floor, where.$.levels[0].xy.y + MARGIN);
+    const fuv = std.fract(uv);
+    if (onGlassFrame(glassCell, axis, fuv, originI, kind)) return Seen({ color: d.vec4f(0, 0, 0, 1) });
+
+    const innerUv = std.floor(uv) + std.clamp(fuv, d.vec2f(2.2 / 32), d.vec2f(29.8 / 32));
+    const paint = paintOf(kind, direction, at, facing, innerUv, across, down);
+    const luma = std.dot(d.vec3f(paint.xyz), d.vec3f(0.2126, 0.7152, 0.0722));
+    const pt = shading.pointAt(at, facing);
+    const ndotv = std.saturate(std.dot(facing, pt.view));
+    const fresnel = 0.04 + 0.96 * std.pow(1 - ndotv, 5);
+    const fog = shading.fog.$(pt);
+
+    if (isStained) {
+      // Optical Beer–Lambert coloured crystal absorption: crisp, transparent, and deeper at grazing angles
+      const tint = stainColorAt(glassCell, shown.$.stain);
+      const filter = std.mix(d.vec3f(0.08), d.vec3f(0.98), tint);
+      const density = std.mix(0.86, 0.96, fresnel);
+      const ripple = 0.93 + 0.11 * std.saturate(luma);
+      const trans = std.mix(d.vec3f(1), filter, density) * (ripple * (1 - fresnel * 0.45));
+      return Seen({ color: d.vec4f(std.mix(d.vec3f(1), trans, fog.through), 1) });
+    }
+    const clearTrans = d.vec3f(0.91, 0.95, 0.98) * (1 - fresnel * 0.62);
+    return Seen({ color: d.vec4f(std.mix(d.vec3f(1), clearTrans, fog.through), 1) });
+  };
+
+  /**
+   * Pass 2 of physical optical glass (`srcFactor: 'one', dstFactor: 'one'`): adds crisp Schlick
+   * Fresnel sun/torch specular, analytical sky & GI-gated voxel reflections on the glass surface,
+   * and paints the shaded opaque outer wrought-iron perimeter frame.
+   */
+  const glassReflectPixelOf = (corner: d.Infer<typeof Corner>) => {
+    'use gpu';
+    const direction = directionOf(corner.shape);
+    const axis = axisOf(direction);
+    const kind = faceKindOf(corner.shade);
+    const at = worldOf(corner);
+    const facing = d.vec3f(towards(direction));
+    const resolved = shown.$.resolved;
+    const uv = planeOf(at, axis);
+    const across = std.dpdx(uv) * (resolved * 0.5);
+    const down = std.dpdy(uv) * (resolved * 0.5);
+    const isStained = kind === Kind.stained;
+    const glassCell = d.vec3i(std.floor(at - facing * 0.5));
+    const originI = d.vec3i(where.$.levels[0].xy.x + MARGIN, where.$.floor, where.$.levels[0].xy.y + MARGIN);
+    const fuv = std.fract(uv);
+    const onFrame = onGlassFrame(glassCell, axis, fuv, originI, kind);
+
+    const sky = shelterAt(at + facing * 0.5, d.f32(1));
+    const pt = shading.pointAt(at, facing);
+    const ndotv = std.saturate(std.dot(facing, pt.view));
+    const fresnel = 0.04 + 0.96 * std.pow(1 - ndotv, 5);
+    const bounced = shown.$.gi * fieldIn(at);
+    bounceShare.$ = bounced;
+    lightTint.$ = d.vec4f(1);
+    const fog = shading.fog.$(pt);
+
+    if (onFrame) {
+      const iron = materials.metal(d.vec3f(0.06, 0.065, 0.075), 0.42);
+      iron.occlusion = sky;
+      let lit = shading.shade(iron, pt);
+      if (bounced > 0) lit += d.vec3f(0.06, 0.065, 0.075) * bounceAt(at, facing, shown.$.giFrom) * (GI_GAIN * bounced * 0.45);
+      return Seen({ color: d.vec4f(lit * fog.through + fog.added, 0) });
+    }
+
+    // Pure dielectric Fresnel specular (zero diffuse body paint!) + crisp sky / GI voxel reflection
+    const glassMat = materials.glossy(d.vec3f(0), std.select(d.f32(0.035), d.f32(0.05), isStained));
+    glassMat.occlusion = sky;
+    let refl = shading.shade(glassMat, pt);
+    const air = shading.settings();
+    const reflDir = std.reflect(std.neg(pt.view), facing);
+    const skyBand = std.mix(air.skyBottom, air.skyTop, std.smoothstep(-0.15, 0.65, reflDir.y));
+    const sunSpec = std.pow(std.saturate(std.dot(reflDir, shading.towardsSun())), 64) * air.sunIntensity * sky;
+    let env = (skyBand * (air.skyIntensity * (0.30 + 0.70 * sky)) + air.sunColor * (sunSpec * 0.48)) * (fresnel * 0.92);
+    if (bounced > 0) {
+      const hit = traceReflect(at + facing * 0.06, reflDir, shown.$.giFrom);
+      if (hit.w > 0) env = std.mix(env, hit.xyz * (fresnel * 1.05), hit.w * 0.92);
+    }
+    refl += env;
+
+    if (isStained) {
+      // Subtle crystal-edge jewel catch so tinted glass still shimmers delicately in shade without looking solid
+      const tint = stainColorAt(glassCell, shown.$.stain);
+      const backRad = std.select(d.vec3f(), bounceAt(at - facing * 0.95, std.neg(facing), shown.$.giFrom) * (GI_GAIN * bounced), bounced > 0);
+      const edgeCatch = tint * (0.014 + 0.08 * fresnel) * (0.12 + sky * 0.32) + stainRadiance(backRad, tint) * (0.12 + 0.16 * fresnel);
+      refl += edgeCatch;
+    } else {
+      const innerUv = std.floor(uv) + std.clamp(fuv, d.vec2f(2.2 / 32), d.vec2f(29.8 / 32));
+      const paint = paintOf(kind, direction, at, facing, innerUv, across, down);
+      const luma = std.dot(d.vec3f(paint.xyz), d.vec3f(0.2126, 0.7152, 0.0722));
+      const glint = std.smoothstep(0.76, 0.92, luma);
+      refl += (air.skyTop * air.skyIntensity * (0.3 + 0.7 * sky) + d.vec3f(0.05)) * (glint * 0.35);
+    }
+    return Seen({ color: d.vec4f(refl * fog.through, 0) });
   };
 
   return {
     pixelOf,
     twigPixelOf,
+    glassTintPixelOf,
+    glassReflectPixelOf,
     pointReach,
+    stainedReflect,
     /** The leaves' cut-out as the eye sees it, its holes closing as their pixels shrink on the screen. */
     holeIn: (corner: d.Infer<typeof Corner>) => {
       'use gpu';

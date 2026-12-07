@@ -1,6 +1,7 @@
+import { METAL_PRESETS, STAIN_PRESETS } from '../world/stain.ts';
 import { Kind } from '../world/cells.ts';
 import { credit } from './credit.ts';
-import { draw, KINDS, lightOf, NAMES, type Light } from './cubes.ts';
+import { draw, kindName, lightOf, PALETTES, type Light, type PaletteKind } from './cubes.ts';
 import { TRAIL, type Verb } from './hints.ts';
 import { paint } from './icons.ts';
 import { PACES, paceAt, paceWords } from '../sim/player.ts';
@@ -85,7 +86,7 @@ const BOOK: readonly [string, readonly { verb?: Verb; icon: string; words: strin
   ['Build', [
     { verb: 'dig', icon: 'dig', words: 'Dig', desk: key('click'), thumb: chip('dig', 'Dig') },
     { verb: 'place', icon: 'place', words: 'Place', desk: key('right click'), thumb: chip('place', 'Place') },
-    { icon: 'hand', words: 'Choose a block', desk: `${key('1')}–${key('9')}, ${key('wheel')} or ${key('Q')} to pick`, thumb: 'tap a cube' },
+    { icon: 'hand', words: 'Choose a block', desk: `${key('1')}–${key('9')}, ${key('wheel')}, ${key('C')} palette or ${key('Q')} to pick`, thumb: 'tap a cube' },
   ]],
   ['More to try', [
     { verb: 'speed', icon: 'gauge', words: 'Flight speed', desk: `${key('-')}${key('=')}, hold ${key('Alt')} for a burst`, thumb: 'the slider, top left' },
@@ -133,6 +134,9 @@ const arc = (t: number) => [50 - Math.cos(Math.PI * t) * 44, 74 - Math.sin(Math.
 /** What the HUD tells the game of: a tapped cube, a slid pace, and the book opening and closing. */
 export interface Heard {
   choose(kind: number): void;
+  palette?(index?: number): void;
+  stain?(index: number): void;
+  metal?(index: number): void;
   /** A brush's tile picked, while brushes are on. */
   pick(brush: string): void;
   pace(pace: number): void;
@@ -164,16 +168,107 @@ export function create(strip: ImageData, heard: Heard) {
   const paces = $('#pace');
   const body = sky.querySelector<HTMLElement>('.body')!;
   const day = sky.querySelector('b')!;
-  const cubes = KINDS.map((kind, n) => {
+  let activePalette = 0;
+  let activeStain = 0;
+  let activeMetal = 0;
+  let currentKind: number = PALETTES[0].kinds[0];
+  let lastLight: Light = lightOf([0.4, 0.8, 0.4], 0);
+  let lastNight = 0;
+  const active = () => PALETTES[activePalette]!;
+
+  // Clean architectural header above the dock: Land / Studio segmented tabs + contextual stained-glass jewel swatches
+  const head = document.createElement('div');
+  head.className = 'bar-head';
+  const palGroup = document.createElement('div');
+  palGroup.className = 'palettes';
+  const palButtons = PALETTES.map((p, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = idx === 0 ? 'pal on' : 'pal';
+    btn.textContent = p.name;
+    btn.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      heard.palette?.(idx);
+    });
+    palGroup.append(btn);
+    return btn;
+  });
+  const palKey = document.createElement('span');
+  palKey.className = 'pal-key';
+  palKey.textContent = 'C';
+  palGroup.append(palKey);
+  head.append(palGroup);
+
+  const swatchGroup = document.createElement('div');
+  swatchGroup.className = 'swatches';
+  swatchGroup.hidden = true;
+  const swatchButtons = STAIN_PRESETS.map((preset, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = idx === 0 ? 'swatch on' : 'swatch';
+    if (preset.prism) btn.classList.add('prism');
+    else btn.style.setProperty('--c', preset.hex);
+    btn.title = preset.name;
+    btn.setAttribute('aria-label', `${preset.name} stained glass`);
+    btn.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      heard.stain?.(idx);
+    });
+    swatchGroup.append(btn);
+    return btn;
+  });
+  head.append(swatchGroup);
+
+  const metalGroup = document.createElement('div');
+  metalGroup.className = 'swatches';
+  metalGroup.hidden = true;
+  const metalButtons = METAL_PRESETS.map((preset, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = idx === 0 ? 'swatch on' : 'swatch';
+    btn.style.setProperty('--c', preset.hex);
+    btn.title = preset.name;
+    btn.setAttribute('aria-label', `${preset.name} metal block`);
+    btn.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      heard.metal?.(idx);
+    });
+    metalGroup.append(btn);
+    return btn;
+  });
+  head.append(metalGroup);
+  bar.append(head);
+
+  // Unified translucent dark-slate dock holding 9 crisp square slots
+  const dock = document.createElement('div');
+  dock.className = 'dock';
+  const slots = PALETTES[0].kinds.map((_kind, n) => {
+    const slot = document.createElement('button');
+    slot.type = 'button';
+    slot.className = 'slot';
+    slot.setAttribute('aria-label', PALETTES[0].names[n]!);
     const cube = document.createElement('canvas');
     cube.className = 'cube';
     cube.setAttribute('role', 'img');
-    cube.setAttribute('aria-label', NAMES[n]!);
-    cube.addEventListener('pointerdown', () => choose(kind));
-    bar.append(cube);
-    return cube;
+    cube.setAttribute('aria-hidden', 'true');
+    const num = document.createElement('span');
+    num.className = 'slot-num';
+    num.textContent = String(n + 1);
+    slot.append(cube, num);
+    slot.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      choose(active().kinds[n]!);
+    });
+    dock.append(slot);
+    return { slot, cube };
   });
-  // While brushes are on the bar holds a tile for each brush in place of the cubes, numbered for its key
+  bar.append(dock);
+
+  // While brushes are on the bar holds a tile for each brush in place of the dock, numbered for its key
   const tiles = BRUSH_NAMES.map((named, n) => {
     const tile = document.createElement('b');
     tile.className = 'tile';
@@ -186,8 +281,25 @@ export function create(strip: ImageData, heard: Heard) {
   });
   /** The light the cubes were last drawn in, rounded so they redraw only when it changes enough to see. */
   let lit = '';
-  const relight = (light: Light) => cubes.forEach((cube, n) => draw(cube, strip, KINDS[n]!, light));
-  relight(lightOf([0.4, 0.8, 0.4], 0));
+  const markGlow = (night: number) => {
+    const kinds = active().kinds;
+    slots.forEach(({ slot }, n) => {
+      const k = kinds[n]!;
+      slot.classList.toggle('glowing', night > 0.5 && (k === Kind.lamp || k === Kind.magma));
+    });
+  };
+  const relight = (light: Light) => {
+    lastLight = light;
+    const { kinds, names } = active();
+    const preset = STAIN_PRESETS[activeStain]!;
+    const alloy = METAL_PRESETS[activeMetal]!;
+    slots.forEach(({ slot, cube }, n) => {
+      const k = kinds[n] as PaletteKind;
+      slot.setAttribute('aria-label', k === Kind.gold ? alloy.name.toLowerCase() : names[n]!);
+      draw(cube, strip, k, light, preset.rgb, preset.prism > 0, alloy.rgb);
+    });
+  };
+  relight(lastLight);
 
   const dots = Array.from({ length: DOTS }, (_, n) => {
     const dot = document.createElement('i');
@@ -342,10 +454,59 @@ export function create(strip: ImageData, heard: Heard) {
   drawBook([], false);
 
   return {
-    /** Marks the cube of the kind that placing puts down, and names it under the bar. */
+    /** Switches the displayed 9-block hotbar palette (`0`: Land, `1`: Studio). */
+    palette(index: number) {
+      const next = ((index % PALETTES.length) + PALETTES.length) % PALETTES.length;
+      if (next === activePalette) return;
+      activePalette = next;
+      palButtons.forEach((btn, idx) => btn.classList.toggle('on', idx === activePalette));
+      relight(lastLight);
+      markGlow(lastNight);
+      const kinds = active().kinds;
+      slots.forEach(({ slot }, n) => slot.classList.toggle('chosen', kinds[n] === currentKind));
+      bar.classList.remove('idle');
+      clearTimeout(rested);
+      rested = setTimeout(() => bar.classList.add('idle'), 2500);
+    },
+    /** Updates the highlighted stained-glass jewel swatch and redraws the stained-glass hotbar cube. */
+    stain(index: number) {
+      activeStain = ((index % STAIN_PRESETS.length) + STAIN_PRESETS.length) % STAIN_PRESETS.length;
+      swatchButtons.forEach((btn, idx) => btn.classList.toggle('on', idx === activeStain));
+      relight(lastLight);
+      if (currentKind === Kind.stained) {
+        block = `${STAIN_PRESETS[activeStain]!.name.toLowerCase()} stained glass`;
+        name();
+      }
+      bar.classList.remove('idle');
+      clearTimeout(rested);
+      rested = setTimeout(() => bar.classList.add('idle'), 2500);
+    },
+    /** Updates the highlighted metal alloy swatch (`Gold`/`Iron`/`Chrome`/`Copper`) and redraws the metal cube. */
+    metal(index: number) {
+      activeMetal = ((index % METAL_PRESETS.length) + METAL_PRESETS.length) % METAL_PRESETS.length;
+      metalButtons.forEach((btn, idx) => btn.classList.toggle('on', idx === activeMetal));
+      relight(lastLight);
+      if (currentKind === Kind.gold) {
+        block = `${METAL_PRESETS[activeMetal]!.name.toLowerCase()} block`;
+        name();
+      }
+      bar.classList.remove('idle');
+      clearTimeout(rested);
+      rested = setTimeout(() => bar.classList.add('idle'), 2500);
+    },
+    /** Marks the slot of the kind that placing puts down, and names it under the bar. */
     select(kind: number) {
-      cubes.forEach((cube, n) => cube.classList.toggle('chosen', KINDS[n] === kind));
-      block = NAMES[KINDS.indexOf(kind as (typeof KINDS)[number])] ?? '';
+      currentKind = kind;
+      const kinds = active().kinds;
+      slots.forEach(({ slot }, n) => slot.classList.toggle('chosen', kinds[n] === kind));
+      swatchGroup.hidden = kind !== Kind.stained;
+      metalGroup.hidden = kind !== Kind.gold;
+      block =
+        kind === Kind.stained
+          ? `${STAIN_PRESETS[activeStain]!.name.toLowerCase()} stained glass`
+          : kind === Kind.gold
+            ? `${METAL_PRESETS[activeMetal]!.name.toLowerCase()} block`
+            : kindName(kind);
       name();
       // The bar shows itself as the choice changes, then steps back
       bar.classList.remove('idle');
@@ -463,8 +624,9 @@ export function create(strip: ImageData, heard: Heard) {
       const key = [...seen, night * 2].map((v) => Math.round(v * 4)).join();
       if (key === lit) return;
       lit = key;
+      lastNight = night;
       relight(lightOf(seen, night));
-      cubes[KINDS.indexOf(Kind.lamp)]!.classList.toggle('glowing', night > 0.5);
+      markGlow(night);
     },
     /** Moves the sun or the moon along the arc. */
     hour(now: number, days: number) {

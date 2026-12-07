@@ -92,10 +92,6 @@
       "frond-1",
       "frond-2"
     ],
-    "glass": [
-      "glass-1",
-      "glass-2"
-    ],
     "wood": [
       "wood",
       "wood-2"
@@ -160,7 +156,7 @@
       "clay",
       "clay-top"
     ],
-    "glass": "glass",
+    "glass": "pane",
     "basalt": [
       "basalt-top",
       "basalt",
@@ -192,6 +188,9 @@
       "drain",
       "drain-side",
       "drain-base"
-    ]
+    ],
+    "stained": "stained",
+    "gold": "gold",
+    "magma": "magma"
   }
 }

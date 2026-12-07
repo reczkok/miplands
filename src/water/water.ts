@@ -149,7 +149,7 @@ export function create(
       pixelOf,
       flat: ['eye'],
       color: passes.shaded,
-      inject: () => (cfg) => cfg.with(shading.ambient, over.mirror).with(shading.reflect, over.glint),
+      inject: () => (cfg) => cfg.with(shading.ambient, over.mirror).with(shading.reflect, over.glint).with(shading.attenuation, over.pointReach),
       draw: (pass) => pass.draw(3),
     }),
   };

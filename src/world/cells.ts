@@ -35,7 +35,7 @@ export const Kind = {
   ash: 13,
   /** The banded red rock of mesas and canyon walls. */
   clay: 14,
-  /** A black volcanic glass: a reserved palette slot that no generator or tool places. */
+  /** Clear leaded architectural glass: transparent to sight, sunlight, sky, and GI. */
   glass: 15,
   /** The rough dark rock lava cools into. */
   basalt: 16,
@@ -61,9 +61,15 @@ export const Kind = {
   spring: 26,
   /** A dark grate that draws down the water over it while it stands. */
   drain: 27,
+  /** Ruby-amber cathedral stained glass: transparent and tints sunlight, sky, and GI passing through it. */
+  stained: 28,
+  /** Polished gilded gold: true PBR metal catching crisp highlights and world reflections. */
+  gold: 29,
+  /** Crusted molten volcanic magma: living animated lava pouring fiery multi-bounce GI. */
+  magma: 30,
 } as const;
 /** A class of kinds the land, the faces and the tools treat alike. */
-type Trait = 'woody' | 'barky' | 'leafy' | 'turfy' | 'floored' | 'layered' | 'rocky' | 'welling';
+type Trait = 'woody' | 'barky' | 'leafy' | 'turfy' | 'floored' | 'layered' | 'rocky' | 'welling' | 'glassy' | 'metallic' | 'luminous';
 /**
  * Each kind's classes, by name, so that a kind's number never decides its class. Woody kinds are a
  * tree's: wood, bark and leaves; barky ones a recipe tree's bark, which wraps its wood on every
@@ -88,7 +94,7 @@ export const TRAITS: { readonly [K in keyof typeof Kind]: readonly Trait[] } = {
   bark: ['woody'],
   ash: ['rocky'],
   clay: ['rocky'],
-  glass: ['rocky'],
+  glass: ['glassy'],
   basalt: ['rocky'],
   oakBark: ['woody', 'barky'],
   giantBark: ['woody', 'barky'],
@@ -101,6 +107,9 @@ export const TRAITS: { readonly [K in keyof typeof Kind]: readonly Trait[] } = {
   gravel: ['floored', 'layered'],
   spring: ['welling'],
   drain: ['welling'],
+  stained: ['glassy'],
+  gold: ['metallic'],
+  magma: ['luminous'],
 };
 /** The kinds with `trait`, a bit to a kind: 5-bit kinds fit one word. */
 const maskOf = (trait: Trait) =>
@@ -113,6 +122,9 @@ const FLOORED = maskOf('floored');
 const LAYERED = maskOf('layered');
 const ROCKY = maskOf('rocky');
 const WELLING = maskOf('welling');
+const GLASSY = maskOf('glassy');
+const METALLIC = maskOf('metallic');
+const LUMINOUS = maskOf('luminous');
 /** Whether a kind is a tree's: its wood, bark or leaves. */
 export const woody = (kind: number) => {
   'use gpu';
@@ -152,6 +164,21 @@ export const rocky = (kind: number) => {
 export const welling = (kind: number) => {
   'use gpu';
   return ((WELLING.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is transparent architectural glass (clear or stained). */
+export const glassy = (kind: number) => {
+  'use gpu';
+  return ((GLASSY.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is a polished PBR metal conductor. */
+export const metallic = (kind: number) => {
+  'use gpu';
+  return ((METALLIC.$ >>> kind) & 1) !== 0;
+};
+/** Whether a kind is an area-emissive luminous volcanic magma block. */
+export const luminous = (kind: number) => {
+  'use gpu';
+  return ((LUMINOUS.$ >>> kind) & 1) !== 0;
 };
 /** The kind a brush lays for a kind: stone for a spring or a drain, which only stand one at a time. */
 export const laidOf = (kind: number) => (welling(kind) ? Kind.stone : kind);

@@ -10,7 +10,7 @@ import * as gpu from './app/gpu.ts';
 import * as optionsOf from './app/options.ts';
 import { PHONE, VIEW, VIEW_MAX, VIEWS, WATER, WATER_MAX, WATER_STEPS } from './app/reach.ts';
 import * as rowsOf from './app/rows.ts';
-import { KINDS, NAMES, patterns } from './app/cubes.ts';
+import { ALL_KINDS, kindName, PALETTES, patterns, type PaletteKind } from './app/cubes.ts';
 import type { Loading } from './app/loading.ts';
 import { paced } from './app/pace.ts';
 import { createScene, type Scene, QUALITY, type Verb } from './app/scene.ts';
@@ -57,6 +57,12 @@ interface Attached {
   readonly recorder: sessionOf.Recorder | undefined;
   /** Chooses a block, as a tapped cube or the number keys do. */
   choose(kind: number): void;
+  /** Switches between the Land and Studio block palettes. */
+  palette(index?: number): void;
+  /** Switches the live stained-glass cathedral jewel tint. */
+  stain(index: number): void;
+  /** Switches the live Studio metal alloy finish (`Gold` / `Iron` / `Chrome` / `Copper`). */
+  metal(index: number): void;
   /** Takes a brush, by its key or its tile. */
   pick(brush: string): void;
   /** Sets flight's pace, which a thumb slides. */
@@ -273,6 +279,9 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
   let attached: Attached | undefined;
   const ui = uiOf.create(patterned, {
     choose: (kind) => attached?.choose(kind),
+    palette: (index) => attached?.palette(index),
+    stain: (index) => attached?.stain(index),
+    metal: (index) => attached?.metal(index),
     pick: (brush) => attached?.pick(brush),
     pace: (to) => attached?.pace(to),
     opened: () => attached?.release(),
@@ -517,22 +526,62 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       const power = heldMs < 110 ? 0 : Math.min(1, (heldMs - 110) / 550);
       if (give('throw', power)) used('charge');
     };
+    let activePalette = 0;
+    const activeKinds = () => PALETTES[activePalette]!.kinds;
+    const setStain = (index: number) => {
+      const preset = scene.setStain(index);
+      ui.stain(scene.stain);
+      ui.tell(`${preset.name} stained glass`);
+    };
+    const setMetal = (index: number) => {
+      const preset = scene.setMetal(index);
+      ui.metal(scene.metal);
+      ui.tell(`${preset.name} block`);
+    };
+    const setPalette = (index?: number) => {
+      if (brushes.on) return;
+      const oldSlot = Math.max(0, (activeKinds() as readonly number[]).indexOf(scene.selected));
+      const next = index === undefined ? (activePalette + 1) % PALETTES.length : ((index % PALETTES.length) + PALETTES.length) % PALETTES.length;
+      if (next === activePalette) return;
+      activePalette = next;
+      ui.palette(activePalette);
+      choose(activeKinds()[oldSlot]!);
+      ui.tell(`${PALETTES[activePalette]!.name} blocks`);
+    };
+    const pressPalette = (shift: boolean) => {
+      if (brushes.on) return;
+      if (shift && scene.selected === Kind.stained) {
+        setStain(scene.stain + 1);
+        return;
+      }
+      if (shift && scene.selected === Kind.gold) {
+        setMetal(scene.metal + 1);
+        return;
+      }
+      setPalette();
+    };
     /** Picks the hotbar block closest to the aimed cell (`Q` or middle-click). */
     const pickAimed = () => {
       if (brushes.on || !player.aim.found) return;
       const got = scene.blocks.get(player.aim.x, player.aim.y, player.aim.z);
-      let picked: number | undefined = (KINDS as readonly number[]).includes(got) ? got : undefined;
+      let picked: number | undefined = (ALL_KINDS as readonly number[]).includes(got) ? got : undefined;
       if (picked === undefined) {
         if (barky(got)) picked = Kind.wood;
         else if (leafy(got)) picked = Kind.leaf;
         else if (got === Kind.moss) picked = Kind.grass;
         else if (got === Kind.podzol || got === Kind.coarse) picked = Kind.soil;
-        else if (got === Kind.ash || got === Kind.clay || got === Kind.basalt || got === Kind.gravel || got === Kind.bedrock) picked = Kind.stone;
-        else if (got === Kind.snow) picked = Kind.sand;
+        else if (got === Kind.ash || got === Kind.gravel || got === Kind.bedrock) picked = Kind.stone;
       }
       if (picked === undefined) return;
+      if (!(activeKinds() as readonly number[]).includes(picked)) {
+        const other = PALETTES.findIndex((p) => (p.kinds as readonly number[]).includes(picked!));
+        if (other >= 0) {
+          activePalette = other;
+          ui.palette(activePalette);
+        }
+      }
       choose(picked);
-      const label = NAMES[KINDS.indexOf(picked as (typeof KINDS)[number])];
+      const label = kindName(picked);
       if (label) ui.tell(label[0]!.toUpperCase() + label.slice(1));
     };
     /** Slows or speeds flight. */
@@ -579,6 +628,7 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       },
       KeyB: { verb: 'set', run: () => give('set') },
       KeyM: { verb: 'big', run: () => give('big') },
+      KeyC: { run: pressPalette },
       KeyQ: { run: pickAimed },
       // The hints count turning the brushes on
       Tab: {
@@ -692,9 +742,10 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
           }
           return;
         }
-        // Down picks the next block in the hotbar, up the one before, as the number keys do
+        // Down picks the next block in the active hotbar palette, up the one before, as the number keys do
         const step = live() ? turns.scroll(event.deltaY, notchesOfEvent(event)) : 0;
-        if (step) choose(wheelOf.along(KINDS, scene.selected as (typeof KINDS)[number], step));
+        const kinds = activeKinds();
+        if (step) choose(wheelOf.along(kinds, scene.selected as PaletteKind, step));
       },
       { ...listen, passive: false },
     );
@@ -719,8 +770,9 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
         if (!live()) return;
         // The number keys pick a brush while brushes are on, else a block
         const digit = Number(event.key);
+        const kinds = activeKinds();
         if (brushes.on && digit >= 1 && digit <= BRUSH_NAMES.length) pick(BRUSH_NAMES[digit - 1]!);
-        else if (!brushes.on && digit >= 1 && digit <= KINDS.length) choose(KINDS[digit - 1]!);
+        else if (!brushes.on && digit >= 1 && digit <= kinds.length) choose(kinds[digit - 1]!);
       },
       listen,
     );
@@ -869,7 +921,7 @@ async function setup(loading: Loading, adapter: GPUAdapter, prepared: PromiseWit
       heldBlock.next = now + 150;
       use(heldBlock.inverse);
     };
-    attached = { scene, recorder, choose, pick, pace, resume, release, held, tickHeld };
+    attached = { scene, recorder, choose, palette: setPalette, stain: setStain, metal: setMetal, pick, pace, resume, release, held, tickHeld };
     return {
       destroy() {
         // What is held lets go first, a stroke and a thumb's repeat, while its listeners still hear

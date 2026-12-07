@@ -4,6 +4,7 @@ import { d, std, tgpu, type TgpuBuffer, type TgpuUniform, type UniformFlag } fro
 import { PHONE } from '../app/reach.ts';
 import { FADE, FADING, HANDOVER, keptOf, type Shown } from '../render/lod.ts';
 import type { Weather } from '../render/sheet.ts';
+import { GAIN as GI_GAIN } from '../terrain/core/gi.ts';
 import { levelReach, octaveOf, type Terrain } from '../terrain/terrain.ts';
 import { wetOf } from '../world/land.ts';
 import { aerationOf, FILM } from './edges.ts';
@@ -200,6 +201,16 @@ export function create(
     const mirrored = clouds.mirrored(point.position, soft);
     const sky = terrain.shelterAt(point.position + d.vec3f(0, 0.5, 0), d.f32(1));
     let reflection = std.mix(environment.reflection(direction, material.roughness), mirrored.xyz, mirrored.w) * sky;
+    let ambientSky = environment.irradiance(point.normal) * sky;
+    if (shown.$.gi > 0) {
+      const bounced = shown.$.gi * terrain.fieldIn(point.position);
+      if (bounced > 0) {
+        const gi = terrain.bounceAt(point.position, d.vec3f(0, 1, 0), shown.$.giFrom) * (GI_GAIN * bounced);
+        ambientSky += gi * 0.85;
+        // Inside dark caves/halls where outdoor sky is hidden, let the water mirror bounced cavern light
+        reflection += gi * (0.55 * (1 - sky));
+      }
+    }
     // Looking down into the water the mirror is too faint to be worth the trace
     const glancing = std.pow(1 - std.saturate(std.dot(point.normal, point.view)), 5);
     const away = std.distance(point.position, cameras.current.$.position);
@@ -208,7 +219,16 @@ export function create(
       const land = traced(point.position + d.vec3f(0, 0.02, 0), std.normalize(std.mix(direction, soft, std.smoothstep(CALMED[0], CALMED[1], away))));
       reflection = std.mix(reflection, land.xyz, land.w * near);
     }
-    return shading.surrounded(material, point, environment.irradiance(point.normal) * sky, reflection);
+    return shading.surrounded(material, point, ambientSky, reflection);
+  };
+
+  /** Voxel-occluded point light attenuation on water, gated behind Multi-bounce GI to keep Standard mode lean. */
+  const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
+    'use gpu';
+    const fall = shading.falloff(distance, range);
+    if (fall <= 0) return d.f32(0);
+    if (shown.$.gi <= 0 || distance <= 0.35 || range > 40) return fall;
+    return fall * terrain.clearTo(point.position + d.vec3f(0, 0.08, 0), toLight, std.max(distance - 0.04, 0), d.f32(0));
   };
 
   /**
@@ -375,8 +395,9 @@ export function create(
     /** The land's targets the sea reads, for the pass that draws it to share and to replace on a resize. */
     part: scenery.bind(land, { unshared: 'The sea reads the land\'s targets: give its `part` to the pass as `shared`.' }),
     above,
-    /** The sea's `shading.ambient` and `shading.reflect` hooks. */
+    /** The sea's `shading.ambient`, `shading.reflect`, and GI-gated `shading.attenuation` hooks. */
     mirror,
     glint,
+    pointReach,
   };
 }

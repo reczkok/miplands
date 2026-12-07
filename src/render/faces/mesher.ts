@@ -1,6 +1,6 @@
 import { readback } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot } from 'typegpu';
-import { Kind, leafy, STOREYS, VOLUME, woody } from '../../world/cells.ts';
+import { glassy, Kind, leafy, STOREYS, VOLUME, woody } from '../../world/cells.ts';
 import { GROVE, heightOf, kindOf } from '../../world/land.ts';
 import { bottomOf } from '../../world/runs.ts';
 import { MARGIN, SPAN, type Terrain } from '../../terrain/terrain.ts';
@@ -132,7 +132,7 @@ export function createMesher(root: TgpuRoot, terrain: Terrain, columns: Columns,
     if (y < 0) return true;
     if (std.any(std.lt(p, d.vec3i())) || std.any(std.ge(p, d.vec3i(VOLUME, STOREYS, VOLUME)))) return solidIn(0, p.xz + MARGIN, y);
     const k = voxelAt(p);
-    return k !== 0 && k !== Kind.lamp;
+    return k !== 0 && k !== Kind.lamp && !glassy(k);
   });
   const listVolume = root.createComputePipeline({
     compute: tgpu.computeFn({
@@ -148,6 +148,20 @@ export function createMesher(root: TgpuRoot, terrain: Terrain, columns: Columns,
       const corner = d.vec3i(volume.x, where.$.floor, volume.y);
       const column = columnAt(0, p.xz + MARGIN);
       const dry = dryBits(column);
+      if (glassy(kind)) {
+        // Transparent architectural glass: merge shared faces between identical panes and hide faces flush against opaque solids
+        for (let direction = d.u32(0); direction < 6; direction++) {
+          const axis = axisOf(direction);
+          const step = towards(direction);
+          const front = p + step;
+          if (solidAt(front)) continue;
+          const inside = std.all(std.ge(front, d.vec3i())) && std.all(std.lt(front, d.vec3i(VOLUME, STOREYS, VOLUME)));
+          if (inside && voxelAt(front) === kind) continue;
+          const least = corner + p + AXES.$[axis] * d.i32(1 - (direction & 1));
+          append(faceOf(0, least, direction, d.vec2i(1), kind, OPEN | dry, d.vec2i(NO_TRUNK)));
+        }
+        return;
+      }
       // A leaf's faces carry its place in the crown: how far its crown's leaves reach under and
       // over it, past the gaps and limbs between them, which would otherwise shade the leaves just
       // over them as the crown's underside

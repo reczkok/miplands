@@ -1,6 +1,7 @@
 import type { Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuComputePass, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { barky, BEDROCK, Kind, kindInWord, leafy, STOREYS, VOLUME, withKindInWord, woody } from '../../world/cells.ts';
+import { barky, BEDROCK, glassy, Kind, kindInWord, leafy, STOREYS, VOLUME, withKindInWord, woody } from '../../world/cells.ts';
+import { stainColorAt } from '../../world/stain.ts';
 import { GROVE, heightOf, kindOf, treeOf, trunkOf } from '../../world/land.ts';
 import * as recipesOf from '../../world/recipes.ts';
 import type { Recipes } from '../../world/recipes.ts';
@@ -207,8 +208,10 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
       const v = cell - origin;
       if (v.x < 0 || v.x >= VOLUME || v.y < 0 || v.y >= STOREYS || v.z < 0 || v.z >= VOLUME) break;
       const kind = voxelAt(v);
-      if (kind === Kind.air || kind === Kind.lamp) continue;
-      if (leafy(kind)) {
+      if (kind === Kind.air || kind === Kind.lamp || kind === Kind.glass) continue;
+      if (kind === Kind.stained) {
+        vis *= 0.85;
+      } else if (leafy(kind)) {
         vis *= 0.8;
       } else {
         vis = blocked;
@@ -216,6 +219,82 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
       }
     }
     return vis;
+  };
+
+  /**
+   * Coloured 3D Amanatides–Woo voxel DDA walk returning `(tint.rgb, visibility)`: tracks stained-glass
+   * panes crossed along the ray so torches and sunbeams cast real-time coloured stained light.
+   */
+  const clearTintTo = (start: d.v3f, toLight: d.v3f, span: number, blocked: number, stain: d.v4f) => {
+    'use gpu';
+    if (span <= 0) return d.vec4f(1, 1, 1, 1);
+    const origin = d.vec3i(where.$.levels[0].xy.x + MARGIN, where.$.floor, where.$.levels[0].xy.y + MARGIN);
+    let cell = d.vec3i(std.floor(start));
+    const stepDir = d.vec3i(
+      std.select(d.i32(-1), d.i32(1), toLight.x >= 0),
+      std.select(d.i32(-1), d.i32(1), toLight.y >= 0),
+      std.select(d.i32(-1), d.i32(1), toLight.z >= 0),
+    );
+    const inv = d.vec3f(
+      std.select(d.f32(1e9), 1 / std.abs(toLight.x), std.abs(toLight.x) > 1e-5),
+      std.select(d.f32(1e9), 1 / std.abs(toLight.y), std.abs(toLight.y) > 1e-5),
+      std.select(d.f32(1e9), 1 / std.abs(toLight.z), std.abs(toLight.z) > 1e-5),
+    );
+    const nextEdge = d.vec3f(
+      std.select(d.f32(cell.x), d.f32(cell.x + 1), toLight.x >= 0),
+      std.select(d.f32(cell.y), d.f32(cell.y + 1), toLight.y >= 0),
+      std.select(d.f32(cell.z), d.f32(cell.z + 1), toLight.z >= 0),
+    );
+    let tMax = std.abs(nextEdge - start) * inv;
+    let vis = d.f32(1);
+    let tint = d.vec3f(1, 1, 1);
+    let stained = false;
+    const v0 = cell - origin;
+    if (v0.x >= 0 && v0.x < VOLUME && v0.y >= 0 && v0.y < STOREYS && v0.z >= 0 && v0.z < VOLUME) {
+      if (voxelAt(v0) === Kind.stained) {
+        tint = stainColorAt(cell, stain);
+        stained = true;
+        vis *= 0.94;
+      }
+    }
+    for (let step = d.i32(0); step < 28; step++) {
+      let t = d.f32(0);
+      if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+        t = tMax.x;
+        tMax.x += inv.x;
+        cell.x += stepDir.x;
+      } else if (tMax.y <= tMax.z) {
+        t = tMax.y;
+        tMax.y += inv.y;
+        cell.y += stepDir.y;
+      } else {
+        t = tMax.z;
+        tMax.z += inv.z;
+        cell.z += stepDir.z;
+      }
+      if (t >= span) break;
+      const v = cell - origin;
+      if (v.x < 0 || v.x >= VOLUME || v.y < 0 || v.y >= STOREYS || v.z < 0 || v.z >= VOLUME) break;
+      const kind = voxelAt(v);
+      if (kind === Kind.air || kind === Kind.lamp || kind === Kind.glass) continue;
+      if (kind === Kind.stained) {
+        const sc = stainColorAt(cell, stain);
+        if (!stained) {
+          tint = d.vec3f(sc);
+          stained = true;
+          vis *= 0.94;
+        } else {
+          // Grazing a second pane of the same wall blends smoothly instead of crushing colour to black
+          tint = std.mix(tint, sc, 0.35);
+        }
+      } else if (leafy(kind)) {
+        vis *= 0.8;
+      } else {
+        vis = blocked;
+        break;
+      }
+    }
+    return d.vec4f(tint, vis);
   };
 
   /**
@@ -249,7 +328,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
       let stretch = d.i32(-1);
       for (let y = d.i32(STOREYS - 1); y >= 0; y--) {
         const kind = voxelAt(d.vec3i(d.i32(id.x), y, d.i32(id.y)));
-        if (kind !== Kind.air && top === 0 && !leafy(kind)) top = floor + y + 1;
+        if (kind !== Kind.air && kind !== Kind.lamp && top === 0 && !leafy(kind) && !glassy(kind)) top = floor + y + 1;
         if (kind !== Kind.air && top === 0 && crown === 0) crown = floor + y + 1;
         if (kind === Kind.air || woody(kind)) {
           stretch = -1;
@@ -283,6 +362,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     generated,
     voxelAt,
     clearTo,
+    clearTintTo,
     roofs,
     roof,
     grounds,

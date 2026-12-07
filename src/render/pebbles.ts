@@ -1,10 +1,13 @@
 import { pigment } from '../world/pigment.ts';
 import { cameras, materials, passes, shading } from '@typegpu/kit';
 import { randf } from '@typegpu/noise';
-import { d, std, tgpu } from 'typegpu';
+import { d, std, tgpu, type TgpuUniform } from 'typegpu';
 import { TREE_SHIFT } from '../world/cells.ts';
 import { heightOf, kindOf, pebbleOf, strewnOf, unpackLook } from '../world/land.ts';
+import { GAIN as GI_GAIN, PLANE as GI_PLANE } from '../terrain/core/gi.ts';
 import { SPAN, type Terrain } from '../terrain/terrain.ts';
+import type { Shown } from './lod.ts';
+import { surfaceSun } from './surface.ts';
 
 /** Pebbles lie on the cells this near the eye, shrinking away over the last quarter. */
 export const REACH = 20;
@@ -61,10 +64,10 @@ const NOWHERE = d.vec4f(0, 0, 2, 1);
  * Creates the pebbles: small stones strewn on the beaches, under the cliffs and over stony floors
  * near the eye, placed in the vertex shader from level 0's columns and looks like the grass.
  */
-export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f) {
+export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f, shown: TgpuUniform<typeof Shown>) {
   const map = terrain.maps.as('readonly');
   const looked = terrain.looks.as('readonly');
-  const { where, shelterAt } = terrain;
+  const { where, shelterAt, clearTo, bounceAt, fieldIn } = terrain;
 
   const at = (vertexIndex: number, instanceIndex: number) => {
     'use gpu';
@@ -129,9 +132,28 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f) {
     if (std.dot(cut, surface) < 0) cut = std.neg(cut);
     surface = std.normalize(surface + cut * 0.6 + d.vec3f(0, 0.28, 0));
     const material = materials.matte(color);
-    material.roughness = 0.6;
+    material.roughness = 0.9;
     material.occlusion = pebble.sky;
-    return Seen({ color: d.vec4f(shading.shade(material, shading.pointAt(pebble.world, surface)), 1) });
+    let lit = shading.shade(material, shading.pointAt(pebble.world, surface));
+    if (shown.$.gi > 0) {
+      const bounced = shown.$.gi * fieldIn(pebble.world);
+      if (bounced > 0) {
+        const air = shading.settings();
+        const own = air.sunColor * (air.sunIntensity * std.max(shading.towardsSun().y, 0) * std.max(surfaceSun.$, 0));
+        const around = std.max(bounceAt(pebble.world, d.vec3f(0, 1, 0), shown.$.giFrom) - color * own * GI_PLANE, d.vec3f());
+        lit += color * around * (GI_GAIN * bounced * 0.9);
+      }
+    }
+    return Seen({ color: d.vec4f(lit, 1) });
+  };
+
+  /** Voxel-occluded point light attenuation on pebbles, gated behind Multi-bounce GI to keep Standard mode lean. */
+  const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
+    'use gpu';
+    const fall = shading.falloff(distance, range);
+    if (fall <= 0) return d.f32(0);
+    if (shown.$.gi <= 0 || distance <= 0.35 || range > 40) return fall;
+    return fall * clearTo(point.position + d.vec3f(0, 0.10, 0), toLight, std.max(distance - 0.04, 0), d.f32(0));
   };
 
   return {
@@ -141,6 +163,7 @@ export function create(terrain: Terrain, propInk: (uv: d.v2f) => d.v4f) {
       at,
       pixelOf,
       color: passes.shaded,
+      inject: () => (cfg) => cfg.with(shading.attenuation, pointReach),
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       draw: (pass) => pass.draw(VERTICES, SIDE * SIDE * PER),
     }),

@@ -5,11 +5,30 @@
  * is up.
  */
 import { brackenFaces, unpackBracken } from '../render/bracken.ts';
+import { METAL_PRESETS, STAIN_PRESETS } from '../world/stain.ts';
 import { Kind } from '../world/cells.ts';
 
-/** What keys 1 to 9 place, in order, and their names. */
+/** What keys 1 to 9 place on the default Land palette, in order, and their names. */
 export const KINDS = [Kind.soil, Kind.stone, Kind.sand, Kind.grass, Kind.lamp, Kind.wood, Kind.leaf, Kind.spring, Kind.drain] as const;
 export const NAMES = ['soil', 'stone', 'sand', 'moss', 'torch', 'wood', 'leaf', 'spring', 'drain'] as const;
+/** Architectural & RT-lighting showcase blocks on the Studio palette (`C` to switch). */
+export const STUDIO_KINDS = [Kind.glass, Kind.stained, Kind.gold, Kind.magma, Kind.lamp, Kind.basalt, Kind.clay, Kind.snow, Kind.drain] as const;
+export const STUDIO_NAMES = ['glass', 'stained glass', 'gold', 'magma', 'torch', 'basalt', 'clay', 'snow', 'iron drain'] as const;
+export const PALETTES = [
+  { name: 'Land', kinds: KINDS, names: NAMES },
+  { name: 'Studio', kinds: STUDIO_KINDS, names: STUDIO_NAMES },
+] as const;
+export type PaletteKind = (typeof KINDS)[number] | (typeof STUDIO_KINDS)[number];
+export const ALL_KINDS: readonly PaletteKind[] = [
+  ...KINDS,
+  ...STUDIO_KINDS.filter((kind) => !(KINDS as readonly number[]).includes(kind)),
+];
+export function kindName(kind: number): string {
+  const i = (KINDS as readonly number[]).indexOf(kind);
+  if (i >= 0) return NAMES[i]!;
+  const j = (STUDIO_KINDS as readonly number[]).indexOf(kind);
+  return j >= 0 ? STUDIO_NAMES[j]! : '';
+}
 
 type Rgb = readonly [number, number, number];
 
@@ -75,12 +94,55 @@ function swatch(strip: Strip, layer: number) {
   return result;
 }
 
-function face(strip: Strip, kind: (typeof KINDS)[number], top: boolean, light: Rgb, glow: number) {
+function face(
+  strip: Strip,
+  kind: PaletteKind,
+  top: boolean,
+  light: Rgb,
+  glow: number,
+  stain: Rgb = STAIN_PRESETS[0].rgb,
+  prism = false,
+  metal: Rgb = METAL_PRESETS[0].rgb,
+) {
   const paint = swatch(strip, brackenFaces[kind]![top ? 0 : 1]);
   const pixels = new Uint8ClampedArray(TEXELS * TEXELS * 3);
   for (let n = 0; n < TEXELS * TEXELS; n++) {
-    const emission = kind === Kind.lamp ? paint[n*4+3]! * (glow - 1) : 0;
-    for (let c = 0; c < 3; c++) pixels[n*3+c] = encode(paint[n*4+c]! * (light[c]! + emission) * 1.55);
+    const r0 = paint[n * 4]!;
+    const g0 = paint[n * 4 + 1]!;
+    const b0 = paint[n * 4 + 2]!;
+    const aux = paint[n * 4 + 3]!;
+    const tx = n % TEXELS;
+    const ty = Math.floor(n / TEXELS);
+    const onRim = tx === 0 || tx === TEXELS - 1 || ty === 0 || ty === TEXELS - 1;
+    if (kind === Kind.glass) {
+      const glint = !onRim && (tx + ty === 6 || tx + ty === 7 || tx + ty === 12) && tx > 2 && tx < TEXELS - 3 && ty > 2 && ty < TEXELS - 3;
+      const gain = onRim ? 0.24 : glint ? 1.65 : 0.62;
+      for (let c = 0; c < 3; c++) pixels[n * 3 + c] = encode(paint[n * 4 + c]! * light[c]! * gain);
+      continue;
+    }
+    if (kind === Kind.stained) {
+      const luma = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+      const isFrame = onRim || luma < 0.16;
+      if (isFrame) {
+        for (let c = 0; c < 3; c++) pixels[n * 3 + c] = encode(0.06 * light[c]!);
+      } else {
+        const glint = (tx + ty === 6 || tx + ty === 7 || tx + ty === 12) && tx > 2 && tx < TEXELS - 3 && ty > 2 && ty < TEXELS - 3;
+        const prismIdx = Math.floor(((tx + ty) / (TEXELS * 2)) * 5) % 5;
+        const tint: Rgb = prism ? STAIN_PRESETS[prismIdx]!.rgb : stain;
+        const boost = (0.28 + 0.22 * glow) + (glint ? 0.45 : 0);
+        for (let c = 0; c < 3; c++) pixels[n * 3 + c] = encode(tint[c]! * (0.38 + 0.82 * Math.sqrt(luma)) * (light[c]! + boost) * 1.15);
+      }
+      continue;
+    }
+    if (kind === Kind.gold) {
+      const luma = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+      const rel = Math.min(1.65, luma / 0.45);
+      for (let c = 0; c < 3; c++) pixels[n * 3 + c] = encode(metal[c]! * rel * light[c]! * 1.42);
+      continue;
+    }
+    const lavaEmit = kind === Kind.magma ? Math.max(0, r0 - b0 * 0.85 - 0.14) * (1.2 + 0.75 * glow) : 0;
+    const emission = kind === Kind.lamp ? aux * (glow - 1) : lavaEmit;
+    for (let c = 0; c < 3; c++) pixels[n * 3 + c] = encode(paint[n * 4 + c]! * (light[c]! + emission) * 1.55);
   }
   return pixels;
 }
@@ -204,9 +266,20 @@ function torchPixels(light: Light) {
   return pixels;
 }
 
-export function cubePixels(strip: Strip, kind: (typeof KINDS)[number], light: Light) {
+export function cubePixels(
+  strip: Strip,
+  kind: PaletteKind,
+  light: Light,
+  stain: Rgb = STAIN_PRESETS[0].rgb,
+  prism = false,
+  metal: Rgb = METAL_PRESETS[0].rgb,
+) {
   if (kind === Kind.lamp) return torchPixels(light);
-  const faces = [face(strip, kind, true, light.top, light.glow), face(strip, kind, false, light.left, light.glow), face(strip, kind, false, light.right, light.glow)];
+  const faces = [
+    face(strip, kind, true, light.top, light.glow, stain, prism, metal),
+    face(strip, kind, false, light.left, light.glow, stain, prism, metal),
+    face(strip, kind, false, light.right, light.glow, stain, prism, metal),
+  ];
   const pixels = new Uint8ClampedArray(WIDE * TALL * 4);
   /** Which face each pixel shows: 0 none, then the top, the left and the right. */
   const shows = new Uint8Array(WIDE * TALL);
@@ -245,10 +318,18 @@ export function cubePixels(strip: Strip, kind: (typeof KINDS)[number], light: Li
 }
 
 /** Draws a cube into `canvas`, on a context kept on the CPU: the settings read their cubes back to ghost and shade them. */
-export function draw(canvas: HTMLCanvasElement, strip: ImageData, kind: (typeof KINDS)[number], light: Light) {
+export function draw(
+  canvas: HTMLCanvasElement,
+  strip: ImageData,
+  kind: PaletteKind,
+  light: Light,
+  stain: Rgb = STAIN_PRESETS[0].rgb,
+  prism = false,
+  metal: Rgb = METAL_PRESETS[0].rgb,
+) {
   canvas.width = WIDE;
   canvas.height = TALL;
-  canvas.getContext('2d', { willReadFrequently: true })!.putImageData(new ImageData(cubePixels(strip, kind, light), WIDE, TALL), 0, 0);
+  canvas.getContext('2d', { willReadFrequently: true })!.putImageData(new ImageData(cubePixels(strip, kind, light, stain, prism, metal), WIDE, TALL), 0, 0);
 }
 
 /** The sun's light and the sky's on a cube, by day and by the moon, at a luminance of 1. */

@@ -34,7 +34,7 @@ describe('the kind traits', () => {
     welling: (k: number) => k === Kind.spring || k === Kind.drain,
     // Faces read these two, and no face is air's
     layered: (k: number) => k !== Kind.air && (k < Kind.lamp || k === Kind.snow || (k >= Kind.podzol && k <= Kind.gravel)),
-    rocky: (k: number) => k >= Kind.ash && k <= Kind.basalt,
+    rocky: (k: number) => k === Kind.ash || k === Kind.clay || k === Kind.basalt,
   };
   const now = { woody, barky, leafy, turfy, floored, welling, layered, rocky };
 

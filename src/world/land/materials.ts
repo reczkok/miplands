@@ -18,39 +18,43 @@ export const clumpOf = (cell: d.v2f) => {
   return perlin.sample(cell * 0.13) * 0.6 + 0.75;
 };
 
-/** Linear colour and roughness by `Kind`. */
+/** Linear colour and roughness by `Kind` (modulated per-texel by relief in `material.ts` so crevices stay matte and rock ridges catch subtle raking light). */
 const MATERIALS = [
   [d.vec3f(), 1],
   [d.vec3f(0.2, 0.115, 0.065), 0.9],
-  [d.vec3f(0.22, 0.2, 0.175), 0.55],
-  [d.vec3f(0.46, 0.37, 0.23), 0.8],
-  [d.vec3f(0.06, 0.135, 0.03), 0.9],
+  [d.vec3f(0.22, 0.2, 0.175), 0.78],
+  [d.vec3f(0.46, 0.37, 0.23), 0.88],
+  [d.vec3f(0.06, 0.135, 0.03), 0.88],
   [d.vec3f(1, 0.55, 0.2), 0.6],
-  [d.vec3f(0.07, 0.045, 0.03), 0.75],
-  [d.vec3f(0.035, 0.115, 0.025), 0.7],
-  [d.vec3f(0.7, 0.72, 0.8), 0.4],
-  [d.vec3f(0.025, 0.095, 0.04), 0.75],
-  [d.vec3f(0.11, 0.19, 0.035), 0.7],
-  [d.vec3f(0.3, 0.095, 0.025), 0.7],
-  [d.vec3f(0.52, 0.5, 0.45), 0.7],
+  [d.vec3f(0.07, 0.045, 0.03), 0.82],
+  [d.vec3f(0.035, 0.115, 0.025), 0.84],
+  [d.vec3f(0.7, 0.72, 0.8), 0.55],
+  [d.vec3f(0.025, 0.095, 0.04), 0.84],
+  [d.vec3f(0.11, 0.19, 0.035), 0.84],
+  [d.vec3f(0.3, 0.095, 0.025), 0.84],
+  [d.vec3f(0.52, 0.5, 0.45), 0.82],
   // Ash is matte, so burnt land reads dark under a bright sky
-  [d.vec3f(0.06, 0.055, 0.06), 0.95],
-  [d.vec3f(0.34, 0.115, 0.05), 0.7],
-  [d.vec3f(0.012, 0.016, 0.02), 0.12],
-  [d.vec3f(0.028, 0.024, 0.022), 0.9],
-  [d.vec3f(0.11, 0.085, 0.06), 0.8],
-  [d.vec3f(0.14, 0.13, 0.11), 0.75],
-  [d.vec3f(0.2, 0.145, 0.085), 0.75],
-  [d.vec3f(0.15, 0.25, 0.05), 0.7],
-  [d.vec3f(0.069), 0.9],
+  [d.vec3f(0.06, 0.055, 0.06), 0.92],
+  [d.vec3f(0.34, 0.115, 0.05), 0.8],
+  [d.vec3f(0.42, 0.56, 0.64), 0.06],
+  [d.vec3f(0.028, 0.024, 0.022), 0.84],
+  [d.vec3f(0.11, 0.085, 0.06), 0.82],
+  [d.vec3f(0.14, 0.13, 0.11), 0.82],
+  [d.vec3f(0.2, 0.145, 0.085), 0.82],
+  [d.vec3f(0.15, 0.25, 0.05), 0.84],
+  [d.vec3f(0.069), 0.88],
   // A wood's litter, moss, coarse dirt and gravel
-  [d.vec3f(0.042, 0.025, 0.008), 0.95],
-  [d.vec3f(0.045, 0.085, 0.022), 0.95],
+  [d.vec3f(0.042, 0.025, 0.008), 0.92],
+  [d.vec3f(0.045, 0.085, 0.022), 0.9],
   [d.vec3f(0.15, 0.1, 0.062), 0.9],
-  [d.vec3f(0.2, 0.19, 0.17), 0.8],
-  // A spring's wet pale stone and a drain's dark iron
+  [d.vec3f(0.2, 0.19, 0.17), 0.84],
+  // A spring's wet pale stone and a drain's forged gunmetal iron
   [d.vec3f(0.38, 0.44, 0.47), 0.2],
-  [d.vec3f(0.09, 0.09, 0.1), 0.45],
+  [d.vec3f(0.24, 0.27, 0.31), 0.16],
+  // Configurable sleek stained glass, architectural metal (gold/iron/chrome/copper), and living volcanic magma
+  [d.vec3f(0.58, 0.58, 0.60), 0.06],
+  [d.vec3f(0.82, 0.56, 0.16), 0.19],
+  [d.vec3f(0.82, 0.26, 0.04), 0.9],
 ] as const;
 
 export const COLORS = MATERIALS.map(([color]) => color);
