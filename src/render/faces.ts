@@ -41,12 +41,12 @@ const together = <P>(...drawings: readonly passes.Drawing<typeof Corner, P>[]): 
 });
 /** Blends a coverage probe's marks, the largest of each channel. */
 const MAX_BLEND = { color: { operation: 'max', srcFactor: 'one', dstFactor: 'one' }, alpha: { operation: 'max', srcFactor: 'one', dstFactor: 'one' } } as const;
-/** Pass 1 of physical optical glass: hardware Beer–Lambert multiplicative transmission (`dst * src`). */
+/** Pass 1 of optical glass: multiplicative Beer–Lambert tint (`dst * src`). */
 const GLASS_TINT_BLEND = {
   color: { operation: 'add', srcFactor: 'zero', dstFactor: 'src' },
   alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },
 } as const;
-/** Pass 2 of physical optical glass: additive Fresnel specular, sky/world reflections, and opaque outer iron frame. */
+/** Pass 2 of optical glass: additive Fresnel specular, reflections, and outer iron frame. */
 const GLASS_REFLECT_BLEND = {
   color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
   alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one' },

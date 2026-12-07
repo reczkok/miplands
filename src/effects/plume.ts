@@ -6,18 +6,16 @@ import type { Boxes } from '../render/boxes.ts';
 import * as listedOf from '../render/clouds/listed.ts';
 
 /**
- * The voxel base-surge collar (`128 × 4`) and continuous supersonic shockwave wall (`128 × 7`)
- * raised by a big charge, heaped from axis-aligned world-grid voxel cubes matching the mushroom
- * cloud and sky clouds — shaded with soft volumetric height gradients, wrapped sun scattering,
- * Henyey–Greenstein silver lining, cool sky-filled shadow undersides, and inner fireball heat.
+ * Big-charge voxel base-surge collar and shockwave wall, meshed via `listedOf` and shaded with
+ * wrapped sunlight, forward scattering, sky fill, and inner blast heat.
  */
 
 const WAYS = 192;
 const RING_ROWS = 4;
-const RING = WAYS * RING_ROWS; // 768
+const RING = WAYS * RING_ROWS;
 const FRONT_ROWS = 7;
-const FRONT = WAYS * FRONT_ROWS; // 1344
-const EACH = RING + FRONT; // 2112
+const FRONT = WAYS * FRONT_ROWS;
+const EACH = RING + FRONT;
 const RING_STEPS = 16;
 const RING_FAN_REACH = 6.5;
 const STEPS = 48;
@@ -82,10 +80,7 @@ const surgeFire = (heat: number) => {
   return hot * (g * g * 14 + g * 0.8);
 };
 
-/**
- * Creates the big charges' axis-aligned voxel plumes (crater base-surge collar + continuous
- * shockwave wall) shaded like Miplands' clouds and mushroom.
- */
+/** Creates the big-charge voxel plume renderer (base-surge collar and shockwave wall). */
 export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
   const state = root.createUniform(Plumes);
   const cubesBuf = root.createBuffer(d.arrayOf(Cube, ALL)).$usage('storage');

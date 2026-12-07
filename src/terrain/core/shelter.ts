@@ -49,11 +49,8 @@ export interface ShelterInputs {
 }
 
 /**
- * The 4-channel 3D shelter & bounce-GI field over the volume (`rgba8unorm`):
- * - `x` (`open`): true sky visibility (0 deep in caves → 1 open sky)
- * - `y` (`canopy`): foliage canopy cover (0 open/rock → 1 deep forest)
- * - `z` (`bounce`): 1-bounce indirect daylight GI from cave mouths, archways, and sunlit canyon walls
- * - `w` (`enclosed`): fraction of directions sealed under solid rock (1 deep underground)
+ * 4-channel 3D shelter field over the volume (`rgba8unorm`):
+ * `x` open sky visibility, `y` foliage canopy cover, `z` 1-bounce daylight GI, `w` rock enclosure.
  */
 export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
   const { map } = maps;
@@ -109,8 +106,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
       let col = d.vec2i(id.xy * 2);
       let y = d.i32(id.z * RISE);
       let found = isAir(d.vec3i(col.x, y, col.y));
-      // Solid texels only search locally. If rock continues immediately above (cave ceilings >= 2 blocks thick),
-      // check cave air below first so mountaintop sky never leaks downward through a roof.
+      // Solid texels search locally; when rock sits overhead, check cave air below first so surface sky cannot leak through a roof
       if (!found && !isAir(d.vec3i(col.x, y + 1, col.y))) {
         for (let dy = d.i32(1); dy <= 3; dy++) {
           if (isAir(d.vec3i(col.x, y - dy, col.y))) {
@@ -139,8 +135,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
         }
       }
       if (!found) {
-        // Horizontal wall texel: prefer an adjacent roofed (indoor/cave) air cell over outdoor air
-        // so 1-block-thick walls never bleed daylight indoors.
+        // Prefer adjacent roofed air so 1-block walls do not pull outdoor sky indoors
         const eye0 = d.f32(where.$.floor + y) + 0.5;
         let pick = d.vec2i(col);
         let pickedRoof = false;
@@ -182,8 +177,7 @@ export function create(root: TgpuRoot, { where, maps, volume }: ShelterInputs) {
             break;
           }
         }
-        // Walk 8 horizontal voxel rays up to 16 cells: solid walls block immediately (zero X-ray leaks),
-        // while unobstructed openings (cave mouths, skylights, windows, archways) admit true sky + 1-bounce GI
+        // Walk 8 horizontal voxel rays up to 16 cells; solid blocks stop immediately while openings admit sky and bounce
         for (let way = 0; way < 8; way++) {
           const angle = (d.f32(way) * Math.PI) / 4;
           const toward = d.vec2f(std.cos(angle), std.sin(angle));

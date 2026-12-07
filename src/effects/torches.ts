@@ -438,8 +438,8 @@ const flameRamp = (h: number, side: boolean) => {
 };
 
 /**
- * Single sculpted torch kind: hardware stays crisp & static, while tagged flame tongue vertices
- * deform organically in `deform` driven by one per-instance `dance = (dx, dz, f, b)` host vec4f.
+ * Sculpted floor/wall torch instance kind: static oak/iron hardware with flame vertices deformed
+ * per-instance from `dance = (dx, dz, f, b)`.
  */
 const TorchKind = instances.define('Torch', {
   host: { dance: d.vec4f },
@@ -479,28 +479,21 @@ const TorchKind = instances.define('Torch', {
     const v = std.saturate(pixel.point.uv.y);
     const f = pixel.instance.dance.z;
     if (tag < 0.5) {
-      // Sculpted Bracken oak shaft
       const oak = std.mix(std.mix(OAK_DARK, OAK_MID, std.smoothstep(0, 0.55, v)), OAK_LIGHT, std.smoothstep(0.55, 1, v));
       return materials.matte(oak);
     }
     if (tag < 1.5) {
-      // Forged wrought iron collar, cage prongs, and sconce plate
       const iron = materials.glossy(std.mix(IRON_DARK, IRON_LIP, v), 0.62);
       iron.metallic = 0.62;
       return iron;
     }
     if (tag < 2.5) {
-      // Dark charred coal crust with faint bottom warmth
       const crust = materials.matte(COAL_CRUST);
       crust.emission = d.vec3f(0.45, 0.08, 0.01) * (v * (0.65 + 0.35 * f));
       return crust;
     }
-    if (tag < 3.5) {
-      // Exposed incandescent coal cut face gleaming through the iron prongs
-      const heat = 0.85 + 0.35 * f;
-      return materials.glow(d.vec3f(2.4, 0.62, 0.06) * heat, 1);
-    }
-    // Animated multi-tongue voxel flame: white-gold lower heart -> amber -> crimson tip
+    if (tag < 3.5) return materials.glow(d.vec3f(2.4, 0.62, 0.06) * (0.85 + 0.35 * f), 1);
+
     const sectorBias = (pixel.point.normal.x * 0.6 + pixel.point.normal.z * 0.4) * 0.08;
     const col = flameRamp(v + sectorBias, tag > 4.5);
     return materials.glow(col * (0.94 + 0.22 * f), 1);
@@ -643,6 +636,9 @@ export function create(root: TgpuRoot) {
 
   return {
     renderer: set.renderer(),
+    get active() {
+      return lastFloor + lastWall > 0;
+    },
 
     /** Updates every visible torch (floor + wall) from reusable integer cell tuples without allocating. */
     update(cells: readonly (readonly [number, number, number])[], count: number, solid: (cx: number, cy: number, cz: number) => boolean, time: number) {

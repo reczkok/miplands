@@ -7,17 +7,10 @@ import { COLORS } from '../../world/land.ts';
 import { MARGIN, type Where } from './layout.ts';
 
 /**
- * Multi-bounce coloured voxel Global Illumination:
- * - Two ping-ponged `128×128×128` `rgba16float` radiance fields locked 1:1 to the editable volume
- *   (texel `(x, z, y)`: `rgb` = radiance in Kit's linear units, `a` = air/transmissive mask).
- * - One 7-point Jacobi transport + surface injection compute kernel that bounces coloured sunlight,
- *   sky light, and torch firelight infinitely around corners and deep into caves with mathematically
- *   zero 1-block wall leaks.
- * - Zero new uniform, storage, or sampler bindings in the terrain fragment shader (`textureLoad`
- *   on the air layer touched by each face, weighted by the alpha air mask with the corner rule).
+ * Multi-bounce coloured voxel GI: two ping-ponged `128³` `rgba16float` fields locked to the
+ * editable volume (`rgb` = linear radiance, `a` = air mask), advanced by a 7-point Jacobi solver.
  */
 
-/** Per-step energy retention, artistic wall reflectance, and open-plane self-bounce calibration. */
 const KEPT = 1 - 1 / 384;
 const WALL = 0.985;
 const DARK = 0.9;
@@ -28,7 +21,6 @@ const MOST = 64;
 const LAMP_MOST = 8.5;
 const LAMP_BOOST = 0.72;
 const LEAF = 0.86;
-/** Fiery molten volcanic magma area light injected directly into the multi-bounce GI field. */
 const MAGMA_EMIT = d.vec3f(1.0, 0.22, 0.02).mul(4.0);
 
 const FALL = (7 / KEPT - 5 - Math.sqrt((7 / KEPT - 5) ** 2 - 4)) / 2;
@@ -63,15 +55,8 @@ const WAYS = tgpu.const(d.arrayOf(d.vec3i, 6), [
   d.vec3i(0, 0, -1),
 ]);
 
-const TAPS = tgpu.const(d.arrayOf(d.vec3f, 4), [
-  d.vec3f(0.25, 0.25, 0.25),
-  d.vec3f(0.25, -0.25, -0.25),
-  d.vec3f(-0.25, 0.25, -0.25),
-  d.vec3f(-0.25, -0.25, 0.25),
-]);
-
-/** Per-dispatch shift in volume cells `(dx, dy, dz)`, fresh flag, and live stained-glass jewel tint `(r, g, b, prismMode)`. */
-const Step = d.struct({ slide: d.vec3i, fresh: d.u32, stain: d.vec4f });
+/** Per-dispatch volume shift, `flags` (bit 0: fresh reset, bit 1: stained glass present), and active stain tint. */
+const Step = d.struct({ slide: d.vec3i, flags: d.u32, stain: d.vec4f });
 
 const spreadLayout = tgpu.bindGroupLayout({
   step: { uniform: Step },
@@ -158,6 +143,7 @@ export interface SolverInputs {
   readonly origins: readonly { readonly x: number; readonly y: number }[];
   readonly floorOf: () => number;
   readonly voxelAt: (p: d.v3i) => number;
+  readonly clearTo: (start: d.v3f, toLight: d.v3f, span: number, blocked: number) => number;
   readonly clearTintTo: (start: d.v3f, toLight: d.v3f, span: number, blocked: number, stain: d.v4f) => d.v4f;
   readonly roofs: TgpuBuffer<d.WgslArray<d.Vec2i>> & StorageFlag;
   readonly view: Injectable;
@@ -169,18 +155,17 @@ export interface SolverInputs {
 
 /**
  * Creates the lazily-compiled 7-point Jacobi multi-bounce voxel GI compute solver.
- * Dispatches 2 steady steps/frame (up to 8 while converging after start, scroll, or hour jump)
- * with zero per-frame GPU allocations.
+ * Dispatches 1 steady step/frame (up to 6 while converging after start, scroll, edit, or hour jump).
  */
 export function createSolver(
   root: TgpuRoot,
-  { fields, where, origins, floorOf, voxelAt, clearTintTo, roofs, view, light, weather, lamps, pointSun }: SolverInputs,
+  { fields, where, origins, floorOf, voxelAt, clearTo, clearTintTo, roofs, view, light, weather, lamps, pointSun }: SolverInputs,
 ) {
   const roofIn = roofs.as('readonly');
   const weatherIn = weather.as('uniform');
   const defaultStain = d.vec4f(...STAIN_PRESETS[0].rgb, STAIN_PRESETS[0].prism);
-  const movedStep = root.createBuffer(Step, { slide: d.vec3i(), fresh: 1, stain: d.vec4f(defaultStain) }).$usage('uniform');
-  const stillStep = root.createBuffer(Step, { slide: d.vec3i(), fresh: 0, stain: d.vec4f(defaultStain) }).$usage('uniform');
+  const movedStep = root.createBuffer(Step, { slide: d.vec3i(), flags: 1, stain: d.vec4f(defaultStain) }).$usage('uniform');
+  const stillStep = root.createBuffer(Step, { slide: d.vec3i(), flags: 0, stain: d.vec4f(defaultStain) }).$usage('uniform');
 
   const views = [
     fields.textures[0].createView(d.texture3d(d.f32)),
@@ -222,23 +207,33 @@ export function createSolver(
           std.textureStore(spreadLayout.$.next, id, d.vec4f());
           return;
         }
-        const fresh = spreadLayout.$.step.fresh !== 0;
+
+        const flags = spreadLayout.$.step.flags;
+        const fresh = (flags & 1) !== 0;
+        const hasStained = (flags & 2) !== 0;
+        const stainCfg = spreadLayout.$.step.stain;
         let here = lastAt(cell);
         if (fresh) here = d.vec3f();
         let sum = d.vec3f(here);
+
         const cellOver = roofIn.$[d.u32(cell.z) * VOLUME + d.u32(cell.x)];
         const cellHung = where.$.floor + cell.y < cellOver.x;
-        // Direct daytime sky + nocturnal moonlight streaming through open wall holes / cave mouths into roofed air
         const nightPortal = d.vec3f(0.0045, 0.0095, 0.027) * weatherIn.$.night;
         const skyPortal = weatherIn.$.skyUp * 0.56 + nightPortal;
         const originI = d.vec3i(where.$.levels[0].x + MARGIN, where.$.floor, where.$.levels[0].y + MARGIN);
         const worldCell = originI + cell;
-        const stainCfg = spreadLayout.$.step.stain;
-        const walls = d.arrayOf(d.vec3f, 6)();
-        let walled = false;
+
+        const air = shading.settings();
+        const sun = shading.towardsSun();
+        let sunned = d.vec3f();
+        let skied = d.vec3f();
         let magmaEmit = d.vec3f();
+        // Pack 6 neighbour solid kinds (5 bits each = 30 bits) into one u32 instead of a 6×vec3f array
+        let wallKinds = d.u32(0);
+
         for (let k = 0; k < 6; k++) {
-          const beside = cell + WAYS.$[k];
+          const way = WAYS.$[k];
+          const beside = cell + way;
           if (beside.y < 0 || beside.y >= STOREYS) continue;
           if (beside.x < 0 || beside.x >= VOLUME || beside.z < 0 || beside.z >= VOLUME) {
             sum += here;
@@ -248,55 +243,42 @@ export function createSolver(
           if (airy(made)) {
             if (!fresh) {
               const incoming = lastAt(beside);
-              if (made === Kind.stained) sum += stainRadiance(incoming, stainColorAt(originI + beside, stainCfg)) * 0.92;
+              if (hasStained && made === Kind.stained) sum += stainRadiance(incoming, stainColorAt(originI + beside, stainCfg)) * 0.92;
               else sum += incoming;
             }
             if (cellHung) {
               const bOver = roofIn.$[d.u32(beside.z) * VOLUME + d.u32(beside.x)];
               if (where.$.floor + beside.y >= bOver.x) {
                 const leafAtten = std.select(d.f32(1), d.f32(0.55), where.$.floor + beside.y < bOver.y);
-                if (made === Kind.stained) sum += skyPortal * stainColorAt(originI + beside, stainCfg) * leafAtten;
-                else if (kind === Kind.stained) sum += skyPortal * stainColorAt(worldCell, stainCfg) * leafAtten;
+                if (hasStained && made === Kind.stained) sum += skyPortal * stainColorAt(originI + beside, stainCfg) * leafAtten;
+                else if (hasStained && kind === Kind.stained) sum += skyPortal * stainColorAt(worldCell, stainCfg) * leafAtten;
                 else sum += skyPortal * leafAtten;
               }
             }
             continue;
           }
           sum += REFLECTS.$[made] * here;
-          walls[k] = d.vec3f(EMITS.$[made]);
+          const emit = EMITS.$[made];
+          sunned += emit * std.max(-std.dot(d.vec3f(way), sun), 0);
+          if (!cellHung) skied += emit * (0.5 - 0.5 * d.f32(way.y));
           if (made === Kind.magma) magmaEmit += MAGMA_EMIT;
-          walled = true;
+          wallKinds |= d.u32(made) << d.u32(k * 5);
         }
 
         let lit = d.vec3f(magmaEmit);
-        const origin = d.vec3f(originI);
-        const middle = origin + d.vec3f(cell) + 0.5;
-        if (kind === Kind.stained) {
-          const air = shading.settings();
+        const middle = d.vec3f(originI) + d.vec3f(cell) + 0.5;
+        if (hasStained && kind === Kind.stained) {
           const tint = stainColorAt(worldCell, stainCfg);
           let stainIn = tint * weatherIn.$.skyUp * 1.1;
-          if (air.sunIntensity > 0) {
-            const reaches = pointSun(middle);
-            stainIn += tint * air.sunColor * (air.sunIntensity * reaches * 2.8);
-          }
+          if (air.sunIntensity > 0) stainIn += tint * air.sunColor * (air.sunIntensity * pointSun(middle) * 2.8);
           lit += stainIn;
         }
-        if (walled) {
-          const air = shading.settings();
-          const sun = shading.towardsSun();
-          let sunned = d.vec3f();
-          for (let k = 0; k < 6; k++) {
-            sunned += walls[k] * std.max(-std.dot(d.vec3f(WAYS.$[k]), sun), 0);
-          }
-          if (air.sunIntensity > 0 && sunned.x + sunned.y + sunned.z > 0) {
-            let reaches = d.f32(0);
-            for (let n = 0; n < 4; n++) reaches += pointSun(middle + TAPS.$[n]);
-            lit += sunned * air.sunColor * (air.sunIntensity * reaches * 0.25);
-          }
 
+        if (wallKinds !== 0) {
+          if (air.sunIntensity > 0 && sunned.x + sunned.y + sunned.z > 0) {
+            lit += sunned * air.sunColor * (air.sunIntensity * pointSun(middle));
+          }
           if (!cellHung) {
-            let skied = d.vec3f();
-            for (let k = 0; k < 6; k++) skied += walls[k] * (0.5 - 0.5 * d.f32(WAYS.$[k].y));
             lit += skied * weatherIn.$.skyUp * std.select(d.f32(1), d.f32(0.5), where.$.floor + cell.y < cellOver.y);
           }
 
@@ -306,50 +288,57 @@ export function createSolver(
             const lamp = lamps.gpu.host.$[i];
             if (lamp.intensity <= 0 || lamp.range <= 0 || lamp.range > 40) continue;
             const to = lamp.position - middle;
-            const far = std.length(to);
-            if (far >= lamp.range) continue;
+            const farSq = std.dot(to, to);
+            if (farSq >= lamp.range * lamp.range) continue;
+            const far = std.sqrt(farSq);
             const toward = to / std.max(far, 1e-4);
+
             let faced = d.vec3f();
             for (let k = 0; k < 6; k++) {
-              const w = walls[k];
-              if (w.x + w.y + w.z <= 0) continue;
+              const mk = (wallKinds >>> d.u32(k * 5)) & d.u32(31);
+              if (mk === 0) continue;
               const faceAt = middle + d.vec3f(WAYS.$[k]) * 0.5;
               const toFace = lamp.position - faceAt;
               const faceDist = std.max(std.length(toFace), 1e-4);
-              faced += w * std.max(-std.dot(d.vec3f(WAYS.$[k]), toFace / faceDist), 0);
+              faced += EMITS.$[mk] * std.max(-std.dot(d.vec3f(WAYS.$[k]), toFace / faceDist), 0);
             }
             if (faced.x + faced.y + faced.z <= 0) continue;
-            const reaches = clearTintTo(middle, toward, std.max(far - 0.04, 0), d.f32(0), stainCfg);
-            if (reaches.w <= 0) continue;
+
+            const span = std.max(far - 0.04, 0);
             const fall = std.min(lamp.intensity * shading.falloff(std.max(far, 0.75), lamp.range), LAMP_MOST);
-            lit += faced * stainRadiance(lamp.color, reaches.xyz) * (fall * reaches.w * LAMP_BOOST);
+            if (hasStained) {
+              const reaches = clearTintTo(middle, toward, span, d.f32(0), stainCfg);
+              if (reaches.w > 0) lit += faced * stainRadiance(lamp.color, reaches.xyz) * (fall * reaches.w * LAMP_BOOST);
+            } else {
+              const vis = clearTo(middle, toward, span, d.f32(0));
+              if (vis > 0) lit += faced * lamp.color * (fall * vis * LAMP_BOOST);
+            }
           }
         }
 
         let next = sum * (KEPT / 7) + lit * INJECT;
         if (leafy(kind)) next *= LEAF;
         else if (kind === Kind.glass) next *= 0.98;
-        else if (kind === Kind.stained) next = stainRadiance(next, stainColorAt(worldCell, stainCfg)) * 0.94;
+        else if (hasStained && kind === Kind.stained) next = stainRadiance(next, stainColorAt(worldCell, stainCfg)) * 0.94;
         std.textureStore(spreadLayout.$.next, id, d.vec4f(std.clamp(next, d.vec3f(), d.vec3f(MOST)), 1));
       }),
     });
 
   const at = [Number.NaN, Number.NaN, Number.NaN];
-  const stepData = { slide: d.vec3i(), fresh: 0, stain: d.vec4f(defaultStain) };
-  const stillData = { slide: d.vec3i(), fresh: 0, stain: d.vec4f(defaultStain) };
+  const stepData = { slide: d.vec3i(), flags: 0, stain: d.vec4f(defaultStain) };
+  const stillData = { slide: d.vec3i(), flags: 0, stain: d.vec4f(defaultStain) };
   let latest: 0 | 1 = 0;
   let cold = true;
   let warmAt = -1;
+  let lastRaised = -1;
+  let lastStained = false;
   let owed = 0;
 
   return {
-    /** The compute pipeline, exposed for binding-limit tests. */
     pipeline: spread,
-    /** Which ping-pong texture holds the newest radiance field (`0` or `1`). */
     get latest() {
       return latest;
     },
-    /** Updates the live stained-glass jewel tint (`r, g, b, prism`) and wakes fast GI convergence. */
     setStain(r: number, g: number, b: number, prism: number) {
       stepData.stain.x = r;
       stepData.stain.y = g;
@@ -362,13 +351,11 @@ export function createSolver(
       stillStep.write(stillData);
       owed = Math.max(owed, 96);
     },
-    /** Resets history so the next enabled frame rebuilds cleanly from zero. */
     reset() {
       cold = true;
       owed = 192;
     },
-    /** Advances the multi-bounce field into `frame.encoder`, returning the newest texture index. */
-    record(frame: Frame, generation: number) {
+    record(frame: Frame, generation: number, raised = 0, hasStained = false) {
       const ox = origins[0]!.x + MARGIN;
       const oy = floorOf();
       const oz = origins[0]!.y + MARGIN;
@@ -377,20 +364,30 @@ export function createSolver(
       const dz = oz - at[2]!;
       const fresh = cold || !(Math.abs(dx) < VOLUME && Math.abs(dy) < STOREYS && Math.abs(dz) < VOLUME);
       if (fresh || generation !== warmAt) owed = 192;
+      else if (raised !== lastRaised) owed = Math.max(owed, 96);
       cold = false;
       warmAt = generation;
+      lastRaised = raised;
       at[0] = ox;
       at[1] = oy;
       at[2] = oz;
 
+      const stainBit = hasStained ? 2 : 0;
+      if (hasStained !== lastStained) {
+        lastStained = hasStained;
+        stillData.flags = stainBit;
+        stillStep.write(stillData);
+        owed = Math.max(owed, 96);
+      }
+
       stepData.slide.x = fresh ? 0 : dx;
       stepData.slide.y = fresh ? 0 : dy;
       stepData.slide.z = fresh ? 0 : dz;
-      stepData.fresh = fresh ? 1 : 0;
+      stepData.flags = (fresh ? 1 : 0) | stainBit;
       movedStep.write(stepData);
 
-      const extra = Math.min(owed, 6);
-      const steps = 2 + extra;
+      const extra = Math.min(owed, 5);
+      const steps = 1 + extra;
       owed -= extra;
 
       const pass = frame.encoder.beginComputePass();
@@ -401,7 +398,14 @@ export function createSolver(
       pass.end();
       return latest;
     },
-    initAsync: () => spread.initAsync(),
+    async initAsync() {
+      await spread.initAsync();
+      // Materialize all four ping-pong bind groups upfront so parity flips never allocate mid-frame
+      for (const pair of groups) {
+        root.unwrap(pair[0]);
+        root.unwrap(pair[1]);
+      }
+    },
     destroy() {
       movedStep.destroy();
       stillStep.destroy();

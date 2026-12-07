@@ -222,9 +222,10 @@ export function create(
     return shading.surrounded(material, point, ambientSky, reflection);
   };
 
-  /** Voxel-occluded point light attenuation on water, gated behind Multi-bounce GI to keep Standard mode lean. */
+  /** GI-gated voxel occlusion for point lights on water. */
   const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
     'use gpu';
+    if (std.dot(point.normal, toLight) <= 0) return d.f32(0);
     const fall = shading.falloff(distance, range);
     if (fall <= 0) return d.f32(0);
     if (shown.$.gi <= 0 || distance <= 0.35 || range > 40) return fall;

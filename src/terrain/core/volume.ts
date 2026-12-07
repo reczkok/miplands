@@ -162,11 +162,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     return kindInWord(voxels.$.voxels[cell >>> 2], cell & 3);
   };
 
-  /**
-   * Exact 3D Amanatides–Woo voxel DDA occlusion walk from world point `start` along unit `toLight`
-   * for distance `span`. Returns `1` along clear air/lamps, attenuates `0.8` per leaf cell, and
-   * stops immediately at `blocked` upon entering any solid rock/earth block (zero 1-block wall leaks).
-   */
+  /** 3D Amanatides–Woo voxel DDA occlusion walk: returns `1` in air/glass, `0.8` per leaf cell, `blocked` on solid hit. */
   const clearTo = (start: d.v3f, toLight: d.v3f, span: number, blocked: number) => {
     'use gpu';
     if (span <= 0) return d.f32(1);
@@ -189,6 +185,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     );
     let tMax = std.abs(nextEdge - start) * inv;
     let vis = d.f32(1);
+
     for (let step = d.i32(0); step < 28; step++) {
       let t = d.f32(0);
       if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
@@ -209,11 +206,9 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
       if (v.x < 0 || v.x >= VOLUME || v.y < 0 || v.y >= STOREYS || v.z < 0 || v.z >= VOLUME) break;
       const kind = voxelAt(v);
       if (kind === Kind.air || kind === Kind.lamp || kind === Kind.glass) continue;
-      if (kind === Kind.stained) {
-        vis *= 0.85;
-      } else if (leafy(kind)) {
-        vis *= 0.8;
-      } else {
+      if (kind === Kind.stained) vis *= 0.85;
+      else if (leafy(kind)) vis *= 0.8;
+      else {
         vis = blocked;
         break;
       }
@@ -221,10 +216,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     return vis;
   };
 
-  /**
-   * Coloured 3D Amanatides–Woo voxel DDA walk returning `(tint.rgb, visibility)`: tracks stained-glass
-   * panes crossed along the ray so torches and sunbeams cast real-time coloured stained light.
-   */
+  /** Coloured 3D voxel DDA walk returning `(tint.rgb, vis)` across stained glass panes. */
   const clearTintTo = (start: d.v3f, toLight: d.v3f, span: number, blocked: number, stain: d.v4f) => {
     'use gpu';
     if (span <= 0) return d.vec4f(1, 1, 1, 1);
@@ -249,6 +241,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
     let vis = d.f32(1);
     let tint = d.vec3f(1, 1, 1);
     let stained = false;
+
     const v0 = cell - origin;
     if (v0.x >= 0 && v0.x < VOLUME && v0.y >= 0 && v0.y < STOREYS && v0.z >= 0 && v0.z < VOLUME) {
       if (voxelAt(v0) === Kind.stained) {
@@ -257,6 +250,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
         vis *= 0.94;
       }
     }
+
     for (let step = d.i32(0); step < 28; step++) {
       let t = d.f32(0);
       if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
@@ -284,7 +278,7 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
           stained = true;
           vis *= 0.94;
         } else {
-          // Grazing a second pane of the same wall blends smoothly instead of crushing colour to black
+          // Grazing a second pane blends instead of multiplying colour down to black
           tint = std.mix(tint, sc, 0.35);
         }
       } else if (leafy(kind)) {

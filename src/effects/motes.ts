@@ -47,6 +47,7 @@ const RIPPLE = {
 const FALL = { mist: 10, foam: 4, drops: 30, out: 0.6, size: [0.2, 0.45], life: [0.7, 1.3], swell: 1.5, plunged: 2.2, rises: 0.45 } as const;
 /** All the falls together throw at most this many a second, however many cells churn. */
 const FALLS = { mist: 60, foam: 14, drops: 90 } as const;
+const FALL_KEYS = ['mist', 'foam', 'drops'] as const;
 /** How much brighter a mist puff glows looking toward the sun through it, and how tight that glow is. */
 const SHEEN = { gain: 0.45, tight: 4 } as const;
 
@@ -352,7 +353,7 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, options: { re
 
     /** Steps the motes by the frame's time. */
     record(frame: Frame) {
-      for (const key of ['mist', 'foam', 'drops'] as const) {
+      for (const key of FALL_KEYS) {
         share[key] = Math.min(1, (FALLS[key] * frame.dt) / Math.max(asked[key], 1e-6));
         asked[key] = 0;
       }

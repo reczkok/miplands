@@ -6,11 +6,8 @@ import type { Boxes } from '../render/boxes.ts';
 import * as listedOf from '../render/clouds/listed.ts';
 
 /**
- * Volumetric voxel blast clouds for small charges: up to `SLOTS` (`4`) simultaneous blasts packed
- * into one `64 × 28 × 64` `rgba8unorm` 3D density+heat volume (`32 × 28 × 32` per blast), meshed
- * into crisp axis-aligned world-grid cubes via `listedOf` and shaded from their own 3D volume
- * (sun optical-depth march, powder scattering, Henyey–Greenstein silver lining, sky-filled soft
- * shadow bellies, and incandescent molten interior core) — matching Miplands' clouds and mushroom.
+ * Volumetric voxel blast clouds for small charges: up to `SLOTS` blasts packed into a `64×28×64`
+ * `rgba8unorm` volume (`32×28×32` per blast), meshed via `listedOf` and lit by sun-marching the volume.
  */
 
 const SLOTS = 4;
@@ -20,26 +17,21 @@ const ATLAS_X = N * 2;
 const ATLAS_Z = N * 2;
 const MOST = 16_384;
 const LIFE = 2.45;
-/** How dense a full voxel cube is to sunlight and edge-scatter marches. */
 const SIGMA = 1.35;
-/** Unified painterly ash-to-sandstone cloud palette matching Miplands' clouds without harsh two-tone seams. */
 const SMOKE_ASH = d.vec3f(0.42, 0.40, 0.42);
 const SMOKE_PUFF = d.vec3f(0.68, 0.63, 0.56);
 const WARM_SUN = d.vec3f(1.3, 0.92, 0.56);
 
-/**
- * Seven asymmetric puff lobes `(dirX, dirZ, spread, riseMul)` + `(radiusMul, riseOffset, delay, fireBias)`
- * rotated per blast by `seed * 2π` so every charge bursts into an organic cluster of voxel cloud puffs.
- */
+// Per-lobe `(dirX, dirZ, spread, riseMul)` and `(radiusMul, riseOffset, delay, fireBias)`, rotated by seed
 const LOBE_COUNT = 7;
 const LOBE_DIR = tgpu.const(d.arrayOf(d.vec4f, LOBE_COUNT), [
-  d.vec4f(0.18, 0.12, 0.10, 1.12), // proud buoyant crown cap
-  d.vec4f(0.86, 0.51, 0.42, 0.86), // upper right shoulder
-  d.vec4f(-0.78, 0.62, 0.45, 0.74), // upper left shoulder
-  d.vec4f(0.32, -0.95, 0.60, 0.46), // mid-flank tuft A
-  d.vec4f(-0.94, -0.34, 0.63, 0.38), // mid-flank tuft B
-  d.vec4f(0.74, -0.67, 0.70, 0.24), // low rim puff A
-  d.vec4f(-0.38, 0.92, 0.68, 0.18), // low rim puff B
+  d.vec4f(0.18, 0.12, 0.10, 1.12),
+  d.vec4f(0.86, 0.51, 0.42, 0.86),
+  d.vec4f(-0.78, 0.62, 0.45, 0.74),
+  d.vec4f(0.32, -0.95, 0.60, 0.46),
+  d.vec4f(-0.94, -0.34, 0.63, 0.38),
+  d.vec4f(0.74, -0.67, 0.70, 0.24),
+  d.vec4f(-0.38, 0.92, 0.68, 0.18),
 ]);
 const LOBE_SHAPE = tgpu.const(d.arrayOf(d.vec4f, LOBE_COUNT), [
   d.vec4f(0.54, 0.36, 0.0, 1.0),
@@ -182,15 +174,14 @@ export function create(root: TgpuRoot, boxes: Boxes, heavy: Row) {
       const slotIdx = tileX + tileZ * 2;
       const slot = state.$.slots[slotIdx];
       let out = d.vec4f();
+      // Keep a 1-voxel empty margin per 32×28×32 tile so trilinear sampling never bleeds across slots
       if (slot.live !== 0) {
         const lx = id.x & 31;
         const ly = id.y;
         const lz = id.z & 31;
-        // Keep 1-voxel empty margin around each 32×28×32 tile so trilinear fetches never bleed across tiles
         if (lx > 0 && lx < N - 1 && ly > 0 && ly < LAYERS - 1 && lz > 0 && lz < N - 1) {
           const rel = d.vec3f(d.f32(lx) - N * 0.5 + 0.5, d.f32(ly) - 4.5, d.f32(lz) - N * 0.5 + 0.5) * slot.cube;
           const f = insideAt(rel, slot.radius, slot.age, slot.seed);
-          // Smoothly taper density near the tile walls so outer puffs stay organic and never slice flat
           const edgeXZ = std.max(std.abs(d.f32(lx) - (N - 1) * 0.5), std.abs(d.f32(lz) - (N - 1) * 0.5)) / ((N - 2) * 0.5);
           const edgeY = std.max((d.f32(ly) - (LAYERS - 5)) / 4, (3 - d.f32(ly)) / 2.5);
           const keep = f.x - std.smoothstep(0.74, 0.98, std.max(edgeXZ, edgeY)) * slot.radius * 1.1;

@@ -39,6 +39,9 @@ export function create(root: TgpuRoot) {
 
   return {
     renderer: set.renderer(),
+    get active() {
+      return lastActive > 0;
+    },
 
     update(charges: readonly Readonly<Charge>[], dt: number) {
       if (charges.length === 0 && lastActive === 0) return;
@@ -83,7 +86,7 @@ export function create(root: TgpuRoot) {
         tint.set(bandId, 1, 0.42 + 0.48 * urgency * (0.5 + 0.5 * pulse), 0.08 + 0.54 * urgency * urgency * pulse);
       }
 
-      for (let i = count; i < MOST; i++) {
+      for (let i = count; i < lastActive; i++) {
         scale.set(slots[i]![0]!, 0, 0, 0);
         scale.set(slots[i]![1]!, 0, 0, 0);
       }

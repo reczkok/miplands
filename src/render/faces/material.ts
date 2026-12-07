@@ -33,7 +33,7 @@ import { FADE, KEPT, REGIONS, Shown, SLIDING } from '../lod.ts';
 import { stainColorAt, stainRadiance } from '../../world/stain.ts';
 import { COVER, REACH as PEBBLES } from '../pebbles.ts';
 import type { Stands } from '../stands.ts';
-import { bounceShare, lightTint, surfaceSun } from '../surface.ts';
+import { bounceShare, lightTint, sunFace, surfaceSun } from '../surface.ts';
 import type { Columns } from './columns.ts';
 import { fadedOf, handing, handReachFrom, PARENT, reachFrom, smoothedIn } from './fades.ts';
 import { CROWNS, farCrownsLit, farLandOf } from './farland.ts';
@@ -172,7 +172,7 @@ export function createMaterial(
   anisotropy = 8,
   time: TgpuUniform<d.F32> = root.createUniform(d.f32, 0),
 ) {
-  const { bounceAt, clearTintTo, fieldIn, shelterAt, shelterInfoAt, voxelAt, where } = terrain;
+  const { bounceAt, clearTintTo, clearTo, fieldIn, shelterAt, shelterInfoAt, voxelAt, where } = terrain;
   const { lookSmoothed, coarserShadeAt, skyUnder } = columns;
   const texture = images.array(root, blocks, { color: 'linear', mips: blocks !== PLAIN });
   const patterns = texture.createView(d.texture2dArray(d.f32));
@@ -662,17 +662,14 @@ export function createMaterial(
       }
       if (crownBlend < 1) {
         lightTint.$ = d.vec4f(1);
-        if (volumeOnly() && (sky < 0.99 || shown.$.gi > 0)) {
-          const sunDir = shading.towardsSun();
-          if (shading.settings().sunIntensity > 0) {
-            if (std.dot(facing, sunDir) > 0.001) {
-              const sunTrace = clearTintTo(at + facing * 0.03, sunDir, d.f32(22), d.f32(0), shown.$.stain);
-              lightTint.$ = d.vec4f(sunTrace);
-            } else {
-              lightTint.$ = d.vec4f(1, 1, 1, 0);
-            }
-          }
+        let sunMode = d.f32(0);
+        if (volumeOnly()) {
+          const hasStained = (shown.$.flags & 1) !== 0;
+          const shelteredRock = caveDepth > 0.01 || (sky < 0.72 && shelterInfo.y < 0.15);
+          if (hasStained) sunMode = 2;
+          else if (shelteredRock) sunMode = 1;
         }
+        sunFace.$ = d.vec4f(facing, sunMode);
         lit = shading.shade(material, shading.pointAt(at, shaded));
       }
       if (crownBlend > 0) {
@@ -680,27 +677,27 @@ export function createMaterial(
         const crowns = farCrownsLit(at, std.normalize(std.neg(corner.near)), size, canopy, leaves, crown, material.color, material.roughness, material.occlusion);
         lit = std.mix(lit, crowns, crownBlend);
       }
-      // Multi-bounce coloured voxel GI when enabled (compiles out of ring shaders via `volumeOnly()`)
       if (volumeOnly() && bounced > 0) {
         const air = shading.settings();
         const own = air.sunColor * (air.sunIntensity * std.max(std.dot(facing, shading.towardsSun()), 0) * std.max(surfaceSun.$, 0));
         const around = std.max(bounceAt(at, facing, shown.$.giFrom) - colorOf(kind) * own * GI_PLANE, d.vec3f());
-        // Burnished metals catch rich warm GI environment specular in caves; magma crust damps self-washout
         let diffuseShare = std.select(d.f32(1), std.select(d.f32(0.65), d.f32(0.92), isMetal), isMetal || isMirror);
         if (isMagma) diffuseShare = 0.18 * (1 - magmaMask);
         lit += material.color * around * (GI_GAIN * bounced * diffuseShare * (0.45 + 0.55 * creased));
-        // GI-gated real-time voxel-traced world reflections on polished metal (`gold`) and brushed iron (`drain`)
+
         if (isMetal || isMirror) {
-          const viewDir = std.normalize(std.neg(corner.near));
-          const reflDir = std.reflect(std.neg(viewDir), shaded);
-          const hit = traceReflect(at + facing * 0.08, reflDir, shown.$.giFrom);
-          if (hit.w > 0) {
-            const ndotv = std.saturate(std.dot(shaded, viewDir));
-            const f0 = std.select(d.vec3f(0.52, 0.55, 0.60), material.color, isMetal);
-            const fresnel = f0 + (d.vec3f(1) - f0) * std.pow(1 - ndotv, 5);
-            const clarity = std.saturate(1 - material.roughness * 1.55);
-            const reflTint = std.select(hit.xyz, std.mix(hit.xyz, hit.xyz * (material.color * 1.2), 0.35), isMetal);
-            lit += reflTint * fresnel * (hit.w * bounced * clarity * 0.85);
+          const clarity = std.saturate(1 - material.roughness * 1.55);
+          if (clarity > 0.02) {
+            const viewDir = std.normalize(std.neg(corner.near));
+            const reflDir = std.reflect(std.neg(viewDir), shaded);
+            const hit = traceReflect(at + facing * 0.08, reflDir, shown.$.giFrom);
+            if (hit.w > 0) {
+              const ndotv = std.saturate(std.dot(shaded, viewDir));
+              const f0 = std.select(d.vec3f(0.52, 0.55, 0.60), material.color, isMetal);
+              const fresnel = f0 + (d.vec3f(1) - f0) * std.pow(1 - ndotv, 5);
+              const reflTint = std.select(hit.xyz, std.mix(hit.xyz, hit.xyz * (material.color * 1.2), 0.35), isMetal);
+              lit += reflTint * fresnel * (hit.w * bounced * clarity * 0.85);
+            }
           }
         }
       }
@@ -803,28 +800,54 @@ export function createMaterial(
     return Seen({ color: d.vec4f(lit, d.f32(KEPT)) });
   };
 
-  /**
-   * Point-light attenuation with exact 3D Amanatides-Woo voxel DDA occlusion and stained-glass
-   * colour transmission inside the editable volume: torches behind walls cast crisp shadows, and
-   * torches behind `Kind.stained` filter their light into vibrant jewel colours via `stainedReflect`.
-   */
+  /** Point-light voxel DDA occlusion and stained-glass filtering inside the editable volume. */
   const pointReach: shading.AttenuationHook = (point, toLight, distance, range, _slot) => {
     'use gpu';
     lightTint.$ = d.vec4f(1);
+    if (std.dot(point.normal, toLight) <= 0) return d.f32(0);
     const fall = shading.falloff(distance, range);
     if (fall <= 0) return d.f32(0);
     if (distance <= 0.35 || range > 40) return fall;
-    const traced = clearTintTo(point.position + point.normal * 0.04, toLight, std.max(distance - 0.04, 0), d.f32(0), shown.$.stain);
-    lightTint.$ = d.vec4f(traced.xyz, 1);
-    return fall * traced.w;
+    const start = point.position + point.normal * 0.04;
+    const span = std.max(distance - 0.04, 0);
+    if ((shown.$.flags & 1) !== 0) {
+      const traced = clearTintTo(start, toLight, span, d.f32(0), shown.$.stain);
+      lightTint.$ = d.vec4f(traced.xyz, 1);
+      return fall * traced.w;
+    }
+    return fall * clearTo(start, toLight, span, d.f32(0));
   };
 
   /**
-   * PBR reflection hook for the near editable volume: applies the stained-glass transmittance and
-   * exact voxel solid occlusion recorded by `pointReach` or the sun trace before delegating to `pbr`.
+   * Near-volume reflection hook: runs voxel sun sealing/staining only after the shadow map passes
+   * non-zero radiance, then applies point-light stained transmittance on subsequent calls.
    */
   const stainedReflect: shading.ReflectHook = (material, point, direction, radiance) => {
     'use gpu';
+    const face = d.vec4f(sunFace.$);
+    sunFace.$ = d.vec4f();
+    if (radiance.x + radiance.y + radiance.z <= 0 || std.dot(point.normal, direction) <= 0) return d.vec3f();
+    if (face.w > 0.5) {
+      if (std.dot(face.xyz, direction) <= 0.001) {
+        surfaceSun.$ = 0;
+        return d.vec3f();
+      }
+      const start = point.position + face.xyz * 0.03;
+      if (face.w > 1.5) {
+        const traced = clearTintTo(start, direction, d.f32(22), d.f32(0), shown.$.stain);
+        if (traced.w <= 0) {
+          surfaceSun.$ = 0;
+          return d.vec3f();
+        }
+        return shading.pbr(material, point, direction, stainRadiance(radiance, traced.xyz) * traced.w);
+      }
+      const vis = clearTo(start, direction, d.f32(22), d.f32(0));
+      if (vis <= 0) {
+        surfaceSun.$ = 0;
+        return d.vec3f();
+      }
+      return shading.pbr(material, point, direction, radiance * vis);
+    }
     const tint = d.vec4f(lightTint.$);
     lightTint.$ = d.vec4f(1);
     return shading.pbr(material, point, direction, stainRadiance(radiance, tint.xyz) * tint.w);
@@ -923,6 +946,7 @@ export function createMaterial(
     const fresnel = 0.04 + 0.96 * std.pow(1 - ndotv, 5);
     const bounced = shown.$.gi * fieldIn(at);
     bounceShare.$ = bounced;
+    sunFace.$ = d.vec4f();
     lightTint.$ = d.vec4f(1);
     const fog = shading.fog.$(pt);
 

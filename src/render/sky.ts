@@ -487,27 +487,33 @@ export function create(
         let to = d.f32(SLICES[0]);
         const lightCount = lamps.gpu.span();
         for (let slice = 0; slice < FROXELS[2]; slice++) {
+          const span = to - from;
           const point = ray.origin + ray.direction * std.mix(from, to, std.fract(randf.sample() + step));
           const thick = thickness(point.y);
           const seen = reaches(point) * airCloudAt(point) * held.$.beams;
-          // Forest canopy shafts (canopy) and cavern sunbeams (enclosed) stay distinct from open sky
-          const info = airInfoAt(point);
-          const open = info.x;
-          const canopy = info.y;
-          const enclosed = info.w;
-          // The haze's light only: suppress open-sky shadow haze inside sealed rock caverns
-          const skyShade = SHADED * std.mix(1, open, enclosed);
-          const lightIn = behind * (skyShade + (1 - SHADED) * seen) + glowing * seen;
-          const hazy = std.exp(std.neg(thick.xyz) * (to - from));
-          const woods = WOODS * std.smoothstep(0.25, 0.75, canopy);
-          const caveAir = CAVE_AIR * std.smoothstep(0.3, 0.85, enclosed);
-          const veiled = std.exp(-(woods + caveAir) * (to - from));
-          const kept = std.exp(std.neg(opticalDepth(thick)) * (to - from)) * veiled;
-          const woodLight = behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing) * seen;
-          const caveLight = behind * (0.03 * open) + (behind * 0.45 + glowing * 1.25) * seen;
-          const localAir = std.mix(woodLight, caveLight, enclosed);
-          added += hazed * (lightIn * (1 - hazy) + localAir * (1 - veiled));
-          // Nearby point lights (lamps, blast flashes, wisps) cast tight velvety volumetric halos (slightly richer inside dark caves)
+          const hazy = std.exp(std.neg(thick.xyz) * span);
+          let veiled = d.f32(1);
+          let enclosed = d.f32(0);
+
+          // Beyond 67 cells (`38 * sqrt(3) ≈ 65.8`), `fieldIn` is strictly 0 so shelter channels are `(1, 0, 0, 0)`
+          if (from < 67) {
+            const info = airInfoAt(point);
+            const open = info.x;
+            enclosed = info.w;
+            const skyShade = SHADED * std.mix(1, open, enclosed);
+            const lightIn = behind * (skyShade + (1 - SHADED) * seen) + glowing * seen;
+            const woods = WOODS * std.smoothstep(0.25, 0.75, info.y);
+            const caveAir = CAVE_AIR * std.smoothstep(0.3, 0.85, enclosed);
+            veiled = std.exp(-(woods + caveAir) * span);
+            const woodLight = behind * (SHADED * WOOD_SKY * open) + (behind * (1 - SHADED) + glowing) * seen;
+            const caveLight = behind * (0.03 * open) + (behind * 0.45 + glowing * 1.25) * seen;
+            const localAir = std.mix(woodLight, caveLight, enclosed);
+            added += hazed * (lightIn * (1 - hazy) + localAir * (1 - veiled));
+          } else {
+            const lightIn = behind * (SHADED + (1 - SHADED) * seen) + glowing * seen;
+            added += hazed * (lightIn * (1 - hazy));
+          }
+
           if (lightCount > 0 && to < 72) {
             let halo = d.vec3f();
             for (let i = d.u32(0); i < lightCount; i++) {
@@ -515,16 +521,19 @@ export function create(
               const lp = lamps.gpu.host.$[i];
               if (lp.range <= 0 || lp.intensity <= 0) continue;
               const toLamp = lp.position - point;
-              const dist = std.length(toLamp);
-              if (dist >= lp.range) continue;
+              const distSq = std.dot(toLamp, toLamp);
+              if (distSq >= lp.range * lp.range) continue;
+              const dist = std.sqrt(distSq);
               const edge = 1 - dist / lp.range;
               const fall = shading.falloff(dist, lp.range) * edge * edge;
               const forwardLamp = std.dot(ray.direction, toLamp / std.max(dist, 1e-4));
               const phase = 0.55 + 0.45 * std.pow(std.saturate(forwardLamp * 0.5 + 0.5), 3);
               halo += lp.color * (std.min(lp.intensity * fall, 2.2) * phase);
             }
-            added += hazed * halo * (0.00055 * (1 + held.$.mist * 1.1 + enclosed * 1.4) * (to - from));
+            added += hazed * halo * (0.00055 * (1 + held.$.mist * 1.1 + enclosed * 1.4) * span);
           }
+
+          const kept = std.exp(std.neg(opticalDepth(thick)) * span) * veiled;
           hazed *= hazy * veiled;
           wooded *= veiled;
           glow += tone.luminance(through * (1 - kept)) * seen * forward;

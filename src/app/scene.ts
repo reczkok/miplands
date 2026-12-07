@@ -55,7 +55,7 @@ import * as fallsOf from '../water/falls.ts';
 import * as fluidOf from '../water/fluid.ts';
 import * as waterOf from '../water/water.ts';
 import * as blocksOf from '../world/blocks.ts';
-import { boxOf } from '../world/bricks.ts';
+import { boxOf, LEAVE } from '../world/bricks.ts';
 import { glassy, Kind, LEVEL, NEAR, SEA, woody } from '../world/cells.ts';
 import { surfaceOf, wetOf } from '../world/land.ts';
 import * as recipesOf from '../world/recipes.ts';
@@ -175,7 +175,19 @@ const DAY_EXPOSURE = { lowest: 0.05, highest: 24 } as const;
 const DUSK_LIFT = 4;
 const LIFTS = [0.02, -0.06] as const;
 
-/** The hue of open shade, moss under a pale sky, and of the lights, the sun's warmth, at a luminance of 1. */
+/** Wraps a drawn item so empty dynamic systems skip issuing degenerate draw calls. */
+const gated = (drawn: passes.Drawn, active: () => boolean): passes.Drawn => ({
+  draw(pass) {
+    if (active()) drawn.draw(pass);
+  },
+  initAsync: () => drawn.initAsync(),
+  destroy: () => drawn.destroy(),
+  [Symbol.dispose]: () => drawn[Symbol.dispose](),
+});
+
+const ruleHasKind = (rule: number, kind: number) =>
+  (rule & LEAVE) === kind || ((rule >>> 5) & LEAVE) === kind || ((rule >>> 10) & LEAVE) === kind;
+
 const MOSS = d.vec3f(0.82, 1.08, 1.02);
 const WARM = d.vec3f(1.08, 1, 0.86);
 /**
@@ -616,18 +628,28 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     (x, y, z, size) => bodies.ripple(x, y, z, size),
   );
   const bodies = own(bodiesOf.create(root, stilts));
-  /** Dynamic point light for the closest nearby wisp, held torch light, its mote cadence, and thermal ribbon cadence. */
+  /** Dynamic point light for the closest nearby wisp, held torch light, and preallocated frame scratch. */
   let wispLight: table.RowId<typeof lighting.PointLight> | undefined;
   let heldTorchLight: table.RowId<typeof lighting.PointLight> | undefined;
+  const wispColor: [number, number, number] = [0.42, 0.92, 1];
+  const wispPatch = { position: [0, 0, 0] as readonly [number, number, number], color: wispColor, intensity: 10, range: 20 };
+  const playerHeading: [number, number] = [0, 0];
+  const wispUpdate = { gliding: false, heading: playerHeading };
   const heldTorchPos: [number, number, number] = [0, 0, 0];
   const heldTorchColor: [number, number, number] = [1, 0.59, 0.23];
   const heldTorchPatch = { position: heldTorchPos, color: heldTorchColor, intensity: 4.8, range: 17 };
+  let glassCells = 0;
+  let stainedCells = 0;
   let wispMoteSince = 0;
   let thermalSince = 0;
   const wisps = own(wispsOf.create(root, terrain));
   /** The changes to the land, which the thermals, wisps and stilts read again where they reach. */
   const changes = blocks.bricks.reader();
-  own(() => changes.close());
+  const glassChanges = blocks.bricks.reader();
+  own(() => {
+    changes.close();
+    glassChanges.close();
+  });
   const { refused, answered } = actionsOf.refusalsOf((words) => options.tell?.(words), terrain.rows.edits!);
   const previewRow = row('brush preview');
   const fillRow = row('brush fill');
@@ -731,7 +753,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     { name: 'detail', drawn: [...blades, pebbled, ...(benched ? [scene.add(faces.twigs)] : []), scene.add(faces.woodTwigs)] },
     {
       name: 'bodies',
-      drawn: [scene.add(bodies.renderer), scene.add(wisps.renderer), scene.add(birds.renderer), scene.add(charges.renderer), scene.add(torches.renderer)],
+      drawn: [
+        scene.add(bodies.renderer),
+        scene.add(wisps.renderer),
+        scene.add(birds.renderer),
+        gated(scene.add(charges.renderer), () => charges.active),
+        gated(scene.add(torches.renderer), () => torches.active),
+      ],
     },
     {
       name: 'sky',
@@ -764,7 +792,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const fadeProbe = options.coverage ? createFadeProbe() : undefined;
   const water = over.add(sea.drawing);
   const surfaced = [level.add(sea.surface), level.add(fluid.waterDepth), level.add(fluid.shelvesDepth), level.add(sea.topsDepth)];
-  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), aloft.add(faces.glass), ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
+  const glassDrawn = gated(aloft.add(faces.glass), () => glassCells + stainedCells > 0);
+  const floating = [...(banks ? banks.renderers.map((drawn) => aloft.add(drawn)) : []), aloft.add(falls.nearest), aloft.add(falls.blocks), aloft.add(bodies.rings), glassDrawn, ...effects.drawings.map((drawing) => aloft.add(drawing)), ...motes.drawings.map((drawing) => aloft.add(drawing))];
   /** What the first frames do without, each compiled behind them once the rows may start. */
   const rows: Rows = {
     edits: terrain.rows.edits!,
@@ -820,20 +849,23 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   let caved = 0;
   let keyedCave = 0;
   let canopyIn = 0;
-  /**
-   * Measures foliage canopy and solid rock roof over the eye: under trees the exposure aims lower,
-   * and inside rock caves/shelters the exposure ceiling tightens so caves feel genuinely dark until lit.
-   */
+  const coverResult = { leaves: 0, rock: 0 };
   const coverOver = (at: readonly number[]) => {
     let leaves = 0;
     let rock = 0;
-    const [x, y, z] = at.map(Math.floor) as [number, number, number];
+    const x = Math.floor(at[0]!);
+    const y = Math.floor(at[1]!);
+    const z = Math.floor(at[2]!);
     for (let dx = -CANOPY.reach; dx <= CANOPY.reach; dx += CANOPY.step) {
       for (let dz = -CANOPY.reach; dz <= CANOPY.reach; dz += CANOPY.step) {
+        const cx = x + dx;
+        const cz = z + dz;
+        const roof = blocks.roof(cx, cz);
+        if (roof !== undefined && roof <= y + 1) continue;
         let sawLeaf = false;
         let sawRock = false;
         for (let up = 1; up <= CANOPY.height; up++) {
-          const kind = blocks.get(x + dx, y + up, z + dz);
+          const kind = blocks.get(cx, y + up, cz);
           if (kind === Kind.air) continue;
           if (woody(kind)) sawLeaf = true;
           else if (kind !== Kind.lamp && !glassy(kind)) {
@@ -847,7 +879,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     }
     const side = (2 * CANOPY.reach) / CANOPY.step + 1;
     const total = side * side;
-    return { leaves: leaves / total, rock: rock / total };
+    coverResult.leaves = leaves / total;
+    coverResult.rock = rock / total;
+    return coverResult;
   };
   /** How white a big charge's burst turns the picture, from 0 to 1. */
   const whiteout = root.createUniform(d.f32);
@@ -951,6 +985,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
           origins: terrain.origins,
           floorOf: () => terrain.floor,
           voxelAt: terrain.voxelAt,
+          clearTo: terrain.clearTo,
           clearTintTo: terrain.clearTintTo,
           roofs: terrain.roofs,
           view,
@@ -1028,6 +1063,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     world: 1,
     gi: 0,
     giFrom: 0,
+    flags: 0,
     stain: d.vec4f(...STAIN_PRESETS[0].rgb, STAIN_PRESETS[0].prism),
     metal: d.vec4f(...METAL_PRESETS[0].rgb, METAL_PRESETS[0].rough),
   };
@@ -1157,8 +1193,10 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       }
     });
     const dark = day.dark;
-    const heading: [number, number] = [-Math.sin(player.yaw), -Math.cos(player.yaw)];
-    const caught = wisps.update(dt, player.position, { gliding: player.gliding, heading });
+    playerHeading[0] = -Math.sin(player.yaw);
+    playerHeading[1] = -Math.cos(player.yaw);
+    wispUpdate.gliding = player.gliding;
+    const caught = wisps.update(dt, player.position, wispUpdate);
     if (caught) {
       const chain = wisps.chain;
       player.boost(1 + Math.min(4, chain - 1) * 0.12);
@@ -1171,10 +1209,13 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       const warm = Math.min(1, Math.max(0, (wisps.chain - 1) / 3));
       const fade = Math.min(1, (65 - nearWisp.distance) / 18);
       const pulse = 0.85 + 0.15 * Math.sin(frame.time * 3.1);
-      const color: [number, number, number] = [0.42 + warm * 0.58, 0.92 - warm * 0.14, 1.0 - warm * 0.62];
-      const intensity = 10 * fade * pulse;
-      if (wispLight === undefined) wispLight = lamps.add({ position: nearWisp.position, color, intensity, range: 20 });
-      else lamps.write(wispLight, { position: nearWisp.position, color, intensity, range: 20 });
+      wispColor[0] = 0.42 + warm * 0.58;
+      wispColor[1] = 0.92 - warm * 0.14;
+      wispColor[2] = 1.0 - warm * 0.62;
+      wispPatch.position = nearWisp.position;
+      wispPatch.intensity = 10 * fade * pulse;
+      if (wispLight === undefined) wispLight = lamps.add(wispPatch);
+      else lamps.write(wispLight, wispPatch);
     } else if (wispLight !== undefined) {
       lamps.remove(wispLight);
       wispLight = undefined;
@@ -1268,14 +1309,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     torchTime = frame.time;
     sources.update(dt, player.position);
     let visibleCount = 0;
-    const [tx, , tz] = player.position;
-    sources.lamps(Math.floor(tx - 96), Math.floor(tz - 96), Math.ceil(tx + 96), Math.ceil(tz + 96), (cx, cy, cz) => {
-      if (visibleCount >= visibleTorches.length) return;
-      const slot = visibleTorches[visibleCount++]!;
-      slot[0] = cx;
-      slot[1] = cy;
-      slot[2] = cz;
-    });
+    if (lampCells.size > 0) {
+      const [tx, , tz] = player.position;
+      sources.lamps(Math.floor(tx - 96), Math.floor(tz - 96), Math.ceil(tx + 96), Math.ceil(tz + 96), (cx, cy, cz) => {
+        if (visibleCount >= visibleTorches.length) return;
+        const slot = visibleTorches[visibleCount++]!;
+        slot[0] = cx;
+        slot[1] = cy;
+        slot[2] = cz;
+      });
+    }
     torches.update(visibleTorches, visibleCount, torchWall, torchTime);
     if (lampCells.size > 0) {
       for (const [row, cell] of lampCells) {
@@ -1394,6 +1437,23 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     actions.spray(dt);
     lamps.flush();
     actions.work(frame.dt, dt);
+    glassChanges.take((deltas) => {
+      for (const delta of deltas) {
+        if (delta.by < 0) continue;
+        if (glassCells === 0 && stainedCells === 0 && delta.op !== undefined && !ruleHasKind(delta.op, Kind.glass) && !ruleHasKind(delta.op, Kind.stained)) continue;
+        const { before, after } = delta;
+        for (let i = 0; i < before.length; i++) {
+          const b = before[i]!;
+          const a = after[i]!;
+          const hadGlass = ruleHasKind(b, Kind.glass);
+          const hasGlass = ruleHasKind(a, Kind.glass);
+          if (hasGlass !== hadGlass) glassCells += hasGlass ? 1 : -1;
+          const hadStained = ruleHasKind(b, Kind.stained);
+          const hasStained = ruleHasKind(a, Kind.stained);
+          if (hasStained !== hadStained) stainedCells += hasStained ? 1 : -1;
+        }
+      }
+    });
     const centre = holding ?? eye;
     let { stale, moved, wet, strips, edited, patched, scrolled, touched, burnt } = terrain.record(frame, centre[0]!, centre[1]!, centre[2]!);
     trees.record(frame);
@@ -1418,13 +1478,14 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     shadow.record(frame, day.hour, towardsAt, still, moving, bodiesNear, refilled, (moved & 0b11) !== 0 || (stale & 0b111) !== 0 || patched || (burnt & 0b111) !== 0, edited, generation);
     day.record(frame, generation);
     if (giGoal > 0 && rows.gi.ready && giSolver) {
-      showing.giFrom = giSolver.record(frame, generation);
+      showing.giFrom = giSolver.record(frame, generation, terrain.raised, stainedCells > 0);
       giBlend = Math.min(1, giBlend + (frame.dt > 0 ? frame.dt / 0.8 : 0.05));
     } else if (giBlend > 0) {
       giBlend = Math.max(0, giBlend - (frame.dt > 0 ? frame.dt / 0.35 : 0.1));
       if (giBlend === 0) giSolver?.reset();
     }
     showing.gi = giBlend;
+    showing.flags = stainedCells > 0 ? 1 : 0;
     shown.patch(showing);
     // High over the land the lawn's nearest blade is too far to see: it is neither listed nor drawn
     const highest = terrain.highestWithin(0, eye[0], eye[2], grassOf.OUTER);
