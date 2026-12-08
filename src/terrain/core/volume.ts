@@ -5,7 +5,8 @@ import { stainColorAt } from '../../world/stain.ts';
 import { GROVE, heightOf, kindOf, treeOf, trunkOf } from '../../world/land.ts';
 import * as recipesOf from '../../world/recipes.ts';
 import type { Recipes } from '../../world/recipes.ts';
-import { BASE, MARGIN, REACH_SLOPE, SPAN, STEP, Volume, VOXEL_WORDS, type Where } from './layout.ts';
+import { bottomOf, topOf } from '../../world/runs.ts';
+import { BASE, HANDLES, MARGIN, REACH_SLOPE, SPAN, STEP, Volume, VOXEL_WORDS, type Where } from './layout.ts';
 import type { Levels } from './levels.ts';
 import type { Maps } from './maps.ts';
 import { groundKind, grovesNear, grownFrom } from './shaping.ts';
@@ -269,10 +270,12 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
       'use gpu';
       if (id.x >= VOLUME || id.y >= VOLUME) return;
       const floor = where.$.floor;
-      const column = map.$[(id.y + MARGIN) * SPAN + id.x + MARGIN];
+      const at = (id.y + MARGIN) * SPAN + id.x + MARGIN;
+      const column = map.$[at];
+      const base = heightOf(unedited.$[BASE + at]);
       // Ground is the top of the run holding the generated top cell, or the highest top beneath it
       // where dug out. Roofs and decks above form their own runs
-      const generated = std.max(heightOf(unedited.$[BASE + (id.y + MARGIN) * SPAN + id.x + MARGIN]) - 1 - floor, 0);
+      const generated = base - 1 - floor;
       let top = d.i32(0);
       let crown = d.i32(0);
       let ground = d.i32(-1);
@@ -291,11 +294,25 @@ export function create(root: TgpuRoot, { where, levels, maps, recipes }: VolumeI
           break;
         }
       }
-      if (ground < 0) ground = std.min(heightOf(column), floor);
-      if (ground === floor + STOREYS) {
-        ground = std.max(ground, heightOf(column));
-        top = std.max(top, heightOf(column));
+      if (ground < 0) {
+        // When the generated ground lies below the volume or was dug below it, read the column's runs
+        // so overhangs crossing storey 0 do not pose as the ground bed
+        const list = map.$[HANDLES + at];
+        if (list !== 0) {
+          ground = 0;
+          const count = map.$[list] & 0xffff;
+          for (let i = d.u32(0); i < count; i++) {
+            const run = map.$[list + 1 + i];
+            if (bottomOf(run) < base) ground = topOf(run);
+          }
+        } else if (stretch >= 0) {
+          ground = floor + stretch + 1;
+        } else {
+          ground = std.min(heightOf(column), floor);
+        }
       }
+      if (ground === floor + STOREYS) ground = std.max(ground, heightOf(column));
+      if (top === floor + STOREYS) top = std.max(top, heightOf(column));
       roof.$[id.y * VOLUME + id.x] = d.vec2i(top, crown);
       grounded.$[id.y * VOLUME + id.x] = ground;
     }),

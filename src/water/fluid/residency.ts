@@ -228,7 +228,14 @@ export function create(state: State) {
           const first = records.firstIn(block, entry.x);
           const count = countOf(leaving.shelves);
           for (let k = d.u32(0); k < records.countIn(entry.y); k++) records.clearCopy(records.atRecord(first, k));
-          const area = records.Column({ depth: out * COLUMNS + at, first, floor: leaving.seen, roof: records.roofIn(entry.y) });
+          const slotAt = out * COLUMNS + at;
+          // Use the slot's published bed when geometry is laid so floor and roof come from the same layout
+          const bed = std.select(
+            leaving.seen,
+            d.f32((pool.$.floors[slotAt >>> 1] >>> ((slotAt & 1) * 16)) & 0xffff),
+            pool.$.geometry[out] !== 0,
+          );
+          const area = records.Column({ depth: slotAt, first, floor: bed, roof: records.roofIn(entry.y) });
           if (at === 0) pool.$.written[out] = 1;
           records.setDepth(area, d.u32(0), d.f32(0));
           remapDeparture(
