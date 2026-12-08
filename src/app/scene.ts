@@ -950,6 +950,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     shed: (x, y, z, kind, count) => {
       if (leafy && rows.leaves.ready) leaves?.shed(x, y, z, kind, count);
     },
+    partClouds: (at, scale) => banks?.blast(at, scale),
     tell: (words) => options.tell?.(words),
     refused,
     answered,
@@ -1078,7 +1079,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (burnt & terrainOf.CROWNED) | (stale & 1);
     sheet.record(frame, eye, frame.time);
     const generation = settles + day.jumps;
-    banks?.record(frame, day.towards, eye, generation);
+    banks?.record(frame, day.towards, eye, generation, dt);
     shadow.record(
       frame,
       day.hour,

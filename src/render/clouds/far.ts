@@ -1,7 +1,7 @@
 import { readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuCommandEncoder, type TgpuComputePass, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { columnAt, floorOf, heldIn, runOf, topOf } from './columns.ts';
-import { BASE_Y, CUBE, FAR_EDGE, FAR_N, FAR_SNAP, FAR_STRAY, farHeldAt, Field, LAYERS, MORPH, NEAR_LEVEL } from './field.ts';
+import { blastedColumn, floorOf, heldIn, runOf, topOf } from './columns.ts';
+import { BASE_Y, CUBE, FAR_EDGE, FAR_N, FAR_SNAP, FAR_STRAY, farHeldAt, Field, LAYERS, MORPH, NEAR_LEVEL, touchesBlast } from './field.ts';
 import { Placed } from './listed.ts';
 
 /**
@@ -71,8 +71,14 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: r
       const at = field.$;
       const x = farHeldAt(d.i32(id.x), at.fine.x);
       const z = farHeldAt(d.i32(id.y), at.fine.y);
-      if (at.all === 0 && x === farHeldAt(d.i32(id.x), at.fineWas.x) && z === farHeldAt(d.i32(id.y), at.fineWas.y)) return;
-      std.textureStore(fineRunsOut.$, id.xy, d.vec4u(runOf(columnAt(d.vec2f(x, z))), 0, 0, 0));
+      if (
+        at.all === 0 &&
+        x === farHeldAt(d.i32(id.x), at.fineWas.x) &&
+        z === farHeldAt(d.i32(id.y), at.fineWas.y) &&
+        !touchesBlast(x, z, 1, 1, at.blast, at.blastWas)
+      )
+        return;
+      std.textureStore(fineRunsOut.$, id.xy, d.vec4u(runOf(blastedColumn(d.vec2f(x, z), at.blast)), 0, 0, 0));
     }),
   });
 
@@ -87,14 +93,20 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: r
       const at = field.$;
       const x = farHeldAt(d.i32(id.x), at.coarse.x);
       const z = farHeldAt(d.i32(id.y), at.coarse.y);
-      if (at.all === 0 && x === farHeldAt(d.i32(id.x), at.coarseWas.x) && z === farHeldAt(d.i32(id.y), at.coarseWas.y)) return;
+      if (
+        at.all === 0 &&
+        x === farHeldAt(d.i32(id.x), at.coarseWas.x) &&
+        z === farHeldAt(d.i32(id.y), at.coarseWas.y) &&
+        !touchesBlast(x * 2, z * 2, 2, 2, at.blast, at.blastWas)
+      )
+        return;
       const low = d.vec2f(x, z) * 2;
       // Loop so the shader contains one copy of the column shape function
       let count = d.f32(0);
       let floors = d.f32(0);
       let tops = d.f32(0);
       for (let n = 0; n < 4; n++) {
-        const under = runOf(columnAt(low + d.vec2f(n & 1, n >> 1)));
+        const under = runOf(blastedColumn(low + d.vec2f(n & 1, n >> 1), at.blast));
         if (under !== 0) {
           count += 1;
           floors += floorOf(under);

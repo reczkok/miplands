@@ -1,6 +1,6 @@
 import { perlin2d, randf } from '@typegpu/noise';
 import { d, std } from 'typegpu';
-import { LAYERS } from './field.ts';
+import { BLAST_RING, LAYERS } from './field.ts';
 
 /** Regions of cloud: how broad they are, in cubes, and how their noise maps to clear sky (0) through scattered puffs to dense fields (1) */
 const REGION = 300;
@@ -118,6 +118,31 @@ export const columnAt = (column: d.v2f) => {
   const top = std.min(floor + d.u32(layers), d.u32(LAYERS - 1));
   if (top <= floor) return d.u32(0);
   return ((d.u32(1) << top) - 1) & ~((d.u32(1) << floor) - 1);
+};
+
+/** Clears a ragged eye round a big blast and shoves neighbouring cloud radially outward */
+export const blastedColumn = (column: d.v2f, blast: d.v4f) => {
+  'use gpu';
+  if (blast.z <= 0 && blast.w <= 0) return columnAt(column);
+  const off = column + 0.5 - blast.xy;
+  const r = std.length(off);
+  const outer = blast.z + BLAST_RING;
+  if (r >= outer + 4) return columnAt(column);
+  const wobble = perlin2d.sample(column / 10 + d.vec2f(11.3, 4.7)) * 3.2;
+  const re = r + wobble;
+  if (re < blast.z) return d.u32(0);
+  const u = std.saturate((re - blast.z) / BLAST_RING);
+  const shift = (1 - u) * (1 - u) * blast.w;
+  const dir = off / std.max(r, 1e-4);
+  // Snap the advected sample to integer columns so pushed heaps keep their hashes across frames
+  const mask = columnAt(std.floor(column - dir * shift + 0.5));
+  if (mask === 0 || u > 0.25) return mask;
+  const keep = std.smoothstep(0, 0.25, u);
+  const low = std.countTrailingZeros(mask);
+  const high = 32 - std.countLeadingZeros(mask);
+  const layers = d.u32(std.round(d.f32(high - low) * keep));
+  if (layers === 0) return d.u32(0);
+  return ((d.u32(1) << (low + layers)) - 1) & ~((d.u32(1) << low) - 1);
 };
 
 /**

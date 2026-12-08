@@ -26,6 +26,8 @@ export const FAR_SNAP = 8;
 
 /** The wind the field drifts with, in cells a second */
 export const WIND = [3.2, 1.4] as const;
+/** Width of the pushed-out cloud collar round a big blast's cleared eye, in cubes */
+export const BLAST_RING = 20;
 /** Each frame updates one band. BANDS must divide the row count of every bake */
 export const BANDS = PHONE ? 256 : 64;
 
@@ -47,6 +49,10 @@ export const Field = d.struct({
   split: d.vec4u,
   /** Starting rows for the near sun, far sun and ground shadow bakes */
   rows: d.vec3u,
+  /** Active big-blast clearing in field-cube coordinates: (cx, cz, clearRadius, push) */
+  blast: d.vec4f,
+  /** Previous blast footprint so columns vacated as the eye heals grow back */
+  blastWas: d.vec4f,
 });
 
 /** The window's column that a texel column holds, in cubes, along one axis */
@@ -58,6 +64,24 @@ export const heldAt = (texel: number, low: number) => {
 export const farHeldAt = (texel: number, low: number) => {
   'use gpu';
   return low + ((texel - low) & (FAR_N - 1));
+};
+
+const hitsBlast = (x: number, z: number, width: number, height: number, blast: d.v4f) => {
+  'use gpu';
+  if (blast.z <= 0 && blast.w <= 0) return false;
+  const reach = blast.z + BLAST_RING + 5;
+  return (
+    d.f32(x + width) >= blast.x - reach &&
+    d.f32(x) <= blast.x + reach &&
+    d.f32(z + height) >= blast.y - reach &&
+    d.f32(z) <= blast.y + reach
+  );
+};
+
+/** Whether a column span `[x, x + width) × [z, z + height)` overlaps the current or previous blast footprint */
+export const touchesBlast = (x: number, z: number, width: number, height: number, blast: d.v4f, was: d.v4f) => {
+  'use gpu';
+  return hitsBlast(x, z, width, height, blast) || hitsBlast(x, z, width, height, was);
 };
 
 export type Window = readonly [number, number];

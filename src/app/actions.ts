@@ -105,6 +105,7 @@ export interface World {
   readonly whiteout: { write(white: number): void };
   solid(x: number, y: number, z: number): boolean;
   shed(x: number, y: number, z: number, kind: number, count: number): void;
+  partClouds?(at: readonly number[], scale: number): void;
   tell(words: string): void;
   refused(): boolean;
   answered(answer: blocksOf.Unadmitted): void;
@@ -252,6 +253,7 @@ export function create(world: World) {
     blasts.trigger(centre, BIG.radius);
     if (look.plume) {
       effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
+      world.partClouds?.(centre, BIG.scale);
       craters.push({ at: centre, left: SMOLDER, since: 0 });
       if (craters.length > BIG_MOST) craters.shift();
     }

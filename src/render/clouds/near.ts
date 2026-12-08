@@ -1,7 +1,7 @@
 import { readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuCommandEncoder, type TgpuComputePass, type TgpuRoot, type TgpuUniform } from 'typegpu';
-import { columnAt } from './columns.ts';
-import { BASE_Y, CUBE, DIMS, Field, heldAt, LAYERS, N, NEAR_LEVEL, SNAP, STRAY } from './field.ts';
+import { blastedColumn } from './columns.ts';
+import { BASE_Y, CUBE, DIMS, Field, heldAt, LAYERS, N, NEAR_LEVEL, SNAP, STRAY, touchesBlast } from './field.ts';
 import { Placed } from './listed.ts';
 
 const WORDS = N / 4;
@@ -56,12 +56,13 @@ export function create(root: TgpuRoot, field: TgpuUniform<typeof Field>, most: n
       const row = d.i32(id.y);
       const x = heldAt(first, at.low.x);
       const z = heldAt(row, at.low.y);
-      if (at.all === 0 && x === heldAt(first, at.was.x) && z === heldAt(row, at.was.y)) return;
+      if (at.all === 0 && x === heldAt(first, at.was.x) && z === heldAt(row, at.was.y) && !touchesBlast(x, z, 4, 1, at.blast, at.blastWas))
+        return;
       const base = id.y * N + id.x * 4;
-      const a = columnAt(d.vec2f(x, z));
-      const b = columnAt(d.vec2f(x + 1, z));
-      const c = columnAt(d.vec2f(x + 2, z));
-      const e = columnAt(d.vec2f(x + 3, z));
+      const a = blastedColumn(d.vec2f(x, z), at.blast);
+      const b = blastedColumn(d.vec2f(x + 1, z), at.blast);
+      const c = blastedColumn(d.vec2f(x + 2, z), at.blast);
+      const e = blastedColumn(d.vec2f(x + 3, z), at.blast);
       columnsOut.$[base] = a;
       columnsOut.$[base + 1] = b;
       columnsOut.$[base + 2] = c;

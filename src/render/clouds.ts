@@ -141,6 +141,9 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
 
   let windows: { low: Window; fine: Window; coarse: Window } | undefined;
   let drift: readonly [number, number] = [0, 0];
+  let blast: { cx: number; cz: number; dy: number; scale: number; age: number } | undefined;
+  let blastHeld: readonly [number, number, number, number] = [0, 0, 0, 0];
+  const idle = [0, 0, 0, 0] as const;
   // Scratch the per-frame writes fill in place
   const drifted: [number, number, number] = [0, 0, 0];
   const bankSun: [number, number, number, number] = [0, -1, 0, 0];
@@ -206,7 +209,12 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       return deep > 0 ? VEIL_MOST * t * t * (3 - 2 * t) : 0;
     },
 
-    record(frame: Frame, sun: d.v3f, eye: readonly number[], generation: number) {
+    /** Parts clouds round a big blast and lets them drift back as the mushroom clears */
+    blast(at: readonly number[], scale: number) {
+      blast = { cx: (at[0]! - drift[0]) / CUBE, cz: (at[2]! - drift[1]) / CUBE, dy: Math.max(BASE_Y - at[1]!, 0), scale, age: 0 };
+    },
+
+    record(frame: Frame, sun: d.v3f, eye: readonly number[], generation: number, dt = frame.dt) {
       drift = [WIND[0] * frame.time, WIND[1] * frame.time];
       const own = [eye[0]! - drift[0], eye[1]!, eye[2]! - drift[1]] as const;
       const column = [Math.floor(own[0] / CUBE), Math.floor(own[2] / CUBE)] as const;
@@ -220,6 +228,37 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       const scrolls = low !== was?.low;
       const fineScrolls = fineAt !== was?.fine;
       const coarseScrolls = coarseAt !== was?.coarse;
+
+      let blastNow: readonly [number, number, number, number] = idle;
+      if (blast) {
+        blast.age += dt;
+        const { cx, cz, dy, scale, age } = blast;
+        // Match the mushroom's lifetime scaling and shock arrival at the cloud base
+        const life = 14 * Math.sqrt(scale / 75);
+        const end = life * 1.75;
+        if (age >= end) {
+          blast = undefined;
+        } else {
+          const front = 340 * age + 900 * (1 - Math.exp(-age / 0.72));
+          const hit = Math.min(1, Math.max(0, (front - dy) / (scale * 4.2)));
+          const open = hit * hit * (3 - 2 * hit);
+          const holdEnd = life * 0.55;
+          const closing = Math.min(1, Math.max(0, (age - holdEnd) / (end - holdEnd)));
+          const heal = 1 - closing * closing * (3 - 2 * closing);
+          const env = open * heal;
+          blastNow = [cx, cz, ((scale * 1.9) / CUBE) * env, ((scale * 1.05) / CUBE) * env];
+        }
+      }
+      const clearing = blastNow[2] > 0 || blastNow[3] > 0;
+      const hadBlast = blastHeld[2] > 0 || blastHeld[3] > 0;
+      const blastChanged =
+        clearing !== hadBlast ||
+        (clearing &&
+          (Math.hypot(blastNow[0] - blastHeld[0], blastNow[1] - blastHeld[1]) > 0.5 ||
+            Math.hypot(blastNow[2] - blastHeld[2], blastNow[3] - blastHeld[3]) >= 0.25));
+      const blastActive = blastChanged ? blastNow : blastHeld;
+      const blastPrev: readonly [number, number, number, number] = blastChanged ? blastHeld : idle;
+      if (blastChanged) blastHeld = blastNow;
 
       const plan = bakes.plan(sun, generation);
       drifted[0] = drift[0];
@@ -237,6 +276,8 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
         coarseWas: was?.coarse ?? coarseAt,
         split: plan.split,
         rows: plan.rows,
+        blast: blastActive,
+        blastWas: blastPrev,
       });
       if (plan.shading) {
         bankSun[0] = sun.x;
@@ -253,20 +294,23 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       bankShadow[3] = eye[2]!;
       weather.patch(banks);
 
-      if (scrolls || fineScrolls || coarseScrolls) {
+      const nearDirty = scrolls || blastChanged;
+      const fineDirty = fineScrolls || blastChanged;
+      const coarseDirty = coarseScrolls || blastChanged;
+      if (nearDirty || fineDirty || coarseDirty) {
         const growth = frame.encoder.beginComputePass();
-        if (scrolls) near.grow(growth);
-        far.grow(growth, fineScrolls, coarseScrolls);
+        if (nearDirty) near.grow(growth);
+        far.grow(growth, fineDirty, coarseDirty);
         growth.end();
-        if (scrolls) near.grown(frame.encoder);
-        far.grown(frame.encoder, fineScrolls, coarseScrolls);
+        if (nearDirty) near.grown(frame.encoder);
+        far.grown(frame.encoder, fineDirty, coarseDirty);
 
         const listing = frame.encoder.beginComputePass();
-        if (scrolls) near.gather(listing);
-        far.gather(listing, fineScrolls, coarseScrolls);
+        if (nearDirty) near.gather(listing);
+        far.gather(listing, fineDirty, coarseDirty);
         listing.end();
-        if (scrolls) near.gathered(frame);
-        if (fineScrolls || coarseScrolls) far.gathered(frame);
+        if (nearDirty) near.gathered(frame);
+        if (fineDirty || coarseDirty) far.gathered(frame);
       }
 
       for (const list of lists) list.clear(frame.encoder);
@@ -274,8 +318,8 @@ export function create(root: TgpuRoot, weather: TgpuBuffer<typeof Weather> & Uni
       bakes.record(pass, plan.split);
       // The bake locates the eye before this kernel samples light there
       lightsInside?.with(pass).dispatchWorkgroups(1);
-      if (scrolls) cubes.size(pass);
-      if (fineScrolls || coarseScrolls) columns.size(pass);
+      if (nearDirty) cubes.size(pass);
+      if (fineDirty || coarseDirty) columns.size(pass);
       for (const list of lists) list.cull(pass);
       pass.end();
       near.found(frame);
