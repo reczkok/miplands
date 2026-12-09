@@ -11,7 +11,16 @@ const ROD_TREAD = 0.15;
 
 export type V3 = [number, number, number];
 export interface Built {
-  runs: { low: V3; high: V3; radius: number; kind: number; stem?: boolean; carries?: boolean }[];
+  runs: {
+    low: V3;
+    high: V3;
+    radius: number;
+    kind: number;
+    stem?: boolean;
+    carries?: boolean;
+    /** The run this one turns from at the same width, sharing its corner cell */
+    turn?: Built['runs'][number];
+  }[];
   /** An isolated cluster keeps its own far box, preserving the gap above a low bough */
   clusters: { centre: V3; half: V3; box: boolean; kind: number; apart?: boolean }[];
   wood: number;
@@ -35,6 +44,7 @@ export const builderOf = (wood: number) => {
   const branch = (cells: V3[], from: number, to: number) => {
     const radiusAt = (n: number) => from + (to - from) * (cells.length < 2 ? 0 : n / (cells.length - 1));
     const bucket = (r: number) => (r >= THICK ? THICK : r >= FULL ? FULL : Math.min(Math.max(Math.round(r), 1), FULL - 1));
+    let [prevAxis, prevR] = [-1, -1];
     const lay = (first: number, last: number, r: number, axis: number) => {
       const w = r / 16;
       const a = cells[first]!;
@@ -47,7 +57,10 @@ export const builderOf = (wood: number) => {
         if (k === axis && r >= FULL) [low[k], high[k]] = [Math.min(a[k]!, b[k]!) + 0.01, Math.max(a[k]!, b[k]!) + 0.99];
         else [low[k], high[k]] = [Math.min(a[k]!, b[k]!) + middle - w, Math.max(a[k]!, b[k]!) + middle + w];
       }
+      const turn = r < FULL && r === prevR && axis !== prevAxis ? built.runs[built.runs.length - 1] : undefined;
       box(low, high, r);
+      if (turn) built.runs[built.runs.length - 1]!.turn = turn;
+      [prevAxis, prevR] = [axis, r];
     };
     if (cells.length === 1) return lay(0, 0, bucket(from), 1);
     const axisOf = (n: number) => [0, 1, 2].find((k) => cells[n + 1]![k] !== cells[n]![k])!;

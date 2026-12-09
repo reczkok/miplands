@@ -128,6 +128,64 @@ const bakedWoodOf = (runs: Built['runs'], hidden: Box[]) => {
   return boxes;
 };
 
+/** Faces closer than this share a plane */
+const COPLANAR = 0.004;
+const INSET = 0.005;
+const MIN_SPAN = 0.06;
+
+/**
+ * Draw the corner cell of a same-width turn once: the run that yields it ends flush against the other's face. The carrying run
+ * keeps it where only one carries, since Medium and Low draw only carrying wood; otherwise the earlier run does
+ */
+const drawnOf = (runs: Built['runs']) => {
+  const drawn = new Map(runs.map((run) => [run, { low: [...run.low] as V3, high: [...run.high] as V3 }]));
+  for (const run of runs) {
+    const { turn } = run;
+    if (!turn) continue;
+    const [yields, keeps] = run.carries && !turn.carries ? [turn, run] : [run, turn];
+    // The yielding run reaches past the corner only along its own axis
+    const k = [0, 1, 2].find((k) => yields.high[k]! - yields.low[k]! > keeps.high[k]! - keeps.low[k]!)!;
+    const [from, to] = [Math.max(run.low[k]!, turn.low[k]!), Math.min(run.high[k]!, turn.high[k]!)];
+    if (from - yields.low[k]! < yields.high[k]! - to) drawn.get(yields)!.low[k] = to;
+    else drawn.get(yields)!.high[k] = from;
+  }
+  return drawn;
+};
+
+/**
+ * Pull thin runs' faces off cell planes and off the same-facing faces of earlier thin runs they touch, so no two faces fight
+ * for depth. Earlier runs keep their faces, so carrying and thicker wood wins
+ */
+const separateThinRuns = (runs: Built['runs']) => {
+  const near = (a: number, b: number) => Math.abs(a - b) < COPLANAR;
+  const drawn = drawnOf(runs);
+  const placed: Built['runs'] = [];
+  const cells = new Map<string, number[]>();
+  return runs.map((source) => {
+    if (source.radius >= FULL) return source;
+    const { turn: _, ...rest } = source;
+    const run = { ...rest, ...drawn.get(source)! };
+    const { low, high } = run;
+    // Hash each placed run under every cell its box touches, so only neighbours are compared
+    const keys: string[] = [];
+    const [from, to] = [low.map((v) => Math.floor(v - COPLANAR)), high.map((v) => Math.floor(v + COPLANAR))];
+    for (let y = from[1]!; y <= to[1]!; y++)
+      for (let z = from[2]!; z <= to[2]!; z++) for (let x = from[0]!; x <= to[0]!; x++) keys.push(`${x},${y},${z}`);
+    const others = [...new Set(keys.flatMap((key) => cells.get(key) ?? []))].map((n) => placed[n]!);
+    const across = (other: Built['runs'][number], k: number) =>
+      [0, 1, 2].every((m) => m === k || Math.min(high[m]!, other.high[m]!) - Math.max(low[m]!, other.low[m]!) > -COPLANAR);
+    for (let k = 0; k < 3; k++) {
+      const fights = (side: 'low' | 'high') =>
+        near(run[side][k]!, Math.round(run[side][k]!)) || others.some((other) => across(other, k) && near(run[side][k]!, other[side][k]!));
+      while (fights('low') && high[k]! - (low[k]! + INSET) >= MIN_SPAN) low[k]! += INSET;
+      while (fights('high') && high[k]! - INSET - low[k]! >= MIN_SPAN) high[k]! -= INSET;
+    }
+    for (const key of keys) cells.set(key, [...(cells.get(key) ?? []), placed.length]);
+    placed.push(run);
+    return run;
+  });
+};
+
 /** Order near runs first, then build each ring's supporting wood against its own leaf boxes */
 export const rowOf = (built: Built, world: boolean) => {
   const far = world && built.clusters.length > 0 ? farBoxesOf(built.clusters) : { near: [], farthest: [] };
@@ -138,7 +196,7 @@ export const rowOf = (built: Built, world: boolean) => {
 
   // Stable sorting preserves the original box order within each rod
   const order = (run: Built['runs'][number]) => (run.stem ? 0 : run.radius >= FULL ? 1 : run.carries ? 2 : 3);
-  const runs = [...built.runs].sort((a, b) => order(a) - order(b));
+  const runs = separateThinRuns([...built.runs].sort((a, b) => order(a) - order(b)));
   const boxed = runs.filter((run) => run.carries).length;
   if (!world) return { runs, boxed, rings: [[], [], [], []], far, near: near!, masses: rings, carried: [] };
 
