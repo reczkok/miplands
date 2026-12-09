@@ -1,7 +1,10 @@
 import type { lighting, table } from '@typegpu/kit';
 import * as blastsOf from '../effects/blasts.ts';
 import type { Effects } from '../effects/effects.ts';
+import type { Shedding } from '../effects/leaves.ts';
 import type { Motes } from '../effects/motes.ts';
+import { planOf, type Plan } from '../effects/felling.ts';
+import type { Felling, Timber } from '../effects/timber.ts';
 import { heatOf } from '../effects/mushroom.ts';
 import { SHOCKS, shockOf, shockStrength } from '../effects/plume.ts';
 import type * as sheetOf from '../render/sheet.ts';
@@ -11,7 +14,7 @@ import type * as brushesOf from '../tools/brushes.ts';
 import type { Fluid } from '../water/fluid.ts';
 import type * as blocksOf from '../world/blocks.ts';
 import { brickKey, type Delta, lutOf, SIDE } from '../world/bricks.ts';
-import { CEILING, Kind, leafy as leafKind, welling } from '../world/cells.ts';
+import { CEILING, Kind, leafy as leafKind, welling, woody } from '../world/cells.ts';
 import { GROVE } from '../world/land.ts';
 import type { Sources } from '../world/sources.ts';
 import * as treesOf from '../world/trees.ts';
@@ -60,9 +63,16 @@ const SPRAY = { full: 3, near: 90, plunge: [3, 8], round: 2 } as const;
 const STAMPING = 1.5;
 
 const CUT_REACH = 4;
-// Crumble from the farthest cells inward so the cut supports the last cells to fall
-const CRUMBLE = { lasts: 0.5, cells: 4000, leaves: 2, chips: 3, most: 150 } as const;
-
+/** Felled trees further than this from the eye go in one frame, without chunks or leaves */
+const FELLS = 160;
+/** A blast knocks trees over away from it for `lasts` seconds, out to `reach` times its radius plus `past` */
+const KNOCKS = { lasts: 4, reach: 1.6, past: 12 } as const;
+/** Seconds a dug cell of wood is remembered, so a tree it cuts falls with that cell in its foot */
+const CUT_LASTS = 0.45;
+/** Leaf blades off one dug leaf cell */
+const DUG_LEAVES = 5;
+/** Cells a tree's thud carries at full strength */
+const THUD_NEAR = 10;
 const WHOLE = Uint16Array.from({ length: SIDE ** 3 }, (_, cell) => cell);
 const CALM = [0, 0, 0] as const;
 
@@ -104,7 +114,9 @@ export interface World {
   readonly eye: readonly number[];
   readonly whiteout: { write(white: number): void };
   solid(x: number, y: number, z: number): boolean;
-  shed(x: number, y: number, z: number, kind: number, count: number): void;
+  shed(x: number, y: number, z: number, kind: number, count: number, options?: Shedding): void;
+  /** Felled trees toppling whole, and the bark and wood chunks they break into */
+  readonly timber: Pick<Timber, 'fell'>;
   partClouds?(at: readonly number[], scale: number): void;
   tell(words: string): void;
   refused(): boolean;
@@ -126,7 +138,7 @@ export function refusalsOf(tell: (words: string) => void, edits: { readonly read
   };
 }
 
-// Crumble sweeps exclude cells shared with standing trees and cannot undermine another tree
+// Felling sweeps exclude cells shared with standing trees and cannot undermine another tree
 function takesAway(delta: Delta) {
   if (delta.opened || delta.by < 0 || delta.cause === 'sweep') return false;
   if (delta.op === undefined) return true;
@@ -155,15 +167,15 @@ export function create(world: World) {
   const sweeps: Generator<void, void>[] = [];
   // Retry off-volume bricks when streaming brings them into the CPU mirror
   const unheld = new Map<number, readonly [bx: number, by: number, bz: number]>();
-  const crumbles: {
-    cells: blocksOf.Cell[];
-    tree: treesOf.LandTree;
-    trunk: readonly [number, number];
-    gone: number;
-    age: number;
-    owed: number;
-  }[] = [];
-  const crumbling = new Set<string>();
+  /** Felled trees whose cells leave the volume with the next sweep, and the bodies they topple as */
+  let felled: { tree: treesOf.LandTree; plan?: Plan; felling: Felling }[] = [];
+  /** Trunks of trees cut and not standing again, so a falling tree is not cut twice */
+  const cutTrunks = new Set<string>();
+  const trunkKey = (trunk: readonly [number, number]) => `${trunk[0]},${trunk[1]}`;
+  /** Recent blasts, so trees they undermine fall away from them */
+  const knocks: { at: readonly number[]; radius: number; left: number }[] = [];
+  /** The wood cell dug last, while it is recent */
+  let lastCut: { x: number; y: number; z: number; kind: number; left: number } | undefined;
   let adopted = 0;
 
   const changing = new Map<'sweep', blocksOf.Cell[]>();
@@ -196,6 +208,7 @@ export function create(world: World) {
       told: world.answered,
     });
     blasts.trigger(at, radius);
+    knocks.push({ at: [...at], radius, left: KNOCKS.lasts });
     effects.blast(at, radius, [...kinds]);
     if (flashes.length < FLASH.most) {
       const row = lamps.add({
@@ -251,6 +264,7 @@ export function create(world: World) {
 
     const centre = [cell[0]! + 0.5, cell[1]!, cell[2]! + 0.5];
     blasts.trigger(centre, BIG.radius);
+    knocks.push({ at: centre, radius: BIG.radius, left: KNOCKS.lasts });
     if (look.plume) {
       effects.plume(centre, BIG.scale, BIG.radius, (x, z) => terrain.surfaceAt(x, z)?.height);
       world.partClouds?.(centre, BIG.scale);
@@ -369,18 +383,32 @@ export function create(world: World) {
     if (squares.size > 0) cut([...squares.values()]).catch(() => {});
   }
 
-  // Keep cells shared with standing trees and preserve the stump below the cut
+  /** The nearest recent blast that reaches `x, z`, if any */
+  function knockedBy(x: number, z: number) {
+    let found: readonly number[] | undefined;
+    let nearest = Infinity;
+    for (const { at, radius } of knocks) {
+      const away = Math.hypot(at[0]! - x, at[2]! - z);
+      if (away >= radius * KNOCKS.reach + KNOCKS.past || away >= nearest) continue;
+      found = at;
+      nearest = away;
+    }
+    return found;
+  }
+
+  // Keep cells shared with standing trees and preserve the stump below the cut; the rest leaves in one sweep
   async function cut(squares: readonly (readonly [number, number])[]) {
-    const keyOf = ({ trunk }: { trunk: readonly [number, number] }) => `${trunk[0]},${trunk[1]}`;
     const fallen: { tree: treesOf.LandTree; at: number }[] = [];
     for (const tree of await trees.grow(
-      (await trees.ask(squares)).filter((found) => !crumbling.has(keyOf(found))),
+      (await trees.ask(squares)).filter((found) => !cutTrunks.has(trunkKey(found.trunk))),
       blocks.get,
     )) {
       const at =
-        tree && !crumbling.has(keyOf(tree)) && blocks.holds(tree.foot[0], tree.foot[2]) ? treesOf.cutOf(tree, blocks.get) : undefined;
+        tree && !cutTrunks.has(trunkKey(tree.trunk)) && blocks.holds(tree.foot[0], tree.foot[2])
+          ? treesOf.cutOf(tree, blocks.get)
+          : undefined;
       if (at === undefined) continue;
-      crumbling.add(keyOf(tree!));
+      cutTrunks.add(trunkKey(tree!.trunk));
       fallen.push({ tree: tree!, at });
     }
     if (fallen.length === 0) return;
@@ -390,13 +418,25 @@ export function create(world: World) {
       const [sx, sz] = tree.trunk.map((v) => Math.floor(v / GROVE)) as [number, number];
       for (let dz = -4; dz <= 4; dz++) for (let dx = -4; dx <= 4; dx++) ring.set(`${sx + dx},${sz + dz}`, [sx + dx, sz + dz]);
     }
-    const near = (await trees.ask([...ring.values()])).filter((found) => !crumbling.has(keyOf(found)));
+    const squaresNear = [...ring.values()];
+    const asked = await trees.ask(squaresNear);
+    // Every grove's trunk round the felled trees, and whether a recipe tree stands on it, as their leaves turn out from them
+    const groves = new Map<string, { trunk: readonly [number, number]; recipe: boolean }>();
+    asked.forEach((found, n) =>
+      groves.set(`${squaresNear[n]![0]},${squaresNear[n]![1]}`, { trunk: found.trunk, recipe: found.word !== 0 }),
+    );
+    const near = asked.filter((found) => !cutTrunks.has(trunkKey(found.trunk)));
     const standing = (await trees.grow(near, blocks.get)).filter(
       (tree) => tree !== undefined && (!blocks.holds(tree.foot[0], tree.foot[2]) || treesOf.cutOf(tree, blocks.get) === undefined),
     ) as treesOf.LandTree[];
+
+    const dug = lastCut;
+    // The world as it stood before the cut, the wood cell dug last still in its place
+    const get = (x: number, y: number, z: number) => (dug && x === dug.x && y === dug.y && z === dug.z ? dug.kind : blocks.get(x, y, z));
+    const before = { get, groveAt: (sx: number, sz: number) => groves.get(`${sx},${sz}`) };
     for (const { tree, at } of fallen) {
       const others = standing.filter((other) => treesOf.meet(tree, other));
-      const [cx, cy, cz] = [tree.trunk[0], tree.foot[1] + at, tree.trunk[1]];
+      const cy = tree.foot[1] + at;
       const cells: blocksOf.Cell[] = [];
       for (const [key, kind] of tree.cells) {
         const [x, y, z] = treesOf.cellOf(key);
@@ -405,47 +445,43 @@ export function create(world: World) {
         else put(x, y, z, kind, 'sweep');
       }
 
-      const far = ([x, y, z]: blocksOf.Cell) => (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2;
-      cells.sort((a, b) => far(b) - far(a));
-      crumbles.push({ cells, tree, trunk: tree.trunk, gone: 0, age: 0, owed: 0 });
-      let below = cy - 1;
-      while (below > cy - 8 && blocks.get(cx, below, cz) === Kind.air) below--;
-      const ground = blocks.get(cx, below, cz);
-      motes.landed([cx + 0.5, below + 1, cz + 0.5], 12, ground === Kind.air ? (cells.at(-1)?.[3] ?? Kind.wood) : ground);
+      const knock = knockedBy(tree.trunk[0] + 0.5, tree.trunk[1] + 0.5);
+      const cause = knock ?? eye;
+      let away: [number, number] = [tree.trunk[0] + 0.5 - cause[0]!, tree.trunk[1] + 0.5 - cause[2]!];
+      const length = Math.hypot(...away);
+      const turn = Math.random() * Math.PI * 2;
+      away = length > 0.5 ? [away[0] / length, away[1] / length] : [Math.cos(turn), Math.sin(turn)];
+
+      // Read before the sweep takes the cells
+      const shown = Math.hypot(tree.trunk[0] + 0.5 - eye[0]!, tree.trunk[1] + 0.5 - eye[2]!) < FELLS;
+      // The cell dug last falls with the tree when it was the last of the cut layer, so the trunk sits on the stump rather than over a gap
+      const planCells = [...cells];
+      if (
+        dug &&
+        dug.y === cy &&
+        !leafKind(dug.kind) &&
+        tree.kindAt(dug.x, dug.y, dug.z) === dug.kind &&
+        blocks.get(dug.x, dug.y, dug.z) === Kind.air &&
+        !others.some((other) => other.kindAt(dug.x, dug.y, dug.z) !== 0)
+      )
+        planCells.push([dug.x, dug.y, dug.z, dug.kind]);
+      const plan = shown ? planOf(tree, cy, planCells, away, before) : undefined;
+      for (const [x, y, z] of cells) put(x, y, z, Kind.air, 'sweep');
+      felled.push({ tree, plan, felling: { knocked: knock !== undefined, thud: thump, standing: () => stands(tree) } });
     }
   }
 
-  function crumble(dt: number) {
-    const felled: (readonly [number, number])[] = [];
-    for (let n = crumbles.length - 1; n >= 0; n--) {
-      const piece = crumbles[n]!;
-      // An undo can restore support while the tree is crumbling
-      if (blocks.holds(piece.tree.foot[0], piece.tree.foot[2]) && treesOf.cutOf(piece.tree, blocks.get) === undefined) {
-        crumbles.splice(n, 1);
-        crumbling.delete(`${piece.trunk[0]},${piece.trunk[1]}`);
-        continue;
-      }
-      const { cells } = piece;
-      piece.age += dt;
-      const due = Math.ceil(cells.length * Math.min(1, piece.age / (CRUMBLE.lasts * (1 + cells.length / CRUMBLE.cells))));
-      const share = Math.min(1, CRUMBLE.most / cells.length);
-      for (; piece.gone < due; piece.gone++) {
-        const [x, y, z, kind] = cells[piece.gone]!;
-        if (blocks.holds(x, z) && (blocks.get(x, y, z) !== kind || !blocks.grown(x, y, z))) continue;
-        put(x, y, z, Kind.air, 'sweep');
-        const leaf = leafKind(kind);
-        piece.owed += share * (leaf ? CRUMBLE.leaves : CRUMBLE.chips);
-        const count = Math.floor(piece.owed);
-        piece.owed -= count;
-        if (count === 0) continue;
-        if (!leaf) motes.broke(x, y, z, kind, count);
-        else world.shed(x, y, z, kind, count);
-      }
-      if (piece.gone < cells.length) continue;
-      crumbles.splice(n, 1);
-      felled.push(piece.trunk);
-    }
-    return felled;
+  /** Whether a cut tree stands again, as when an undo brings back its cells, which lets it be cut anew */
+  function stands(tree: treesOf.LandTree) {
+    if (!blocks.holds(tree.foot[0], tree.foot[2]) || treesOf.cutOf(tree, blocks.get) !== undefined) return false;
+    cutTrunks.delete(trunkKey(tree.trunk));
+    return true;
+  }
+
+  /** A low thud from a felled tree at `at`, 0 to 1, fading with distance from the eye */
+  function thump(at: readonly number[], strength: number) {
+    const away = Math.hypot(eye[0]! - at[0]!, eye[1]! - at[1]!, eye[2]! - at[2]!);
+    shake = Math.min(1, Math.max(shake, strength * Math.min(1, (THUD_NEAR * 2) / (away + THUD_NEAR))));
   }
 
   function shapeAhead(budget: number) {
@@ -560,7 +596,10 @@ export function create(world: World) {
     switch (done.command) {
       case 'dig': {
         const [x, y, z] = done.cell;
-        effects.chip(x, y, z, blocks.get(x, y, z));
+        const kind = blocks.get(x, y, z);
+        if (leafKind(kind)) world.shed(x, y, z, kind, DUG_LEAVES);
+        else effects.chip(x, y, z, kind);
+        if (woody(kind) && !leafKind(kind)) lastCut = { x, y, z, kind, left: CUT_LASTS };
         edit(x, y, z, Kind.air, 'dig');
         return true;
       }
@@ -624,6 +663,9 @@ export function create(world: World) {
     },
 
     update(dt: number, ready: boolean) {
+      for (let n = knocks.length - 1; n >= 0; n--) if ((knocks[n]!.left -= dt) <= 0) knocks.splice(n, 1);
+      if (lastCut && (lastCut.left -= dt) <= 0) lastCut = undefined;
+
       if (ready) {
         kickUp(dt);
         blasts.update(dt);
@@ -704,12 +746,17 @@ export function create(world: World) {
       }
     },
 
-    work(dt: number, played: number) {
-      const felled = crumble(played);
+    work(dt: number) {
+      const falling = felled;
+      felled = [];
+      // The felled trees' cells leave the volume as they start to topple, on one frame
       const fell = () => {
-        for (const trunk of felled) terrain.fell(...trunk);
+        for (const { tree, plan, felling } of falling) {
+          terrain.fell(...tree.trunk);
+          if (plan) world.timber.fell(plan, felling);
+        }
       };
-      let felling = felled.length > 0;
+      let felling = falling.length > 0;
       for (const [cause, cells] of changing) {
         // Fell the trunk only after its final sweep commits
         const after = cause === 'sweep' && felling ? fell : undefined;

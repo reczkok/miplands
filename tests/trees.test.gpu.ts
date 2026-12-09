@@ -2,6 +2,7 @@ import { d, std, tgpu } from 'typegpu';
 import { expect, it } from 'vitest';
 import { Kind, leafy, woody } from '../src/world/cells.ts';
 import type { Command } from '../src/app/scene.ts';
+import type { Plan } from '../src/effects/felling.ts';
 import type { LandTree } from '../src/world/trees.ts';
 import { landed } from './shoot.ts';
 
@@ -19,7 +20,44 @@ async function land() {
     await shot.run(frames);
   };
   const count = (cells: readonly Place[], kind: number) => cells.filter(([cx, cy, cz]) => blocks.get(cx, cy, cz) === kind).length;
-  return { shot, scene, blocks, settle, count, x: Math.floor(player.position[0]!) + 12, z: Math.floor(player.position[2]!) };
+  const plans: Plan[] = [];
+  const fell = scene.timber.fell;
+  scene.timber.fell = (plan, felling) => (plans.push(plan), fell(plan, felling));
+  /**
+   * Runs frames until a felled tree topples, and tells how many of its cells `left()` counted the
+   * frame before and on that frame, and how many frames the felled tree and its chunks stayed
+   * after; and where its hinge started, went lowest and lay last, over the ground under its trunk
+   */
+  const toppling = async (left: () => number) => {
+    let before = left();
+    for (let n = 0; n < 900 && !scene.timber.falling; n++) {
+      before = left();
+      await shot.run(1);
+    }
+    const [plan] = plans;
+    const at = { before, after: left(), active: scene.timber.active, frames: 0, pivot: plan?.pivot, lowest: Infinity, lay: 0, ground: 0 };
+    for (; at.frames < 1200 && scene.timber.active; at.frames++) {
+      const [hinge] = scene.timber.hinges;
+      if (hinge && plan) {
+        at.lowest = Math.min(at.lowest, hinge[1]);
+        at.lay = hinge[1];
+        const [hx, hz] = [hinge[0] - plan.pivot[0] + plan.hinge[0], hinge[2] - plan.pivot[2] + plan.hinge[2]];
+        at.ground = blocks.ground(Math.floor(hx), Math.floor(hz));
+      }
+      await shot.run(1);
+    }
+    return at;
+  };
+  return {
+    shot,
+    scene,
+    blocks,
+    settle,
+    count,
+    toppling,
+    x: Math.floor(player.position[0]!) + 12,
+    z: Math.floor(player.position[2]!),
+  };
 }
 
 /** A land oak by the spawn, its bark's foot at `OAK`, and a grove's birch further off. */
@@ -37,24 +75,32 @@ function oakOf(blocks: { get(x: number, y: number, z: number): number }, [x, y, 
 }
 
 /**
- * A land oak goes whole once a dig or a charge takes the ground from under its trunk's foot,
- * crumbling over half a second, not in one frame, and is felled for good: its square reads
- * felled and the rings' word for it is 0. An oak further off stays.
+ * A land oak goes whole once a dig or a charge takes the ground from under its trunk's foot: its
+ * cells leave the volume in one frame, on which it starts toppling as one body that lies a moment
+ * and breaks up, and it is felled for good: its square reads felled and the rings' word for it is
+ * 0. An oak further off stays.
  */
 it.each(['dig', 'charge'] as const)(
   'takes away a land oak whose foot a %s takes',
   async (how) => {
-    const { shot, scene, blocks, settle } = await land();
+    const { shot, scene, blocks, settle, toppling } = await land();
     const [x, y, z] = OAK;
     const [whole, kept] = [oakOf(blocks, OAK), oakOf(blocks, BIRCH)];
-    expect([blocks.get(x, y, z), whole > 200, kept > 50]).toEqual([Kind.oakBark, true, true]);
+    expect([blocks.get(x, y, z), whole > 200, kept > 50, scene.timber.active]).toEqual([Kind.oakBark, true, true, false]);
     const command: Command = how === 'dig' ? { command: 'dig', cell: [x, y - 1, z] } : { command: 'set', cell: [x + 2, y, z] };
     expect(scene.apply(command)).toBe(true);
-    // A charge's fuse burns a few seconds first
-    for (let n = 0; n < 900 && oakOf(blocks, OAK) >= whole - 2; n++) await shot.run(1);
-    expect(oakOf(blocks, OAK)).toBeGreaterThan(0);
-    await settle(30);
-    await settle(30);
+    // A charge's fuse burns a few seconds first, and its crater takes some of the tree's cells
+    const fell = await toppling(() => oakOf(blocks, OAK));
+    expect([fell.before > (how === 'dig' ? whole - 2 : 50), fell.after, fell.active, fell.frames > 150, fell.frames < 1200]).toEqual([
+      true,
+      0,
+      true,
+      true,
+      true,
+    ]);
+    // Its hinge drops onto the ground under its trunk rather than hanging where its foot was
+    expect([fell.pivot !== undefined, Math.abs(fell.lay - fell.ground) < 0.1]).toEqual([true, true]);
+    expect(scene.timber.active).toBe(false);
     await settle(30);
     expect([oakOf(blocks, OAK), oakOf(blocks, BIRCH)]).toEqual([0, kept]);
     const asked = scene.trees.ask([[Math.floor(x / 8), Math.floor(z / 8)]]);
@@ -65,26 +111,37 @@ it.each(['dig', 'charge'] as const)(
   120_000,
 );
 
-/** A cut through a land oak's trunk takes the trunk over the cut and the whole crown; the stump stays, felled or not. */
+/** A cut through a land oak's trunk topples the trunk over the cut and the whole crown, breaking up; the stump stays, felled or not. */
 it("takes a land oak's crown and the trunk over a cut through it", async () => {
-  const { shot, scene, blocks, settle } = await land();
+  const { shot, scene, blocks, settle, toppling } = await land();
   const [x, y, z] = OAK;
+  const whole = oakOf(blocks, OAK, 3);
   expect(scene.apply({ command: 'dig', cell: [x, y + 2, z] })).toBe(true);
+  const fell = await toppling(() => oakOf(blocks, OAK, 3));
+  expect([fell.before, fell.after, fell.active, fell.frames > 150, fell.frames < 1200]).toEqual([whole, 0, true, true, true]);
+  // It turns on its stump's top, never dropping through it
+  expect([fell.pivot?.[1], fell.lowest, fell.ground]).toEqual([y + 2, y + 2, y + 2]);
   await settle(30);
-  await settle(30);
-  await settle(30);
-  expect([oakOf(blocks, OAK, 2), blocks.get(x, y, z), blocks.get(x, y + 1, z)]).toEqual([0, Kind.oakBark, Kind.oakBark]);
+  expect([oakOf(blocks, OAK, 2), blocks.get(x, y, z), blocks.get(x, y + 1, z), scene.timber.active]).toEqual([
+    0,
+    Kind.oakBark,
+    Kind.oakBark,
+    false,
+  ]);
   shot.destroy();
 }, 120_000);
 
-/** A grove's birch cut through its trunk goes over the cut too, its stump left. */
+/** A grove's birch cut through its trunk topples over the cut too, its stump left. */
 it("takes a land birch's crown and the trunk over a cut through it", async () => {
-  const { shot, scene, blocks, settle } = await land();
+  const { shot, scene, blocks, settle, toppling } = await land();
   const [x, y, z] = BIRCH;
-  expect([blocks.get(x, y, z), oakOf(blocks, BIRCH) > 50]).toEqual([Kind.bark, true]);
+  const whole = oakOf(blocks, BIRCH, 3);
+  expect([blocks.get(x, y, z), whole > 50]).toEqual([Kind.bark, true]);
   expect(scene.apply({ command: 'dig', cell: [x, y + 2, z] })).toBe(true);
-  await settle(30);
-  await settle(30);
+  const fell = await toppling(() => oakOf(blocks, BIRCH, 3));
+  expect([fell.before, fell.after, fell.active, fell.frames > 150, fell.frames < 1200]).toEqual([whole, 0, true, true, true]);
+  expect([fell.pivot?.[1], fell.lowest, fell.ground]).toEqual([y + 2, y + 2, y + 2]);
+  expect(scene.timber.active).toBe(false);
   await settle(30);
   expect([oakOf(blocks, BIRCH, 2), blocks.get(x, y, z), blocks.get(x, y + 1, z)]).toEqual([0, Kind.bark, Kind.bark]);
   shot.destroy();
@@ -98,7 +155,7 @@ it('keeps a land oak whose bark is set to wood', async () => {
   scene.put(x, y + 2, z, Kind.wood);
   await settle(30);
   await settle(30);
-  expect([oakOf(blocks, OAK), blocks.get(x, y + 2, z)]).toEqual([whole, Kind.wood]);
+  expect([oakOf(blocks, OAK), blocks.get(x, y + 2, z), scene.timber.active]).toEqual([whole, Kind.wood, false]);
   shot.destroy();
 }, 120_000);
 

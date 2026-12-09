@@ -7,6 +7,7 @@ import { GROVE, treeColorOf } from '../world/land.ts';
 import type { Terrain } from '../terrain/terrain.ts';
 import * as foliage from '../render/foliage.ts';
 import * as recipesOf from '../world/recipes.ts';
+import { outlived } from './billows.ts';
 
 /** Leaves per second per crown within `SHEDDING` cells, in still air and added at peak gust */
 const SHED = 2.5;
@@ -23,8 +24,11 @@ const ROCKS = 0.9;
 /** Shed leaves mix their crown colour towards this */
 const DRY = d.vec3f(0.62, 0.52, 0.16);
 const LANES = 64;
+/** Pool room and bursts one spawn takes: a felled giant's canopy sheds a few hundred leaves in dozens of bursts */
+const CAPACITY = 6144;
+const BURSTS = 256;
 
-/** A nonzero `crown` marks a square flake from a broken cell, coloured from that cell's kind at birth */
+/** A nonzero `crown` marks a leaf off a broken or felled cell, coloured from that cell's kind and grove at birth */
 const Leaf = particles.schema('Leaf', { rest: d.f32, crown: d.f32 });
 const Rest = { falling: 0, ground: 1, water: 2 } as const;
 
@@ -49,13 +53,22 @@ const bladeOf = (leaf: d.Infer<typeof Leaf>) => {
   return Blade({ u, v });
 };
 
-/** Blades are half as wide as long; flakes are square */
+/** Blades are half as wide as long, fir sprigs narrower */
 const place = (leaf: d.Infer<typeof Leaf>, corner: d.v2f) => {
   'use gpu';
   const blade = bladeOf(leaf);
-  const wide = std.select(0.5, 1, leaf.crown > 0);
+  const wide = std.select(0.5, 0.36, d.u32(leaf.crown) === Kind.fir);
   return leaf.position + (blade.u * corner.x + blade.v * (corner.y * wide)) * (leaf.size * 0.5);
 };
+
+/** Optional spread of `shed`: half the starting box, the start velocity and its random part, the blade size and life */
+export interface Shedding {
+  readonly area?: readonly [number, number, number];
+  readonly velocity?: readonly [number, number, number];
+  readonly scatter?: number;
+  readonly size?: number;
+  readonly life?: number;
+}
 
 /** Palms keep their fronds */
 export function create(
@@ -74,7 +87,7 @@ export function create(
   /** Pointed blade lit like crown leaves, by sun and sheltered sky */
   const shade = (leaf: d.Infer<typeof Leaf>, local: d.v2f) => {
     'use gpu';
-    const inside = leaf.crown > 0 || std.abs(local.y) < 1 - local.x * local.x;
+    const inside = std.abs(local.y) < 1 - local.x * local.x;
     const fade = std.saturate((leaf.life - leaf.age) / FADING);
     const light =
       shading.incoming(leaf.position) * 0.65 + environment.irradiance(d.vec3f(0, 1, 0)) * (1.3 * shelterAt(leaf.position, d.f32(1)));
@@ -114,18 +127,23 @@ export function create(
   const falling = particles.create(root, view, {
     label: 'leaves',
     particle: Leaf,
-    capacity: 4096,
+    capacity: CAPACITY,
+    bursts: BURSTS,
     step: sim.step,
     blend: 'over',
     update,
     born: (leaf) => {
       'use gpu';
       const next = Leaf(leaf);
-      if (leaf.crown > 0)
-        next.color = d.vec4f(
-          treeColorOf(d.u32(leaf.crown), std.floor(leaf.position.xz / GROVE)) * (0.85 + std.fract(leaf.seed * 13.7) * 0.3),
-          1,
-        );
+      if (leaf.crown > 0) {
+        // The stand's own colour, a little dried and lit apart from its neighbours, so felled leaves join the shed ones
+        const kind = d.u32(leaf.crown);
+        const crown = treeColorOf(kind, std.floor(leaf.position.xz / GROVE));
+        const dried = std.mix(crown, DRY, std.fract(leaf.seed * 7.31) * 0.14);
+        next.color = d.vec4f(dried * (0.88 + std.fract(leaf.seed * 13.7) * 0.32), 1);
+        // Palm fronds break into long blades
+        if (kind === Kind.frond) next.size = leaf.size * 1.6;
+      }
       return next;
     },
     place,
@@ -175,34 +193,56 @@ export function create(
   });
 
   let frames = 0;
+  /**
+   * Sim time until which a leaf may live, so frames without wind shedding record no pass once the
+   * last burst has settled. The first frame steps once to write the empty list
+   */
+  let until = -1;
+  let listed = false;
 
   return {
     drawing: falling.drawing,
 
-    record(frame: Frame) {
-      frames += 1;
-      sheddingNow[0] = Math.min(frame.dt, 0.1);
-      sheddingNow[1] = frames;
-      shedding.write(sheddingNow);
+    /** Whether a leaf may still be falling or lying */
+    get active() {
+      return sim.time < until;
+    },
+
+    /** `ambient` sheds leaves from near crowns in the wind; without it only bursts from `shed` fall */
+    record(frame: Frame, ambient = true) {
+      const since = sim.time;
+      const steps = sim.update(frame.dt);
+      if (ambient) until = Math.max(until, outlived(sim, FALLING, 0));
+      else if (listed && since >= until) return;
+      listed = true;
       const pass = frame.encoder.beginComputePass();
-      shed.with(pass).dispatchWorkgroups(WOODS_NEAR / LANES);
+      if (ambient) {
+        frames += 1;
+        sheddingNow[0] = Math.min(frame.dt, 0.1);
+        sheddingNow[1] = frames;
+        shedding.write(sheddingNow);
+        shed.with(pass).dispatchWorkgroups(WOODS_NEAR / LANES);
+      }
       falling.spawn(pass);
-      for (let steps = sim.update(frame.dt); steps > 0; steps--) falling.step(pass);
+      for (let step = steps; step > 0; step--) falling.step(pass);
       falling.compact(pass, sim.ahead);
       pass.end();
     },
 
-    /** Flakes from a broken crown cell of `kind` */
-    shed(x: number, y: number, z: number, kind: number, count: number) {
+    /** Pointed leaf blades off crown cell `x, y, z` of `kind`, popping up and out unless `options` say otherwise */
+    shed(x: number, y: number, z: number, kind: number, count: number, options: Shedding = {}) {
+      const life = options.life ?? FALLING;
+      const variance = 0.15;
+      until = Math.max(until, outlived(sim, life, variance));
       falling.burst({
         count,
         position: [x + 0.5, y + 0.5, z + 0.5],
-        area: [0.45, 0.45, 0.45],
-        velocity: [0, 0.5, 0],
-        scatter: 1.2,
-        size: SIZE * 0.6,
-        life: FALLING,
-        variance: 0.15,
+        area: options.area ?? [0.45, 0.45, 0.45],
+        velocity: options.velocity ?? [0, 0.9, 0],
+        scatter: options.scatter ?? 1.4,
+        size: options.size ?? SIZE * 0.95,
+        life,
+        variance,
         fields: { rest: Rest.falling, crown: kind },
       });
     },

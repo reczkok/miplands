@@ -38,11 +38,12 @@ import type { Columns } from './columns.ts';
 import { fadedOf, handing, handReachFrom, PARENT, reachFrom, smoothedIn } from './fades.ts';
 import { CROWNS, farCrownsLit, farLandOf } from './farland.ts';
 import { createGlass } from './glass.ts';
-import { Corner, NO_LEAVES, ONLY_VOLUME, Seen, worldOf } from './layout.ts';
+import { Corner, Felled, FELLED, NO_LEAVES, ONLY_VOLUME, Seen, worldOf } from './layout.ts';
 import {
   axisOf,
   crownPlaceOf,
   CUT,
+  DEPTH_AT,
   depthOf,
   directionOf,
   dryOf,
@@ -115,6 +116,27 @@ const noLeaves = tgpu.comptime(() => NO_LEAVES.$);
 /** Near crown leaf shading: tone, placement light, relative height, thinness above, and leaf cells above */
 const CrownShade = d.struct({ tone: d.f32, shaded: d.f32, height: d.f32, thin: d.f32, top: d.f32 });
 
+/** Whether a full cell of `kind` shows its wood's rings rather than bark on a face looking in `direction`: a trunk's cut ends */
+const ringed = (kind: number, direction: number) => {
+  'use gpu';
+  const trunk = kind === Kind.bark || kind === Kind.oakBark || kind === Kind.giantBark || kind === Kind.palmBark;
+  return trunk && (direction === 2 || direction === 3);
+};
+/** The kind whose pattern and reference colour a full cell's face takes, `Kind.wood`'s rings on a trunk's cut ends */
+const inkOf = (kind: number, direction: number) => {
+  'use gpu';
+  return std.select(kind, d.u32(Kind.wood), ringed(kind, direction));
+};
+/** The heartwood colour of a trunk's rings, by its bark: a birch's pale cream, an oak's golden tan, a giant's cedar, a palm's fibrous tan */
+const heartwoodOf = (kind: number) => {
+  'use gpu';
+  let color = d.vec3f(0.46, 0.37, 0.24);
+  if (kind === Kind.oakBark) color = d.vec3f(0.26, 0.17, 0.095);
+  if (kind === Kind.giantBark) color = d.vec3f(0.22, 0.125, 0.075);
+  if (kind === Kind.palmBark) color = d.vec3f(0.3, 0.21, 0.115);
+  return color;
+};
+
 /**
  * Mikkelsen's bump mapping for unparametrized surfaces, from screen derivatives of `height`.
  * Near edge-on faces keep their normal, and the tilt is capped at `TILT`
@@ -165,11 +187,11 @@ const belowOf = (corner: d.Infer<typeof Corner>) => {
   return tall - std.select(corner.across.y, corner.across.x, upright) * std.min(tall, cell);
 };
 
-/** Low sun glowing through thin upper crown edges towards the eye */
-const glowOf = (corner: d.Infer<typeof Corner>, at: d.v3f, thin: number, color: d.v3f) => {
+/** Low sun glowing through thin upper crown edges towards the eye, `near` the point from it */
+const glowOf = (near: d.v3f, at: d.v3f, thin: number, color: d.v3f) => {
   'use gpu';
   const sun = shading.towardsSun();
-  const behind = std.pow(std.saturate(std.dot(std.normalize(corner.near), sun)), 8);
+  const behind = std.pow(std.saturate(std.dot(std.normalize(near), sun)), 8);
   if (behind * thin <= 0.03) return d.vec3f();
   const air = shading.settings();
   const through = foliage.pointSun.$(at + sun * 2.5);
@@ -277,11 +299,15 @@ export function createMaterial(
   };
 
   /**
-   * Leaf tile tone darkened by crown depth, then a vertical gradient from the leaf cells below and
-   * above: dark underneath, bright at the cap
+   * Leaf tile tone darkened by `depth`, the leaf cells in front of the face, then a vertical
+   * gradient from the leaf cells below and above as `place` holds them: dark underneath, bright at
+   * the cap. `sides` is the face's size in cells and `pixel` where the pixel lies on it
    */
-  const crownShadeOf = (
-    corner: d.Infer<typeof Corner>,
+  const crownShadeAt = (
+    depth: number,
+    place: d.v2f,
+    sides: d.v2f,
+    pixel: d.v2f,
     kind: number,
     direction: number,
     at: d.v3f,
@@ -291,15 +317,13 @@ export function createMaterial(
     down: d.v2f,
   ) => {
     'use gpu';
-    let tone = std.pow(DEEPER, d.f32(depthOf(corner.shape, corner.shade, kind)));
+    let tone = std.pow(DEEPER, depth);
     const spray = std.textureSampleGrad(patterns.$, smooth.$, crownUv(at, uv, facing), CROWN_LAYER, across * 0.5, down * 0.5).x;
     tone *= 0.64 + spray * 0.84;
-    const place = crownPlaceOf(corner.shade);
     const under = place.x;
     const over = place.y;
-    const sides = d.vec2f(sizeOf(corner.shape));
     const upright = sidesOf(direction).x === 1;
-    const up = std.select(corner.across.y, corner.across.x, upright);
+    const up = std.select(pixel.y, pixel.x, upright);
     const tall = std.select(sides.y, sides.x, upright);
     let height = (under + up) / (under + tall + over);
     if (axisOf(direction) === 1) height = std.select(under / (under + 1 + over), (under + 1) / (under + 1 + over), facing.y > 0);
@@ -316,6 +340,22 @@ export function createMaterial(
       thin: std.saturate(1 - over / 2) * (0.3 + 0.7 * height),
       top: (1 - height) * (under + tall + over),
     });
+  };
+  /** `crownShadeAt` for a face as the volume or the twigs list it */
+  const crownShadeOf = (
+    corner: d.Infer<typeof Corner>,
+    kind: number,
+    direction: number,
+    at: d.v3f,
+    uv: d.v2f,
+    facing: d.v3f,
+    across: d.v2f,
+    down: d.v2f,
+  ) => {
+    'use gpu';
+    const depth = d.f32(depthOf(corner.shape, corner.shade, kind));
+    const sides = d.vec2f(sizeOf(corner.shape));
+    return crownShadeAt(depth, crownPlaceOf(corner.shade), sides, corner.across, kind, direction, at, uv, facing, across, down);
   };
 
   const { traceReflect, glassTintPixelOf, glassReflectPixelOf } = createGlass(terrain, shown, paintOf);
@@ -391,9 +431,10 @@ export function createMaterial(
     let pigment = d.vec3f(1);
     let reference = d.vec3f(1);
     if (nearMaterial || bumping > 0 || kind === Kind.lamp || kind === Kind.drain) {
-      const paint = paintOf(kind, direction, at, facing, uv, across, down);
+      const ink = std.select(kind, inkOf(kind, direction), corner.trunk.y <= 0.5);
+      const paint = paintOf(ink, direction, at, facing, uv, across, down);
       pigment = d.vec3f(paint.xyz);
-      reference = colorOf(kind);
+      reference = colorOf(ink);
       detail = paint.w * 2;
       if (kind === Kind.grass && direction !== 2) {
         mask = std.select(paint.w, 0, direction === 3);
@@ -404,7 +445,8 @@ export function createMaterial(
     }
 
     const dry = dryOf(corner.shade);
-    const crown = standColorAt(kind, at);
+    let crown = standColorAt(kind, at);
+    if (ringed(kind, direction) && corner.trunk.y <= 0.5) crown = heartwoodOf(kind);
     let color = d.vec3f();
     if (nearMaterial) {
       color = std.copy(crown);
@@ -679,7 +721,7 @@ export function createMaterial(
     if (!noLeaves()) {
       if (kind === Kind.frond) lit += frondGroundOf(material.color, shaded);
       if (leafing && grownLeaf(corner.shape)) lit += foliage.groundLight(albedo, leafWay) * foliage.groundSeen(leafSky);
-      if (crowned && !leafing) lit += glowOf(corner, at, thin, color);
+      if (crowned && !leafing) lit += glowOf(corner.near, at, thin, color);
     }
     if (shown.$.levels === 1) lit = tintOf(region, open, facing);
     return Seen({ color: d.vec4f(lit, KEPT + level) });
@@ -750,8 +792,124 @@ export function createMaterial(
     } else lit = shading.shade(material, shading.pointAt(at, shaded));
     if (barky(kind)) lit += barkGroundOf(material.color, shaded, seen);
     if (kind === Kind.frond) lit += frondGroundOf(material.color, shaded);
-    if (leaves && !leafing) lit += glowOf(corner, at, leaf.thin, color);
+    if (leaves && !leafing) lit += glowOf(corner.near, at, leaf.thin, color);
     if (shown.$.levels === 1) lit = tintOf(0, open, facing);
+    return Seen({ color: d.vec4f(lit, KEPT) });
+  };
+
+  /** `v` turned by the unit quaternion `q` */
+  const turnedBy = (q: d.v4f, v: d.v3f) => {
+    'use gpu';
+    return v + std.cross(q.xyz, std.cross(q.xyz, v) + v * q.w) * 2;
+  };
+  /** Where a felled box's pixel lies on its face's pattern: thin wood's runs along it as `twigPixelOf` lays it */
+  const felledUv = (v: d.Infer<typeof Felled>, leaves: boolean) => {
+    'use gpu';
+    let uv = planeOf(v.at, axisOf(v.look.x & 7));
+    if (!leaves && v.trunk.y > 0.5) uv = alongWood(uv, v.trunk);
+    return uv;
+  };
+  /** A felled tree's outer leaves cut holes as the volume's did, closing by `spread` */
+  const felledHoled = (v: d.Infer<typeof Felled>, uv: d.v2f, spread: number) => {
+    'use gpu';
+    const kind = (v.look.x >>> FELLED.kind) & 0x1f;
+    const thin = ((v.look.x >>> FELLED.thin) & 1) !== 0;
+    if (!leafy(kind) || thin || ((v.look.y >>> DEPTH_AT) & 3) >= INNER) return false;
+    const sampleAt = crownUv(v.at, uv, d.vec3f(towards(v.look.x & 7)));
+    const world = v.near + cameras.current.$.position;
+    return std.textureSampleLevel(patterns.$, pixelated.$, sampleAt, CROWN_LAYER, 0).y > closingAt(world, spread) + 1 / 512;
+  };
+
+  /**
+   * A felled tree's box, shaded as the volume's faces (`pixelOf`'s finest level) or, for its thin
+   * wood, the twigs' (`twigPixelOf`) shade the cells it stood in: its patterns, colour and crown
+   * place from where it stood, its light from where it is turned now. `held` is the sky the
+   * standing tree had there, `shelterInfoAt` from a copy of the field taken before its cells left;
+   * the sky now is no brighter until its crown has gone, as `cell.w` says
+   */
+  const felledPixelOf = (v: d.Infer<typeof Felled>, held: d.v4f) => {
+    'use gpu';
+    const direction = v.look.x & 7;
+    const kind = (v.look.x >>> FELLED.kind) & 0x1f;
+    const thin = ((v.look.x >>> FELLED.thin) & 1) !== 0;
+    const leaves = leafy(kind);
+    const at = v.at;
+    const world = v.near + cameras.current.$.position;
+    const dx = std.dpdx(v.near);
+    const dy = std.dpdy(v.near);
+    const resolved = shown.$.resolved;
+    const footprint = std.length(std.abs(dx) + std.abs(dy)) * resolved;
+    const facing = d.vec3f(towards(direction));
+    const normal = std.normalize(v.normal);
+    const bumping = std.saturate(1.5 - footprint * 6);
+
+    const uv = felledUv(v, leaves);
+    const across = std.dpdx(uv) * (resolved * 0.5);
+    const down = std.dpdy(uv) * (resolved * 0.5);
+    // A full cell's trunk shows its rings on its cut ends, as `pixelOf` does; thin wood keeps its bark all round
+    const ink = std.select(inkOf(kind, direction), kind, thin);
+    const paint = paintOf(ink, direction, at, facing, uv, across, down);
+    const tint = d.vec3f(paint.xyz) / colorOf(ink);
+    const detail = paint.w * 2;
+    let crown = standColorAt(kind, at);
+    if (ink !== kind) crown = heartwoodOf(kind);
+    let color = crown * tint;
+    randf.seed3(std.floor(at - facing * 0.5));
+    color *= 1 + (randf.sample() - 0.5) * 0.08;
+
+    let leaf = CrownShade({ tone: 1, shaded: 1, height: 1, thin: 0, top: 0 });
+    let open = std.select(openAt(v.look.y, std.saturate(v.across)), 1, thin);
+    if (leaves) {
+      const depth = d.f32((v.look.y >>> DEPTH_AT) & 3);
+      leaf = crownShadeAt(depth, crownPlaceOf(v.look.y), d.vec2f(1), v.across, kind, direction, at, uv, facing, across, down);
+      color *= leaf.tone;
+      color *= leaf.shaded;
+      open = 1;
+    }
+    const leafing = leaves && kind !== Kind.fir && kind !== Kind.frond;
+    const creased = open;
+    // The sky where it stood, never brighter where it is until its crown has gone
+    const now = shelterInfoAt(world + normal * 0.5, d.f32(1));
+    const info = std.mix(d.vec4f(std.min(held.x, now.x), held.yzw), now, v.cell.w);
+    let sky = info.x;
+    const seen = foliage.groundSeen(sky);
+    const bark = barky(kind);
+    if (bark) sky = barkSkyOf(sky, seen);
+    if (leaves) color *= std.mix(0.7, 1, sky);
+
+    const material = materials.matte(color * (0.78 + 0.22 * creased));
+    const relief = (detail - 1) * BUMP * bumping * d.f32(!leaves);
+    const shaded = std.normalize(bumped(dx, dy, normal, relief));
+    let rough = roughnessOf(kind);
+    // Volume wood keeps crevices matte where raised facets catch raking light, as `pixelOf` does
+    const block = !thin && !leaves;
+    if (block) rough = std.clamp(rough - std.clamp((detail - 0.95) * 0.55, -0.14, 0.14) * bumping, 0.62, 0.96);
+    material.roughness = widened(rough, shaded, resolved);
+    const cavity = std.mix(1, std.mix(0.8, 1.08, std.saturate((detail - 0.55) / 0.7)), bumping * d.f32(block));
+    material.occlusion = (0.22 + 0.78 * creased * creased) * sky * cavity;
+
+    let lit = d.vec3f();
+    let way = d.vec3f(0, 1, 0);
+    let leafSky = d.f32(1);
+    let albedo = d.vec3f();
+    bounceShare.$ = 0;
+    if (leafing) {
+      albedo = foliage.leafColorOf(crown * tint, leaf.tone) * foliage.BLOCK.share;
+      const place = foliage.placeOf(world, leaf.height, sky);
+      leafSky = place.y;
+      way = turnedBy(v.turn, foliage.crownWayAt(at, v.trunk, facing, place.x));
+      lit = foliage.leafLit(albedo, world, way, foliage.sunOf(world, v.cell.xyz, normal, leaf.top), place.y);
+    } else {
+      lightTint.$ = d.vec4f(1);
+      sunFace.$ = d.vec4f(normal, 0);
+      lit = shading.shade(material, shading.pointAt(world, shaded));
+      // The volume's single-bounce daylight and cave fill, all of it as no multi-bounce GI lights it; the twigs take neither
+      lit = daylightFill(lit, material.color, shaded, creased, std.select(info.z, 0, thin), std.select(info.w, 0, thin), d.f32(1));
+    }
+    if (bark) lit += barkGroundOf(material.color, shaded, seen);
+    if (kind === Kind.frond) lit += frondGroundOf(material.color, shaded);
+    if (leafing && !thin && ((v.look.x >>> FELLED.grown) & 1) !== 0) lit += foliage.groundLight(albedo, way) * foliage.groundSeen(leafSky);
+    if (leaves && !leafing) lit += glowOf(v.near, world, leaf.thin, color);
     return Seen({ color: d.vec4f(lit, KEPT) });
   };
 
@@ -828,6 +986,45 @@ export function createMaterial(
       const at = worldOf(corner);
       const uv = planeOf(at, axisOf(directionOf(corner.shape)));
       return holeAt(corner, uv, closingAt(at, std.distance(at, eye.uniform.$.position) / shown.$.focal));
+    },
+
+    /** A felled tree's boxes, which keep the look of the cells they stood in: see `felledPixelOf` */
+    felled: {
+      pixelOf: felledPixelOf,
+      /** Eye cutout of its outer leaves, as `holeIn` */
+      holeIn: (v: d.Infer<typeof Felled>) => {
+        'use gpu';
+        const uv = felledUv(v, true);
+        return felledHoled(v, uv, spreadOf(uv) * shown.$.world);
+      },
+      /** Shadow cutout, as `castHoleIn` */
+      castHoleIn: (v: d.Infer<typeof Felled>) => {
+        'use gpu';
+        const uv = felledUv(v, true);
+        const world = v.near + cameras.current.$.position;
+        return felledHoled(v, uv, std.distance(world, eye.uniform.$.position) / shown.$.focal);
+      },
+      turnedBy,
+    },
+    /**
+     * The look of a tree cell's bark or wood knocked loose from the volume, so its chunks wear the
+     * cell they came from. `uv` is `planeOf(at, axisOf(direction))` of a point `at` on a face
+     * looking in `direction`, with its screen gradients
+     */
+    timber: {
+      /**
+       * The colour the volume gives a face of `kind` looking in `direction` from `cell`, its stand's
+       * and its block pattern included: bark along a trunk's sides and its rings on the ends
+       */
+      colorOf: (kind: number, direction: number, cell: d.v3f, uv: d.v2f, across: d.v2f, down: d.v2f) => {
+        'use gpu';
+        const facing = d.vec3f(towards(direction));
+        const ink = inkOf(kind, direction);
+        const paint = paintOf(ink, direction, cell + 0.5 + facing * 0.5, facing, uv, across, down);
+        let color = standColorAt(kind, cell);
+        if (ink !== kind) color = heartwoodOf(kind);
+        return color * (paint.xyz / colorOf(ink));
+      },
     },
 
     propInk: (uv: d.v2f) => {

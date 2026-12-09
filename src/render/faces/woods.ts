@@ -26,7 +26,7 @@ const NEAR_SHARE = WOODS_NEAR / WOODS_LANES;
  * an eye that stands near it; the thin wood that carries its masses, and a palm's, stand as far as
  * the volume reaches
  */
-const TWIGS_FADE = [24, 32] as const;
+export const TWIGS_FADE = [24, 32] as const;
 /** The highest a world tree's thin wood reaches over the land under it: an eye this far over the volume's reach sees none */
 const TWIGS_OVER = 48;
 

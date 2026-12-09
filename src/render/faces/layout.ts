@@ -148,6 +148,37 @@ export const worldOf = (corner: d.Infer<typeof Corner>) => {
 };
 export const Seen = d.struct({ color: d.vec4f });
 
+/**
+ * Bit places in a felled tree's `look.x`: the way its face looks as `towards` turns it from bit 0,
+ * then its kind, whether it is thin wood the twigs drew, whether its leaves take a recipe crown's
+ * ground light, and which tree it is
+ */
+export const FELLED = { kind: 3, thin: 8, grown: 9, tree: 16 } as const;
+/**
+ * What a corner of a felled tree's box hands its pixels. A box keeps the look of the cells it
+ * stood in: `at` is the point where it stood, which lays its patterns, and the rest where it is
+ * turned to now, which lights it.
+ */
+export const Felled = d.struct({
+  position: d.vec4f,
+  /** The point from the eye as the tree is turned now */
+  near: d.vec3f,
+  /** The point where the tree stood */
+  at: d.vec3f,
+  /** Where the pixel lies between the face's corners, 0 to 1 */
+  across: d.vec2f,
+  /** The face's way out, turned */
+  normal: d.vec3f,
+  /** The middle of the box, turned, and how far the crown's shade over it has gone, 0 to 1 */
+  cell: d.vec4f,
+  /** The tree's turn, a unit quaternion */
+  turn: d.vec4f,
+  /** A leaf face's trunk where it stood, or thin wood's pattern place and way along, as `Corner.trunk` */
+  trunk: d.vec2f,
+  /** `FELLED` bits; a face's corner shade, or a leaf's cells under and over it and its depth, as volume faces pack them */
+  look: d.vec2u,
+});
+
 /** Faces a run of a drawing draws, four corners a face that its two triangles share by index */
 export const CHUNK = 4096;
 /** Workgroups a row of a dispatch over the pool's pages, a workgroup a page, takes */

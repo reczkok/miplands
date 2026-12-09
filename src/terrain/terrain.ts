@@ -49,7 +49,7 @@ export {
   WETS,
 } from './core/layout.ts';
 export { groundKind, grovesNear, grownFrom, shapedColumn } from './core/shaping.ts';
-export { hiddenBy, LOOKS, overhead } from './core/shelter.ts';
+export { hiddenBy, LAYERS as SHELTER_LAYERS, LOOKS, overhead, RISE as SHELTER_RISE, SHELTER } from './core/shelter.ts';
 export type { Burn } from './core/burns.ts';
 export type { Editing, Editor } from './core/editing.ts';
 
@@ -144,6 +144,8 @@ export function create(root: TgpuRoot, edit?: (editing: Editing) => Editor, give
     uneditedAt: maps.uneditedAt,
     shelterAt: shelter.shelterAt,
     shelterInfoAt: shelter.shelterInfoAt,
+    /** The field `shelterInfoAt` samples, for a copy taken before an edit changes it */
+    shelters: shelter.shelters,
     giFields,
     bounceAt: giFields.bounceAt,
     fieldIn: shelter.fieldIn,

@@ -21,6 +21,7 @@ import * as chargesOf from '../effects/charges.ts';
 import * as effectsOf from '../effects/effects.ts';
 import * as leavesOf from '../effects/leaves.ts';
 import * as motesOf from '../effects/motes.ts';
+import * as timberOf from '../effects/timber.ts';
 import * as torchesOf from '../effects/torches.ts';
 import * as boxesOf from '../render/boxes.ts';
 import * as cloudsOf from '../render/clouds.ts';
@@ -271,6 +272,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     if (top !== undefined) return top;
     return blocks.holds(Math.floor(x), Math.floor(z)) ? (blocks.wet(x, y, z) ? LEVEL : null) : undefined;
   };
+  /** The water's surface over a point in water, in the fluid window or the volume's sea, else undefined */
+  const waterOver = (x: number, y: number, z: number) => {
+    const top = fluid.surfaceAtPoint(x, y, z);
+    if (typeof top === 'number') return top;
+    return blocks.wet(x, y, z) ? LEVEL : undefined;
+  };
   /** Water drift at a point, plus the downpour of any fall landing in the ground interval */
   const current = (x: number, y: number, z: number): [number, number, number] | undefined => {
     const drift = fluid.currentAt(x, y, z);
@@ -440,10 +447,16 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     // Compiles only once multi-bounce GI is enabled
     gi: row('gi'),
   };
-  /** Leaves are created when first requested and kept; they draw while `leafy` once their row is ready */
+  /**
+   * Leaves compile behind the first frames on every preset, for the bursts off dug and felled
+   * crowns; `leafy` also sheds them from near crowns in the wind and draws them all the while
+   */
   let leafy = !options.without?.includes('leaves');
   let leaves: ReturnType<typeof leavesOf.create> | undefined;
   let fallen: passes.Drawn | undefined;
+  const shed: timberOf.Juice['shed'] = (x, y, z, kind, count, shedding) => {
+    if (rows.leaves.ready) leaves?.shed(x, y, z, kind, count, shedding);
+  };
   // Leaves rest on the ground or float on the water over it
   const restAt = (column: d.v2i) => {
     'use gpu';
@@ -460,6 +473,21 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     (x, y, z, size) => bodies.ripple(x, y, z, size),
   );
   const bodies = own(bodiesOf.create(root, stilts));
+  /** Felled trees toppling whole, and the bark and wood chunks they break into */
+  const timber = own(
+    timberOf.create(
+      root,
+      boxes,
+      faces,
+      terrain,
+      {
+        groundAt: (x, z) => (blocks.holds(x, z) ? blocks.ground(x, z) : (terrain.heightAt(x + 0.5, z + 0.5) ?? -Infinity)),
+        waterAt: waterOver,
+      },
+      { motes, shed },
+      () => showing.twigs !== 0,
+    ),
+  );
   const wisps = own(wispsOf.create(root, terrain));
   const lights = lightsOf.create(own, {
     blocks,
@@ -610,6 +638,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
         scene.add(birds.renderer),
         gated(scene.add(charges.renderer), () => charges.active),
         gated(scene.add(torches.renderer), () => torches.active),
+        gated(scene.add(timber.renderer), () => timber.active),
+        gated(scene.add(timber.drawing), () => timber.falling),
       ],
     },
     {
@@ -659,7 +689,11 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const ringBehind = brushesOf.behind.bind(pick(sampled.behind));
   const overlay = own(passes.create(root, surface, { shared: { behind: ringBehind } }).pipe(view.inject()));
   const still = [...faces.casters, ...(benched ? [faces.twigCaster] : []), faces.woodTwigCaster].map((caster) => shadow.add(caster));
-  const moving = [shadow.add(bodies.renderer)];
+  const moving = [
+    shadow.add(bodies.renderer),
+    gated(shadow.add(timber.renderer), () => timber.active),
+    gated(shadow.add(timber.caster), () => timber.falling),
+  ];
 
   const cleared = { hdr: { clear: ['hdr'] }, waves: { clear: ['waterline'] } } as const;
   const kept = { clear: false } as const;
@@ -816,10 +850,12 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
   const shelfOver = aloft.add(brushes.shelf.over);
   const plant = () => {
     if (leaves) return;
-    leaves = own(leavesOf.create(root, view, faces, terrain, time, restAt, gradients));
-    fallen = aloft.add(leaves.drawing);
+    const made = own(leavesOf.create(root, view, faces, terrain, time, restAt, gradients));
+    leaves = made;
+    // Without wind shedding, only bursts off cut crowns draw, while any may still be falling
+    fallen = gated(aloft.add(made.drawing), () => leafy || made.active);
   };
-  if (leafy) plant();
+  plant();
 
   /**
    * Prebuilt overlay draw lists: ring, ghost and wind. An empty overlay records no pass, so the
@@ -839,7 +875,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       sky.push(shelfUnder);
       regroupMain();
     }
-    const shown = [...(previewing ? [shelfOver] : []), ...floating, ...(leafy && fallen && rows.leaves.ready ? [fallen] : [])];
+    const shown = [...(previewing ? [shelfOver] : []), ...floating, ...(fallen && rows.leaves.ready ? [fallen] : [])];
     airborne = shown;
     heavyAirborne = [...shown, mushroom, plume, blastSmoke];
     rushing = rows.heavy.ready ? [wind] : [];
@@ -889,7 +925,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     void rows.far.start(() => Promise.all([fluid.later(), falls.later()]));
     // The heavy row waits on leaves and GI so every active row is in once it settles; a failure
     // fails only its own row
-    const falling = leafy ? fall() : Promise.resolve();
+    const falling = fall();
     const bouncing = giGoal > 0 ? startGi() : Promise.resolve();
     void effects.later([mushroom, plume, blastSmoke, wind, { initAsync: () => falling }, { initAsync: () => bouncing }]);
     void rows.preview.start(() => Promise.all([ring.initAsync(), ghost.initAsync(), shelfUnder.initAsync(), shelfOver.initAsync()]));
@@ -947,9 +983,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     eye,
     whiteout,
     solid,
-    shed: (x, y, z, kind, count) => {
-      if (leafy && rows.leaves.ready) leaves?.shed(x, y, z, kind, count);
-    },
+    shed,
+    timber,
     partClouds: (at, scale) => banks?.blast(at, scale),
     tell: (words) => options.tell?.(words),
     refused,
@@ -1042,13 +1077,17 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     const begins = scaling.pictureBegins();
     if (begins) frame.encoder.beginComputePass({ timestampWrites: begins }).end();
     effects.record(play, player.position, eye, dark);
-    motes.record(play);
-    if (leafy && rows.leaves.ready) leaves?.record(play);
     day.update(frozen.hour ? paused(frame) : hastened(play));
     mood.update(eye, day);
     actions.spray(dt);
     lamps.flush();
-    actions.work(frame.dt, dt);
+    actions.work(frame.dt);
+    timber.update(dt);
+    // Before the terrain fills its sky without a tree felled this frame
+    timber.record(frame);
+    // After the edits, so a felled tree's cells and the chunks, splinters and leaves they break into swap on one frame
+    motes.record(play);
+    if (rows.leaves.ready) leaves?.record(play, leafy);
     glassChanges.take(glass.take);
 
     const centre = holding ?? eye;
@@ -1072,9 +1111,9 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     stands.record(frame, eye[0], eye[2]);
     sea.record(frame, wet, moved, eye, strips);
 
-    const bodiesNear = stilts.stilts.some(
-      (stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5,
-    );
+    const bodiesNear =
+      stilts.stilts.some((stilt, i) => stilts.shown(i) && Math.hypot(stilt.x - eye[0], stilt.z - eye[2]) < shadowOf.AROUND * 1.5) ||
+      timber.near(eye[0], eye[2], shadowOf.AROUND * 1.5);
     // Burns change shadow-casting trees and the heights of crown-only levels
     const refilled = ((moved | (moved << 1)) & ((1 << terrainOf.LEVELS) - 1)) | (burnt & terrainOf.CROWNED) | (stale & 1);
     sheet.record(frame, eye, frame.time);
@@ -1144,6 +1183,8 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
     sea,
     faces,
     effects,
+    /** Felled trees toppling whole, and the bark and wood chunks they break into */
+    timber,
     day,
     shadow,
     wisps,
@@ -1249,10 +1290,7 @@ export async function createScene(root: TgpuRoot, surface: Surface, options: Opt
       scaling.setPreset(preset, aa);
       showing.twigs = preset.without?.includes('twigs') ? 0 : 1;
       leafy = !preset.without?.includes('leaves');
-      if (leafy) {
-        plant();
-        await fall();
-      }
+      await fall();
       regroup();
     },
     setWorld(share: number) {

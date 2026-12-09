@@ -2,7 +2,7 @@ import { readback, type Frame } from '@typegpu/kit';
 import { d, std, tgpu, type TgpuRoot } from 'typegpu';
 import { Kind, leafy, woody } from './cells.ts';
 import { GROVE, heightOf, treeAt as groveTreeAt, treeOf, trunkOf } from './land.ts';
-import { TOP_SHIFT, type Library, type Recipes } from './recipes.ts';
+import { crownOf, FULL, TOP_SHIFT, type Library, type Recipes } from './recipes.ts';
 import type { Terrain } from '../terrain/terrain.ts';
 
 const ASKED = 128;
@@ -14,7 +14,20 @@ const GROVE_TOP = 24;
 /** under is the shaped column. word is the packed recipe returned by recipes.treeAt */
 export type Found = { trunk: readonly [x: number, z: number]; under: number; word: number };
 
-/** Trunk layers start at the foot and end at the first layer without wood */
+/**
+ * A recipe tree's run under a cell thick, as the world's twigs draw it: its box in world cells,
+ * its kind, whether it stands at any distance, as the wood carrying a mass or a palm's does, and
+ * whether it is the tree's stem rather than a branch off it
+ */
+export type Twig = {
+  readonly low: readonly [x: number, y: number, z: number];
+  readonly high: readonly [x: number, y: number, z: number];
+  readonly kind: number;
+  readonly carries: boolean;
+  readonly stem: boolean;
+};
+
+/** Trunk layers start at the foot and end at the first layer without wood; a recipe tree's thin wood is its `twigs` */
 export type LandTree = {
   trunk: readonly [x: number, z: number];
   foot: readonly [x: number, y: number, z: number];
@@ -23,6 +36,7 @@ export type LandTree = {
   layers: (readonly [x: number, y: number, z: number])[][];
   kindAt(x: number, y: number, z: number): number;
   cells: Map<number, number>;
+  twigs?: readonly Twig[];
 };
 
 type Get = (x: number, y: number, z: number) => number;
@@ -63,6 +77,44 @@ function treeFrom(
   return { trunk: found.trunk, foot, low, high, layers: layersOf(foot, cells), kindAt: (x, y, z) => cells.get(keyOf(x, y, z)) ?? 0, cells };
 }
 
+/** Keep in sync with recipes.turnedBounds: the mirror first, then quarter-turns about the foot cell's centre */
+function turnedBounds(low: ArrayLike<number>, high: ArrayLike<number>, turn: number) {
+  let a = [low[0]!, low[1]!, low[2]!];
+  let b = [high[0]!, high[1]!, high[2]!];
+  if ((turn & 4) !== 0)
+    [a, b] = [
+      [1 - b[0]!, a[1]!, a[2]!],
+      [1 - a[0]!, b[1]!, b[2]!],
+    ];
+  for (let k = 0; k < (turn & 3); k++)
+    [a, b] = [
+      [1 - b[2]!, a[1]!, a[0]!],
+      [1 - a[2]!, b[1]!, b[0]!],
+    ];
+  return [a, b] as const;
+}
+
+/** A recipe tree's thin runs where the world's twigs draw them, those carrying a mass and a palm's all marked to stand at any distance */
+function twigsOf(library: Library, word: number, foot: readonly [number, number, number]): Twig[] {
+  const row = library.templateRows[word & 0xff]!;
+  const turn = (word >>> 8) & 7;
+  const fronds = crownOf(word) === Kind.frond;
+  const twigs: Twig[] = [];
+  for (let n = 0; n < row.runs.y; n++) {
+    const run = library.runRows[row.runs.x + n]!;
+    if (run.radius >= FULL) continue;
+    const [a, b] = turnedBounds(run.low as ArrayLike<number>, run.high as ArrayLike<number>, turn);
+    twigs.push({
+      low: [foot[0] + a[0]!, foot[1] + a[1]!, foot[2] + a[2]!],
+      high: [foot[0] + b[0]!, foot[1] + b[1]!, foot[2] + b[2]!],
+      kind: run.kind,
+      carries: fronds || n < row.boxed,
+      stem: library.stems[row.runs.x + n]!,
+    });
+  }
+  return twigs;
+}
+
 /** Decode the same stamp and dents as recipes.kindIn so CPU cuts match the GPU tree */
 function recipeTreeOf(library: Library, found: Found): LandTree | undefined {
   if (found.word === 0) return undefined;
@@ -85,7 +137,8 @@ function recipeTreeOf(library: Library, found: Found): LandTree | undefined {
       }
     }
   }
-  return treeFrom(found, cells, [tx - reach, footY + row.low.y, tz - reach], [tx + reach + 1, footY + row.high.y, tz + reach + 1]);
+  const tree = treeFrom(found, cells, [tx - reach, footY + row.low.y, tz - reach], [tx + reach + 1, footY + row.high.y, tz + reach + 1]);
+  return { ...tree, twigs: twigsOf(library, word, [tx, footY, tz]) };
 }
 
 /** Candidate cells include the trunk column and surviving cells of this species' leaf kind */

@@ -16,10 +16,11 @@ import { createWoods } from './faces/woods.ts';
 
 export { CROWNS_REACH, FADE, FADING, fadeOf, HANDOVER, keptOf, QUARTERED, REGIONS, Shown, TURNS };
 export { APART, CAPTURES, type Capture, smoothedIn, turnedIn } from './faces/fades.ts';
-export { CASTS, LARGEST_BINDING, PAGE, POOL_PAGES, STARTS } from './faces/layout.ts';
+export { CASTS, Felled, FELLED, LARGEST_BINDING, PAGE, POOL_PAGES, STARTS } from './faces/layout.ts';
 export { PATTERNS } from './faces/material.ts';
 export {
   AXES,
+  axisOf,
   cornerOf,
   DIRECTION_SHIFT,
   faceKindOf,
@@ -27,13 +28,15 @@ export {
   GROUND,
   HEIGHT_AT,
   HUNG,
+  INNER,
   kindShade,
+  planeOf,
   REGION_AT,
   ROOF,
   sidesOf,
   towards,
 } from './faces/pack.ts';
-export { WOODS_NEAR } from './faces/woods.ts';
+export { TWIGS_FADE, WOODS_NEAR } from './faces/woods.ts';
 
 const primitive = { cullMode: 'back' } as const;
 /** Draws several pipelines in order as one compound drawing */
@@ -247,6 +250,13 @@ export function create(
 
     propInk: material.propInk,
     lawnInk: material.lawnInk,
+    /** Colour and block patterns for bark and wood knocked loose from the volume */
+    timber: material.timber,
+    /**
+     * A felled tree's boxes, shaded as the volume's faces and the twigs it stood in, and lit by
+     * the volume's point lights and sun as those are
+     */
+    felled: { ...material.felled, inject: volumeShaded },
     woods: { read: woods.read },
     levelsAt: fades.levelsAt,
     waterAt: columns.waterAt,

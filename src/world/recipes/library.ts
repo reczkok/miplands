@@ -157,6 +157,8 @@ export function* rowsOf(planted: readonly Planted[] = []) {
   // Run and cluster rows are only uploaded, so they share the builder's tuples
   const runRows: d.InferInput<typeof Run>[] = [];
   const clusterRows: d.InferInput<typeof Cluster>[] = [];
+  /** Whether each run row is its tree's stem, kept on the CPU beside the uploaded rows */
+  const stems: boolean[] = [];
   const stamps: number[] = [];
   for (const [id, template] of templates.entries()) {
     const { built, low, high, crown, stamp } = template;
@@ -185,13 +187,16 @@ export function* rowsOf(planted: readonly Planted[] = []) {
       rings,
       far: d.vec2u(clusterRows.length + built.clusters.length, far.near.length | (far.farthest.length << 8)),
     });
-    for (const { low, high, radius, kind } of [...runs, ...baked.flat()]) runRows.push({ low, high, radius, tree, kind });
+    for (const { low, high, radius, kind, stem } of [...runs, ...baked.flat()]) {
+      runRows.push({ low, high, radius, tree, kind });
+      stems.push(stem === true);
+    }
     for (const { centre, half, box, kind } of [...built.clusters, ...far.near, ...far.farthest])
       clusterRows.push({ centre, half, box: box ? 1 : 0, kind });
     for (const word of stamp) stamps.push(word);
     yield (id + 1) / templates.length;
   }
-  return { templates, OAKS, templateRows, runRows, clusterRows, stamps };
+  return { templates, OAKS, templateRows, runRows, stems, clusterRows, stamps };
 }
 export type Library = ReturnType<typeof rowsOf> extends Generator<unknown, infer Rows> ? Rows : never;
 

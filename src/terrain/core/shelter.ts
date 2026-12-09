@@ -7,9 +7,9 @@ import type { Maps } from './maps.ts';
 import type { TerrainVolume } from './volume.ts';
 
 /** One texel per two columns and per four cells up */
-const SHELTER = VOLUME / 2;
-const RISE = 4;
-const LAYERS = STOREYS / RISE;
+export const SHELTER = VOLUME / 2;
+export const RISE = 4;
+export const LAYERS = STOREYS / RISE;
 /**
  * Chebyshev distance from the eye inside which points read the field, easing out over the last 8
  * cells. The volume centre strays up to 12 cells from the eye and texels look 14 columns out, so

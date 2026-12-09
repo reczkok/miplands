@@ -153,6 +153,8 @@ export function create(root: TgpuRoot, view: cameras.CustomCamera, options: { re
   const bits = particles.create(root, view, {
     label: 'mote bits',
     capacity: 3072,
+    // A splash queues a burst per drop, and a landing tree throws several splashes and chip bursts at once
+    bursts: 256,
     particle: Bit,
     step: sim.step,
     blend: 'over',
