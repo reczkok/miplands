@@ -38,6 +38,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 The following assets are original works created for Miplands and are licensed under the repository's MIT License ([`LICENSE`](LICENSE)):
 
-- **Bracken Cut** pixel font (`art/bracken-cut.woff`, `public/bracken-cut.woff`)
+- **Bracken Cut** pixel font (`public/bracken-cut.woff`)
 - Block texture atlas and painted face sources (`public/blocks.png`, `art/bracken/`)
-- Brand, icon, favicon, loading-screen diorama, and Open Graph assets (`public/logo.png`, `public/favicon-32.png`, `public/og.jpg`, `public/harbour/`, and generated app icons)
+- Brand, icon, favicon, loading-screen diorama, and Open Graph assets (`public/logo.png`, `public/favicon-32.png`, `public/og.jpg`, `public/harbour/`, and app icons)

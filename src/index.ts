@@ -152,8 +152,8 @@ async function setup(
         recovering: (lean) =>
           loading.show(
             lean
-              ? 'The graphics stopped. Rebuilding in lower-memory mode…'
-              : 'The graphics stopped. Rebuilding the world and terrain edits…',
+              ? 'Low on graphics memory. Retrying in lower-memory mode…'
+              : 'The graphics driver reset. Rebuilding the world and terrain edits…',
           ),
         stalled: () => loading.stalled(),
         stopped: () => loading.stop(),

@@ -115,11 +115,12 @@ export type Loading = typeof loading;
 
 async function negotiate(): Promise<{ adapter: GPUAdapter } | { refused: readonly [string, string] }> {
   const adapter = await navigator.gpu?.requestAdapter();
-  if (!adapter) return { refused: [`${NAME} needs WebGPU.`, 'Open it in Chrome, Edge or Safari 26 on a recent computer or phone.'] };
+  if (!adapter)
+    return { refused: [`${NAME} needs WebGPU.`, 'Open it in Chrome, Edge or Safari 26 on a desktop GPU or a recent flagship phone.'] };
   try {
     decide(adapter.limits);
   } catch (error) {
-    return { refused: [`${NAME} cannot load on this graphics card.`, error instanceof Error ? error.message : String(error)] };
+    return { refused: [`${NAME} needs a stronger GPU.`, error instanceof Error ? error.message : String(error)] };
   }
   return { adapter };
 }

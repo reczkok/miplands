@@ -581,6 +581,7 @@ function stalled(session: Diagnostics, cover: Cover, onTimeout: () => void, sign
 
 function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostics | undefined) {
   if (session) session.stopped = true;
+  const phone = page?.phone === true;
   const reload: screen.Key = { label: 'Reload', press: () => location.reload() };
   const defaults: screen.Key[] = graphicsChosen() ? [{ label: 'Load with default graphics', press: loadDefaultGraphics }] : [];
   const record = session ? describe(session) : [navigator.userAgent];
@@ -588,20 +589,48 @@ function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostic
     const message = stopped.error instanceof Error ? stopped.error.message : String(stopped.error);
     const failed = session?.failed.flatMap(({ label, message }) => [`${label} failed:`, ...errorLines(message)]) ?? [];
     const warming = stopped.phase === 'warming' ? defaults : [];
-    return screen.say(
-      `${NAME} stopped.`,
-      `Something went wrong. Reload to try again${warming.length ? ', or load with the default graphics' : ''}.`,
-      [...(failed.length ? failed : errorLines(message)), ...record],
-      [reload, ...warming],
-    );
+    const orDefault = warming.length ? ', or load with the default graphics' : '';
+    const details = [...(failed.length ? failed : errorLines(message)), ...record];
+    if (isOomError(stopped.error)) {
+      return screen.say(
+        'Not enough graphics memory.',
+        phone
+          ? `${NAME} ran out of graphics memory here. It is built for desktop GPUs and recent flagship phones.`
+          : `${NAME} ran out of graphics memory. Close other heavy tabs and reload${orDefault}, or try on a GPU with more VRAM.`,
+        details,
+        [reload, ...warming],
+      );
+    }
+    if (stopped.phase === 'warming' && failed.length) {
+      return screen.say(
+        phone ? 'Too heavy for this phone’s GPU.' : 'This GPU could not compile all shaders.',
+        phone
+          ? `${NAME} compiles over 150 WebGPU pipelines and needs a desktop GPU or a recent flagship phone. Reload to try again${orDefault}.`
+          : `The graphics driver rejected a shader or ran out of memory while compiling. Try updating your browser or drivers, or reload${orDefault}.`,
+        details,
+        [reload, ...warming],
+      );
+    }
+    return screen.say(`${NAME} stopped.`, `Something went wrong. Reload to try again${orDefault}.`, details, [reload, ...warming]);
   }
   if (stopped.why === 'lost') {
     const warming = stopped.signature.phase === 'warming';
+    const orDefault = warming && defaults.length ? ', or load with the default graphics' : '';
+    const heading = warming
+      ? phone
+        ? 'Too heavy for this phone’s GPU.'
+        : 'The GPU ran out of memory while starting.'
+      : 'The graphics driver reset.';
+    const sentence = warming
+      ? phone
+        ? `${NAME} is demanding on mobile GPUs and needs a desktop computer or a recent flagship phone. Reload to try again${orDefault}.`
+        : `Your graphics driver reset while compiling shaders or allocating buffers. Close other GPU-heavy tabs and reload${orDefault}.`
+      : phone
+        ? 'Reload to carry on, or choose a lower Quality in Options. Mobile GPUs can run out of memory on long sessions.'
+        : 'Reload to carry on. If it keeps happening, choose a lower Quality in Options.';
     return screen.say(
-      warming ? 'The graphics stopped while building the world.' : 'The graphics stopped.',
-      warming && defaults.length
-        ? 'Reload to try again, or load with the default graphics.'
-        : 'Reload to carry on. If it keeps happening, choose a lower Quality in Options.',
+      heading,
+      sentence,
       [
         stopped.repeated ? 'It stopped at the same point as the time before.' : `It stopped ${RECOVERIES + 1} times since the page loaded.`,
         'Testing? Open the address with ?dev&compile=serial and send a screenshot of these details.',
@@ -610,11 +639,13 @@ function halt(stopped: Extract<State, { state: 'stopped' }>, session: Diagnostic
       [reload, ...(warming ? defaults : [])],
     );
   }
-  if (stopped.why === 'short') return screen.say(`${NAME} cannot load again here.`, stopped.message, [navigator.userAgent], [reload]);
+  if (stopped.why === 'short') return screen.say(`${NAME} needs more GPU capacity here.`, stopped.message, [navigator.userAgent], [reload]);
   if (stopped.why === 'no adapter')
     return screen.say(
-      'The graphics are gone.',
-      'The browser offers no graphics device now. Reload to try again.',
+      phone ? 'This phone ran out of graphics memory.' : 'The graphics device stopped.',
+      phone
+        ? `${NAME} is demanding on mobile GPUs and needs a desktop computer or a recent flagship phone. You can still reload to try again.`
+        : 'The browser stopped offering a WebGPU device after repeated resets, usually from low graphics memory. Close other heavy tabs and reload, or try on a stronger GPU.',
       [navigator.userAgent],
       [reload],
     );

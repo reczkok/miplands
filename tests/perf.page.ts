@@ -6,7 +6,7 @@ import { SPAWN, type Scene } from '../src/app/scene.ts';
 import type { View } from '../src/app/views.ts';
 
 /**
- * The bench in the page, on `?profile`: each view's frame at the size the game draws, per pass and
+ * The bench in the page, on `?dev&profile`: each view's frame at the size the game draws, per pass and
  * with the CPU's frame callbacks, `rounds` times. Run from the console as
  * `(await import('/tests/perf.page.ts')).bench(window.miplands.scene, window.miplandsDebug)`; it sets the
  * result on `window.benched` as lines. `fast` flies F at about 440 cells a second while measured,

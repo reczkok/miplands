@@ -53,7 +53,7 @@ Inside the editable volume, a 64×64×32 shelter field stores open sky visibilit
 | --- | --- | --- |
 | Max | ¾ | All tree detail and falling leaves |
 | High | ⅔ | All tree detail and falling leaves |
-| Medium | ⅔ | Omits fine twigs and falling leaves |
+| Medium | ⅔ | Omits fine twigs and falling leaves; lowers draw scale during fast flight |
 | Low | ½ | Also omits low clouds |
 
 The base draw size targets a 2560×1440 pixel budget with a per-side scale floor of `1 / max(1.5, upscale)`. TAA resolves up to 1.5× per side and the final pass handles the remaining scale.

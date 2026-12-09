@@ -6,7 +6,6 @@ import { replay } from './replay.ts';
 // `at` seconds into the recording go as PNGs to `sink`; the notes land on `window.replayed`.
 
 export async function start(file: string, at: number[], sink: string, tag: string) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const w = window as any;
   const stage = w.miplands;
   const { root, loop, surface } = stage;

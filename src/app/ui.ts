@@ -103,8 +103,14 @@ const BOOK: readonly [
       {
         icon: 'hand',
         words: 'Choose a block',
-        desk: `${key('1')}–${key('9')}, ${key('wheel')}, ${key('C')} palette or ${key('Q')} to pick`,
+        desk: `${key('1')}–${key('9')}, ${key('wheel')}, or ${key('Q')} to pick`,
         thumb: 'tap a cube',
+      },
+      {
+        icon: 'flip',
+        words: 'Palette & finishes',
+        desk: `${key('C')} palette, ${key('Shift')}${key('C')} tint or metal`,
+        thumb: 'tap Land / Studio or a swatch',
       },
     ],
   ],
